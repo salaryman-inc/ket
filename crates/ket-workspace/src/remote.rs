@@ -3380,197 +3380,75 @@ pub fn pull(ws: &mut KetWorkspaceServer, remote: &Path) -> Result<Transfer> {
     pull_with_signing_mode(ws, remote, &SyncSigningMode::Local)
 }
 
-/// In-memory prefetch cache wrapping a [`RemoteStore`] so remote pull downloads all
-/// checkpoints, log entries, node blobs, and binary chunks completely outside `.ket/lock`
-/// before re-acquiring the lock to revalidate the local snapshot and commit atomically.
-struct PrefetchedRemoteStore<'a, S: RemoteStore> {
-    inner: &'a S,
-    objects: BTreeMap<(String, String), Vec<u8>>,
-    manifests: BTreeMap<String, Vec<u8>>,
-    chunks: BTreeMap<String, Vec<u8>>,
-}
-
-impl<'a, S: RemoteStore> PrefetchedRemoteStore<'a, S> {
-    const fn new(inner: &'a S) -> Self {
-        Self {
-            inner,
-            objects: BTreeMap::new(),
-            manifests: BTreeMap::new(),
-            chunks: BTreeMap::new(),
+/// Stage pull inputs in a private temporary store. The locked phase only has access to
+/// this local store, so a cache miss cannot initiate network I/O under the workspace lock.
+fn stage_pull(
+    ws: &KetWorkspaceServer,
+    source: &impl RemoteStore,
+    inventory: &SyncInventory,
+    common_prefix_len: usize,
+) -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir_in(ws.store_root.join(".ket")).map_err(err)?;
+    let staged = FsStore(dir.path());
+    let fetch = |hash: &str, ext: &str| -> Result<Vec<u8>> {
+        validate(hash)?;
+        let bytes = source.get_bytes(hash, ext)?;
+        if digest(&bytes) != hash {
+            return Err(format!("corrupt remote object {hash}"));
         }
-    }
-
-    fn prefetch_bytes(&mut self, hash: &str, ext: &str) -> Option<&[u8]> {
-        let key = (hash.to_owned(), ext.to_owned());
-        if !self.objects.contains_key(&key) {
-            if validate(hash).is_err() {
-                return None;
-            }
-            if let Ok(bytes) = self.inner.get_bytes(hash, ext) {
-                self.objects.insert(key.clone(), bytes);
-            }
-        }
-        self.objects.get(&key).map(Vec::as_slice)
-    }
-
-    fn prefetch_blob_refs(&mut self, local_chunks: &ket_lang::ChunkStore, blob_refs: &[BlobRef]) {
-        let mut seen_manifests = BTreeSet::new();
-        let mut seen_chunks = BTreeSet::new();
-        for br in blob_refs {
-            if br.validate().is_err() {
-                continue;
-            }
-            let Some(manifest_hash) = br.chunk_manifest.as_deref() else {
-                continue;
-            };
-            let mut stack = vec![manifest_hash.to_owned()];
-            while let Some(cur_hash) = stack.pop() {
-                if !seen_manifests.insert(cur_hash.clone()) {
-                    continue;
-                }
-                let manifest = if local_chunks.has_manifest_file(&cur_hash) {
-                    local_chunks.get_manifest_verified(&cur_hash).ok()
-                } else if let Some(raw) = self.manifests.get(&cur_hash) {
-                    serde_json::from_slice::<ket_lang::ChunkManifest>(raw).ok()
-                } else if let Ok(raw) = self.inner.get_manifest_raw(&cur_hash) {
-                    let parsed = serde_json::from_slice::<ket_lang::ChunkManifest>(&raw).ok();
-                    self.manifests.insert(cur_hash.clone(), raw);
-                    parsed
-                } else {
-                    None
-                };
-                if let Some(mf) = manifest {
-                    for ch in mf.referenced_chunks() {
-                        if !local_chunks.has_chunk_file(&ch)
-                            && !self.chunks.contains_key(&ch)
-                            && seen_chunks.insert(ch.clone())
-                        {
-                            if let Ok(bytes) = self.inner.get_chunk(&ch) {
-                                self.chunks.insert(ch, bytes);
-                            }
-                        }
-                    }
-                    if let Some(parent_mf) = mf.recipe.parent_manifest() {
-                        stack.push(parent_mf.to_owned());
-                    }
-                }
-            }
-        }
-    }
-
-    fn prefetch_checkpoint(&mut self, ws: &KetWorkspaceServer, hash: &str) {
-        let cp: FrontierCheckpoint = match self
-            .prefetch_bytes(hash, "json")
-            .and_then(|bytes| serde_json::from_slice(bytes).ok())
-        {
-            Some(cp) => cp,
-            None => return,
-        };
-        let local_chunks = ws.object_store.chunk_store();
-        let mut blob_refs = Vec::new();
+        staged.put_bytes(hash, ext, &bytes, &mut Transfer::default())?;
+        Ok(bytes)
+    };
+    let mut refs = Vec::new();
+    for hash in [&inventory.genesis, &inventory.latest] {
+        let cp: FrontierCheckpoint = serde_json::from_slice(&fetch(hash, "json")?).map_err(err)?;
         for header in cp.node_headers.values() {
             let node_hash = &header.blob_hash;
-            if let Ok(local_node) = ws.object_store.get_node_blob(node_hash) {
-                if let Some(ref br) = local_node.blob_ref {
-                    blob_refs.push((**br).clone());
+            let node = if let Ok(local) = ws.object_store.get_node_blob(node_hash) {
+                local
+            } else {
+                let node: SemanticNode =
+                    serde_json::from_slice(&fetch(node_hash, "json")?).map_err(err)?;
+                if let Some(address) = ket_lang::legacy_binary_asset_digest(&node) {
+                    fetch(address, "bin")?;
                 }
-                continue;
+                node
+            };
+            if let Some(br) = node.blob_ref {
+                refs.push((*br).clone());
             }
-            if let Some(node) = self
-                .prefetch_bytes(node_hash, "json")
-                .and_then(|bytes| serde_json::from_slice::<SemanticNode>(bytes).ok())
-            {
-                if let Some(ref br) = node.blob_ref {
-                    blob_refs.push((**br).clone());
-                } else if let Some(address) = ket_lang::legacy_binary_asset_digest(&node) {
-                    let _ = self.prefetch_bytes(address, "bin");
+        }
+    }
+    for hash in inventory.audit.iter().skip(common_prefix_len) {
+        let entry: LogEntry = serde_json::from_slice(&fetch(hash, "json")?).map_err(err)?;
+        refs.extend(entry.patch.mutates.iter().filter_map(|op| op.blob_ref().cloned()));
+    }
+    let local = ws.object_store.chunk_store();
+    let mut seen = BTreeSet::new();
+    let mut stats = Transfer::default();
+    for br in refs {
+        br.validate()?;
+        let mut next = br.chunk_manifest;
+        while let Some(hash) = next {
+            if !seen.insert(hash.clone()) {
+                break;
+            }
+            let manifest = if local.has_manifest_file(&hash) {
+                local.get_manifest_verified(&hash)?
+            } else {
+                let raw = source.get_manifest_raw(&hash)?;
+                staged.put_manifest_raw(&hash, &raw, &mut stats)?;
+                staged.chunk_store().get_manifest_verified(&hash)?
+            };
+            for ch in manifest.referenced_chunks() {
+                if !local.has_chunk_file(&ch) && !staged.has_chunk(&ch)? {
+                    staged.put_chunk(&ch, &source.get_chunk(&ch)?, &mut stats)?;
                 }
             }
+            next = manifest.recipe.parent_manifest().map(str::to_owned);
         }
-        self.prefetch_blob_refs(local_chunks, &blob_refs);
     }
-
-    fn prefetch_for_pull(
-        &mut self,
-        ws: &KetWorkspaceServer,
-        inventory: &SyncInventory,
-        common_prefix_len: usize,
-    ) {
-        self.prefetch_checkpoint(ws, &inventory.genesis);
-        self.prefetch_checkpoint(ws, &inventory.latest);
-        let local_chunks = ws.object_store.chunk_store();
-        let mut entry_blobs = Vec::new();
-        for hash in inventory.audit.iter().skip(common_prefix_len) {
-            if let Some(entry) = self
-                .prefetch_bytes(hash, "json")
-                .and_then(|bytes| serde_json::from_slice::<LogEntry>(bytes).ok())
-            {
-                for op in &entry.patch.mutates {
-                    if let Some(br) = op.blob_ref() {
-                        entry_blobs.push(br.clone());
-                    }
-                }
-            }
-        }
-        self.prefetch_blob_refs(local_chunks, &entry_blobs);
-    }
-}
-
-impl<S: RemoteStore> RemoteStore for PrefetchedRemoteStore<'_, S> {
-    fn get_bytes(&self, hash: &str, ext: &str) -> Result<Vec<u8>> {
-        if let Some(bytes) = self.objects.get(&(hash.to_owned(), ext.to_owned())) {
-            if digest(bytes) != hash {
-                return Err(format!("corrupt remote object {hash}"));
-            }
-            return Ok(bytes.clone());
-        }
-        self.inner.get_bytes(hash, ext)
-    }
-
-    fn put_bytes(&self, hash: &str, ext: &str, data: &[u8], stats: &mut Transfer) -> Result<()> {
-        self.inner.put_bytes(hash, ext, data, stats)
-    }
-
-    fn has_chunk(&self, sha512: &str) -> Result<bool> {
-        if self.chunks.contains_key(sha512) {
-            return Ok(true);
-        }
-        self.inner.has_chunk(sha512)
-    }
-
-    fn get_chunk(&self, sha512: &str) -> Result<Vec<u8>> {
-        if let Some(bytes) = self.chunks.get(sha512) {
-            return Ok(bytes.clone());
-        }
-        self.inner.get_chunk(sha512)
-    }
-
-    fn put_chunk(&self, sha512: &str, data: &[u8], stats: &mut Transfer) -> Result<bool> {
-        self.inner.put_chunk(sha512, data, stats)
-    }
-
-    fn has_manifest(&self, manifest_sha512: &str) -> Result<bool> {
-        if self.manifests.contains_key(manifest_sha512) {
-            return Ok(true);
-        }
-        self.inner.has_manifest(manifest_sha512)
-    }
-
-    fn get_manifest_raw(&self, manifest_sha512: &str) -> Result<Vec<u8>> {
-        if let Some(raw) = self.manifests.get(manifest_sha512) {
-            return Ok(raw.clone());
-        }
-        self.inner.get_manifest_raw(manifest_sha512)
-    }
-
-    fn put_manifest_raw(
-        &self,
-        manifest_sha512: &str,
-        raw: &[u8],
-        stats: &mut Transfer,
-    ) -> Result<bool> {
-        self.inner.put_manifest_raw(manifest_sha512, raw, stats)
-    }
+    Ok(dir)
 }
 
 fn pull_with_signing_mode(
@@ -3596,8 +3474,8 @@ fn pull_with_signing_mode(
             .zip(inventory.audit.iter())
             .take_while(|(local, remote_hash)| local == remote_hash)
             .count();
-        let mut prefetched = PrefetchedRemoteStore::new(&store);
-        prefetched.prefetch_for_pull(ws, &inventory, common_prefix_len);
+        let staging = stage_pull(ws, &store, &inventory, common_prefix_len)?;
+        let prefetched = FsStore(staging.path());
 
         let lock = ws.lock_current()?;
         if let Some(ref token) = base_snapshot {
@@ -3720,13 +3598,14 @@ fn pull_url_with_timeouts_and_signing_mode(
         let inventory = refs
             .inventory
             .ok_or("remote repository missing inventory")?;
+        verify_head_and_inventory(ws, &head, &inventory, refs.crl.as_ref())?;
         let common_prefix_len = local_audit
             .iter()
             .zip(inventory.audit.iter())
             .take_while(|(local, remote_hash)| local == remote_hash)
             .count();
-        let mut prefetched = PrefetchedRemoteStore::new(&store);
-        prefetched.prefetch_for_pull(ws, &inventory, common_prefix_len);
+        let staging = stage_pull(ws, &store, &inventory, common_prefix_len)?;
+        let prefetched = FsStore(staging.path());
 
         let lock = ws.lock_current()?;
         if let Some(ref token) = base_snapshot {

@@ -160,7 +160,6 @@ fn dry_check_releases_workspace_lock_during_slow_verification_and_allows_concurr
         PreparedLensDryCheck::NeedsVerification(job) => job,
     };
 
-    // `.ket/lock` must ALREADY be released as soon as `prepare_dry_check_human_lens` returns.
     let pre_lock = WorkspaceLock::try_acquire(&root.join(".ket"))
         .unwrap()
         .expect("workspace lock must be released after snapshot capture");
@@ -168,18 +167,15 @@ fn dry_check_releases_workspace_lock_during_slow_verification_and_allows_concurr
 
     let check_handle = thread::spawn(move || job.execute());
 
-    // Deterministically wait until the slow verifier is actively running.
     entered_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("verifier should start");
 
-    // While verification is blocked in flight, `.ket/lock` must be completely uncontended...
     let mid_lock = WorkspaceLock::try_acquire(&root.join(".ket"))
         .unwrap()
         .expect("workspace lock must NOT be held during slow verification");
     drop(mid_lock);
 
-    // ...and an independent writer must be able to commit concurrently without blocking!
     let mut writer = KetWorkspaceServer::new_with_key_home(
         &root,
         None,
@@ -195,7 +191,6 @@ fn dry_check_releases_workspace_lock_during_slow_verification_and_allows_concurr
     assert_eq!(writer.repo.frontier_id(), "F1");
     drop(writer);
 
-    // Release the slow verifier and confirm `check` finishes cleanly on its captured F0 snapshot.
     release_tx.send(()).unwrap();
     let report = check_handle.join().unwrap().unwrap();
     assert!(report.ok, "detached check failed: {report:?}");
@@ -232,7 +227,6 @@ fn dry_check_preserves_revocation_restricted_module_and_readonly_safety() {
         .unwrap();
     open_bound_lens(&ws, &lens_dir);
 
-    // 1. Restricted module edit must be rejected by detached preflight.
     fs::write(
         lens_dir.join("secret_mod.py"),
         "def secret_fn(x):\n    return x + 100\n",
@@ -253,7 +247,6 @@ fn dry_check_preserves_revocation_restricted_module_and_readonly_safety() {
     assert_eq!(report.status.as_deref(), Some("security_rejected"));
     assert!(report.policy_denial.is_some());
 
-    // 2. Revoking bob must be caught immediately under the snapshot lock before any verifier runs.
     ws.revoke_actor("bob").unwrap();
     let verifier_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let called_clone = Arc::clone(&verifier_called);
@@ -277,7 +270,6 @@ fn dry_check_preserves_revocation_restricted_module_and_readonly_safety() {
         "verifier must not run for revoked actor"
     );
 
-    // 3. Read-only workspace must execute `prepare_dry_check_human_lens` without acquiring `.ket/lock`.
     fs::write(
         lens_dir.join("secret_mod.py"),
         "def secret_fn(x):\n    return x + 99\n",
@@ -332,7 +324,6 @@ fn active_daemon_idle_poller_does_not_contend_on_workspace_lock_and_refreshes_on
             .unwrap()
     };
 
-    // Hold `.ket/lock` across >2 background refresh ticks (500ms each) while workspace is unchanged.
     let held_lock = WorkspaceLock::acquire(&root.join(".ket")).unwrap();
     let start = Instant::now();
     for _ in 0..3 {
@@ -349,8 +340,6 @@ fn active_daemon_idle_poller_does_not_contend_on_workspace_lock_and_refreshes_on
     assert!(start.elapsed() >= Duration::from_millis(1_100));
     drop(held_lock);
 
-    // Now commit externally via a second standalone workspace; daemon background poller must detect
-    // the fingerprint change and advance its published snapshot to F1.
     let mut external = KetWorkspaceServer::new_with_key_home(
         &root,
         None,
@@ -405,7 +394,6 @@ fn active_daemon_sync_worktree_and_spawn_lens_validate_stale_revision_and_projec
 
     let ctx_before = client.workspace_context_typed().unwrap();
 
-    // Advance workspace externally so `ctx_before.revision` becomes stale.
     let mut writer = KetWorkspaceServer::new_with_key_home(
         &root,
         None,
@@ -420,7 +408,6 @@ fn active_daemon_sync_worktree_and_spawn_lens_validate_stale_revision_and_projec
     signed_mcp_edit_price(&mut writer, &alice_key, 123);
     drop(writer);
 
-    // Stale expected_revision must fail closed before mutating the lens.
     let stale_err = client
         .sync_worktree_typed(&DaemonSyncWorktreeRequest {
             work_dir: lens_a.clone(),
@@ -435,7 +422,6 @@ fn active_daemon_sync_worktree_and_spawn_lens_validate_stale_revision_and_projec
         "expected stale revision rejection, got: {stale_err}"
     );
 
-    // Fresh sync must succeed and update lens_a to F1.
     let ctx_after = client.workspace_context_typed().unwrap();
     assert_eq!(ctx_after.frontier, "F1");
     let sync_resp = client
@@ -453,7 +439,6 @@ fn active_daemon_sync_worktree_and_spawn_lens_validate_stale_revision_and_projec
         .unwrap()
         .contains("123"));
 
-    // Spawn an agent lens scoped to module `pricing` through the active daemon.
     let agent_key = ActorKeyPair::generate("worker-1").unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -507,7 +492,6 @@ fn active_daemon_sync_worktree_and_spawn_lens_validate_stale_revision_and_projec
         .unwrap()
         .contains("123"));
 
-    // `.ket/lock` must be released immediately after spawn_lens completes.
     let lock = WorkspaceLock::try_acquire(&root.join(".ket"))
         .unwrap()
         .expect("workspace lock must be free after spawn_lens");
@@ -567,7 +551,6 @@ fn user_service_dry_check_releases_workspace_lock_and_runtime_mutex() {
     let client_status = connect("client-status");
     let caller = CallerSigner::human(alice_key).unwrap();
 
-    // Warm workspace inside host and attach a deterministic blocking verifier.
     let _ = client_status
         .workspace_context(&store_id, &caller, clock.as_ref())
         .unwrap();
@@ -631,18 +614,15 @@ fn user_service_dry_check_releases_workspace_lock_and_runtime_mutex() {
         )
     });
 
-    // Deterministically wait until `OP_WORKSPACE_DRY_CHECK` is blocked inside verification.
     entered_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("service dry_check verifier should start");
 
-    // 1. `.ket/lock` must NOT be held.
     let lock = WorkspaceLock::try_acquire(&root.join(".ket"))
         .unwrap()
         .expect("per-user service dry_check must NOT hold .ket/lock during verification");
     drop(lock);
 
-    // 2. Concurrent request on the SAME workspace must complete immediately (workspace mutex NOT held).
     let t0 = Instant::now();
     let ctx = client_status
         .workspace_context(&store_id, &caller, clock.as_ref())
@@ -739,7 +719,6 @@ fn remote_sync_push_releases_workspace_lock_during_signing_callback() {
         .recv_timeout(Duration::from_secs(10))
         .expect("sign_sync_head should fire");
 
-    // `.ket/lock` MUST be released while remote signing/upload is in progress!
     let lock = WorkspaceLock::try_acquire(&root.join(".ket"))
         .unwrap()
         .expect("remote push must release .ket/lock before signing callback and upload");
@@ -760,7 +739,6 @@ fn remote_sync_preserves_concurrent_local_commit_without_lost_update() {
     let remote_dir = tmp.path().join("remote");
     fs::create_dir_all(&remote_dir).unwrap();
 
-    // Seed repo_a and push genesis to remote.
     let (alice_key, mut ws_a) = setup_repo(&repo_a, &key_home, "alice");
     ws_a.set_custom_verifier_fingerprint("sync-a");
     ws_a.set_custom_verifier(Some(Arc::new(|_: &SemanticGraph, _: &[Witness]| {
@@ -768,7 +746,6 @@ fn remote_sync_preserves_concurrent_local_commit_without_lost_update() {
     })));
     remote_push(&ws_a, &remote_dir).unwrap();
 
-    // Clone repo_b from remote by copying genesis store + files so both share F0.
     fs::create_dir_all(&repo_b).unwrap();
     copy_dir_recursive(&repo_a, &repo_b);
     let mut ws_b = KetWorkspaceServer::new_with_key_home(
@@ -783,7 +760,6 @@ fn remote_sync_preserves_concurrent_local_commit_without_lost_update() {
         ok_verification()
     })));
 
-    // repo_b modifies `secret_mod.py` and pushes F1 to remote.
     let secret_node = ws_b
         .repo
         .graph
@@ -824,7 +800,6 @@ fn remote_sync_preserves_concurrent_local_commit_without_lost_update() {
     assert_eq!(landed["ok"], true, "{landed}");
     remote_push(&ws_b, &remote_dir).unwrap();
 
-    // Independently, a second handle on repo_a commits a disjoint edit to `pricing.py`.
     let mut ws_a_writer = KetWorkspaceServer::new_with_key_home(
         &repo_a,
         None,
@@ -839,8 +814,6 @@ fn remote_sync_preserves_concurrent_local_commit_without_lost_update() {
     signed_mcp_edit_price(&mut ws_a_writer, &alice_key, 333);
     drop(ws_a_writer);
 
-    // Syncing ws_a (which still had F0 in memory) must reload under lock, reconcile cleanly,
-    // and preserve BOTH the concurrent local edit (+333) AND the remote edit (+500)!
     ws_a.set_commit_retry_policy(CommitRetryPolicy::default());
     let stats = sync_with_retries(&mut ws_a, &remote_dir, 4).unwrap();
     assert_eq!(stats.superpositions, 0);

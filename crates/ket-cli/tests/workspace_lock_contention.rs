@@ -106,7 +106,6 @@ fn max_lock_wait_ms(stderr: &str) -> f64 {
 fn cli_check_sync_lens_spawn_and_status_have_zero_multi_second_lock_contention_with_active_daemon() {
     let repo = ActiveDaemonRepo::new();
 
-    // Start an active managed daemon (runs background 500ms freshness poller).
     let start_out = repo.run(&repo.root, &["daemon", "start"], false);
     assert!(
         start_out.status.success(),
@@ -115,7 +114,6 @@ fn cli_check_sync_lens_spawn_and_status_have_zero_multi_second_lock_contention_w
         String::from_utf8_lossy(&start_out.stderr)
     );
 
-    // 1. `ket status` against active daemon.
     let (_status_out, status_err) = repo.ok_profiled(&repo.root, &["status", "--json"]);
     let status_wait = max_lock_wait_ms(&status_err);
     assert!(
@@ -123,7 +121,6 @@ fn cli_check_sync_lens_spawn_and_status_have_zero_multi_second_lock_contention_w
         "ket status experienced lock contention ({status_wait} ms):\n{status_err}"
     );
 
-    // 2. `ket check` against active daemon.
     let (check_out, check_err) = repo.ok_profiled(&repo.root, &["check", "--json"]);
     let check_json: Value = serde_json::from_str(&check_out).unwrap();
     assert_eq!(check_json["ok"], true, "{check_out}");
@@ -133,7 +130,6 @@ fn cli_check_sync_lens_spawn_and_status_have_zero_multi_second_lock_contention_w
         "ket check experienced lock contention ({check_wait} ms):\n{check_err}"
     );
 
-    // 3. `ket sync` against active daemon.
     let (sync_out, sync_err) = repo.ok_profiled(&repo.root, &["sync", "--json"]);
     let sync_json: Value = serde_json::from_str(&sync_out).unwrap();
     assert_eq!(sync_json["ok"], true, "{sync_out}");
@@ -143,7 +139,6 @@ fn cli_check_sync_lens_spawn_and_status_have_zero_multi_second_lock_contention_w
         "ket sync experienced lock contention ({sync_wait} ms):\n{sync_err}"
     );
 
-    // 4. `ket lens spawn` against active daemon.
     let spawned_dir = repo.lenses_root.join("agent-1");
     let spawned_str = spawned_dir.to_string_lossy().to_string();
     let (spawn_out, spawn_err) = repo.ok_profiled(
@@ -159,7 +154,6 @@ fn cli_check_sync_lens_spawn_and_status_have_zero_multi_second_lock_contention_w
     );
     assert!(spawned_dir.join("mod_0.py").is_file());
 
-    // 5. `ket check` inside the spawned lens while the active daemon is running.
     let (lens_check_out, lens_check_err) = repo.ok_profiled(&spawned_dir, &["check", "--json"]);
     let lens_check_json: Value = serde_json::from_str(&lens_check_out).unwrap();
     assert_eq!(lens_check_json["ok"], true, "{lens_check_out}");
