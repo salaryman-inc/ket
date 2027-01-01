@@ -6131,6 +6131,15 @@ fn check_dir_detached(
 }
 
 impl DetachedLensDryCheckJob {
+    /// Attach a cooperative cancellation flag to this detached lens dry-check job.
+    pub fn with_cancel(mut self, cancel: ket_lang::CancelFlag) -> Self {
+        match &mut self.inner {
+            DetachedLensDryCheckKind::NoManifest(job) => job.verifier.cancel = Some(cancel),
+            DetachedLensDryCheckKind::Lens(job) => job.verifier.cancel = Some(cancel),
+        }
+        self
+    }
+
     /// Execute file ingestion, candidate planning, dry-solve, and verification against the
     /// captured immutable snapshot completely outside `.ket/lock` and workspace mutexes.
     pub fn execute(self) -> Result<LensCheckReport, String> {

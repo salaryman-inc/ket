@@ -101,6 +101,27 @@ impl TestPolicy {
             .any(|probe| probe.requires_on_integrate(track))
     }
 
+    /// Returns `true` when every landing/integration probe applicable to `target_track` is
+    /// deterministically cacheable/coalesceable under `#402` rules (no raw probes, no unseeded
+    /// or `allow_cache == false` behavioral probes, and policy does not disallow seeded reuse).
+    pub fn all_applicable_probes_cacheable(&self, target_track: Option<&str>) -> bool {
+        if !self.probes.is_empty() {
+            return false;
+        }
+        let mut any_applicable = false;
+        for probe in &self.behavioral_probes {
+            let applies = probe.run_as_background_probe
+                || target_track.is_some_and(|track| probe.requires_on_integrate(track));
+            if applies {
+                any_applicable = true;
+                if !probe.allow_cache || probe.seed.is_none() {
+                    return false;
+                }
+            }
+        }
+        !(any_applicable && self.non_determinism_policy == crate::NonDeterminismPolicy::DisallowAll)
+    }
+
     /// Collect all configured model-checking and property-based spec file patterns.
     pub fn configured_spec_files(&self) -> Vec<String> {
         let mut files = BTreeSet::new();

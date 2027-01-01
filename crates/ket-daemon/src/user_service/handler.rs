@@ -15,11 +15,11 @@ use super::mcp_scope::{
     refine_mcp_operation_policy_with_workspace, refine_mcp_resource_policy_with_workspace,
 };
 use super::operations::{
-    classify_service_operation, classify_work_request, operation_records_receipt, DryCheckRequest,
-    LandSubmitRequest, McpToolCallRequest, RegisterStoreResponse, ServiceWorkspaceDiagnostics,
-    SubscribeRequest, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
-    OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
-    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LIST, OP_LENS_OPEN,
+    classify_service_operation, classify_verification_priority, classify_work_request,
+    operation_records_receipt, DryCheckRequest, LandSubmitRequest, McpToolCallRequest,
+    RegisterStoreResponse, ServiceWorkspaceDiagnostics, SubscribeRequest, OP_GOAL_POLICY,
+    OP_LENS_CLOSE, OP_LENS_INSPECT, OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH,
+    OP_LENS_LAND_PREPARE, OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LIST, OP_LENS_OPEN,
     LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, OP_LENS_LAND_SUBMIT_CHANGE_SET,
     OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
     OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
@@ -58,13 +58,15 @@ use crate::service_ipc::{
 use crate::workspace::{
     build_next_lens_patch, capture_conflicts_sidecar_snapshot_locked,
     capture_lens_projection_snapshot, compute_node_provenance, compute_remote_freshness,
-    evaluate_lens_check_edit, human_lens_status, open_human_lens, prepare_clean_resolution,
-    prepare_dry_check_human_lens, prepare_lens_land, reconcile_lens_land_snapshot,
-    refresh_lens_conflicts_sidecar_from_snapshot, register_lens, replay_frontier_graph_readonly,
-    DaemonCleanResolutionRequest, DaemonLandPatchRequest, DaemonLandPrepareRequest,
-    DaemonLandReconcileRequest, KetWorkspaceServer, LensCheckEditRequest, LensLock,
-    LensPatchOutcome, LensProjectionSnapshot, LensRegistryEntry, PreparedCheck,
-    PreparedLensDryCheck, OPERATION_ID_METADATA_KEY,
+    enter_verification_subscriber_context, evaluate_lens_check_edit, human_lens_status,
+    open_human_lens, prepare_clean_resolution, prepare_dry_check_human_lens, prepare_lens_land,
+    reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar_from_snapshot, register_lens,
+    replay_frontier_graph_readonly, DaemonCleanResolutionRequest, DaemonLandPatchRequest,
+    DaemonLandPrepareRequest, DaemonLandReconcileRequest, KetWorkspaceServer, LensCheckEditRequest,
+    LensLock, LensPatchOutcome, LensProjectionSnapshot, LensRegistryEntry,
+    PreparedChangeSetLanding, PreparedCheck, PreparedLensDryCheck, SharedVerificationConfig,
+    SharedVerificationCoordinator, SharedVerificationError, VerificationSubscriberContext,
+    OPERATION_ID_METADATA_KEY,
 };
 use crate::{WorkspaceError, WorkspaceErrorCode, WorkspaceResult};
 use ket_core::DEFAULT_EVENT_REPLAY_CAPACITY;
@@ -73,10 +75,10 @@ use ket_lang::{
     WorkerIsolationScope,
 };
 use ket_workspace_host::{
-    discover_local_store, probe_local_store_fingerprint, CanonicalStoreId, DiscoveryResolution,
-    DiscoveryTrigger, HostError, LeaseKind, LeasedStore, LocalOpenOptions, LocalWorkspaceHost,
-    LocalWorkspaceRuntime, RevocationCleanupReport, StoreHealthStatus, SweepReport, WorkClass,
-    WorkRequest,
+    discover_local_store, probe_local_store_fingerprint, CancellationToken, CanonicalStoreId,
+    DiscoveryResolution, DiscoveryTrigger, HostError, LeaseKind, LeasedStore, LocalOpenOptions,
+    LocalWorkspaceHost, LocalWorkspaceRuntime, RevocationCleanupReport, StoreHealthStatus,
+    SweepReport, WorkClass, WorkPermit, WorkRequest,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -98,6 +100,7 @@ pub struct UserServiceHandler {
     store_streams: Mutex<HashMap<String, StoreEventStream>>,
     cursor_mac_key: Mutex<Option<[u8; 32]>>,
     pre_mutation_hook: Mutex<Option<PreMutationHook>>,
+    verification_coordinator: Mutex<Arc<SharedVerificationCoordinator>>,
 }
 
 impl std::fmt::Debug for UserServiceHandler {
@@ -127,12 +130,35 @@ impl UserServiceHandler {
             store_streams: Mutex::new(HashMap::new()),
             cursor_mac_key: Mutex::new(None),
             pre_mutation_hook: Mutex::new(None),
+            verification_coordinator: Mutex::new(SharedVerificationCoordinator::start(
+                SharedVerificationConfig::default(),
+                "uninitialized",
+                0,
+            )),
         }
     }
 
     /// Borrow the underlying `#407` [`LocalWorkspaceHost`].
     pub const fn host(&self) -> &Arc<LocalWorkspaceHost> {
         &self.host
+    }
+
+    /// Bind the service-scoped [`SharedVerificationCoordinator`] once the service epoch starts.
+    pub fn set_verification_coordinator(&self, coordinator: Arc<SharedVerificationCoordinator>) {
+        *self
+            .verification_coordinator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = coordinator;
+    }
+
+    /// Clone the active [`SharedVerificationCoordinator`] handle.
+    pub fn verification_coordinator(&self) -> Arc<SharedVerificationCoordinator> {
+        Arc::clone(
+            &self
+                .verification_coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Bind the service instance's cursor HMAC key once [`crate::service_ipc::ServiceIpcServer`] starts.
@@ -179,6 +205,10 @@ impl UserServiceHandler {
         trust_boundary_id: Option<&str>,
     ) -> RevocationCleanupReport {
         let store_id = CanonicalStoreId::local(store.canonical_store_root.clone());
+        let store_key = store_id.as_key();
+        let _ = self
+            .verification_coordinator()
+            .revoke_actor(&store_key, actor_id, trust_boundary_id);
         self.host.revoke_actor(&store_id, actor_id, trust_boundary_id)
     }
 
@@ -491,15 +521,223 @@ impl UserServiceHandler {
         )
     }
 
+    fn revalidate_caller_live(
+        &self,
+        ctx: &AuthenticatedRequestContext,
+        leased: &LeasedStore<LocalWorkspaceRuntime>,
+        trust_boundary_digest: &str,
+    ) -> WorkspaceResult<()> {
+        let store_id = CanonicalStoreId::local(ctx.store.canonical_store_root.clone());
+        let store_key = store_id.as_key();
+        let recheck = leased
+            .runtime()
+            .with_workspace(|ws| {
+                let _lock = ws.lock_current()?;
+                Ok(AgentAuthorizer::revalidate_verified_caller(
+                    ws,
+                    &ctx.store,
+                    &ctx.verified_caller,
+                    &ctx.operation_policy,
+                    self.clock.as_ref(),
+                ))
+            })
+            .map_err(WorkspaceError::from_legacy_message)?;
+        if let Err(err) = recheck {
+            let _ = self.verification_coordinator().revoke_actor(
+                &store_key,
+                ctx.verified_caller.actor_id(),
+                Some(trust_boundary_digest),
+            );
+            let _ = self.host.revoke_actor(
+                &store_id,
+                ctx.verified_caller.actor_id(),
+                Some(trust_boundary_digest),
+            );
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_verification_subscriber_context(
+        &self,
+        ctx: &AuthenticatedRequestContext,
+        request: &BoundServiceRequest<Value>,
+        leased: &LeasedStore<LocalWorkspaceRuntime>,
+        worker_scope: &WorkerIsolationScope,
+        pre_acquired_permit: Arc<Mutex<Option<WorkPermit>>>,
+        estimated_bytes: u64,
+    ) -> VerificationSubscriberContext {
+        let coordinator = self.verification_coordinator();
+        let store_id = CanonicalStoreId::local(ctx.store.canonical_store_root.clone());
+        let store_key = store_id.as_key();
+        let priority = classify_verification_priority(&request.operation, &request.payload);
+
+        let host_for_auth = Arc::clone(&self.host);
+        let coord_for_auth = Arc::clone(&coordinator);
+        let clock_for_auth = Arc::clone(&self.clock);
+        let open_opts_for_auth = self.open_options.clone();
+        let store_for_auth = ctx.store.clone();
+        let store_id_for_auth = store_id.clone();
+        let store_key_for_auth = store_key.clone();
+        let verified_for_auth = ctx.verified_caller.clone();
+        let op_policy_for_auth = ctx.operation_policy.clone();
+        let trust_for_auth = worker_scope.trust_boundary_digest.clone();
+        let delivery_authorizer: crate::workspace::DeliveryAuthorizerFn = Arc::new(move || {
+            let auth_lease = host_for_auth
+                .acquire_lease(
+                    &store_id_for_auth,
+                    &open_opts_for_auth,
+                    LeaseKind::ReadSession,
+                    "verify-delivery-auth",
+                )
+                .map_err(|e| SharedVerificationError::PermissionDenied(e.to_string()))?;
+            let recheck = auth_lease
+                .runtime()
+                .with_workspace(|ws| {
+                    let _lock = ws.lock_current()?;
+                    Ok(AgentAuthorizer::revalidate_verified_caller(
+                        ws,
+                        &store_for_auth,
+                        &verified_for_auth,
+                        &op_policy_for_auth,
+                        clock_for_auth.as_ref(),
+                    ))
+                })
+                .map_err(SharedVerificationError::PermissionDenied)?;
+            if let Err(err) = recheck {
+                let _ = coord_for_auth.revoke_actor(
+                    &store_key_for_auth,
+                    verified_for_auth.actor_id(),
+                    Some(&trust_for_auth),
+                );
+                let _ = host_for_auth.revoke_actor(
+                    &store_id_for_auth,
+                    verified_for_auth.actor_id(),
+                    Some(&trust_for_auth),
+                );
+                return Err(SharedVerificationError::PermissionDenied(
+                    err.message().to_owned(),
+                ));
+            }
+            Ok(())
+        });
+
+        let host_for_res = Arc::clone(&self.host);
+        let open_opts_for_res = self.open_options.clone();
+        let store_id_for_res = store_id;
+        let store_key_for_res = store_key.clone();
+        let actor_for_res = ctx.verified_caller.actor_id().to_owned();
+        let trust_for_res = worker_scope.trust_boundary_digest.clone();
+        let op_label_for_res = request.operation.clone();
+        let _ = leased;
+        let resource_acquirer: crate::workspace::JobResourceAcquirerFn =
+            Arc::new(move |job_cancel| {
+                let permit = {
+                    let taken = pre_acquired_permit
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(p) = taken {
+                        p
+                    } else {
+                        let sched_cancel = CancellationToken::new();
+                        let sched_cancel_cb = sched_cancel.clone();
+                        job_cancel.register_listener(Arc::new(move || {
+                            sched_cancel_cb.cancel();
+                        }));
+                        host_for_res
+                            .acquire_work_permit(
+                                WorkRequest {
+                                    store_key: store_key_for_res.clone(),
+                                    actor_id: actor_for_res.clone(),
+                                    trust_boundary_id: trust_for_res.clone(),
+                                    work_class: WorkClass::ExpensiveVerify,
+                                    estimated_bytes,
+                                    operation_label: op_label_for_res.clone(),
+                                },
+                                Some(&sched_cancel),
+                                Some(&store_id_for_res),
+                            )
+                            .map_err(|e| match e {
+                                HostError::Cancelled { .. } => {
+                                    SharedVerificationError::Cancelled(e.to_string())
+                                }
+                                HostError::ShuttingDown => SharedVerificationError::Interrupted(
+                                    "Service shutting down".to_owned(),
+                                ),
+                                other => {
+                                    let ws_err = other.into_workspace_error();
+                                    match ws_err.code {
+                                        WorkspaceErrorCode::PermissionDenied => {
+                                            SharedVerificationError::PermissionDenied(
+                                                ws_err.message().to_owned(),
+                                            )
+                                        }
+                                        WorkspaceErrorCode::ResourceLimit => {
+                                            SharedVerificationError::ResourceLimit(
+                                                ws_err.message().to_owned(),
+                                            )
+                                        }
+                                        WorkspaceErrorCode::ServiceUnavailable => {
+                                            SharedVerificationError::Interrupted(
+                                                ws_err.message().to_owned(),
+                                            )
+                                        }
+                                        _ => SharedVerificationError::WorkerFailed(
+                                            ws_err.message().to_owned(),
+                                        ),
+                                    }
+                                }
+                            })?
+                    }
+                };
+                let job_lease = host_for_res
+                    .acquire_lease(
+                        &store_id_for_res,
+                        &open_opts_for_res,
+                        LeaseKind::VerificationJob,
+                        "shared-verify-worker",
+                    )
+                    .map_err(|e| match e {
+                        HostError::ShuttingDown => SharedVerificationError::Interrupted(
+                            "Service shutting down".to_owned(),
+                        ),
+                        other => SharedVerificationError::WorkerFailed(other.to_string()),
+                    })?;
+                Ok(Box::new((permit, job_lease)))
+            });
+
+        VerificationSubscriberContext {
+            coordinator,
+            store_key,
+            workspace_id: ctx.store.workspace_id.clone(),
+            actor_id: ctx.verified_caller.actor_id().to_owned(),
+            worker_scope: worker_scope.clone(),
+            priority,
+            cancel: ctx.cancel.clone(),
+            delivery_authorizer,
+            resource_acquirer: Some(resource_acquirer),
+            terminal_error: Arc::new(Mutex::new(None)),
+        }
+    }
+
     /// Execute an operation while releasing BOTH `.ket/lock` and `LocalWorkspaceRuntime`'s
     /// workspace mutex before slow verification, lens projection, or dependency sync runs.
+    #[allow(clippy::too_many_arguments)]
     fn execute_operation_detached(
         &self,
         ctx: &AuthenticatedRequestContext,
         request: &BoundServiceRequest<Value>,
         leased: &LeasedStore<LocalWorkspaceRuntime>,
+        worker_scope: &WorkerIsolationScope,
+        pre_acquired_permit: &Arc<Mutex<Option<WorkPermit>>>,
+        estimated_bytes: u64,
     ) -> WorkspaceResult<(Value, Option<MutationReceiptStatus>, Option<Value>)> {
+        const MAX_DRY_CHECK_INVALIDATION_RETRIES: usize = 3;
         let verified_actor = ctx.verified_caller.actor_id();
+        let store_id = CanonicalStoreId::local(ctx.store.canonical_store_root.clone());
+        let store_key = store_id.as_key();
         match request.operation.as_str() {
             OP_WORKSPACE_DRY_CHECK => {
                 let mut req: DryCheckRequest = serde_json::from_value(request.payload.clone())
@@ -507,20 +745,85 @@ impl UserServiceHandler {
                         WorkspaceError::invalid_invocation(format!("Invalid dry_check request: {e}"))
                     })?;
                 bind_and_validate_dry_check(&ctx.verified_caller, &mut req)?;
+                let against_frontier = req.against_frontier;
                 let (lens_dir, options) = req.into_options();
-                let prepared = leased
-                    .runtime()
-                    .with_workspace(|ws| prepare_dry_check_human_lens(&lens_dir, ws, &options))
-                    .map_err(WorkspaceError::from_legacy_message)?;
-                let report = match prepared {
-                    PreparedLensDryCheck::Immediate(report) => *report,
-                    PreparedLensDryCheck::NeedsVerification(job) => job
-                        .execute()
-                        .map_err(WorkspaceError::from_legacy_message)?,
-                };
-                let val = serde_json::to_value(report)
-                    .map_err(|e| WorkspaceError::general(format!("Encode dry_check report: {e}")))?;
-                Ok((val, None, None))
+                for attempt in 0..MAX_DRY_CHECK_INVALIDATION_RETRIES {
+                    self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
+                    let (prepared, policy_state_before) = leased
+                        .runtime()
+                        .with_workspace(|ws| {
+                            let prepared = prepare_dry_check_human_lens(&lens_dir, ws, &options)?;
+                            let fp = if against_frontier {
+                                ws.verification_policy_state_fingerprint()
+                            } else {
+                                ws.verification_policy_only_fingerprint()
+                            };
+                            Ok((prepared, fp))
+                        })
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    let report = match prepared {
+                        PreparedLensDryCheck::Immediate(report) => *report,
+                        PreparedLensDryCheck::NeedsVerification(job) => {
+                            let sub_ctx = self.build_verification_subscriber_context(
+                                ctx,
+                                request,
+                                leased,
+                                worker_scope,
+                                Arc::clone(pre_acquired_permit),
+                                estimated_bytes,
+                            );
+                            let report_res = {
+                                let _sub_guard =
+                                    enter_verification_subscriber_context(sub_ctx.clone());
+                                job.with_cancel(ctx.cancel.flag()).execute()
+                            };
+                            if let Some(coord_err) = sub_ctx.take_error() {
+                                if matches!(coord_err, SharedVerificationError::Invalidated(_))
+                                    && attempt + 1 < MAX_DRY_CHECK_INVALIDATION_RETRIES
+                                {
+                                    continue;
+                                }
+                                return Err(map_shared_verification_error(coord_err));
+                            }
+                            let report = report_res.map_err(WorkspaceError::from_legacy_message)?;
+                            self.revalidate_caller_live(
+                                ctx,
+                                leased,
+                                &worker_scope.trust_boundary_digest,
+                            )?;
+                            let policy_state_after = leased
+                                .runtime()
+                                .with_workspace(|ws| {
+                                    let _lock = ws.lock_current()?;
+                                    Ok(if against_frontier {
+                                        ws.verification_policy_state_fingerprint()
+                                    } else {
+                                        ws.verification_policy_only_fingerprint()
+                                    })
+                                })
+                                .map_err(WorkspaceError::from_legacy_message)?;
+                            if policy_state_after != policy_state_before {
+                                let _ = self
+                                    .verification_coordinator()
+                                    .invalidate_store(&store_key, "workspace_state_changed");
+                                if attempt + 1 < MAX_DRY_CHECK_INVALIDATION_RETRIES {
+                                    continue;
+                                }
+                                return Err(WorkspaceError::stale_state(
+                                    "Workspace frontier or verification policy changed during check; retry ket check",
+                                ));
+                            }
+                            report
+                        }
+                    };
+                    let val = serde_json::to_value(report).map_err(|e| {
+                        WorkspaceError::general(format!("Encode dry_check report: {e}"))
+                    })?;
+                    return Ok((val, None, None));
+                }
+                Err(WorkspaceError::stale_state(
+                    "Workspace state changed repeatedly during dry_check; retry",
+                ))
             }
             OP_LENS_SYNC_WORKTREE => {
                 let req: DaemonSyncWorktreeRequest =
@@ -847,6 +1150,341 @@ impl UserServiceHandler {
                 });
                 Ok((val, Some(receipt_status), Some(event)))
             }
+            OP_LENS_LAND_SUBMIT => {
+                let req: LandSubmitRequest = serde_json::from_value(request.payload.clone())
+                    .map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid land submit request: {e}"
+                        ))
+                    })?;
+                if req.patch.author != verified_actor {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Patch author '{}' does not match authenticated caller '{verified_actor}'",
+                        req.patch.author
+                    )));
+                }
+                if let Some(op_id) = req.patch.metadata.get(OPERATION_ID_METADATA_KEY) {
+                    if op_id != &request.request_id {
+                        return Err(WorkspaceError::invalid_invocation(format!(
+                            "Patch {OPERATION_ID_METADATA_KEY} '{op_id}' does not match IPC requestId '{}'",
+                            request.request_id
+                        )));
+                    }
+                }
+                let max_attempts = leased
+                    .runtime()
+                    .with_workspace(|ws| Ok(ws.commit_retry_policy().max_attempts()))
+                    .map_err(WorkspaceError::from_legacy_message)?
+                    .max(1);
+                for attempt in 0..max_attempts {
+                    self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
+                    let spec_opt = leased
+                        .runtime()
+                        .with_workspace(|ws| {
+                            let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
+                            let _lock = ws.lock_current()?;
+                            Ok(ws.prepare_speculative_lens_locked_with_options(
+                                &req.patch,
+                                req.cert.as_ref(),
+                                req.fresh,
+                            ))
+                        })
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    let Some(spec_job) = spec_opt else {
+                        return leased
+                            .runtime()
+                            .with_workspace(|ws| {
+                                let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
+                                let outcome = self.execute_operation_inner(ctx, request, ws);
+                                if outcome.is_ok() {
+                                    let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
+                                    let _ = self
+                                        .verification_coordinator()
+                                        .invalidate_store(&store_key, "frontier_advanced");
+                                }
+                                Ok(outcome)
+                            })
+                            .map_err(WorkspaceError::from_legacy_message)?;
+                    };
+
+                    let sub_ctx = self.build_verification_subscriber_context(
+                        ctx,
+                        request,
+                        leased,
+                        worker_scope,
+                        Arc::clone(pre_acquired_permit),
+                        estimated_bytes,
+                    );
+                    let preverified = {
+                        let _sub_guard = enter_verification_subscriber_context(sub_ctx.clone());
+                        spec_job.with_cancel(ctx.cancel.flag()).execute()
+                    };
+                    if let Some(coord_err) = sub_ctx.take_error() {
+                        if matches!(coord_err, SharedVerificationError::Invalidated(_))
+                            && attempt + 1 < max_attempts
+                        {
+                            continue;
+                        }
+                        return Err(map_shared_verification_error(coord_err));
+                    }
+                    self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
+
+                    let committed = leased
+                        .runtime()
+                        .with_workspace(|ws| {
+                            let (affected_modules, affected_nodes) =
+                                extract_patch_scope_metadata(ws, &req.patch);
+                            let goal_id = req.patch.goal_id.clone();
+                            let track = req
+                                .patch
+                                .authorization
+                                .as_ref()
+                                .map(|a| a.target_track.clone());
+                            let Some(outcome) = ws.commit_preverified_lens_with_options(
+                                preverified,
+                                req.patch.clone(),
+                                req.cert.as_ref(),
+                                req.fresh,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            let advanced = matches!(
+                                outcome,
+                                LensPatchOutcome::Landed { .. }
+                                    | LensPatchOutcome::Superposition { .. }
+                            );
+                            if advanced {
+                                let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
+                            }
+                            let receipt_status = receipt_status_from_lens_outcome(&outcome, ws);
+                            let val = serde_json::to_value(&outcome)
+                                .map_err(|e| format!("Encode land outcome: {e}"))?;
+                            let event_kind =
+                                if matches!(outcome, LensPatchOutcome::Superposition { .. }) {
+                                    "superposition.opened"
+                                } else {
+                                    "frontier.advanced"
+                                };
+                            let event = json!({
+                                "operation": OP_LENS_LAND_SUBMIT,
+                                "eventKind": event_kind,
+                                "frontier": ws.repo.frontier_id(),
+                                "requestId": request.request_id,
+                                "actorId": verified_actor,
+                                "goalId": goal_id,
+                                "affectedModules": affected_modules,
+                                "affectedNodes": affected_nodes,
+                                "affectedTracks": track.into_iter().collect::<Vec<_>>(),
+                            });
+                            Ok(Some((val, receipt_status, event, advanced)))
+                        })
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    if let Some((val, receipt_status, event, advanced)) = committed {
+                        if advanced {
+                            let _ = self
+                                .verification_coordinator()
+                                .invalidate_store(&store_key, "frontier_advanced");
+                        }
+                        return Ok((val, Some(receipt_status), Some(event)));
+                    }
+                }
+                Err(WorkspaceError::conflict(
+                    "Concurrent workspace updates invalidated speculative lens landing; retry ket land",
+                ))
+            }
+            OP_LENS_LAND_SUBMIT_CHANGE_SET => {
+                let req: LandChangeSetSubmitRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid change-set land submit request: {e}"
+                        ))
+                    })?;
+                if req.signed_change_set.envelope.header.author != verified_actor {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Change set author '{}' does not match authenticated caller '{verified_actor}'",
+                        req.signed_change_set.envelope.header.author
+                    )));
+                }
+                if let Some(op_id) = req
+                    .signed_change_set
+                    .envelope
+                    .header
+                    .metadata
+                    .get(OPERATION_ID_METADATA_KEY)
+                {
+                    if op_id != &request.request_id {
+                        return Err(WorkspaceError::invalid_invocation(format!(
+                            "Change set {OPERATION_ID_METADATA_KEY} '{op_id}' does not match IPC requestId '{}'",
+                            request.request_id
+                        )));
+                    }
+                }
+                let max_attempts = leased
+                    .runtime()
+                    .with_workspace(|ws| Ok(ws.commit_retry_policy().max_attempts()))
+                    .map_err(WorkspaceError::from_legacy_message)?
+                    .max(1);
+                for attempt in 0..max_attempts {
+                    self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
+                    let prep = leased
+                        .runtime()
+                        .with_workspace(|ws| {
+                            let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
+                            let mut pub_opts = crate::workspace::ChangeSetPublicationOptions::new(
+                                &req.cosigner_certs,
+                            );
+                            pub_opts.verify.author_cert = req.cert.as_ref();
+                            pub_opts.verify.expected_candidate_binding =
+                                req.candidate_binding.as_ref();
+                            pub_opts.verify.expected_target_track = Some(
+                                &req.signed_change_set
+                                    .envelope
+                                    .header
+                                    .authorization_context
+                                    .target_track,
+                            );
+                            pub_opts.bypass_verification_cache = req.fresh;
+                            pub_opts.require_can_land_lens = true;
+                            pub_opts.remote = true;
+                            Ok(ws
+                                .prepare_speculative_change_set_for_publication(
+                                    &req.signed_change_set,
+                                    &pub_opts,
+                                )
+                                .map_err(|e| map_change_set_error(&e)))
+                        })
+                        .map_err(WorkspaceError::from_legacy_message)??;
+
+                    let outcome = match prep {
+                        PreparedChangeSetLanding::Immediate(outcome) => *outcome,
+                        PreparedChangeSetLanding::NeedsVerification(job) => {
+                            let sub_ctx = self.build_verification_subscriber_context(
+                                ctx,
+                                request,
+                                leased,
+                                worker_scope,
+                                Arc::clone(pre_acquired_permit),
+                                estimated_bytes,
+                            );
+                            let preverified = {
+                                let _sub_guard =
+                                    enter_verification_subscriber_context(sub_ctx.clone());
+                                job.with_cancel(ctx.cancel.flag()).execute()
+                            };
+                            if let Some(coord_err) = sub_ctx.take_error() {
+                                if matches!(coord_err, SharedVerificationError::Invalidated(_))
+                                    && attempt + 1 < max_attempts
+                                {
+                                    continue;
+                                }
+                                return Err(map_shared_verification_error(coord_err));
+                            }
+                            self.revalidate_caller_live(
+                                ctx,
+                                leased,
+                                &worker_scope.trust_boundary_digest,
+                            )?;
+                            let committed = leased
+                                .runtime()
+                                .with_workspace(|ws| {
+                                    let mut pub_opts =
+                                        crate::workspace::ChangeSetPublicationOptions::new(
+                                            &req.cosigner_certs,
+                                        );
+                                    pub_opts.verify.author_cert = req.cert.as_ref();
+                                    pub_opts.verify.expected_candidate_binding =
+                                        req.candidate_binding.as_ref();
+                                    pub_opts.verify.expected_target_track = Some(
+                                        &req.signed_change_set
+                                            .envelope
+                                            .header
+                                            .authorization_context
+                                            .target_track,
+                                    );
+                                    pub_opts.bypass_verification_cache = req.fresh;
+                                    pub_opts.require_can_land_lens = true;
+                                    pub_opts.remote = true;
+                                    Ok(ws
+                                        .commit_preverified_change_set_for_publication(
+                                            &req.signed_change_set,
+                                            &pub_opts,
+                                            preverified,
+                                        )
+                                        .map_err(|e| map_change_set_error(&e)))
+                                })
+                                .map_err(WorkspaceError::from_legacy_message)??;
+                            match committed {
+                                Some(o) => o,
+                                None => continue,
+                            }
+                        }
+                    };
+
+                    let (val, receipt_status, event, advanced) = leased
+                        .runtime()
+                        .with_workspace(|ws| {
+                            let mut affected_modules = std::collections::BTreeSet::new();
+                            let mut affected_nodes = std::collections::BTreeSet::new();
+                            for member in &req.signed_change_set.members {
+                                let (mods, nodes) =
+                                    extract_patch_scope_metadata(ws, &member.to_causal_patch());
+                                affected_modules.extend(mods);
+                                affected_nodes.extend(nodes);
+                            }
+                            let goal_id = req.signed_change_set.envelope.header.goal_id.clone();
+                            let track = req
+                                .signed_change_set
+                                .envelope
+                                .header
+                                .authorization_context
+                                .target_track
+                                .clone();
+                            let resp =
+                                change_set_outcome_to_response(ws, outcome).map_err(|e| e.to_string())?;
+                            let advanced = resp.ok
+                                || resp.status == crate::workspace::LensLandStatus::Superposition;
+                            if advanced {
+                                let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
+                            }
+                            let receipt_status =
+                                receipt_status_from_change_set_response(&resp, ws);
+                            let val = serde_json::to_value(&resp)
+                                .map_err(|e| format!("Encode change-set land outcome: {e}"))?;
+                            let event_kind = if resp.status
+                                == crate::workspace::LensLandStatus::Superposition
+                            {
+                                "superposition.opened"
+                            } else {
+                                "frontier.advanced"
+                            };
+                            let event = json!({
+                                "operation": OP_LENS_LAND_SUBMIT_CHANGE_SET,
+                                "eventKind": event_kind,
+                                "frontier": resp.frontier,
+                                "changeSetId": resp.change_set_id,
+                                "memberPatchIds": resp.member_patch_ids,
+                                "requestId": request.request_id,
+                                "actorId": verified_actor,
+                                "goalId": goal_id,
+                                "affectedModules": affected_modules.into_iter().collect::<Vec<_>>(),
+                                "affectedNodes": affected_nodes.into_iter().collect::<Vec<_>>(),
+                                "affectedTracks": vec![track],
+                            });
+                            Ok((val, receipt_status, event, advanced))
+                        })
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    if advanced {
+                        let _ = self
+                            .verification_coordinator()
+                            .invalidate_store(&store_key, "frontier_advanced");
+                    }
+                    return Ok((val, Some(receipt_status), Some(event)));
+                }
+                Err(WorkspaceError::conflict(
+                    "Concurrent workspace updates invalidated speculative change-set landing; retry ket land",
+                ))
+            }
             OP_MCP_TOOL_CALL
                 if request.payload.get("name").and_then(Value::as_str) == Some("ket_check") =>
             {
@@ -855,28 +1493,124 @@ impl UserServiceHandler {
                         WorkspaceError::invalid_invocation(format!("Invalid mcp.tool_call: {e}"))
                     })?;
                 bind_and_validate_mcp_caller(&req.name, &mut req.arguments, &ctx.verified_caller)?;
-                let prepared = leased
-                    .runtime()
-                    .with_workspace(|ws| {
-                        if let Err(err) = enforce_mcp_tool_scope_on_workspace(
-                            ws,
-                            &ctx.verified_caller,
-                            &req.name,
-                            &req.arguments,
-                        ) {
-                            return Ok(Err(err));
-                        }
-                        let _lock = ws.lock_current()?;
-                        Ok(ws
-                            .prepare_check_locked(&req.arguments)
-                            .map_err(WorkspaceError::from_legacy_message))
-                    })
-                    .map_err(WorkspaceError::from_legacy_message)??;
-                let out = match prepared {
-                    PreparedCheck::Immediate(val) => val,
-                    PreparedCheck::NeedsVerification(job) => job.execute(),
-                };
+                let out = self.execute_detached_mcp_check(
+                    ctx,
+                    request,
+                    leased,
+                    worker_scope,
+                    pre_acquired_permit,
+                    estimated_bytes,
+                    &req.name,
+                    &req.arguments,
+                )?;
                 Ok((out, None, None))
+            }
+            OP_MCP_RPC
+                if request.payload.get("method").and_then(Value::as_str) == Some("tools/call")
+                    && request.payload.pointer("/params/name").and_then(Value::as_str)
+                        == Some("ket_check") =>
+            {
+                let mut rpc_req = request.payload.clone();
+                let rpc_id = rpc_req.get("id").cloned().unwrap_or(Value::Null);
+                let args_val = rpc_req
+                    .pointer_mut("/params")
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| {
+                        WorkspaceError::invalid_invocation(
+                            "mcp.rpc tools/call requires params object",
+                        )
+                    })?
+                    .entry("arguments".to_owned())
+                    .or_insert_with(|| json!({}));
+                bind_and_validate_mcp_caller("ket_check", args_val, &ctx.verified_caller)?;
+                let check_args = args_val.clone();
+                let out = self.execute_detached_mcp_check(
+                    ctx,
+                    request,
+                    leased,
+                    worker_scope,
+                    pre_acquired_permit,
+                    estimated_bytes,
+                    "ket_check",
+                    &check_args,
+                )?;
+                let rpc_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_owned()),
+                        }],
+                    }
+                });
+                Ok((rpc_resp, None, None))
+            }
+            OP_MCP_TOOL_CALL
+                if is_speculative_mcp_mutation_tool(
+                    request.payload.get("name").and_then(Value::as_str),
+                ) =>
+            {
+                let mut req: McpToolCallRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!("Invalid mcp.tool_call: {e}"))
+                    })?;
+                bind_and_validate_mcp_caller(&req.name, &mut req.arguments, &ctx.verified_caller)?;
+                if ctx.operation_policy.mutates_state {
+                    inject_operation_id(&req.name, &mut req.arguments, &request.request_id);
+                }
+                self.execute_detached_mcp_mutation(
+                    ctx,
+                    request,
+                    leased,
+                    worker_scope,
+                    pre_acquired_permit,
+                    estimated_bytes,
+                    &req.name,
+                    &req.arguments,
+                    None,
+                )
+            }
+            OP_MCP_RPC
+                if request.payload.get("method").and_then(Value::as_str) == Some("tools/call")
+                    && is_speculative_mcp_mutation_tool(
+                        request.payload.pointer("/params/name").and_then(Value::as_str),
+                    ) =>
+            {
+                let mut rpc_req = request.payload.clone();
+                let rpc_id = rpc_req.get("id").cloned().unwrap_or(Value::Null);
+                let params = rpc_req
+                    .get_mut("params")
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| {
+                        WorkspaceError::invalid_invocation(
+                            "mcp.rpc tools/call requires params object",
+                        )
+                    })?;
+                let tool_name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let args_val = params
+                    .entry("arguments".to_owned())
+                    .or_insert_with(|| json!({}));
+                bind_and_validate_mcp_caller(&tool_name, args_val, &ctx.verified_caller)?;
+                if ctx.operation_policy.mutates_state {
+                    inject_operation_id(&tool_name, args_val, &request.request_id);
+                }
+                let tool_args = args_val.clone();
+                self.execute_detached_mcp_mutation(
+                    ctx,
+                    request,
+                    leased,
+                    worker_scope,
+                    pre_acquired_permit,
+                    estimated_bytes,
+                    &tool_name,
+                    &tool_args,
+                    Some(&rpc_id),
+                )
             }
             _ => leased
                 .runtime()
@@ -892,6 +1626,284 @@ impl UserServiceHandler {
                 })
                 .map_err(WorkspaceError::from_legacy_message)?,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_detached_mcp_check(
+        &self,
+        ctx: &AuthenticatedRequestContext,
+        request: &BoundServiceRequest<Value>,
+        leased: &LeasedStore<LocalWorkspaceRuntime>,
+        worker_scope: &WorkerIsolationScope,
+        pre_acquired_permit: &Arc<Mutex<Option<WorkPermit>>>,
+        estimated_bytes: u64,
+        tool_name: &str,
+        arguments: &Value,
+    ) -> WorkspaceResult<Value> {
+        const MAX_CHECK_INVALIDATION_RETRIES: usize = 3;
+        let store_key = CanonicalStoreId::local(ctx.store.canonical_store_root.clone()).as_key();
+        for attempt in 0..MAX_CHECK_INVALIDATION_RETRIES {
+            self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
+            let (prepared, policy_state_before) = leased
+                .runtime()
+                .with_workspace(|ws| {
+                    if let Err(err) = enforce_mcp_tool_scope_on_workspace(
+                        ws,
+                        &ctx.verified_caller,
+                        tool_name,
+                        arguments,
+                    ) {
+                        return Ok(Err(err));
+                    }
+                    let _lock = ws.lock_current()?;
+                    let fp = ws.verification_policy_state_fingerprint();
+                    Ok(ws
+                        .prepare_check_locked(arguments)
+                        .map(|p| (p, fp))
+                        .map_err(WorkspaceError::from_legacy_message))
+                })
+                .map_err(WorkspaceError::from_legacy_message)??;
+
+            let out = match prepared {
+                PreparedCheck::Immediate(val) => val,
+                PreparedCheck::NeedsVerification(job) => {
+                    let sub_ctx = self.build_verification_subscriber_context(
+                        ctx,
+                        request,
+                        leased,
+                        worker_scope,
+                        Arc::clone(pre_acquired_permit),
+                        estimated_bytes,
+                    );
+                    let out = {
+                        let _sub_guard = enter_verification_subscriber_context(sub_ctx.clone());
+                        job.with_cancel(ctx.cancel.flag()).execute()
+                    };
+                    if let Some(coord_err) = sub_ctx.take_error() {
+                        if matches!(coord_err, SharedVerificationError::Invalidated(_))
+                            && attempt + 1 < MAX_CHECK_INVALIDATION_RETRIES
+                        {
+                            continue;
+                        }
+                        return Err(map_shared_verification_error(coord_err));
+                    }
+                    self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
+                    let policy_state_after = leased
+                        .runtime()
+                        .with_workspace(|ws| {
+                            if let Err(err) = enforce_mcp_tool_scope_on_workspace(
+                                ws,
+                                &ctx.verified_caller,
+                                tool_name,
+                                arguments,
+                            ) {
+                                return Ok(Err(err));
+                            }
+                            let _lock = ws.lock_current()?;
+                            Ok(Ok(ws.verification_policy_state_fingerprint()))
+                        })
+                        .map_err(WorkspaceError::from_legacy_message)??;
+                    if policy_state_after != policy_state_before {
+                        let _ = self
+                            .verification_coordinator()
+                            .invalidate_store(&store_key, "workspace_state_changed");
+                        if attempt + 1 < MAX_CHECK_INVALIDATION_RETRIES {
+                            continue;
+                        }
+                        return Err(WorkspaceError::stale_state(
+                            "Workspace frontier or verification policy changed during ket_check; retry",
+                        ));
+                    }
+                    out
+                }
+            };
+            return Ok(out);
+        }
+        Err(WorkspaceError::stale_state(
+            "Workspace state changed repeatedly during ket_check; retry",
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_detached_mcp_mutation(
+        &self,
+        ctx: &AuthenticatedRequestContext,
+        request: &BoundServiceRequest<Value>,
+        leased: &LeasedStore<LocalWorkspaceRuntime>,
+        worker_scope: &WorkerIsolationScope,
+        pre_acquired_permit: &Arc<Mutex<Option<WorkPermit>>>,
+        estimated_bytes: u64,
+        tool_name: &str,
+        arguments: &Value,
+        rpc_id: Option<&Value>,
+    ) -> WorkspaceResult<(Value, Option<MutationReceiptStatus>, Option<Value>)> {
+        let verified_actor = ctx.verified_caller.actor_id();
+        let store_key = CanonicalStoreId::local(ctx.store.canonical_store_root.clone()).as_key();
+        let max_attempts = leased
+            .runtime()
+            .with_workspace(|ws| Ok(ws.commit_retry_policy().max_attempts()))
+            .map_err(WorkspaceError::from_legacy_message)?
+            .max(1);
+
+        let fallback_inline = || -> WorkspaceResult<(Value, Option<MutationReceiptStatus>, Option<Value>)> {
+            let (out, receipt_status, event) = leased
+                .runtime()
+                .with_workspace(|ws| {
+                    if ctx.operation_policy.mutates_state {
+                        let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
+                    }
+                    if let Err(err) = enforce_mcp_tool_scope_on_workspace(
+                        ws,
+                        &ctx.verified_caller,
+                        tool_name,
+                        arguments,
+                    ) {
+                        return Ok(Err(err));
+                    }
+                    let out = match ws.call_tool(tool_name, arguments) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(Err(WorkspaceError::from_legacy_message(e))),
+                    };
+                    if ctx.operation_policy.mutates_state {
+                        let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
+                    }
+                    let (receipt_status, event) = if ctx.operation_policy.mutates_state {
+                        let status = receipt_status_from_tool_payload(&out, ws);
+                        let ev = build_mcp_tool_event(
+                            ws,
+                            if rpc_id.is_some() {
+                                OP_MCP_RPC
+                            } else {
+                                OP_MCP_TOOL_CALL
+                            },
+                            tool_name,
+                            arguments,
+                            &out,
+                            &request.request_id,
+                            verified_actor,
+                        );
+                        (Some(status), Some(ev))
+                    } else {
+                        (None, None)
+                    };
+                    Ok(Ok((out, receipt_status, event)))
+                })
+                .map_err(WorkspaceError::from_legacy_message)??;
+            if ctx.operation_policy.mutates_state
+                && out.get("ok").and_then(Value::as_bool) == Some(true)
+            {
+                let _ = self
+                    .verification_coordinator()
+                    .invalidate_store(&store_key, "frontier_advanced");
+            }
+            let response = wrap_optional_mcp_rpc(out, rpc_id);
+            Ok((response, receipt_status, event))
+        };
+
+        if !ctx.operation_policy.mutates_state
+            || arguments.get("signedChangeSet").is_some_and(|v| !v.is_null())
+        {
+            return fallback_inline();
+        }
+
+        for attempt in 0..max_attempts {
+            self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
+            let spec_opt = leased
+                .runtime()
+                .with_workspace(|ws| {
+                    let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
+                    if let Err(err) = enforce_mcp_tool_scope_on_workspace(
+                        ws,
+                        &ctx.verified_caller,
+                        tool_name,
+                        arguments,
+                    ) {
+                        return Ok(Err(err));
+                    }
+                    let _lock = ws.lock_current()?;
+                    Ok(Ok(ws.prepare_speculative_tool_locked(tool_name, arguments)))
+                })
+                .map_err(WorkspaceError::from_legacy_message)??;
+
+            let Some(spec_job) = spec_opt else {
+                return fallback_inline();
+            };
+
+            let sub_ctx = self.build_verification_subscriber_context(
+                ctx,
+                request,
+                leased,
+                worker_scope,
+                Arc::clone(pre_acquired_permit),
+                estimated_bytes,
+            );
+            let preverified = {
+                let _sub_guard = enter_verification_subscriber_context(sub_ctx.clone());
+                spec_job.with_cancel(ctx.cancel.flag()).execute()
+            };
+            if let Some(coord_err) = sub_ctx.take_error() {
+                if matches!(coord_err, SharedVerificationError::Invalidated(_))
+                    && attempt + 1 < max_attempts
+                {
+                    continue;
+                }
+                return Err(map_shared_verification_error(coord_err));
+            }
+
+            self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
+
+            let committed = leased
+                .runtime()
+                .with_workspace(|ws| {
+                    if let Err(err) = enforce_mcp_tool_scope_on_workspace(
+                        ws,
+                        &ctx.verified_caller,
+                        tool_name,
+                        arguments,
+                    ) {
+                        return Ok(Err(err));
+                    }
+                    let committed = match ws.commit_if_preverified(false, preverified, |ws| {
+                        ws.call_tool_locked(tool_name, arguments)
+                    }) {
+                        Ok(opt) => opt,
+                        Err(e) => return Ok(Err(WorkspaceError::from_legacy_message(e))),
+                    };
+                    let Some(out) = committed else {
+                        return Ok(Ok(None));
+                    };
+                    let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
+                    let status = receipt_status_from_tool_payload(&out, ws);
+                    let ev = build_mcp_tool_event(
+                        ws,
+                        if rpc_id.is_some() {
+                            OP_MCP_RPC
+                        } else {
+                            OP_MCP_TOOL_CALL
+                        },
+                        tool_name,
+                        arguments,
+                        &out,
+                        &request.request_id,
+                        verified_actor,
+                    );
+                    Ok(Ok(Some((out, status, ev))))
+                })
+                .map_err(WorkspaceError::from_legacy_message)??;
+
+            if let Some((out, receipt_status, event)) = committed {
+                if out.get("ok").and_then(Value::as_bool) == Some(true) {
+                    let _ = self
+                        .verification_coordinator()
+                        .invalidate_store(&store_key, "frontier_advanced");
+                }
+                let response = wrap_optional_mcp_rpc(out, rpc_id);
+                return Ok((response, Some(receipt_status), Some(event)));
+            }
+        }
+        Err(WorkspaceError::conflict(format!(
+            "Concurrent workspace updates invalidated speculative '{tool_name}'; retry"
+        )))
     }
 
     fn execute_operation_inner(
@@ -2003,6 +3015,10 @@ impl ServiceIpcHandler for UserServiceHandler {
         if let Err(ref err) = result {
             if err.code == WorkspaceErrorCode::PermissionDenied {
                 let store_id = CanonicalStoreId::local(store.canonical_store_root.clone());
+                let store_key = store_id.as_key();
+                let _ = self
+                    .verification_coordinator()
+                    .revoke_actor(&store_key, credential.actor_id(), None);
                 let _ = self
                     .host
                     .revoke_actor(&store_id, credential.actor_id(), None);
@@ -2033,9 +3049,13 @@ impl ServiceIpcHandler for UserServiceHandler {
                 })?;
             let worker_diag =
                 scoped_worker_diagnostics(&store_key, &worker_scope.trust_boundary_digest);
+            let verify_diag = self
+                .verification_coordinator()
+                .scoped_diagnostics(&store_key, &worker_scope.trust_boundary_digest);
             let payload = ServiceWorkspaceDiagnostics {
                 workspace: workspace_diag,
                 workers: worker_diag,
+                verification_jobs: verify_diag,
             };
             return serde_json::to_value(payload).map_err(|e| {
                 WorkspaceError::general(format!("Encode scoped workspace diagnostics: {e}"))
@@ -2046,21 +3066,34 @@ impl ServiceIpcHandler for UserServiceHandler {
         let records_receipt = mutates && operation_records_receipt(&request.operation, &request.payload);
         let (work_class, estimated_bytes) =
             classify_work_request(&request.operation, &request.payload, mutates);
-        let _permit = self
-            .host
-            .acquire_work_permit(
-                WorkRequest {
-                    store_key,
-                    actor_id: ctx.verified_caller.actor_id().to_owned(),
-                    trust_boundary_id: worker_scope.trust_boundary_digest.clone(),
-                    work_class,
-                    estimated_bytes,
-                    operation_label: request.operation.clone(),
-                },
-                None,
-                Some(&store_id),
-            )
-            .map_err(HostError::into_workspace_error)?;
+        let coordinator = self.verification_coordinator();
+        let skip_initial_verify_permit = work_class == WorkClass::ExpensiveVerify
+            && coordinator.has_active_job_for_scope(&store_key, &worker_scope.trust_boundary_digest);
+        let pre_acquired_permit: Arc<Mutex<Option<WorkPermit>>> = if skip_initial_verify_permit {
+            Arc::new(Mutex::new(None))
+        } else {
+            let sched_cancel = CancellationToken::new();
+            let sched_cancel_cb = sched_cancel.clone();
+            ctx.cancel.register_listener(Arc::new(move || {
+                sched_cancel_cb.cancel();
+            }));
+            let permit = self
+                .host
+                .acquire_work_permit(
+                    WorkRequest {
+                        store_key: store_key.clone(),
+                        actor_id: ctx.verified_caller.actor_id().to_owned(),
+                        trust_boundary_id: worker_scope.trust_boundary_digest.clone(),
+                        work_class,
+                        estimated_bytes,
+                        operation_label: request.operation.clone(),
+                    },
+                    Some(&sched_cancel),
+                    Some(&store_id),
+                )
+                .map_err(HostError::into_workspace_error)?;
+            Arc::new(Mutex::new(Some(permit)))
+        };
 
         let lease_kind = if work_class == WorkClass::ExpensiveVerify {
             LeaseKind::VerificationJob
@@ -2078,32 +3111,19 @@ impl ServiceIpcHandler for UserServiceHandler {
             mutates || request.operation != OP_WORKSPACE_CONTEXT,
         )?;
 
-        let recheck = leased
-            .runtime()
-            .with_workspace(|ws| {
-                let _lock = ws.lock_current()?;
-                Ok(AgentAuthorizer::revalidate_verified_caller(
-                    ws,
-                    &ctx.store,
-                    &ctx.verified_caller,
-                    &ctx.operation_policy,
-                    self.clock.as_ref(),
-                ))
-            })
-            .map_err(WorkspaceError::from_legacy_message)?;
-        if let Err(err) = recheck {
-            let _ = self.host.revoke_actor(
-                &store_id,
-                ctx.verified_caller.actor_id(),
-                Some(&worker_scope.trust_boundary_digest),
-            );
-            return Err(err);
-        }
+        self.revalidate_caller_live(ctx, &leased, &worker_scope.trust_boundary_digest)?;
 
-        let _worker_scope_guard = enter_worker_scope(worker_scope);
+        let _worker_scope_guard = enter_worker_scope(worker_scope.clone());
 
         if !records_receipt {
-            let (value, _, _) = self.execute_operation_detached(ctx, request, &leased)?;
+            let (value, _, _) = self.execute_operation_detached(
+                ctx,
+                request,
+                &leased,
+                &worker_scope,
+                &pre_acquired_permit,
+                estimated_bytes,
+            )?;
             leased.runtime().refresh_scope(leased.scope());
             return Ok(value);
         }
@@ -2187,7 +3207,14 @@ impl ServiceIpcHandler for UserServiceHandler {
             }
         }
 
-        let exec_res = self.execute_operation_detached(ctx, request, &leased);
+        let exec_res = self.execute_operation_detached(
+            ctx,
+            request,
+            &leased,
+            &worker_scope,
+            &pre_acquired_permit,
+            estimated_bytes,
+        );
 
         match exec_res {
             Ok((value, receipt_status_opt, _event_opt)) => {
@@ -2204,7 +3231,14 @@ impl ServiceIpcHandler for UserServiceHandler {
                 if let Some(revoked_actor) =
                     extract_revoked_actor_target(&request.operation, &request.payload)
                 {
+                    let _ = self
+                        .verification_coordinator()
+                        .revoke_actor(&store_key, &revoked_actor, None);
                     let _ = self.host.revoke_actor(&store_id, &revoked_actor, None);
+                } else {
+                    let _ = self
+                        .verification_coordinator()
+                        .invalidate_store(&store_key, "workspace_mutated");
                 }
                 leased.runtime().refresh_scope(leased.scope());
                 Ok(value)
@@ -2465,46 +3499,92 @@ fn extract_expected_patch_digest(operation: &str, payload: &Value) -> Option<Str
     ket_crypto::patch_digest_sha512(&patch).ok()
 }
 
-pub(crate) fn execute_land_change_set_on_workspace(
-    ws: &mut KetWorkspaceServer,
-    req: &LandChangeSetSubmitRequest,
-    remote: bool,
-) -> WorkspaceResult<LandChangeSetOutcomeResponse> {
-    let mut pub_opts = crate::workspace::ChangeSetPublicationOptions::new(&req.cosigner_certs);
-    pub_opts.verify.author_cert = req.cert.as_ref();
-    pub_opts.verify.expected_candidate_binding = req.candidate_binding.as_ref();
-    pub_opts.verify.expected_target_track = Some(
-        &req.signed_change_set
-            .envelope
-            .header
-            .authorization_context
-            .target_track,
-    );
-    pub_opts.bypass_verification_cache = req.fresh;
-    pub_opts.require_can_land_lens = true;
-    pub_opts.remote = remote;
+fn map_shared_verification_error(err: SharedVerificationError) -> WorkspaceError {
+    match err {
+        SharedVerificationError::PermissionDenied(msg) => WorkspaceError::permission_denied(msg),
+        SharedVerificationError::Cancelled(msg) => {
+            WorkspaceError::service_unavailable(msg).with_details(json!({
+                "kind": "verification_cancelled",
+                "retryable": true,
+            }))
+        }
+        SharedVerificationError::Interrupted(msg) => {
+            WorkspaceError::service_unavailable(msg).with_details(json!({
+                "kind": "verification_job_interrupted",
+                "retryable": true,
+            }))
+        }
+        SharedVerificationError::Invalidated(msg) => {
+            WorkspaceError::stale_state(msg).with_details(json!({
+                "kind": "verification_invalidated",
+                "retryable": true,
+            }))
+        }
+        SharedVerificationError::ResourceLimit(msg) => {
+            WorkspaceError::resource_limit(msg).with_details(json!({
+                "kind": "verification_queue_full",
+                "retryable": true,
+            }))
+        }
+        SharedVerificationError::WorkerFailed(msg) => {
+            WorkspaceError::verification_failed(msg).with_details(json!({
+                "kind": "verification_worker_failed",
+                "retryable": true,
+            }))
+        }
+    }
+}
 
-    let outcome = ws
-        .land_signed_change_set_for_publication(&req.signed_change_set, &pub_opts)
-        .map_err(|err| {
-            let msg = err.to_string();
-            match err.code {
-                ket_crypto::change_set::ChangeSetErrorCode::PolicyViolation
-                | ket_crypto::change_set::ChangeSetErrorCode::CredentialRejected
-                | ket_crypto::change_set::ChangeSetErrorCode::CrossAuthorMember
-                | ket_crypto::change_set::ChangeSetErrorCode::SelfCosignForbidden
-                | ket_crypto::change_set::ChangeSetErrorCode::CosignerKeyAliasForbidden
-                | ket_crypto::change_set::ChangeSetErrorCode::WriteGated
-                | ket_crypto::change_set::ChangeSetErrorCode::ProtocolDowngradeForbidden => {
-                    WorkspaceError::permission_denied(msg)
-                }
-                ket_crypto::change_set::ChangeSetErrorCode::ReplayRejected => {
-                    WorkspaceError::conflict(msg)
-                }
-                _ => WorkspaceError::from_legacy_message(msg),
+fn is_speculative_mcp_mutation_tool(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some(
+            "ket_land"
+                | "ket_edit"
+                | "ket_resolve"
+                | "ket_resolve_superposition"
+                | "ket_solve"
+        )
+    )
+}
+
+fn wrap_optional_mcp_rpc(out: Value, rpc_id: Option<&Value>) -> Value {
+    match rpc_id {
+        Some(id) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_owned()),
+                }],
             }
-        })?;
+        }),
+        None => out,
+    }
+}
 
+fn map_change_set_error(err: &ket_crypto::change_set::ChangeSetError) -> WorkspaceError {
+    let msg = err.to_string();
+    match err.code {
+        ket_crypto::change_set::ChangeSetErrorCode::PolicyViolation
+        | ket_crypto::change_set::ChangeSetErrorCode::CredentialRejected
+        | ket_crypto::change_set::ChangeSetErrorCode::CrossAuthorMember
+        | ket_crypto::change_set::ChangeSetErrorCode::SelfCosignForbidden
+        | ket_crypto::change_set::ChangeSetErrorCode::CosignerKeyAliasForbidden
+        | ket_crypto::change_set::ChangeSetErrorCode::WriteGated
+        | ket_crypto::change_set::ChangeSetErrorCode::ProtocolDowngradeForbidden => {
+            WorkspaceError::permission_denied(msg)
+        }
+        ket_crypto::change_set::ChangeSetErrorCode::ReplayRejected => WorkspaceError::conflict(msg),
+        _ => WorkspaceError::from_legacy_message(msg),
+    }
+}
+
+fn change_set_outcome_to_response(
+    ws: &KetWorkspaceServer,
+    outcome: crate::workspace::ChangeSetPublicationOutcome,
+) -> WorkspaceResult<LandChangeSetOutcomeResponse> {
     match outcome {
         crate::workspace::ChangeSetPublicationOutcome::Landed {
             report,
@@ -2720,6 +3800,32 @@ pub(crate) fn execute_land_change_set_on_workspace(
             ))
         }
     }
+}
+
+pub(crate) fn execute_land_change_set_on_workspace(
+    ws: &mut KetWorkspaceServer,
+    req: &LandChangeSetSubmitRequest,
+    remote: bool,
+) -> WorkspaceResult<LandChangeSetOutcomeResponse> {
+    let mut pub_opts = crate::workspace::ChangeSetPublicationOptions::new(&req.cosigner_certs);
+    pub_opts.verify.author_cert = req.cert.as_ref();
+    pub_opts.verify.expected_candidate_binding = req.candidate_binding.as_ref();
+    pub_opts.verify.expected_target_track = Some(
+        &req.signed_change_set
+            .envelope
+            .header
+            .authorization_context
+            .target_track,
+    );
+    pub_opts.bypass_verification_cache = req.fresh;
+    pub_opts.require_can_land_lens = true;
+    pub_opts.remote = remote;
+
+    let outcome = ws
+        .land_signed_change_set_for_publication(&req.signed_change_set, &pub_opts)
+        .map_err(|e| map_change_set_error(&e))?;
+
+    change_set_outcome_to_response(ws, outcome)
 }
 
 fn receipt_status_from_change_set_response(

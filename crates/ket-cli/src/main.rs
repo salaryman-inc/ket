@@ -3059,6 +3059,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         session_id: parsed_correlation.session_id,
                         metadata: parsed_correlation.metadata,
                         target_track: None,
+                        priority: None,
                     };
                     svc_client
                         .dry_check(
