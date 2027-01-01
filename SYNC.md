@@ -101,3 +101,29 @@ The workspace verifies each signed body write against its recorded base node and
 A same-line class edit can therefore succeed even if Git and the line merge report a conflict. A multiline expression can conflict even if Git merges it cleanly. Repeated lines and formatting are preserved as source bytes. Parsing and binding must yield a single update with the same declaration identity, export shape and contract. The resolver rebuilds edges, spans and assumptions, checks contributed references and runs verification with all variants' witnesses. Two separate edits that each apply a discount may combine cleanly and still fail a test requiring exactly one discount. Both variants stay available for review.
 
 The signed resolution records the base node digest in its intent and the exact variant IDs in its parents and supersession list. The signed inputs and sibling operations remain in history. Hosted replay applies the recorded graph operation without invoking the merge hook. Historical patch encodings and roots are unchanged.
+
+## Partial change-set sync and offline history (`ket-change-set-v1`)
+
+Default production writes remain gated on the existing per-patch format (`ket-patch-v1:`) until all rollout gates in [docs/change-sets/rollout-checklist.md](docs/change-sets/rollout-checklist.md) pass. When a repository activates `ket-change-set-v1` via a signed `FormatActivationRecord`, native filesystem sync and KetKeep (`ket-server`) use protocol v2 (`SyncInventory.version = 2`, `HEAD` signed with `ket-sync-v2:<manifest>`) and enforce monotonic downgrade protection (`PROTOCOL_DOWNGRADE_FORBIDDEN`) across pushes, pulls, partial clones, and offline bundles. Local publication must be settled under `#403` (no pending patches or tentative finality records) before any sync or offline export.
+
+### Authenticated restricted visibility and KetKeep routes
+
+- **Full sync (`POST /sync/push`, `GET /sync/refs`, `POST /sync/pull`, `GET /sync/objects/{hash}`):** KetKeep independently verifies `SyncHead`, `FormatActivationRecord`, every mixed v1/v2 audit entry, per-member and aggregate capability policies, co-signer separation of duties, info-flow, signed excisions, and checkpoint Merkle roots before advancing repository state. Restricted readers calling `GET /sync/objects/{hash}` for a mixed-sensitivity `LogEntryV2` are denied (`403 Forbidden`), and filtered `/sync/refs` / `/sync/pull` responses strip restricted sibling `patchId`s from `frontier_tips`, `track_heads`, and `excision_records`.
+- **Authenticated partial change-set sync (`POST /sync/partial`, `GET /sync/partial`):** Evaluates live reader authentication (bearer token or `X-Ket-Cert` PoP with CRL and expiry checks) and effective visibility policy (`allowedReadModules`, `allowedSecretScopes`, `BodyOnly` contract stubs, `OpaqueScope` suppression). Returns unmodified `ChangeSetEnvelope`s, authorized `RetainedMember`s with on-demand RFC 9162 `MemberInclusionProof`s, privacy-preserving `omittedSlots` reasons (`restricted_by_policy`, `excised`, `crypto_shredded`, `absent_remote`), explicit `historyStatus.completeHistory = false` when partial (coordinating with `#386`), and `#388` proof byte metrics.
+- **Offline change-set bundles (`ket-offline-bundle-v1:`):** Self-contained canonical `JCS-Ket-v1` bundles signed with ML-DSA-87 supporting full and restricted partial exports, verified completely offline with live revocation/CRL/expiry checks, monotonic format-activation ratchets, and fail-closed rejection on tampered proofs, non-canonical JSON, truncated transfers, or unsupported protocol versions.
+
+### Unavoidable disclosures and header privacy hygiene
+
+Because `ChangeSetHeader` is cryptographically bound across all members of a change set, an authenticated partial reader verifying a mixed-sensitivity change set offline unavoidably observes:
+
+- `header.memberCount`, `header.author`, `header.principal`, `header.repository`, `header.baseFrontier`, `header.parents`, `header.intent`, `header.goalId`, `header.metadata`, `header.authorizationContext`, `header.applicationConstraints`, `header.membersRootSha512`, the zero-based `index` of each visible member, and the 64-byte opaque `SHA-512` Merkle sibling hashes along its audit path.
+- Restricted sibling `patchId`s, payloads, `GraphOp`s, module/symbol names, witnesses, assumptions, `readDeps`, and per-member intents/metadata remain hidden behind `SHA-512` Merkle sibling hashes.
+
+To prevent accidental leakage through shared headers, `PartialSyncDisclosurePolicy` (configurable via `PUT /v1/repos/{org}/{repo}/partial-sync-policy`) fails closed (`403 Forbidden` / `UNAUTHORIZED_PARTIAL_READ`) whenever:
+
+1. Policy sets `allowPartialHeaderDisclosure: false` and a reader cannot view all members of a change set (KetKeep never strips or re-signs `ChangeSetHeader`), or
+2. `forbidRestrictedNamesInHeader: true` (default) detects a restricted sibling `patchId`, module name, symbol name, file path, secret scope, or secret pattern in shared `header.intent`, `header.goalId`, `header.metadata`, or `header.parents`.
+
+### Membership vs. permission to apply
+
+A `MemberInclusionProof` proves historical membership and authorship only; it never authorizes applying a strict subset of a change set onto a live Track or Frontier. Applying a strict subset fails closed (`ATOMIC_LANDING_INCOMPLETE`) unless accompanied by explicit independent authorization (`ket-proposal-approve-v3:` with `approver != author` and distinct public key, or signed `ExcisionSyncRecord` + tombstones), verified causal dependency closure (`parents`, `readDeps`, `assumes`, and target nodes), and all-or-nothing atomic verification. Signed excision records and selective revert change sets (`ket.revertOf`) are preserved verbatim across replicas.

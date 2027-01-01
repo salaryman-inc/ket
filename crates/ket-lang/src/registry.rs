@@ -239,6 +239,15 @@ pub trait LanguageAdapter: Send + Sync {
     fn verifier_fingerprint_identity(&self) -> Option<String> {
         None
     }
+
+    /// Checked variant of [`Self::verifier_fingerprint_identity`] that fails closed with
+    /// [`ket_core::EvidenceReason::UnknownInput`] when the adapter's worker, runtime, or verifier
+    /// tool cannot be resolved, instead of yielding a stable fallback identity.
+    fn verifier_fingerprint_identity_checked(
+        &self,
+    ) -> Result<Option<String>, ket_core::EvidenceReason> {
+        Ok(self.verifier_fingerprint_identity())
+    }
 }
 
 /// Tier-2 External Language Plugin Pin (verified via SHA-512 before execution).
@@ -1537,6 +1546,9 @@ impl LanguageRegistry {
         witnesses: &[Witness],
         policy: &crate::SandboxPolicy,
     ) -> Result<VerificationResult, String> {
+        let _verify_profile = ket_core::startup_profile_guard("verify.run", || {
+            format!("mode=direct nodes={} witnesses={}", graph.nodes.len(), witnesses.len())
+        });
         let _workers = crate::official::Scope::enter(self, graph)?;
         let _verify_span = tracing::info_span!(
             "ket.verify",
@@ -1658,6 +1670,9 @@ impl LanguageRegistry {
         witnesses: &[Witness],
         policy: &crate::SandboxPolicy,
     ) -> Result<VerificationResult, String> {
+        let _verify_profile = ket_core::startup_profile_guard("verify.run", || {
+            format!("mode=warm nodes={} witnesses={}", graph.nodes.len(), witnesses.len())
+        });
         pool.verify_with_sandbox(self, scope, graph, witnesses, policy)
     }
 
@@ -1730,6 +1745,14 @@ impl LanguageRegistry {
         policy: &crate::SandboxPolicy,
         skip_typecheck: bool,
     ) -> Result<VerificationResult, String> {
+        let _verify_profile = ket_core::startup_profile_guard("verify.run", || {
+            let mode = if skip_typecheck {
+                "cached_tests_only"
+            } else {
+                "cached"
+            };
+            format!("mode={mode} nodes={} witnesses={}", graph.nodes.len(), witnesses.len())
+        });
         let _verify_span = tracing::info_span!(
             "ket.verify",
             mode = if skip_typecheck { "cached_tests_only" } else { "cached" },

@@ -364,6 +364,13 @@ macro_rules! proxy {
                 .ok()?
                 .verifier_fingerprint_identity()
         }
+        fn verifier_fingerprint_identity_checked(
+            &self,
+        ) -> Result<Option<String>, ket_core::EvidenceReason> {
+            crate::official::worker($id)
+                .map_err(|_| ket_core::EvidenceReason::UnknownInput)?
+                .verifier_fingerprint_identity_checked()
+        }
     };
 }
 pub(crate) use proxy;

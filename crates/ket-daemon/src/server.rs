@@ -1,17 +1,30 @@
-mod changes;
+pub(crate) mod changes;
 mod descriptor;
+mod drafts;
 mod freshness;
 mod http;
 mod lifecycle;
 mod mcp;
 mod prompts;
 mod resource_review;
-mod resources;
+pub(crate) mod resources;
 mod state;
+mod stdio;
 mod ui;
 mod upstream;
 
-pub use descriptor::DaemonClient;
+pub(crate) use state::{EventHub, EventRecord, EventScopeMetadata, Snapshot};
+
+pub use descriptor::{
+    DaemonClient, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth,
+    DaemonRemoteSyncRequest, DaemonRemoteSyncResponse, DaemonSignerCallback,
+    DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse, DaemonWorkspaceContext,
+    RemoteSignRequest, RemoteSignResponse,
+};
+pub use drafts::{
+    list_stored_drafts, remove_stored_draft, sanitize_draft_arguments, McpDraftRecord,
+    McpDraftStatus, McpDraftView, MCP_DRAFTS_SCHEMA_VERSION,
+};
 pub use http::KetHttpDaemon;
 pub use lifecycle::{
     LifecycleClock, LifecycleEvaluation, ManualClock, MemoryPressureSignal, SystemClock,
@@ -21,6 +34,8 @@ pub use lifecycle::{
     DEFAULT_MCP_SESSION_GRACE_SECS, DEFAULT_MIN_RESIDENCY_SECS,
     DEFAULT_PRESSURE_UTILIZATION_THRESHOLD, DEFAULT_THRASH_WINDOW_SECS,
 };
+pub use stdio::ForegroundMcpSession;
+pub(crate) use state::CallbackRemoteSyncSigner;
 
 /// Toggle opt-in `x-ket-phase-timings` response header emission for in-process benchmarks.
 pub fn set_bench_timings_enabled(enabled: bool) {
@@ -28,12 +43,12 @@ pub fn set_bench_timings_enabled(enabled: bool) {
 }
 
 use crate::workspace::KetWorkspaceServer;
+use crate::WorkspaceError;
 use freshness::{
     attach_frontier_notice, format_frontier_notice, is_prepare_only_tool_call,
     response_allows_notice, SessionWatermark,
 };
 use serde_json::{json, Value};
-use state::Snapshot;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -41,7 +56,7 @@ use std::time::{Duration, Instant};
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-fn handle_json_rpc(
+pub(crate) fn handle_json_rpc(
     req: &Value,
     tools: &[Value],
     call: impl FnOnce(&str, &Value) -> Result<Value, String>,
@@ -85,11 +100,14 @@ fn handle_json_rpc(
                 "id": id,
                 "result": result
             }),
-            Err((code, message)) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": code, "message": message }
-            }),
+            Err((code, message)) => {
+                let typed = WorkspaceError::invalid_invocation(message);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": typed.to_json_rpc_error(i64::from(code))
+                })
+            }
         },
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
@@ -106,18 +124,24 @@ fn handle_json_rpc(
                         "isError": val.get("ok").and_then(Value::as_bool) == Some(false)
                     }
                 }),
-                Err(err) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": err }
-                }),
+                Err(err) => {
+                    let typed = WorkspaceError::from_legacy_message(err);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": typed.to_json_rpc_error(-32000)
+                    })
+                }
             }
         }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") }
-        }),
+        _ => {
+            let typed = WorkspaceError::invalid_invocation(format!("Method not found: {method}"));
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": typed.to_json_rpc_error(-32601)
+            })
+        }
     }
 }
 
