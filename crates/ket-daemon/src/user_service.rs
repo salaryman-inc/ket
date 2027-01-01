@@ -15,6 +15,7 @@ pub mod operations;
 pub mod parity;
 pub mod paths;
 pub mod runtime;
+pub mod speculative_warmup;
 
 pub use background_sync::{
     compute_submission_id, enrollment_key, load_background_sync_state, BackgroundSyncAuthProvider,
@@ -82,7 +83,10 @@ pub use operations::{
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
     OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
-    OP_WORKSPACE_STATUS,
+    OP_WORKSPACE_STATUS, OP_WARMUP_DISABLE, OP_WARMUP_ENABLE, OP_WARMUP_NOTIFY_CHANGE,
+    OP_WARMUP_STATUS, OP_WARMUP_TRIGGER, WarmupControlPolicyRequest, WarmupDisableRequest,
+    WarmupEnableRequest, WarmupNotifyChangeRequest, WarmupNotifyChangeResponse,
+    WarmupStatusResponse, WarmupTriggerRequest,
 };
 pub use parity::{
     GoalPolicyRequest, GoalsQueryRequest, InventoryRequest, LensCloseRequest, LensInspectRequest,
@@ -98,10 +102,22 @@ pub use paths::{
     process_rss_bytes, redact_service_log_text, refuse_symlink, resolve_user_service_state_dir,
     verify_private_file, SERVICE_BACKGROUND_SYNC_FILE, SERVICE_CONTROL_FILE,
     SERVICE_LIFECYCLE_LOCK_FILE, SERVICE_LOG_FILE, SERVICE_REGISTRATION_FILE,
-    SERVICE_REGISTRY_FILE, SERVICE_START_LOCK_FILE, WORKSPACE_STORAGE_SCHEMA_VERSION,
-    SERVICE_VERIFICATION_LEASES_FILE,
+    SERVICE_REGISTRY_FILE, SERVICE_SPECULATIVE_WARMUP_FILE, SERVICE_START_LOCK_FILE,
+    WORKSPACE_STORAGE_SCHEMA_VERSION, SERVICE_VERIFICATION_LEASES_FILE,
 };
 pub use runtime::{
     notify_all_services_cancelled, ServiceControlDescriptor, ServiceShutdownHandle,
     ServiceShutdownReason, UserServiceConfig, UserServiceServer,
+};
+pub use speculative_warmup::{
+    compute_exact_warmup_input_digest, compute_lens_files_digest, is_relevant_warmup_path,
+    load_speculative_warmup_state, ForegroundActivityGuard, PersistedSpeculativeWarmupState,
+    ScopedWarmupDiagnostics, SpeculativeWarmupLimits, SpeculativeWarmupManager,
+    SpeculativeWarmupPolicy, SpeculativeWarmupSummary, WarmupEnrollmentRecord, WarmupPauseReason,
+    WarmupState, WarmupTargetKind, WarmupTelemetryCounters, WarmupTriggerSource,
+    WarmupWorkspaceStatusEntry, DEFAULT_WARMUP_DEBOUNCE_MS,
+    DEFAULT_WARMUP_FOREGROUND_COOLDOWN_MS, DEFAULT_WARMUP_MAX_COMPLETED_ENTRIES,
+    DEFAULT_WARMUP_MAX_CONCURRENT_JOBS, DEFAULT_WARMUP_MAX_CPU_MS_PER_MINUTE,
+    DEFAULT_WARMUP_MAX_QUEUED_JOBS, DEFAULT_WARMUP_MAX_WALL_MS_PER_JOB,
+    SPECULATIVE_WARMUP_SCHEMA_VERSION,
 };
