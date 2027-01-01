@@ -47,6 +47,10 @@ pub fn deserialize_metadata<'de, D: serde::Deserializer<'de>>(
     d.deserialize_map(MetadataVisitor)
 }
 
+/// Canonical `CausalPatch.metadata` key binding a patch to a client operation ID
+/// for cross-process idempotency and uncertain-submission reconciliation.
+pub const OPERATION_ID_METADATA_KEY: &str = "ket.operationId";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchCorrelation {
@@ -64,7 +68,41 @@ pub struct PatchCorrelation {
 
 impl PatchCorrelation {
     pub fn from_args(args: &serde_json::Value) -> Result<Self, String> {
-        Self::deserialize(args).map_err(|e| format!("Invalid patch correlation: {e}"))
+        let mut corr =
+            Self::deserialize(args).map_err(|e| format!("Invalid patch correlation: {e}"))?;
+        if let Some(op_id) = args["operationId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            corr.attach_operation_id(op_id)?;
+        }
+        Ok(corr)
+    }
+
+    pub fn attach_operation_id(&mut self, operation_id: &str) -> Result<(), String> {
+        let trimmed = operation_id.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 200
+            || trimmed.chars().any(char::is_control)
+            || trimmed != operation_id
+        {
+            return Err(
+                "operationId must be 1–200 characters without leading/trailing whitespace or control characters"
+                    .into(),
+            );
+        }
+        if let Some(existing) = self.metadata.get(OPERATION_ID_METADATA_KEY) {
+            if existing != operation_id {
+                return Err(format!(
+                    "Conflicting operationId: metadata has '{existing}', argument has '{operation_id}'"
+                ));
+            }
+            return Ok(());
+        }
+        self.metadata
+            .insert(OPERATION_ID_METADATA_KEY.to_owned(), operation_id.to_owned());
+        validate_metadata(&self.metadata)
     }
 }
 
@@ -1375,6 +1413,157 @@ pub struct WitnessResult {
     pub counterexample: Option<CounterexampleTrace>,
 }
 
+/// Determinism and trust classification for a verification check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckDeterminismClass {
+    /// Pure or closed-input static/semantic check whose outcome depends only on graph inputs.
+    Deterministic,
+    /// Check whose outcome depends on toolchain, OS/arch, native dependencies, generated files,
+    /// sandbox ceilings, or scrubbed environment fingerprints.
+    EnvironmentDependent,
+    /// Check with network/external state, unsandboxed execution, unseeded randomness, or
+    /// background probe semantics; never reused unless an explicit bounded policy permits it.
+    NonDeterministic,
+    /// Check requiring or backed by current trusted external attestation (`RunnerAttested`).
+    ExternallyAttested,
+}
+
+/// Disposition of verification evidence for a single check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceOutcome {
+    /// Valid cached evidence matched all required inputs and skipped re-execution.
+    Reused,
+    /// Actual check executed after a cache miss or invalidation.
+    Recomputed,
+    /// Cache reuse was bypassed by policy, `--fresh`, non-determinism, or uncertain inputs.
+    Bypassed,
+    /// Current trusted external attestation was verified and accepted.
+    ExternalVerified,
+    /// Local cache hit cannot satisfy hosted/external attestation requirements.
+    ExternalRequired,
+}
+
+/// Redacted, machine-readable reason explaining why evidence was reused, recomputed, or bypassed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceReason {
+    CacheHitFull,
+    CacheHitDirtyCone,
+    CacheHitNegative,
+    CacheMiss,
+    FreshBypass,
+    CacheDisabled,
+    TamperedOrCorrupt,
+    ExpiredTtl,
+    PolicyChanged,
+    ToolChanged,
+    EnvironmentChanged,
+    NonDeterministicCheck,
+    PolicyDisallowsNonDeterministicReuse,
+    MutableExternalInput,
+    UnknownInput,
+    GeneratedOrNativeDependencyChanged,
+    ConfidentialOrSecretBypass,
+    LocalCacheNotHostedAttestation,
+    ExternalAttestationValid,
+    ExternalAttestationRevokedOrUntrusted,
+}
+
+/// Bounded per-check decision provenance record exposed for `#428` diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceDecision {
+    pub check_id: String,
+    pub class: CheckDeterminismClass,
+    pub outcome: EvidenceOutcome,
+    pub reason: EvidenceReason,
+    pub actual_executed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Maximum number of per-check [`EvidenceDecision`] entries retained per verification result.
+pub const MAX_EVIDENCE_DECISIONS_PER_RESULT: usize = 256;
+
+/// Redacted summary of verification evidence reuse, recomputation, and invalidation reasons.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationEvidenceSummary {
+    #[serde(default)]
+    pub checks_executed: u32,
+    #[serde(default)]
+    pub checks_reused: u32,
+    #[serde(default)]
+    pub checks_bypassed: u32,
+    #[serde(default)]
+    pub tampered_or_corrupt_rejected: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<EvidenceDecision>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_decisions: usize,
+}
+
+impl VerificationEvidenceSummary {
+    /// Returns `true` when no evidence counters or decisions have been recorded.
+    pub const fn is_empty(&self) -> bool {
+        self.checks_executed == 0
+            && self.checks_reused == 0
+            && self.checks_bypassed == 0
+            && self.tampered_or_corrupt_rejected == 0
+            && self.decisions.is_empty()
+            && self.omitted_decisions == 0
+    }
+
+    /// Record one classified check decision and update aggregate counters.
+    pub fn record(&mut self, decision: EvidenceDecision) {
+        if decision.actual_executed {
+            self.checks_executed = self.checks_executed.saturating_add(1);
+        }
+        match decision.outcome {
+            EvidenceOutcome::Reused => {
+                self.checks_reused = self.checks_reused.saturating_add(1);
+            }
+            EvidenceOutcome::Bypassed => {
+                self.checks_bypassed = self.checks_bypassed.saturating_add(1);
+            }
+            EvidenceOutcome::Recomputed
+            | EvidenceOutcome::ExternalVerified
+            | EvidenceOutcome::ExternalRequired => {}
+        }
+        if decision.reason == EvidenceReason::TamperedOrCorrupt {
+            self.tampered_or_corrupt_rejected =
+                self.tampered_or_corrupt_rejected.saturating_add(1);
+        }
+        if self.decisions.len() < MAX_EVIDENCE_DECISIONS_PER_RESULT {
+            self.decisions.push(decision);
+        } else {
+            self.omitted_decisions = self.omitted_decisions.saturating_add(1);
+        }
+    }
+
+    /// Merge another summary into `self`, preserving bounded decision list capacity.
+    pub fn merge(&mut self, other: Self) {
+        self.checks_executed = self.checks_executed.saturating_add(other.checks_executed);
+        self.checks_reused = self.checks_reused.saturating_add(other.checks_reused);
+        self.checks_bypassed = self.checks_bypassed.saturating_add(other.checks_bypassed);
+        self.tampered_or_corrupt_rejected = self
+            .tampered_or_corrupt_rejected
+            .saturating_add(other.tampered_or_corrupt_rejected);
+        self.omitted_decisions = self
+            .omitted_decisions
+            .saturating_add(other.omitted_decisions);
+        for d in other.decisions {
+            if self.decisions.len() < MAX_EVIDENCE_DECISIONS_PER_RESULT {
+                self.decisions.push(d);
+            } else {
+                self.omitted_decisions = self.omitted_decisions.saturating_add(1);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerificationTimings {
@@ -1386,6 +1575,8 @@ pub struct VerificationTimings {
     pub cache_hits: u32,
     #[serde(default)]
     pub cache_misses: u32,
+    #[serde(default, skip_serializing_if = "VerificationEvidenceSummary::is_empty")]
+    pub evidence: VerificationEvidenceSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1397,6 +1588,18 @@ pub struct VerificationResult {
     pub timings: VerificationTimings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxTelemetry>,
+}
+
+impl VerificationResult {
+    /// Read the verification evidence reuse/recomputation summary for this result.
+    pub const fn evidence(&self) -> &VerificationEvidenceSummary {
+        &self.timings.evidence
+    }
+
+    /// Mutably access the verification evidence summary for this result.
+    pub const fn evidence_mut(&mut self) -> &mut VerificationEvidenceSummary {
+        &mut self.timings.evidence
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

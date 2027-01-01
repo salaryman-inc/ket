@@ -125,12 +125,14 @@ pub mod tauri_bridge;
 pub mod ts;
 mod verification;
 pub mod warm;
+pub mod worker_pool;
 pub mod suites;
 
 pub use cache::{
-    inspect_cache_dir, prune_cache_dir_to_recent, CacheInspection, CachedVerificationPayload,
-    DeterminismTier,
-    VerificationCache, VerificationCacheConfig, VerificationCacheKey, VerificationCacheStats,
+    inspect_cache_dir, prune_cache_dir_to_recent, sandbox_policy_bypass_reason,
+    sandbox_policy_fingerprint, sandbox_policy_is_cacheable, CacheInspection, CacheLookupResult,
+    CachedVerificationPayload, DeterminismTier, NonDeterminismPolicy, VerificationCache,
+    VerificationCacheConfig, VerificationCacheKey, VerificationCacheStats,
 };
 pub use contracts::{
     extract_http_client_calls, extract_http_route_handlers, link_graphql_contracts,
@@ -161,8 +163,8 @@ pub use resource::{
     evaluate_resource_witnesses, link_resource_contracts, normalize_media_type,
     resource_language_for_adapter, OpaqueBlobResourceAdapter, ProjectedResource, ResourceAdapter,
     ResourceBindResult, ResourceDiffSummary, ResourceIngestInput, ResourceIngestOutput,
-    ResourceRegistry, RESOURCE_ADAPTER_MARKDOWN, RESOURCE_ADAPTER_OPAQUE,
-    RESOURCE_ADAPTER_STRUCTURED, RESOURCE_LANGUAGE_PREFIX,
+    ResourceRegistry, ResourceRegistryRelationshipProvider, RESOURCE_ADAPTER_MARKDOWN,
+    RESOURCE_ADAPTER_OPAQUE, RESOURCE_ADAPTER_STRUCTURED, RESOURCE_LANGUAGE_PREFIX,
 };
 pub use resource_markdown::{
     bind_markdown_links_in_graph, extract_markdown_code_symbol_mentions, extract_markdown_link_edges,
@@ -178,14 +180,14 @@ pub use resource_structured::{
 };
 pub use rust_lang::RustLanguageAdapter;
 pub use sandbox::{
-    aggregate_sandbox_telemetry, merge_sandbox_telemetry, probe_sandbox_capabilities,
-    probe_sandbox_capabilities_uncached, run_sandboxed_stdio_with_policy, run_sandboxed_witness,
-    run_sandboxed_witness_with_policy, safe_cargo_mount_paths, spawn_sandboxed_interactive,
-    unsafe_unsandboxed_env_enabled, SandboxBackend, SandboxCapabilities, SandboxPolicy,
-    SandboxSpawnError, SandboxedChild, WitnessExecOutput, DEFAULT_CARGO_TIMEOUT,
-    DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT, DEFAULT_MAX_MEMORY_BYTES,
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PROCESSES, DEFAULT_WITNESS_TIMEOUT,
-    DEFAULT_WORKER_REQUEST_TIMEOUT, UNSAFE_UNSANDBOXED_ENV,
+    aggregate_sandbox_telemetry, is_cancelled, merge_sandbox_telemetry, probe_sandbox_capabilities,
+    probe_sandbox_capabilities_uncached, request_cancel, run_sandboxed_stdio_with_policy,
+    run_sandboxed_witness, run_sandboxed_witness_with_policy, safe_cargo_mount_paths,
+    spawn_sandboxed_interactive, unsafe_unsandboxed_env_enabled, CancelFlag, SandboxBackend,
+    SandboxCapabilities, SandboxPolicy, SandboxSpawnError, SandboxedChild, WitnessExecOutput,
+    DEFAULT_CARGO_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT,
+    DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PROCESSES,
+    DEFAULT_WITNESS_TIMEOUT, DEFAULT_WORKER_REQUEST_TIMEOUT, UNSAFE_UNSANDBOXED_ENV,
 };
 pub use secrets::{
     evaluate_secret_and_env_witnesses, evaluate_secret_and_env_witnesses_with_context,
@@ -212,6 +214,17 @@ pub use ts::{
     verify_ts_syntax_and_witnesses_with_sandbox, TypeScriptLanguageAdapter,
 };
 pub use warm::{is_graph_typecheck_cached_clean, WarmVerificationPool, WarmVerifier};
+pub use worker_pool::{
+    compute_trust_boundary_digest, current_worker_scope, current_worker_scope_checked,
+    enter_service_worker_thread, enter_worker_scope, is_service_worker_thread,
+    live_worker_snapshots, mark_service_worker_thread, next_idle_worker_deadline,
+    register_worker_lifecycle_notifier, retire_actor_workers, retire_all_idle_workers,
+    retire_expired_idle_workers, retire_pressure_idle_workers, retire_store_workers,
+    retire_trust_boundary_workers, scoped_worker_diagnostics, set_worker_pool_policy,
+    worker_pool_policy, worker_pool_telemetry, LiveWorkerSnapshot, ScopedWorkerDiagnostics,
+    ServiceWorkerThreadGuard, WorkerIsolationScope, WorkerLifecycleNotifier, WorkerPoolPolicy,
+    WorkerPoolTelemetry, WorkerRetireReason, WorkerScopeGuard,
+};
 
 use std::sync::Arc;
 
