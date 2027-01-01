@@ -1121,6 +1121,34 @@ impl SandboxedChild {
         }
     }
 
+    /// Return the OS process ID of the sandboxed child when available.
+    pub fn pid(&self) -> Option<u32> {
+        match &self.inner {
+            #[cfg(not(windows))]
+            SandboxedChildInner::Unix { child, killed } => (!*killed).then(|| child.id()),
+            #[cfg(windows)]
+            SandboxedChildInner::Windows { proc, .. } => proc.pid().ok(),
+        }
+    }
+
+    /// Return `true` if the sandboxed child process has not exited or been killed.
+    pub fn is_alive(&mut self) -> bool {
+        match &mut self.inner {
+            #[cfg(not(windows))]
+            SandboxedChildInner::Unix { child, killed } => {
+                if *killed {
+                    return false;
+                }
+                matches!(child.try_wait(), Ok(None))
+            }
+            #[cfg(windows)]
+            SandboxedChildInner::Windows { proc, .. } => matches!(
+                proc.wait(Some(Duration::ZERO)),
+                Ok(win_custody::WaitOutcome::TimedOut)
+            ),
+        }
+    }
+
     /// Immediately terminate the sandboxed worker process tree and close its stdin pipe.
     pub fn kill(&mut self) {
         self.stdin = None;

@@ -156,29 +156,47 @@ pub(crate) fn parse_revert_selection(
     })
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Default, clap::Args)]
 pub(crate) struct ExciseArgs {
-    #[arg(required_unless_present = "goal", conflicts_with = "goal")]
-    actor: Option<String>,
-    #[arg(long, conflicts_with = "whole_goals")]
-    goal: Option<String>,
+    #[arg(
+        required_unless_present_any = ["goal", "patches", "change_sets"],
+        conflicts_with_all = ["goal", "patches", "change_sets"]
+    )]
+    pub(crate) actor: Option<String>,
+    #[arg(long, conflicts_with_all = ["whole_goals", "patches", "change_sets"])]
+    pub(crate) goal: Option<String>,
     #[arg(long)]
-    whole_goals: bool,
+    pub(crate) whole_goals: bool,
+    /// Excise one or more selected patch IDs surgically (repeatable)
+    #[arg(long = "patch", value_name = "PATCH_ID")]
+    pub(crate) patches: Vec<String>,
+    /// Excise one or more selected change-set IDs surgically (repeatable)
+    #[arg(long = "change-set", value_name = "CHANGE_SET_ID")]
+    pub(crate) change_sets: Vec<String>,
+    /// Authorize additional unsafe-dependent patch IDs for removal (repeatable)
+    #[arg(long = "additional-patch", value_name = "PATCH_ID")]
+    pub(crate) additional_patches: Vec<String>,
+    /// Explicit reason bound into the signed excision record (required for --patch/--change-set)
+    #[arg(long)]
+    pub(crate) reason: Option<String>,
+    /// Handling for unsafe surviving dependents: block (default) or quarantine
+    #[arg(long = "unsafe-dependents", value_parser = ["block", "quarantine"])]
+    pub(crate) unsafe_dependents: Option<String>,
     /// Preview affected patches and emit a plan ID without modifying the workspace
     #[arg(long)]
-    dry_run: bool,
+    pub(crate) dry_run: bool,
     /// Authorize excision bound to the exact plan ID from `--dry-run`
     #[arg(long, conflicts_with = "dry_run")]
-    plan: Option<String>,
+    pub(crate) plan: Option<String>,
     /// Prompt for interactive plan confirmation in a TTY (automation should use `--dry-run` + `--plan`)
     #[arg(long, conflicts_with_all = ["dry_run", "plan"])]
-    interactive: bool,
+    pub(crate) interactive: bool,
     /// Use the signing key of an authorized principal (required when excising the default local actor)
     #[arg(long)]
-    key_file: Option<PathBuf>,
+    pub(crate) key_file: Option<PathBuf>,
     /// Optional short-lived certificate for a cert-authenticated requester
     #[arg(long)]
-    cert_file: Option<PathBuf>,
+    pub(crate) cert_file: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -796,16 +814,6 @@ pub(super) fn run(command: Command) -> Result<(), String> {
             println!("{result}");
             Ok(())
         }
-        Command::Excise(args) => track::excise(
-            &mut ws,
-            args.actor.as_deref(),
-            args.goal.as_deref(),
-            args.whole_goals,
-            args.key_file.as_deref(),
-            args.cert_file.as_deref(),
-            args.dry_run,
-            args.plan.as_deref(),
-            args.interactive,
-        ),
+        Command::Excise(args) => track::excise(&mut ws, &args),
     }
 }

@@ -787,50 +787,224 @@ fn select_service_for_explicit_creds(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct PreviewExciseBinding {
+    audit_tip_hash: String,
+    excised_patch_digests: serde_json::Map<String, Value>,
+    quarantined_dependent_ids: Vec<String>,
+}
+
+fn validate_preview_excise_binding(
+    args: &ExciseArgs,
+    preview: &Value,
+    expected_log_tip: &str,
+) -> Result<PreviewExciseBinding, String> {
+    let audit_tip_hash = preview["auditTipHash"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Excision preview missing auditTipHash")?
+        .to_string();
+    if !expected_log_tip.is_empty() && audit_tip_hash != expected_log_tip {
+        return Err("Excision preview auditTipHash disagrees with workspace plan state".into());
+    }
+    let collect_ids = |key: &str| -> Result<BTreeSet<String>, String> {
+        let Some(val) = preview.get(key) else {
+            return Ok(BTreeSet::new());
+        };
+        if val.is_null() {
+            return Ok(BTreeSet::new());
+        }
+        let arr = val
+            .as_array()
+            .ok_or_else(|| format!("Excision preview field '{key}' must be an array"))?;
+        let mut out = BTreeSet::new();
+        for item in arr {
+            let s = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("Excision preview field '{key}' contains invalid ID"))?;
+            out.insert(s.to_string());
+        }
+        Ok(out)
+    };
+    let mut expected_excised = collect_ids("malicious")?;
+    expected_excised.extend(collect_ids("tainted")?);
+    let planned_quarantined = collect_ids("plannedQuarantinedDependentIds")?;
+    let unsafe_dependents = collect_ids("unsafeDependents")?;
+    if !planned_quarantined.is_empty() {
+        if args.unsafe_dependents.as_deref() != Some("quarantine") {
+            return Err(
+                "Excision preview included plannedQuarantinedDependentIds without --unsafe-dependents quarantine"
+                    .into(),
+            );
+        }
+        let conflicts_empty = preview["invariantConflicts"]
+            .as_array()
+            .is_none_or(Vec::is_empty);
+        if conflicts_empty {
+            return Err(
+                "Excision preview included plannedQuarantinedDependentIds with zero invariantConflicts"
+                    .into(),
+            );
+        }
+        for qid in &planned_quarantined {
+            if !unsafe_dependents.contains(qid) || expected_excised.contains(qid) {
+                return Err(format!(
+                    "Excision preview plannedQuarantinedDependentIds contains unexpected patch '{qid}'"
+                ));
+            }
+        }
+    }
+    let mut expected_all = expected_excised;
+    expected_all.extend(planned_quarantined.iter().cloned());
+
+    let digests_obj = preview["excisedPatchDigests"]
+        .as_object()
+        .ok_or("Excision preview missing excisedPatchDigests map")?;
+    let mut validated_digests = serde_json::Map::new();
+    for (pid, dval) in digests_obj {
+        let digest = dval
+            .as_str()
+            .filter(|s| s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| format!("Excision preview contains invalid SHA-512 digest for '{pid}'"))?;
+        validated_digests.insert(pid.clone(), json!(digest.to_ascii_lowercase()));
+    }
+    let digest_keys: BTreeSet<String> = validated_digests.keys().cloned().collect();
+    if digest_keys != expected_all {
+        return Err(
+            "Excision preview excisedPatchDigests keys do not match preview excised and quarantined patch IDs"
+                .into(),
+        );
+    }
+    let has_selected = !args.patches.is_empty() || !args.change_sets.is_empty();
+    if has_selected && validated_digests.is_empty() {
+        return Err("Selected excision preview has empty excisedPatchDigests".into());
+    }
+
+    Ok(PreviewExciseBinding {
+        audit_tip_hash,
+        excised_patch_digests: validated_digests,
+        quarantined_dependent_ids: planned_quarantined.into_iter().collect(),
+    })
+}
+
+fn build_service_excise_args(
+    args: &ExciseArgs,
+    requester_id: &str,
+    dry_run: bool,
+    plan_id: Option<&str>,
+    audit_tip_hash: Option<&str>,
+    binding: Option<&PreviewExciseBinding>,
+) -> Value {
+    let has_selected = !args.patches.is_empty() || !args.change_sets.is_empty();
+    let actor_target = if has_selected {
+        "@selected"
+    } else if args.goal.is_some() {
+        "@goal"
+    } else {
+        args.actor.as_deref().unwrap_or("@goal")
+    };
+    let mut payload = json!({
+        "actorId": actor_target,
+        "requesterId": requester_id,
+        "dryRun": dry_run,
+        "goalId": args.goal,
+        "wholeGoals": args.whole_goals,
+    });
+    if !args.patches.is_empty() {
+        payload["patchIds"] = json!(args.patches);
+    }
+    if !args.change_sets.is_empty() {
+        payload["changeSetIds"] = json!(args.change_sets);
+    }
+    if !args.additional_patches.is_empty() {
+        payload["additionalPatchIds"] = json!(args.additional_patches);
+    }
+    if let Some(ref reason) = args.reason {
+        payload["reason"] = json!(reason);
+    }
+    if let Some(ref policy) = args.unsafe_dependents {
+        payload["unsafeDependentPolicy"] = json!(policy);
+    }
+    if let Some(pid) = plan_id {
+        payload["planId"] = json!(pid);
+    }
+    if let Some(tip) = audit_tip_hash {
+        if !tip.is_empty() {
+            payload["auditTipHash"] = json!(tip);
+        }
+    }
+    if let Some(b) = binding {
+        payload["auditTipHash"] = json!(b.audit_tip_hash);
+        if !b.excised_patch_digests.is_empty() {
+            payload["excisedPatchDigests"] = Value::Object(b.excised_patch_digests.clone());
+        }
+        if !b.quarantined_dependent_ids.is_empty() {
+            payload["quarantinedDependentIds"] = json!(b.quarantined_dependent_ids);
+        }
+    }
+    payload
+}
+
 fn run_excise_service(
     store_root: &Path,
     lens_dir: &Path,
     manifest: Option<&LocalLensManifest>,
-    actor: Option<&str>,
-    goal: Option<&str>,
-    whole: bool,
-    key_file: Option<&Path>,
-    cert_file: Option<&Path>,
-    dry_run: bool,
-    plan: Option<&str>,
-    interactive: bool,
+    args: &ExciseArgs,
 ) -> Result<(), String> {
     let clock = SystemClock::new();
-    let (client, store, signer) =
-        select_service_for_explicit_creds(store_root, Some(lens_dir), manifest, key_file, cert_file)?;
-    let actor_target = actor.unwrap_or("@goal");
+    let (client, store, signer) = select_service_for_explicit_creds(
+        store_root,
+        Some(lens_dir),
+        manifest,
+        args.key_file.as_deref(),
+        args.cert_file.as_deref(),
+    )?;
+    let has_selected = !args.patches.is_empty() || !args.change_sets.is_empty();
+    let actor_target = if has_selected {
+        "@selected"
+    } else if args.goal.is_some() {
+        "@goal"
+    } else {
+        args.actor.as_deref().unwrap_or("@goal")
+    };
     let plan_state_resp = client
         .workspace_plan_state(
             &store,
             &signer,
             &WorkspacePlanStateRequest {
                 track: None,
-                actor: goal.is_none().then(|| actor_target.to_owned()),
+                actor: (!has_selected && args.goal.is_none()).then(|| actor_target.to_owned()),
             },
             &clock,
         )
         .map_err(cli_contract::map_workspace_err)?;
-    if goal.is_none() && plan_state_resp["hasActorPatches"].as_bool() != Some(true) {
+    if !has_selected
+        && args.goal.is_none()
+        && plan_state_resp["hasActorPatches"].as_bool() != Some(true)
+    {
         return Err(format!("No patches by {actor_target}"));
     }
+    let log_tip = plan_state_resp["logTip"].as_str().unwrap_or("");
+    let frontier = plan_state_resp["frontier"].as_str().unwrap_or("F0");
+    let is_extended = has_selected
+        || args.reason.is_some()
+        || !args.additional_patches.is_empty()
+        || args.unsafe_dependents.is_some();
     let mut preview = call_signed_tool_via_service(
         &client,
         &store,
         &signer,
         "ket_excise_actor",
-        json!({
-            "actorId": actor_target,
-            "requesterId": signer.actor_id(),
-            "dryRun": true,
-            "goalId": goal,
-            "wholeGoals": whole,
-        }),
+        build_service_excise_args(
+            args,
+            signer.actor_id(),
+            true,
+            None,
+            is_extended.then_some(log_tip),
+            None,
+        ),
     )?;
     if preview["ok"] != true {
         if let Some(ws_err) = ket_daemon::WorkspaceError::from_tool_payload(&preview) {
@@ -841,28 +1015,29 @@ fn run_excise_service(
             .unwrap_or("Actor excision rejected")
             .into());
     }
-    let log_tip = plan_state_resp["logTip"].as_str().unwrap_or("");
-    let frontier = plan_state_resp["frontier"].as_str().unwrap_or("F0");
-    let canonical_plan_state = json!({
-        "logTip": log_tip,
-        "frontier": frontier,
-        "actor": actor_target,
-        "goal": goal,
-        "wholeGoals": whole,
-        "preview": preview,
-    });
-    let plan_id = cli_contract::compute_plan_digest("excise", &canonical_plan_state);
-    let preview_cmd = build_excise_cmd(actor, goal, whole, key_file, cert_file, "--dry-run");
-    let apply_cmd = build_excise_cmd(
-        actor,
-        goal,
-        whole,
-        key_file,
-        cert_file,
-        &format!("--plan {plan_id}"),
+    let preview_binding = if is_extended {
+        Some(validate_preview_excise_binding(args, &preview, log_tip)?)
+    } else {
+        None
+    };
+    let plan_id = preview["planId"].as_str().map_or_else(
+        || {
+            let canonical_plan_state = json!({
+                "logTip": log_tip,
+                "frontier": frontier,
+                "actor": actor_target,
+                "goal": args.goal,
+                "wholeGoals": args.whole_goals,
+                "preview": preview,
+            });
+            cli_contract::compute_plan_digest("excise", &canonical_plan_state)
+        },
+        String::from,
     );
+    let preview_cmd = build_excise_cmd(args, "--dry-run");
+    let apply_cmd = build_excise_cmd(args, &format!("--plan {plan_id}"));
 
-    if dry_run {
+    if args.dry_run {
         if let Some(obj) = preview.as_object_mut() {
             obj.insert("dryRun".into(), json!(true));
             obj.insert("planId".into(), json!(plan_id));
@@ -870,14 +1045,16 @@ fn run_excise_service(
             obj.insert("logTip".into(), json!(log_tip));
             obj.insert("nextSteps".into(), json!([apply_cmd]));
         }
-        if cli_contract::is_json() || goal.is_some() {
+        if cli_contract::is_json() || args.goal.is_some() {
             cli_contract::emit_json_value(&preview)?;
         } else if !cli_contract::is_quiet() {
             let malicious = preview["malicious"].as_array().map_or(0, Vec::len);
             let tainted = preview["tainted"].as_array().map_or(0, Vec::len);
             let surviving = preview["surviving"].as_array().map_or(0, Vec::len);
+            let siblings = preview["unaffectedSiblings"].as_array().map_or(0, Vec::len);
+            let conflicts = preview["invariantConflicts"].as_array().map_or(0, Vec::len);
             println!(
-                "Excise preview (dry-run) for {actor_target} @ {frontier}: malicious={malicious}, tainted={tainted}, surviving={surviving}"
+                "Excise preview (dry-run) for {actor_target} @ {frontier}: malicious={malicious}, tainted={tainted}, surviving={surviving}, unaffected_sibling_groups={siblings}, invariant_conflicts={conflicts}"
             );
             println!("  planId: {plan_id}");
             println!("Next: run `{apply_cmd}` to execute this reviewed excision.");
@@ -885,9 +1062,9 @@ fn run_excise_service(
         return Ok(());
     }
 
-    if let Some(supplied) = plan {
+    if let Some(supplied) = args.plan.as_deref() {
         cli_contract::verify_plan_digest("excise", supplied, &plan_id, &preview_cmd)?;
-    } else if interactive {
+    } else if args.interactive {
         cli_contract::require_interactive_tty("excise", &apply_cmd)?;
         let malicious = preview["malicious"].as_array().map_or(0, Vec::len);
         let tainted = preview["tainted"].as_array().map_or(0, Vec::len);
@@ -927,20 +1104,34 @@ fn run_excise_service(
         .into_tagged_string());
     }
 
+    let pin_plan = is_extended.then_some(plan_id.as_str());
     let mut result = call_signed_tool_via_service(
         &client,
         &store,
         &signer,
         "ket_excise_actor",
-        json!({
-            "actorId": actor_target,
-            "requesterId": signer.actor_id(),
-            "dryRun": false,
-            "goalId": goal,
-            "wholeGoals": whole,
-        }),
+        build_service_excise_args(
+            args,
+            signer.actor_id(),
+            false,
+            pin_plan,
+            None,
+            preview_binding.as_ref(),
+        ),
     )?;
     if result["ok"] != true {
+        if result["status"] == "stale_plan" {
+            return Err(CliError::stale_plan(
+                result["reason"]
+                    .as_str()
+                    .unwrap_or("Excision plan is stale"),
+            )
+            .with_next_step(format!(
+                "Re-run `{preview_cmd}` to review updated impact and obtain a fresh --plan digest."
+            ))
+            .with_details(result)
+            .into_tagged_string());
+        }
         if let Some(ws_err) = ket_daemon::WorkspaceError::from_tool_payload(&result) {
             return Err(cli_contract::map_workspace_err(ws_err));
         }
@@ -954,7 +1145,7 @@ fn run_excise_service(
         obj.insert("planId".into(), json!(plan_id));
         obj.insert("nextSteps".into(), json!(["ket sync"]));
     }
-    if cli_contract::is_json() || goal.is_some() {
+    if cli_contract::is_json() || args.goal.is_some() {
         cli_contract::emit_json_value(&result)?;
         return Ok(());
     }
@@ -967,35 +1158,58 @@ fn run_excise_service(
     Ok(())
 }
 
-fn build_excise_cmd(
-    actor: Option<&str>,
-    goal: Option<&str>,
-    whole: bool,
-    key_file: Option<&Path>,
-    cert_file: Option<&Path>,
-    mode_flag: &str,
-) -> String {
-    let mut parts = if let Some(slug) = goal {
-        if actor.is_none() && key_file.is_none() && cert_file.is_none() && !whole {
+fn build_excise_cmd(args: &ExciseArgs, mode_flag: &str) -> String {
+    let mut parts = if let Some(slug) = args.goal.as_deref() {
+        if args.actor.is_none()
+            && args.key_file.is_none()
+            && args.cert_file.is_none()
+            && !args.whole_goals
+            && args.reason.is_none()
+            && args.additional_patches.is_empty()
+            && args.unsafe_dependents.is_none()
+        {
             vec!["ket".to_owned(), "goal".to_owned(), "abort".to_owned(), slug.to_owned()]
         } else {
             vec!["ket".to_owned(), "excise".to_owned(), "--goal".to_owned(), slug.to_owned()]
         }
+    } else if !args.patches.is_empty() || !args.change_sets.is_empty() {
+        let mut v = vec!["ket".to_owned(), "excise".to_owned()];
+        for p in &args.patches {
+            v.push("--patch".to_owned());
+            v.push(p.clone());
+        }
+        for cs in &args.change_sets {
+            v.push("--change-set".to_owned());
+            v.push(cs.clone());
+        }
+        v
     } else {
         vec![
             "ket".to_owned(),
             "excise".to_owned(),
-            actor.unwrap_or("@goal").to_owned(),
+            args.actor.as_deref().unwrap_or("@goal").to_owned(),
         ]
     };
-    if whole {
+    if args.whole_goals {
         parts.push("--whole-goals".to_owned());
     }
-    if let Some(kf) = key_file {
+    for ap in &args.additional_patches {
+        parts.push("--additional-patch".to_owned());
+        parts.push(ap.clone());
+    }
+    if let Some(ref reason) = args.reason {
+        parts.push("--reason".to_owned());
+        parts.push(format!("{reason:?}"));
+    }
+    if let Some(ref policy) = args.unsafe_dependents {
+        parts.push("--unsafe-dependents".to_owned());
+        parts.push(policy.clone());
+    }
+    if let Some(ref kf) = args.key_file {
         parts.push("--key-file".to_owned());
         parts.push(kf.display().to_string());
     }
-    if let Some(cf) = cert_file {
+    if let Some(ref cf) = args.cert_file {
         parts.push("--cert-file".to_owned());
         parts.push(cf.display().to_string());
     }
@@ -4530,19 +4744,16 @@ pub(super) fn run_daily_command(
                 dry_run,
                 plan,
                 interactive,
-            } => run_excise_service(
-                store_root,
-                lens_dir,
-                manifest,
-                None,
-                Some(&slug),
-                false,
-                None,
-                None,
-                dry_run,
-                plan.as_deref(),
-                interactive,
-            ),
+            } => {
+                let args = ExciseArgs {
+                    goal: Some(slug),
+                    dry_run,
+                    plan,
+                    interactive,
+                    ..Default::default()
+                };
+                run_excise_service(store_root, lens_dir, manifest, &args)
+            }
             goals::Action::Revert { slug, track } => {
                 let result = call_signed_tool_via_service(
                     client,
@@ -4664,31 +4875,7 @@ pub(super) fn run_daily_command(
             println!("{result}");
             Ok(())
         }
-        Command::Excise(args) => {
-            let ExciseArgs {
-                actor,
-                goal,
-                whole_goals,
-                dry_run,
-                plan,
-                interactive,
-                key_file,
-                cert_file,
-            } = *args;
-            run_excise_service(
-                store_root,
-                lens_dir,
-                manifest,
-                actor.as_deref(),
-                goal.as_deref(),
-                whole_goals,
-                key_file.as_deref(),
-                cert_file.as_deref(),
-                dry_run,
-                plan.as_deref(),
-                interactive,
-            )
-        }
+        Command::Excise(args) => run_excise_service(store_root, lens_dir, manifest, &args),
         Command::Resolve(_) => unreachable!(),
     }
 }

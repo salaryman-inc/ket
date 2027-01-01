@@ -1846,6 +1846,7 @@ fn offline_bundles_verify_excision_revert_and_reject_tamper_stale_creds_and_revo
         nonce: "exc-nonce-1".into(),
         timestamp: now,
         signature: exc_sig,
+        ..Default::default()
     });
 
     let reader_pol = CapabilityPolicy {

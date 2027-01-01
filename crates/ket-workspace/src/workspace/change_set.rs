@@ -215,6 +215,14 @@ pub struct HistoricalChangeSetEvidence {
     pub excised_patch_ids: Vec<PatchId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tombstones: Vec<ExcisedLeafTombstone>,
+    /// `true` only when every member of the original change set is intact and active;
+    /// `false` whenever any member has been excised or shredded so surviving subsets are
+    /// never misrepresented as independently authorized by the original author.
+    #[serde(default)]
+    pub surviving_subset_independently_authorized_by_original_author: bool,
+    /// Signed `ExcisionSyncRecord` epochs authorizing missing excised siblings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorizing_excision_epochs: Vec<u64>,
 }
 
 /// Result of a verified historical checkout across mixed v1/v2 history (`#390`).
@@ -2844,6 +2852,14 @@ impl KetWorkspaceServer {
                     }
                     if !active_members.is_empty() {
                         v2_envelopes_verified += 1;
+                        let authorizing_excision_epochs: Vec<u64> = self
+                            .excision_records
+                            .iter()
+                            .filter(|rec| excised_in_cs.iter().any(|pid| rec.removes_patch(pid)))
+                            .map(|rec| rec.epoch)
+                            .collect();
+                        let intact = excised_in_cs.is_empty()
+                            && active_members.len() == v2.envelope.header.member_count as usize;
                         change_set_evidence.push(HistoricalChangeSetEvidence {
                             log_index: v2.index,
                             change_set_id: v2.envelope.change_set_id.clone(),
@@ -2851,6 +2867,8 @@ impl KetWorkspaceServer {
                             active_members,
                             excised_patch_ids: excised_in_cs,
                             tombstones: Vec::new(),
+                            surviving_subset_independently_authorized_by_original_author: intact,
+                            authorizing_excision_epochs,
                         });
                     }
                 }
@@ -2874,6 +2892,16 @@ impl KetWorkspaceServer {
                     if !active_members.is_empty() {
                         v2_envelopes_verified += 1;
                         v2_shredded_entries_verified += 1;
+                        let authorizing_excision_epochs: Vec<u64> = self
+                            .excision_records
+                            .iter()
+                            .filter(|rec| excised_in_cs.iter().any(|pid| rec.removes_patch(pid)))
+                            .map(|rec| rec.epoch)
+                            .collect();
+                        let intact = excised_in_cs.is_empty()
+                            && shredded.tombstones.is_empty()
+                            && active_members.len()
+                                == shredded.envelope.header.member_count as usize;
                         change_set_evidence.push(HistoricalChangeSetEvidence {
                             log_index: shredded.index,
                             change_set_id: shredded.envelope.change_set_id.clone(),
@@ -2881,6 +2909,8 @@ impl KetWorkspaceServer {
                             active_members,
                             excised_patch_ids: excised_in_cs,
                             tombstones: shredded.tombstones.clone(),
+                            surviving_subset_independently_authorized_by_original_author: intact,
+                            authorizing_excision_epochs,
                         });
                     }
                 }

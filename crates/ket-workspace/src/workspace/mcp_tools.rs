@@ -955,13 +955,20 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         }),
         json!({
             "name": "ket_excise_actor",
-            "description": "Excise a compromised actor via transitive causal taint tracing",
+            "description": "Excise a compromised actor, goal, selected patch IDs, or change sets via transitive causal taint tracing while preserving unaffected siblings and signed audit evidence",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "wholeGoals":{"type":"boolean","description":"Seed all Goals touched by the actor"},
                     "goalId":{"type":"string","description":"Abort this Goal instead of excising an actor"},
-                    "dryRun":{"description":"Preview exact partition without excising history","type":"boolean"}, "actorId": { "type": "string", "description": "Compromised actor ID to excise" },
+                    "patchIds":{"type":"array","items":{"type":"string"},"description":"Selected patch IDs to excise surgically"},
+                    "changeSetIds":{"type":"array","items":{"type":"string"},"description":"Selected change-set IDs to excise surgically"},
+                    "additionalPatchIds":{"type":"array","items":{"type":"string"},"description":"Explicit additional unsafe-dependent patch IDs authorized for removal"},
+                    "reason":{"type":"string","description":"Explicit reason bound into the signed excision record (required for selected patch or change-set excision)"},
+                    "unsafeDependentPolicy":{"type":"string","enum":["block","quarantine"],"description":"Whether to block with an explicit additional-removals plan (default) or quarantine unsafe dependents"},
+                    "planId":{"type":"string","description":"Dry-run plan digest rechecked atomically under workspace lock"},
+                    "dryRun":{"description":"Preview exact partition, unaffected siblings, invariant conflicts, and approval impact without excising history","type":"boolean"},
+                    "actorId": { "type": "string", "description": "Compromised actor ID to excise" },
                     "requesterId": { "type": "string", "description": "Independent authorized requester actor ID" },
                     "requesterCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the requester"),
                     "cert": cert_prop("Optional short-lived ML-DSA-87 certificate for the requester"),
@@ -970,7 +977,8 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                     "nonce": { "type": "string", "description": "Single-use replay-protection nonce from prepareOnly" },
                     "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
                 },
-                "required": ["requesterId"],"oneOf":[{"required":["goalId"]},{"required":["actorId"]}]
+                "required": ["requesterId"],
+                "anyOf":[{"required":["goalId"]},{"required":["actorId"]},{"required":["patchIds"]},{"required":["changeSetIds"]}]
             }
         }),
         json!({
