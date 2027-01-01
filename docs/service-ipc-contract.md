@@ -92,3 +92,7 @@ The runtime in `ket_daemon::user_service` implements this contract using `ket-wo
    - Read the user's configured `ServiceModePolicy` (defaulting to `ServiceModePolicy::Disabled`).
    - Call `connect_or_select_backend(&coordinator, mode, client_id, caller_id, ...)` with the caller's identity pinned to the session.
    - Never catch a `ServiceModePolicy::Enabled` error and silently fall back to embedded execution.
+
+### Speculative warmup permissions
+
+`warmup.status` requires `ReadStatus`. Enabling, disabling, triggering and notifying changes require `ManagePolicy` because scheduled work runs under the enrolled actor's authority.

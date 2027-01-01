@@ -352,9 +352,7 @@ pub fn classify_service_operation(
         | OP_REVERT_PREVIEW
         | OP_WORKSPACE_PLAN_STATE
         | OP_BACKGROUND_SYNC_STATUS
-        | OP_WARMUP_STATUS
-        | OP_WARMUP_TRIGGER
-        | OP_WARMUP_NOTIFY_CHANGE => Ok(ServerOperationPolicy {
+        | OP_WARMUP_STATUS => Ok(ServerOperationPolicy {
             mutates_state: false,
             required_operation: AgentOperation::ReadStatus,
             canonical_repo_name,
@@ -403,7 +401,7 @@ pub fn classify_service_operation(
             required_operation: AgentOperation::ManagePolicy,
             canonical_repo_name,
         }),
-        OP_WARMUP_ENABLE | OP_WARMUP_DISABLE => Ok(ServerOperationPolicy {
+        OP_WARMUP_ENABLE | OP_WARMUP_DISABLE | OP_WARMUP_TRIGGER | OP_WARMUP_NOTIFY_CHANGE => Ok(ServerOperationPolicy {
             mutates_state: false,
             required_operation: AgentOperation::ManagePolicy,
             canonical_repo_name,

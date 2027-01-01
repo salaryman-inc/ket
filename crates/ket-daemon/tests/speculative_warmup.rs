@@ -1304,3 +1304,21 @@ fn semantic_change_trigger_unreused_waste_and_mid_run_pressure_shutdown() {
 
     server.stop_intentionally(BoundedWaitPolicy::default()).unwrap();
 }
+
+#[test]
+fn status_access_cannot_schedule_work_as_the_enrolled_actor() {
+    use ket_daemon::service_ipc::AgentOperation;
+    use ket_daemon::user_service::classify_service_operation;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, store) = setup_py_repo(&tmp.path().join("repo"), &tmp.path().join("home"), "alice");
+    let required = |op| {
+        classify_service_operation(&store, op, &json!({}))
+            .unwrap()
+            .required_operation
+    };
+    assert_eq!(required("warmup.status"), AgentOperation::ReadStatus);
+    for op in ["warmup.enable", "warmup.disable", "warmup.trigger", "warmup.notify_change"] {
+        assert_eq!(required(op), AgentOperation::ManagePolicy);
+    }
+}
