@@ -29,6 +29,9 @@ pub const SERVICE_LIFECYCLE_LOCK_FILE: &str = "lifecycle.lock";
 /// Private background service log file (`0600`).
 pub const SERVICE_LOG_FILE: &str = "service.log";
 
+/// Persisted structural verification job leases (`0600`) for crash/restart recovery (`#413`).
+pub const SERVICE_VERIFICATION_LEASES_FILE: &str = "verification-leases.json";
+
 /// Resolve the per-user service state directory from environment overrides or user home.
 ///
 /// Priority:

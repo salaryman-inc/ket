@@ -42,9 +42,14 @@ pub use native::{
     NativeServiceAdapter, PreviousVersionSnapshot, RegistrationHealth, ServiceLaunchSpec,
     ServiceRegistrationRecord, SERVICE_REGISTRATION_SCHEMA_VERSION,
 };
+pub use crate::workspace::{
+    ScopedVerificationDiagnostics, SharedVerificationConfig, SharedVerificationCoordinator,
+    SharedVerificationError, SharedVerificationTelemetry, SubscriberCancelSignal,
+    VerificationLeaseRecord, VerificationPriority,
+};
 pub use operations::{
-    canonical_repo_name_for_store, classify_service_operation, classify_work_request,
-    operation_records_receipt, CallerSigner, DrainControlRequest, DrainControlResponse,
+    canonical_repo_name_for_store, classify_service_operation, classify_verification_priority,
+    classify_work_request, operation_records_receipt, CallerSigner, DrainControlRequest, DrainControlResponse,
     DryCheckRequest, LandSubmitRequest, McpToolCallRequest, RegisterStoreRequest,
     RegisterStoreResponse, ServiceStatusReport, ServiceWorkspaceDiagnostics, SubscribeRequest,
     SubscribeResponse, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
@@ -75,7 +80,7 @@ pub use paths::{
     process_rss_bytes, redact_service_log_text, refuse_symlink, resolve_user_service_state_dir,
     verify_private_file, SERVICE_CONTROL_FILE, SERVICE_LIFECYCLE_LOCK_FILE, SERVICE_LOG_FILE,
     SERVICE_REGISTRATION_FILE, SERVICE_REGISTRY_FILE, SERVICE_START_LOCK_FILE,
-    WORKSPACE_STORAGE_SCHEMA_VERSION,
+    SERVICE_VERIFICATION_LEASES_FILE, WORKSPACE_STORAGE_SCHEMA_VERSION,
 };
 pub use runtime::{
     notify_all_services_cancelled, ServiceControlDescriptor, ServiceShutdownHandle,

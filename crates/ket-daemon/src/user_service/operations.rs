@@ -10,7 +10,10 @@ use crate::service_ipc::{
     DrainOutcome, DrainReason, ServerOperationPolicy, SubscriptionFilter,
 };
 use crate::server::LifecycleClock;
-use crate::workspace::{CandidateScopeMode, LensCheckOptions};
+use crate::workspace::{
+    CandidateScopeMode, LensCheckOptions, ScopedVerificationDiagnostics,
+    SharedVerificationTelemetry, VerificationPriority,
+};
 use crate::{WorkspaceError, WorkspaceResult};
 use ket_core::{CausalPatch, FrontierId};
 use ket_crypto::{ActorKeyPair, ShortLivedCert};
@@ -1001,6 +1004,9 @@ pub struct DryCheckRequest {
     /// Optional target track name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_track: Option<String>,
+    /// Optional scheduling priority (`interactive` by default, or `background`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<VerificationPriority>,
 }
 
 impl DryCheckRequest {
@@ -1120,6 +1126,50 @@ pub struct ServiceWorkspaceDiagnostics {
     pub workspace: ScopedWorkspaceDiagnostics,
     /// Caller-scoped language/evidence worker pool diagnostics for this repository.
     pub workers: ScopedWorkerDiagnostics,
+    /// Strictly caller-scoped shared verification job diagnostics for this trust boundary.
+    #[serde(default)]
+    pub verification_jobs: ScopedVerificationDiagnostics,
+}
+
+/// Classify scheduling priority for a verification request (interactive requests are
+/// prioritized ahead of background/batch verification requests).
+pub fn classify_verification_priority(operation: &str, payload: &Value) -> VerificationPriority {
+    let explicit = payload
+        .get("priority")
+        .or_else(|| payload.pointer("/arguments/priority"))
+        .or_else(|| payload.pointer("/params/arguments/priority"))
+        .and_then(Value::as_str);
+    if matches!(explicit, Some("background")) {
+        return VerificationPriority::Background;
+    }
+    if matches!(explicit, Some("interactive")) {
+        return VerificationPriority::Interactive;
+    }
+    match operation {
+        OP_MCP_TOOL_CALL => {
+            let tool = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(tool, "ket_proposal_verify" | "ket_migration_verify") {
+                VerificationPriority::Background
+            } else {
+                VerificationPriority::Interactive
+            }
+        }
+        OP_MCP_RPC if payload.get("method").and_then(Value::as_str) == Some("tools/call") => {
+            let tool = payload
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(tool, "ket_proposal_verify" | "ket_migration_verify") {
+                VerificationPriority::Background
+            } else {
+                VerificationPriority::Interactive
+            }
+        }
+        _ => VerificationPriority::Interactive,
+    }
 }
 
 /// Classify a service operation into its `#412` aggregate [`WorkClass`] and estimated peak
@@ -1230,6 +1280,9 @@ pub struct ServiceStatusReport {
     /// Process-wide isolation-scoped worker pool telemetry.
     #[serde(default)]
     pub worker_pool: WorkerPoolTelemetry,
+    /// Process-wide shared verification job coordinator telemetry (`#413`).
+    #[serde(default)]
+    pub verification_jobs: SharedVerificationTelemetry,
     /// Whether the service runtime uses event-driven blocking waits (no periodic idle polling).
     #[serde(default = "default_event_driven_wait_mode")]
     pub event_driven_wait_mode: bool,
