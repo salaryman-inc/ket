@@ -989,6 +989,9 @@ pub struct LandSubmitRequest {
     /// Bypass cached verification results when `true`.
     #[serde(default)]
     pub fresh: bool,
+    /// Optional opt-in diagnostics and decision explanation options (`#428`).
+    #[serde(default)]
+    pub diagnostic_options: ket_core::DiagnosticOptions,
 }
 
 /// Request payload for [`OP_LENS_LAND_SUBMIT_CHANGE_SET`] and `POST /api/lens/land-change-set`.
@@ -1009,6 +1012,9 @@ pub struct LandChangeSetSubmitRequest {
     /// Bypass cached verification results when `true`.
     #[serde(default)]
     pub fresh: bool,
+    /// Optional opt-in diagnostics and decision explanation options (`#428`).
+    #[serde(default)]
+    pub diagnostic_options: ket_core::DiagnosticOptions,
 }
 
 /// Wire response payload for [`OP_LENS_LAND_SUBMIT_CHANGE_SET`] and `POST /api/lens/land-change-set`.
@@ -1042,6 +1048,10 @@ pub struct LandChangeSetOutcomeResponse {
     pub reconciled: bool,
     #[serde(default)]
     pub attempts: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<ket_core::DecisionExplanation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<ket_core::VerboseDiagnostics>,
 }
 
 /// Request payload for [`OP_WORKSPACE_DRY_CHECK`].
@@ -1076,6 +1086,9 @@ pub struct DryCheckRequest {
     /// Optional scheduling priority (`interactive` by default, or `background`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<VerificationPriority>,
+    /// Optional opt-in diagnostics and decision explanation options (`#428`).
+    #[serde(default)]
+    pub diagnostic_options: ket_core::DiagnosticOptions,
 }
 
 impl DryCheckRequest {
@@ -1095,6 +1108,7 @@ impl DryCheckRequest {
             session_id: self.session_id,
             metadata: self.metadata,
             target_track: self.target_track,
+            diagnostic_options: self.diagnostic_options,
         };
         (lens_dir, options)
     }

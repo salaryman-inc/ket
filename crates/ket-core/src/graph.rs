@@ -3510,6 +3510,63 @@ impl SemanticGraph {
         cone
     }
 
+    /// Compute the transitive reverse-dependency cone of `changed_ids` alongside the shortest
+    /// seed-to-affected path (`[seed, ..., node]`) for each reached node.
+    ///
+    /// Intended strictly for opt-in `--explain` / MCP `explain: true` provenance; standard
+    /// verification paths should continue calling [`Self::dirty_cone`] to avoid path allocations.
+    pub fn dirty_cone_with_paths(
+        &self,
+        changed_ids: &BTreeSet<NodeId>,
+        max_hops: usize,
+    ) -> BTreeMap<NodeId, Vec<NodeId>> {
+        let mut paths: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        let mut queue: VecDeque<NodeId> = VecDeque::new();
+        for id in changed_ids {
+            if !paths.contains_key(id) {
+                paths.insert(id.clone(), vec![id.clone()]);
+                queue.push_back(id.clone());
+            }
+        }
+        let limit = max_hops.max(1);
+        if self.index_backing.is_some() {
+            while let Some(cur) = queue.pop_front() {
+                let cur_path = paths.get(&cur).cloned().unwrap_or_default();
+                for r in self.incoming_referrers(&cur) {
+                    if !paths.contains_key(&r) {
+                        let mut next_path = cur_path.clone();
+                        if next_path.len() < limit {
+                            next_path.push(r.clone());
+                        }
+                        paths.insert(r.clone(), next_path);
+                        queue.push_back(r);
+                    }
+                }
+            }
+            return paths;
+        }
+        let rev = self.reverse_edges_index();
+        while let Some(cur) = queue.pop_front() {
+            let cur_path = paths.get(&cur).cloned().unwrap_or_default();
+            if let Some(referrers) = rev.get(&cur) {
+                let mut sorted = Vec::new();
+                referrers.visit_keys(|r| sorted.push(r.to_owned()));
+                sorted.sort();
+                for r in sorted {
+                    if !paths.contains_key(&r) {
+                        let mut next_path = cur_path.clone();
+                        if next_path.len() < limit {
+                            next_path.push(r.clone());
+                        }
+                        paths.insert(r.clone(), next_path);
+                        queue.push_back(r);
+                    }
+                }
+            }
+        }
+        paths
+    }
+
     /// Compute the forward transitive dependency closure of `seeds`, including
     /// same-module siblings, outgoing graph edges, span-indexed references, and
     /// legacy `@{nodeId}` template references.

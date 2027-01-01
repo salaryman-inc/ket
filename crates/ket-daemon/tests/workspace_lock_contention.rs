@@ -610,6 +610,7 @@ fn user_service_dry_check_releases_workspace_lock_and_runtime_mutex() {
                 metadata: std::collections::BTreeMap::new(),
                 target_track: None,
                 priority: None,
+                diagnostic_options: ket_core::DiagnosticOptions::default(),
             },
             clock_for_check.as_ref(),
         )

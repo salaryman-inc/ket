@@ -630,6 +630,7 @@ fn concurrent_duplicate_requests_coalesce_and_near_matches_do_not() {
                 metadata: BTreeMap::new(),
                 target_track: None,
                 priority: None,
+                diagnostic_options: ket_core::DiagnosticOptions::default(),
             },
             &*dry_clock_1,
         )
@@ -657,6 +658,7 @@ fn concurrent_duplicate_requests_coalesce_and_near_matches_do_not() {
                 metadata: BTreeMap::new(),
                 target_track: None,
                 priority: None,
+                diagnostic_options: ket_core::DiagnosticOptions::default(),
             },
             &*dry_clock_2,
         )
@@ -2149,6 +2151,7 @@ fn v2_change_set_write_gate_preserved_and_activated_v2_uses_shared_verification(
                 cert: None,
                 cosigner_certs: BTreeMap::new(),
                 fresh: false,
+                diagnostic_options: ket_core::DiagnosticOptions::default(),
             },
             &*clock,
         )
@@ -2227,6 +2230,7 @@ fn v2_change_set_write_gate_preserved_and_activated_v2_uses_shared_verification(
                 cert: None,
                 cosigner_certs: BTreeMap::new(),
                 fresh: false,
+                diagnostic_options: ket_core::DiagnosticOptions::default(),
             },
             &*v2_clock,
         )

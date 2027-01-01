@@ -30,12 +30,15 @@ use super::read::{
     NodeReadAccess,
 };
 use super::search_index_v3::{
-    is_search_segment_filename, open_backed_from_manifest, save_v4_segment,
-    save_v4_segment_streaming, BackedBaseSegment, BackedTrigramPosting, DecodedDocBlock,
+    is_search_segment_filename, open_backed_from_manifest, save_v5_segment,
+    save_v5_segment_streaming, BackedBaseSegment, BackedTrigramPosting, DecodedDocBlock,
     LoadedFilesHandle, LoadedModulesHandle, PartitionedFilterPlan,
 };
 #[cfg(test)]
-use super::search_index_v3::{save_v3_segment_for_test, save_v4_segment_with_config, PartitionConfig};
+use super::search_index_v3::{
+    save_v3_segment_for_test, save_v4_segment_with_config, save_v5_segment_with_config,
+    PartitionConfig,
+};
 use ket_core::{
     extract_contract_refs, CacheMetricsSnapshot, NodeId, NodeKind, SearchReadTelemetry,
     SemanticGraph, SemanticNode, SemanticNodeMeta, SymbolRefTarget, WorkspaceCacheBudgets,
@@ -56,6 +59,7 @@ const FORMAT_VERSION: u32 = 1;
 const BASE_FORMAT_VERSION_V2: u32 = 2;
 pub(super) const BASE_FORMAT_VERSION_V3: u32 = 3;
 pub(super) const BASE_FORMAT_VERSION_V4: u32 = 4;
+pub(super) const BASE_FORMAT_VERSION_V5: u32 = 5;
 pub(super) const SEARCH_FLAG_ZSTD: u32 = 1;
 pub(super) const SEARCH_FLAG_EXTERNAL_SEG: u32 = 2;
 const SEARCH_ZSTD_BLOCK_BYTES: usize = 1024 * 1024;
@@ -2138,7 +2142,7 @@ impl BaseSegment {
         let BaseSegmentStorage::InMemory(ref mem) = self.storage else {
             return Ok(());
         };
-        save_v4_segment(
+        save_v5_segment(
             path,
             &self.base_merkle_root,
             &mem.string_arena,
@@ -2159,6 +2163,38 @@ impl BaseSegment {
             self.bitset_word_len,
         )?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn save_to_file_v5_with_config(
+        &self,
+        path: &Path,
+        cfg: PartitionConfig,
+    ) -> Result<PathBuf, String> {
+        let BaseSegmentStorage::InMemory(ref mem) = self.storage else {
+            return Err("save_to_file_v5_with_config requires in-memory BaseSegment".into());
+        };
+        save_v5_segment_with_config(
+            path,
+            &self.base_merkle_root,
+            &mem.string_arena,
+            &mem.docs,
+            &mem.modules,
+            &mem.module_doc_ids,
+            &mem.files,
+            &mem.file_doc_ids,
+            &self.scopes,
+            &self.opaque_scope_indices,
+            &self.secret_scope_indices,
+            self.opaque_doc_count,
+            &self.render_error_docs,
+            &self.body_only_sig_dependents,
+            &mem.trigram_entries,
+            &mem.posting_bytes,
+            &mem.bitset_words,
+            self.bitset_word_len,
+            cfg,
+        )
     }
 
     #[cfg(test)]
@@ -2376,7 +2412,9 @@ impl BaseSegment {
         match version {
             FORMAT_VERSION => Self::load_from_file_v1(path),
             BASE_FORMAT_VERSION_V2 => Self::load_from_file_v2(path),
-            BASE_FORMAT_VERSION_V3 | BASE_FORMAT_VERSION_V4 => Self::load_from_file_backed(path),
+            BASE_FORMAT_VERSION_V3 | BASE_FORMAT_VERSION_V4 | BASE_FORMAT_VERSION_V5 => {
+                Self::load_from_file_backed(path)
+            }
             _ => None,
         }
     }
@@ -4366,7 +4404,7 @@ impl SearchIndexCache {
         drop(doc_scope_idx);
 
         let t_save = std::time::Instant::now();
-        save_v4_segment_streaming(
+        save_v5_segment_streaming(
             &index_path,
             staging_dir,
             base_merkle_root,
@@ -7356,9 +7394,12 @@ mod tests {
             .find(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".v4.bin"))
+                    .is_some_and(|n| {
+                        n.starts_with("seg-")
+                            && (n.ends_with(".v5.bin") || n.ends_with(".v4.bin"))
+                    })
             })
-            .expect("v4 segment file");
+            .expect("v5/v4 segment file");
         let mut bytes = fs::read(&seg_path).unwrap();
         let len = bytes.len();
         bytes[len / 3] ^= 0xff;
@@ -7457,5 +7498,103 @@ mod tests {
         ];
         let snapshots = BTreeMap::new();
         assert_parity_suite(&graph, "F0", &v4_cache, &policies, &queries, &snapshots);
+    }
+
+    #[test]
+    fn v5_reads_legacy_v4_and_v3_and_compacts_with_exact_parity() {
+        let mut nodes = Vec::new();
+        for m in 0..24usize {
+            let module = format!("pkg_{:02}__service__handler_{m:02}", m / 6);
+            let file = format!("src/pkg_{:02}/service/handler_{m:02}.rs", m / 6);
+            for j in 0..16usize {
+                nodes.push(make_node(
+                    &format!("{module}::fn_compute_{m:02}_{j:02}"),
+                    &module,
+                    &format!("fn_compute_{m:02}_{j:02}"),
+                    if j % 3 == 0 {
+                        NodeKind::Type
+                    } else {
+                        NodeKind::Function
+                    },
+                    "rs",
+                    Some(&file),
+                    &format!("pub fn fn_compute_{m:02}_{j:02}(x: i64) -> i64"),
+                    &format!(
+                        "pub fn fn_compute_{m:02}_{j:02}(x: i64) -> i64 {{ shared_kernel(x + {j}) }}"
+                    ),
+                ));
+            }
+        }
+        nodes.push(make_node(
+            "pkg_00__inline::fn_no_file",
+            "pkg_00__inline",
+            "fn_no_file",
+            NodeKind::Function,
+            "rs",
+            None,
+            "pub fn fn_no_file()",
+            "pub fn fn_no_file() { shared_kernel(0) }",
+        ));
+
+        let graph = SemanticGraph::new(nodes);
+        let seg = BaseSegment::build(&graph);
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = PartitionConfig {
+            block_target_bytes: 2048,
+            block_max_entries: 16,
+            overflow_posting_threshold_bytes: 256,
+        };
+
+        let dir_v3 = tmp.path().join("v3");
+        let dir_v4 = tmp.path().join("v4");
+        let dir_v5 = tmp.path().join("v5");
+        fs::create_dir_all(&dir_v3).unwrap();
+        fs::create_dir_all(&dir_v4).unwrap();
+        fs::create_dir_all(&dir_v5).unwrap();
+
+        let p_v3 = seg.save_to_file_v3(&dir_v3.join(INDEX_FILE_NAME)).unwrap();
+        let p_v4 = seg
+            .save_to_file_v4_with_config(&dir_v4.join(INDEX_FILE_NAME), cfg)
+            .unwrap();
+        let p_v5 = seg
+            .save_to_file_v5_with_config(&dir_v5.join(INDEX_FILE_NAME), cfg)
+            .unwrap();
+
+        assert!(p_v3.file_name().unwrap().to_str().unwrap().ends_with(".v3.bin"));
+        assert!(p_v4.file_name().unwrap().to_str().unwrap().ends_with(".v4.bin"));
+        assert!(p_v5.file_name().unwrap().to_str().unwrap().ends_with(".v5.bin"));
+        assert_eq!(&fs::read(&p_v5).unwrap()[..8], b"KETSSEG5");
+
+        let sz_v4 = fs::metadata(&p_v4).unwrap().len();
+        let sz_v5 = fs::metadata(&p_v5).unwrap().len();
+        assert!(
+            sz_v5 < sz_v4,
+            "v5 search segment ({sz_v5} B) must be smaller than v4 ({sz_v4} B)"
+        );
+
+        let restricted = CapabilityPolicy {
+            allowed_read_modules: vec!["pkg_01/*".to_string()],
+            ..CapabilityPolicy::default()
+        };
+        let policies = [None, Some(&restricted)];
+        let queries = vec![
+            json!({ "query": "shared_kernel", "limit": 25 }),
+            json!({ "query": "fn_compute_07", "limit": 20 }),
+            json!({ "query": "shared_kernel", "file": "src/pkg_01/service/handler_07.rs", "limit": 20 }),
+            json!({ "query": "shared_kernel", "module": "pkg_02/*", "limit": 20 }),
+            json!({ "query": "shared_kernel", "kind": "type", "limit": 20 }),
+            json!({ "query": "fn_no_file", "limit": 5 }),
+        ];
+        let snapshots = BTreeMap::new();
+
+        for dir in [&dir_v3, &dir_v4, &dir_v5] {
+            let cache = SearchIndexCache::new(Some(dir.clone()));
+            assert_parity_suite(&graph, "F0", &cache, &policies, &queries, &snapshots);
+        }
+
+        assert!(
+            p_v4.exists(),
+            "reading legacy v4 segment must not delete or rewrite it on read-only open"
+        );
     }
 }

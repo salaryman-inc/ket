@@ -1593,4 +1593,23 @@ impl KetWorkspaceServer {
             cert: Some(cert),
         }
     }
+
+    /// Restrict diagnostics to no modules if the caller's authority cannot be resolved.
+    pub(crate) fn diagnostic_policy_for_actor(
+        &self,
+        actor_id: &str,
+        cert: Option<&ShortLivedCert>,
+    ) -> CapabilityPolicy {
+        serde_json::to_value(cert)
+            .ok()
+            .and_then(|value| self.resolve_actor_authority(actor_id, &value).ok())
+            .map_or_else(
+                || CapabilityPolicy {
+                    allowed_nodes: Vec::new(),
+                    allowed_read_modules: Vec::new(),
+                    ..CapabilityPolicy::default()
+                },
+                |(_, effective)| effective.policy,
+            )
+    }
 }

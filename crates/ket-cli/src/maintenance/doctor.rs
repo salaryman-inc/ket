@@ -509,18 +509,49 @@ fn finalize_doctor(mode: OutputMode, checks: &[Value]) -> Result<(), String> {
         .iter()
         .filter(|c| c["status"].as_str() == Some("warn"))
         .count();
+    let diag_opts = cli_contract::diagnostic_options();
+    let (exp, diag) = if diag_opts.is_disabled() {
+        (None, None)
+    } else {
+        cli_contract::build_doctor_explanation_and_diagnostics(warnings, checks.len(), 0.0)
+    };
     match mode {
-        OutputMode::Json => cli_contract::emit_json_value(&json!({
-            "ok": warnings == 0,
-            "warnings": warnings,
-            "checks": checks,
-        })),
-        OutputMode::Jsonl => cli_contract::emit_jsonl_value(&json!({
-            "type": "summary",
-            "ok": warnings == 0,
-            "warnings": warnings,
-        })),
-        OutputMode::Human | OutputMode::Quiet => Ok(()),
+        OutputMode::Json => {
+            let mut doc = json!({
+                "ok": warnings == 0,
+                "warnings": warnings,
+                "checks": checks,
+            });
+            cli_contract::attach_json_diagnostics_and_explanation(
+                &mut doc,
+                exp.as_ref(),
+                diag.as_ref(),
+            );
+            cli_contract::emit_json_value(&doc)
+        }
+        OutputMode::Jsonl => {
+            cli_contract::emit_jsonl_value(&json!({
+                "type": "summary",
+                "ok": warnings == 0,
+                "warnings": warnings,
+            }))?;
+            if let Some(ref e) = exp {
+                cli_contract::emit_jsonl_explanation(e)?;
+            }
+            if let Some(ref d) = diag {
+                cli_contract::emit_jsonl_diagnostics(d)?;
+            }
+            Ok(())
+        }
+        OutputMode::Human | OutputMode::Quiet => {
+            if let Some(ref e) = exp {
+                cli_contract::emit_human_explanation(e, false);
+            }
+            if let Some(ref d) = diag {
+                cli_contract::emit_human_diagnostics(d);
+            }
+            Ok(())
+        }
     }
 }
 

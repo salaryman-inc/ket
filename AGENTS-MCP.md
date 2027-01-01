@@ -95,6 +95,16 @@ On repositories that have explicitly activated `ket-change-set-v1` via a signed 
 - **Publication response & idempotent reconciliation:** Activated change-set landings return `protocolFormat: "ket-change-set-v1"`, `changeSetId`, `memberPatchIds`, `goalId`, `status`, `finality`, and `memberFinality` (matching `@ket/agent`'s typed `agent.check()`, `agent.land()`, and `agent.resolve()` helpers). Lost responses reconcile idempotently via `operationId` / `expectedChangeSetId` without duplicate commits; conflicting `operationId` reuse fails closed.
 - **Private drafts & explicit checkpoints:** Intermediate file saves, `ket_check` / `ket check` dry-runs (no `ket land --dry-run` alias exists), `.ket/recovery/blocked-landings.json`, `.ket/mcp-drafts/`, and encrypted private lenses remain strictly private until explicit publication or authorized declassification. Ket never combines distinct actors or unrelated tasks on a timer.
 
+## Explaining semantic decisions and verbose MCP diagnostics
+
+Operational MCP tools (`ket_check`, `ket_land`, `ket_edit`, `ket_resolve`, `ket_resolve_superposition`, `ket_status`, `ket_explore`, `ket_diff`, `ket_changes`, and `ket_solve`) expose opt-in equivalents of the CLI `-v`, `-vv`, and `--explain` flags across both standalone foreground stdio and per-user service modes:
+
+- `explain: true` (equivalent to CLI `--explain`): attaches an additive `explanation` object (`schemaVersion: 1`) reporting `outcome`, `summary`, capability-filtered `changedNodes` and reverse-dependency `affectedNodes`, `testSelection` provenance paths, `#402` `reuseAndInvalidation` reasons, `conflictScope`, `resourceConstraints`, safe `remediation`, and explicit `uncertainties` (marking unknown/non-deterministic/restricted boundaries rather than inventing causes).
+- `verbose: true` or `verbosity: "verbose"` (equivalent to CLI `-v`/`--verbose`): attaches an additive `diagnostics` object with `level: "verbose"`, `executionMode` (`standalone` or `service_mcp`), phase timings, and cache/evidence counters.
+- `diagnostics: true` or `verbosity: "diagnostic"` (equivalent to CLI `-vv`): elevates `diagnostics.level` to `"diagnostic"` and includes bounded `deep` telemetry (sandbox isolation, per-check evidence decisions, workspace state, phase timings, and strictly caller-scoped service/worker/verification-job diagnostics when connected to the per-user service).
+
+When omitted (the default), Ket skips provenance path reconstruction and scoped service diagnostic queries entirely, returning the exact concise payload with unchanged decisions. All `explanation` and `diagnostics` fields enforce live actor permissions and redact secrets, host paths, restricted dependencies (`<REDACTED:restricted_dependency>`), and restricted identities.
+
 ## Resources and subscriptions
 
 Direct clients can run `ket serve . --profile agent` over newline-delimited stdio, or use authenticated Streamable HTTP at `http://127.0.0.1:4173/mcp`. For HTTP, send `Authorization: Bearer <token>` on every request. Omit Origin or use the exact daemon origin. Get the token and address from the private `.ket/daemon.json` descriptor.

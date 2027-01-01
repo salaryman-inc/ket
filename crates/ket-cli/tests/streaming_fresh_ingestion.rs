@@ -225,6 +225,7 @@ fn assert_no_leftover_staging_or_temp_artifacts(store_root: &Path) {
                     && !name.starts_with(".ket-sseg-tmp-")
                     && !name.starts_with("search-tg-part-")
                     && !name.starts_with("search-v4-sections")
+                    && !name.starts_with("search-v5-sections")
                     && name != "nodes-spool.bin",
                 "leftover temporary/staging artifact found at {}",
                 entry.path().display()
@@ -822,8 +823,8 @@ fn low_budget_multi_chunk_inline_emit_never_deadlocks_and_aborts_cleanly_on_erro
     let repo_dir = tmp.path().join("tight_budget_repo");
     fs::create_dir_all(&repo_dir).unwrap();
     for i in 0..24usize {
-        let mut src = String::with_capacity(12_000);
-        for f in 0..24usize {
+        let mut src = String::with_capacity(20_000);
+        for f in 0..40usize {
             let _ = writeln!(
                 src,
                 "pub fn tight_rs_{i:02}_{f:02}(x: i64) -> i64 {{ let s = \"padding_ast_expansion_payload_{i:02}_{f:02}\"; x + (s.len() as i64) + {f} }}"
@@ -832,8 +833,8 @@ fn low_budget_multi_chunk_inline_emit_never_deadlocks_and_aborts_cleanly_on_erro
         write_file(&repo_dir, &format!("src/mod_{i:02}.rs"), src.as_bytes());
     }
     for i in 0..16usize {
-        let mut src = String::with_capacity(10_000);
-        for f in 0..20usize {
+        let mut src = String::with_capacity(16_000);
+        for f in 0..32usize {
             let _ = writeln!(
                 src,
                 "export function tightTs_{i:02}_{f:02}(x: number): number {{ const s = 'padding_ts_expansion_{i:02}_{f:02}'; return x + s.length + {f}; }}"
@@ -848,8 +849,8 @@ fn low_budget_multi_chunk_inline_emit_never_deadlocks_and_aborts_cleanly_on_erro
         let reg = create_default_language_registry();
         let budget = IngestBudgetConfig {
             max_inflight_bytes: 64 * 1024,
-            max_chunk_source_bytes: 24 * 1024,
-            max_chunk_files: 3,
+            max_chunk_source_bytes: 48 * 1024,
+            max_chunk_files: 6,
             worker_source_cache_bytes: 0,
             max_workers: 2,
             max_concurrent_languages: 2,
@@ -910,5 +911,245 @@ fn low_budget_multi_chunk_inline_emit_never_deadlocks_and_aborts_cleanly_on_erro
     assert!(
         early_err.contains("injected consumer abort") || early_err.contains("aborted"),
         "unexpected early abort error: {early_err}"
+    );
+}
+
+fn read_le_u32(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+}
+
+fn assert_compact_v4_v5_v4_on_disk(root: &Path) -> (Vec<u8>, Vec<u8>) {
+    let kgraphs: Vec<_> = fs::read_dir(root.join(".ket/graph"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("kgraph"))
+        .collect();
+    assert_eq!(kgraphs.len(), 1, "expected exactly 1 .kgraph in {}", root.display());
+    let kgraph_bytes = fs::read(&kgraphs[0]).unwrap();
+    assert_eq!(&kgraph_bytes[..8], b"KETGRPH1");
+    assert_eq!(
+        read_le_u32(&kgraph_bytes, 8),
+        4,
+        "expected .kgraph schema v4 in {}",
+        root.display()
+    );
+
+    let search_dir = root.join(".ket/search");
+    let segs: Vec<_> = fs::read_dir(&search_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("seg-")
+                    && (n.ends_with(".v5.bin") || n.ends_with(".v4.bin") || n.ends_with(".v3.bin"))
+            })
+        })
+        .collect();
+    assert_eq!(segs.len(), 1, "expected exactly 1 search segment in {}", root.display());
+    assert!(
+        segs[0].file_name().unwrap().to_str().unwrap().ends_with(".v5.bin"),
+        "expected compact .v5.bin search segment, got {}",
+        segs[0].display()
+    );
+    let seg_bytes = fs::read(&segs[0]).unwrap();
+    assert_eq!(&seg_bytes[..8], b"KETSSEG5");
+    assert_eq!(read_le_u32(&seg_bytes, 8), 5, "expected search segment v5");
+    let manifest_bytes = fs::read(search_dir.join("index.v1.bin")).unwrap();
+    assert_eq!(&manifest_bytes[..8], b"KETSIDX1");
+    assert_eq!(read_le_u32(&manifest_bytes, 8), 5, "expected search manifest v5");
+
+    let witness_bytes = fs::read(root.join(".ket/witness-index.bin")).unwrap();
+    assert_eq!(&witness_bytes[..8], b"KETWIDX\0");
+    assert_eq!(read_le_u32(&witness_bytes, 8), 4, "expected witness index v4");
+    assert!(
+        ket_lang::suites::WitnessIndex::decode_binary(&witness_bytes).is_ok(),
+        "witness index v4 must decode cleanly"
+    );
+
+    let fsck_out = ket_daemon::workspace::maintenance::fsck(root, false, None).unwrap();
+    assert!(fsck_out.starts_with("OK."), "fsck failed on {}: {fsck_out}", root.display());
+    assert_no_leftover_staging_or_temp_artifacts(root);
+    (kgraph_bytes, witness_bytes)
+}
+
+#[test]
+fn forced_streaming_and_default_compact_formats_match_v4_v5_v4_and_integrity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let forced_dir = tmp.path().join("forced_streaming");
+    let forced_dir_2 = tmp.path().join("forced_streaming_32gib");
+    let default_dir = tmp.path().join("default_compact");
+    let forced_home = tmp.path().join("home_forced");
+    let forced_home_2 = tmp.path().join("home_forced_2");
+    let default_home = tmp.path().join("home_default");
+    fs::create_dir_all(&forced_dir).unwrap();
+    fs::create_dir_all(&forced_dir_2).unwrap();
+    fs::create_dir_all(&default_dir).unwrap();
+    for dir in [&forced_dir, &forced_dir_2, &default_dir] {
+        create_rich_polyglot_fixture(dir);
+        create_skewed_fixture(dir);
+    }
+    for m in 0..70usize {
+        let mut src = String::with_capacity(1024);
+        for f in 0..24usize {
+            let _ = writeln!(
+                src,
+                "pub fn compact_mod_{m:02}_fn_{f:02}(x: i64) -> i64 {{ x + {} }}",
+                m * 100 + f
+            );
+        }
+        let rel = format!("src/compact_mod_{m:02}.rs");
+        for dir in [&forced_dir, &forced_dir_2, &default_dir] {
+            write_file(dir, &rel, src.as_bytes());
+        }
+    }
+    ket_daemon::init_ket_workspace_in(&forced_dir, "dev", Some(&forced_home)).unwrap();
+    ket_daemon::init_ket_workspace_in(&forced_dir_2, "dev", Some(&forced_home_2)).unwrap();
+    ket_daemon::init_ket_workspace_in(&default_dir, "dev", Some(&default_home)).unwrap();
+
+    let forced_home_str = forced_home.to_string_lossy().into_owned();
+    let forced_home_2_str = forced_home_2.to_string_lossy().into_owned();
+    let default_home_str = default_home.to_string_lossy().into_owned();
+    let mut forced_client = StdioMcpClient::spawn(
+        &forced_dir,
+        &[
+            ("KET_INGEST_SPOOL_THRESHOLD", "1"),
+            ("KET_INGEST_BUDGET_PROFILE", "8gib"),
+            ("KET_HOME", &forced_home_str),
+        ],
+    );
+    let forced_search_invoice = forced_client.call_tool(
+        1,
+        "ket_search",
+        &json!({"query": "fetchInvoice", "limit": 20}),
+    );
+    let forced_search_mega = forced_client.call_tool(
+        2,
+        "ket_search",
+        &json!({"query": "mega_helper_01", "file": "src/oversized_module.rs", "limit": 20}),
+    );
+    let forced_read_ctx = forced_client.call_tool(
+        3,
+        "ket_read",
+        &json!({"symbol": "lib::calc_price", "includeContext": true}),
+    );
+    forced_client.close_and_wait();
+
+    let mut forced_client_2 = StdioMcpClient::spawn(
+        &forced_dir_2,
+        &[
+            ("KET_INGEST_SPOOL_THRESHOLD", "1"),
+            ("KET_INGEST_BUDGET_PROFILE", "32gib"),
+            ("KET_HOME", &forced_home_2_str),
+        ],
+    );
+    let _ = forced_client_2.call_tool(
+        1,
+        "ket_search",
+        &json!({"query": "fetchInvoice", "limit": 20}),
+    );
+    forced_client_2.close_and_wait();
+
+    let mut default_client = StdioMcpClient::spawn(
+        &default_dir,
+        &[
+            ("KET_INGEST_SPOOL_THRESHOLD", "999999"),
+            ("KET_HOME", &default_home_str),
+        ],
+    );
+    let default_search_invoice = default_client.call_tool(
+        1,
+        "ket_search",
+        &json!({"query": "fetchInvoice", "limit": 20}),
+    );
+    let default_search_mega = default_client.call_tool(
+        2,
+        "ket_search",
+        &json!({"query": "mega_helper_01", "file": "src/oversized_module.rs", "limit": 20}),
+    );
+    let default_read_ctx = default_client.call_tool(
+        3,
+        "ket_read",
+        &json!({"symbol": "lib::calc_price", "includeContext": true}),
+    );
+    default_client.close_and_wait();
+
+    let (forced_kgraph, _) = assert_compact_v4_v5_v4_on_disk(&forced_dir);
+    let (forced_kgraph_2, _) = assert_compact_v4_v5_v4_on_disk(&forced_dir_2);
+    let _ = assert_compact_v4_v5_v4_on_disk(&default_dir);
+
+    assert_eq!(forced_search_invoice["matches"], default_search_invoice["matches"]);
+    assert_eq!(forced_search_mega["matches"], default_search_mega["matches"]);
+    assert_eq!(forced_read_ctx["code"], default_read_ctx["code"]);
+    assert_eq!(forced_read_ctx["witnesses"], default_read_ctx["witnesses"]);
+
+    let forced_ws = KetWorkspaceServer::new_with_key_home(
+        &forced_dir,
+        None,
+        McpProfile::Full,
+        Some(forced_home),
+    )
+    .unwrap();
+    let default_ws = KetWorkspaceServer::new_with_key_home(
+        &default_dir,
+        None,
+        McpProfile::Full,
+        Some(default_home),
+    )
+    .unwrap();
+    assert_eq!(
+        forced_ws.repo.graph.merkle_root_hex(),
+        default_ws.repo.graph.merkle_root_hex(),
+        "forced streaming and default compact paths must produce identical Merkle root"
+    );
+    assert_eq!(
+        forced_ws.repo.graph.nodes.len(),
+        default_ws.repo.graph.nodes.len(),
+        "forced streaming and default compact paths must produce identical node counts"
+    );
+    let mut forced_ids = BTreeSet::new();
+    forced_ws.repo.graph.visit_all_node_metas(|m| {
+        forced_ids.insert(m.id.clone());
+    });
+    let mut default_ids = BTreeSet::new();
+    default_ws.repo.graph.visit_all_node_metas(|m| {
+        default_ids.insert(m.id.clone());
+    });
+    assert_eq!(forced_ids, default_ids);
+
+    let forced_packs: Vec<_> = fs::read_dir(forced_dir.join(".ket/objects/packs"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("kpack"))
+        .collect();
+    let forced_packs_2: Vec<_> = fs::read_dir(forced_dir_2.join(".ket/objects/packs"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("kpack"))
+        .collect();
+    assert_eq!(forced_packs.len(), 1);
+    assert_eq!(forced_packs_2.len(), 1);
+    assert_eq!(
+        forced_packs[0].file_name(),
+        forced_packs_2[0].file_name(),
+        "streaming genesis across budget/worker profiles must produce deterministic identical pack ID"
+    );
+    assert_eq!(
+        forced_kgraph, forced_kgraph_2,
+        "streaming genesis across budget/worker profiles must emit byte-identical deterministic .kgraph v4"
+    );
+    drop(forced_ws);
+    drop(default_ws);
+
+    let mut pack_bytes = fs::read(&forced_packs[0]).unwrap();
+    let tamper_idx = pack_bytes.len() / 2;
+    pack_bytes[tamper_idx] ^= 0x5a;
+    fs::write(&forced_packs[0], &pack_bytes).unwrap();
+    assert!(
+        ket_daemon::workspace::maintenance::fsck(&forced_dir, false, None).is_err(),
+        "tampering with streaming-emitted .kpack block must fail closed under v4 integrity checks"
     );
 }

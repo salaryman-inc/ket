@@ -1053,6 +1053,8 @@ fn synthesize_reconciled_change_set_outcome(
             evidence: None,
             reconciled: true,
             attempts: 1,
+            explanation: None,
+            diagnostics: None,
         };
         return serde_json::to_value(resp).ok();
     }
