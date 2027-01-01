@@ -333,45 +333,7 @@ def sample_process_tree(root_pid: int) -> dict:
             "non_loopback_sockets": count_non_loopback_sockets_linux(tree_pids),
         }
 
-    # Portable ps fallback (e.g. macOS; RSS upper bound, no PSS deduplication).
-    out = sp.check_output(["ps", "-axo", "pid=,ppid=,rss=,comm="], text=True)
-    rows = []
-    for line in out.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) == 4:
-            rows.append((int(parts[0]), int(parts[1]), int(parts[2]) * 1024, os.path.basename(parts[3].strip())))
-    by_pid = {p: (pp, rss, comm) for p, pp, rss, comm in rows}
-    if root_pid not in by_pid:
-        return {"alive": False, "procs": [], "worker_count": 0}
-    ids = {root_pid}
-    for _ in range(6):
-        added = {p for p, pp, _, _ in rows if pp in ids and p not in ids}
-        if not added:
-            break
-        ids.update(added)
-    procs = []
-    worker_count = 0
-    for pid in sorted(ids):
-        _, rss, comm = by_pid[pid]
-        is_main = pid == root_pid
-        if not is_main and comm.startswith(WORKER_PREFIXES):
-            worker_count += 1
-        procs.append({"pid": pid, "comm": comm, "is_main": is_main, "rss_bytes": rss, "pss_bytes": None})
-    mem = deduplicated_tree_memory_mib(procs)
-    return {
-        "alive": True,
-        "timestamp": clock(),
-        "procs": procs,
-        "memory": mem,
-        "cpu_secs": 0.0,
-        "voluntary_ctxt_switches": 0,
-        "nonvoluntary_ctxt_switches": 0,
-        "io_write_bytes": 0,
-        "io_wchar": 0,
-        "worker_count": worker_count,
-        "non_worker_children": max(0, len(procs) - 1 - worker_count),
-        "non_loopback_sockets": 0,
-    }
+    raise RuntimeError("Service process counters require Linux procfs. Unsupported counters cannot be reported as zero.")
 
 
 def snapshot_dir_tree(roots) -> dict:
@@ -614,6 +576,8 @@ def ensure_all_cold(ctl: ServiceControlClient, wait_secs: float = 6.0):
 
 
 def run_benchmark(args) -> dict:
+    if platform.system() != "Linux":
+        raise RuntimeError("The service benchmark runner requires Linux procfs. Use report.py to evaluate external measurements.")
     ket_bin = args.ket_bin.resolve()
     daemon_bin = args.daemon_bin.resolve()
     if not ket_bin.is_file():
@@ -1068,7 +1032,7 @@ def run_benchmark(args) -> dict:
         hardware_gaps = [
             f"Only local host tier `{tier['name']}` ({ram_bytes / (2**30):.2f} GiB effective RAM, {platform.system()} {platform.machine()}) was measured; physical 8 GiB and 16 GiB laptops remain unmeasured.",
             "Apple M4 Max 64 GiB macOS arm64 reference host (#377 latency reference) and Windows user-context Scheduled Task host were not measured on this machine.",
-            "Full pinned #377 rust-lang/rust (260,548 nodes) and elastic/kibana (442,527 nodes) corpora were not ingested locally in this synthetic multi-repo run; aggregate ingestion peak reflects synthetic repos only.",
+            "Full pinned #377 rust-lang/rust (260,548 nodes) and elastic/kibana (442,527 nodes) corpora were not ingested locally in this synthetic multi-repo run; initialization precedes sampling, so ingestion peak is unmeasured. Churn measures status and search only.",
             f"Quiet idle window was {args.idle_window_secs} s (warmup {args.warmup_secs} s); multi-minute/multi-hour manual or nightly soak runs on an idle host are required before freezing limits.",
             "Observed wakeups include `ket-daemon`'s current 250 ms `serve_until_shutdown` idle sweep loop (~4 Hz); eliminating periodic wakeups belongs to #412 and was intentionally not changed here.",
         ]
@@ -1133,6 +1097,7 @@ def run_benchmark(args) -> dict:
                     "active_jobs": 0,
                     "memory_accounting_method": t1_snap["memory"]["accounting_method"],
                     "rss_upper_bound_mib": idle_rss_max,
+                    "endpoint_proxies": True,
                     "series": {
                         "service_idle_resident_mib": idle_mem_samples,
                         "service_idle_cold_processes": [idle_cold_procs],
@@ -1152,7 +1117,6 @@ def run_benchmark(args) -> dict:
                 workload_name: {
                     "service_aggregate_cache_mib": agg_cache_mib_samples or [0.0],
                     "service_normal_resident_mib": agg_resident_mib_samples or [peak_mon_pss],
-                    "service_aggregate_ingestion_peak_mib": [peak_mon_pss],
                     "service_multi_repo_churn_resident_mib": [peak_mon_pss],
                     "service_discovery_ms": discovery_ms,
                     "service_cold_wake_ms": cold_wake_svc_ms,

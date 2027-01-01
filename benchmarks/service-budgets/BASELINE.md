@@ -42,8 +42,8 @@ Cold registered repositories: **6** · Resident repositories: **0** · Active su
 | service_idle_cpu_percent | %_of_1_core | 1 | 0 | 0.1 / 0.1 | proposed within target |
 | service_idle_wakeups_per_sec | wakeups/s | 1 | 4 | observational / — | observational |
 | service_idle_disk_write_bytes | bytes | 1 | 0 | 0 / 0 | proposed within target |
-| service_idle_unsolicited_network | events | 1 | 0 | 0 / 0 | proposed within target |
-| service_idle_repo_polls | polls | 1 | 0 | 0 / 0 | proposed within target |
+| service_idle_unsolicited_network | events | 1 | 0 | 0 / 0 | endpoint proxy only (inconclusive) |
+| service_idle_repo_polls | polls | 1 | 0 | 0 / 0 | endpoint proxy only (inconclusive) |
 
 ## Regime separation: Quiet idle vs configured subscriptions vs active jobs
 
@@ -59,7 +59,6 @@ Cold registered repositories: **6** · Resident repositories: **0** · Active su
 |---|---|---|---:|---:|---:|---:|---|
 | synthetic_6repos_8mods | service_aggregate_cache_mib | MiB | 12 | 0.124 | 0.124 | <= 1024 (workstation_32plus_gib) | proposed within target |
 | synthetic_6repos_8mods | service_normal_resident_mib | MiB | 12 | 44.825 | 44.825 | <= 2048 target (workstation_32plus_gib) | proposed within target |
-| synthetic_6repos_8mods | service_aggregate_ingestion_peak_mib | MiB | 1 | 47.008 | 47.008 | — / 6144 (workstation_32plus_gib) | proposed within target |
 | synthetic_6repos_8mods | service_multi_repo_churn_resident_mib | MiB | 1 | 47.008 | 47.008 | <= 2048 target (workstation_32plus_gib) | proposed within target |
 | synthetic_6repos_8mods | service_discovery_ms | ms | 15 | 13.072 | — | unfrozen (review required) | insufficient |
 | synthetic_6repos_8mods | service_cold_wake_ms | ms | 6 | 12.627 | — | unfrozen (review required) | insufficient |
@@ -92,7 +91,7 @@ Cold registered repositories: **6** · Resident repositories: **0** · Active su
 
 ## Coverage, hardware gaps & review gate before freezing limits
 
-- **Unmeasured service metrics:** none
+- **Unmeasured service metrics:** quiet_idle.service_idle_repo_polls, quiet_idle.service_idle_unsolicited_network, aggregate_service.service_aggregate_ingestion_peak_mib
 - **Undersampled latency metrics (`N < 100`):** aggregate_service.synthetic_6repos_8mods.service_discovery_ms, aggregate_service.synthetic_6repos_8mods.service_cold_wake_ms, aggregate_service.synthetic_6repos_8mods.service_warm_cache_reuse_ms, aggregate_service.synthetic_6repos_8mods.service_verification_latency_ms, aggregate_service.synthetic_6repos_8mods.service_multi_repo_churn_ms
 - **Proposed ceiling breaches:** none
 - **Proposed target misses:** none
@@ -103,7 +102,7 @@ Cold registered repositories: **6** · Resident repositories: **0** · Active su
 - Shared/noisy host warning: 1-minute load average was 2.75 across 16 cores before the run; timings are observational only.
 - Only local host tier `workstation_32plus_gib` (58.67 GiB effective RAM, Linux x86_64) was measured; physical 8 GiB and 16 GiB laptops remain unmeasured.
 - Apple M4 Max 64 GiB macOS arm64 reference host (#377 latency reference) and Windows user-context Scheduled Task host were not measured on this machine.
-- Full pinned #377 rust-lang/rust (260,548 nodes) and elastic/kibana (442,527 nodes) corpora were not ingested locally in this synthetic multi-repo run; aggregate ingestion peak reflects synthetic repos only.
+- Full pinned #377 rust-lang/rust (260,548 nodes) and elastic/kibana (442,527 nodes) corpora were not ingested locally in this synthetic multi-repo run; initialization precedes sampling, so ingestion peak is unmeasured. Churn measures status and search only.
 - Quiet idle window was 15.0 s (warmup 5.0 s); multi-minute/multi-hour manual or nightly soak runs on an idle host are required before freezing limits.
 - Observed wakeups include `ket-daemon`'s current 250 ms `serve_until_shutdown` idle sweep loop (~4 Hz); eliminating periodic wakeups belongs to #412 and was intentionally not changed here.
 

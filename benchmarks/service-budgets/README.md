@@ -86,3 +86,9 @@ python3 -B benchmarks/service-budgets/run.py target/service-budgets.json \
 # Validate and re-render any bundle or regression fixture
 python3 -B benchmarks/service-budgets/report.py benchmarks/service-budgets/fixtures/passing_proposed_16gib.json
 ```
+
+### Measurement limits
+
+The local runner requires Linux procfs. The report accepts external bundles on other systems. Socket snapshots can miss short-lived connections, and repository open counts cannot detect every filesystem poll. A zero from either proxy is inconclusive. Validate those limits with continuous network and filesystem tracing before freezing them. Context switches approximate wakeups.
+
+The synthetic runner creates repositories before monitoring churn. Supply a separate `service_aggregate_ingestion_peak_mib` series from simultaneous process-tree sampling during actual imports to evaluate ingestion ceilings. Keep the series absent when no imports were measured.

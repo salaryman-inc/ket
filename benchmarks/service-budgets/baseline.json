@@ -35,7 +35,7 @@
     "Shared/noisy host warning: 1-minute load average was 2.75 across 16 cores before the run; timings are observational only.",
     "Only local host tier `workstation_32plus_gib` (58.67 GiB effective RAM, Linux x86_64) was measured; physical 8 GiB and 16 GiB laptops remain unmeasured.",
     "Apple M4 Max 64 GiB macOS arm64 reference host (#377 latency reference) and Windows user-context Scheduled Task host were not measured on this machine.",
-    "Full pinned #377 rust-lang/rust (260,548 nodes) and elastic/kibana (442,527 nodes) corpora were not ingested locally in this synthetic multi-repo run; aggregate ingestion peak reflects synthetic repos only.",
+    "Full pinned #377 rust-lang/rust (260,548 nodes) and elastic/kibana (442,527 nodes) corpora were not ingested locally in this synthetic multi-repo run; initialization precedes sampling, so ingestion peak is unmeasured. Churn measures status and search only.",
     "Quiet idle window was 15.0 s (warmup 5.0 s); multi-minute/multi-hour manual or nightly soak runs on an idle host are required before freezing limits.",
     "Observed wakeups include `ket-daemon`'s current 250 ms `serve_until_shutdown` idle sweep loop (~4 Hz); eliminating periodic wakeups belongs to #412 and was intentionally not changed here."
   ],
@@ -76,7 +76,8 @@
         "service_idle_repo_polls": [
           0
         ]
-      }
+      },
+      "endpoint_proxies": true
     },
     "configured_subscriptions": {
       "active_subscriptions": 2,
@@ -130,9 +131,6 @@
         44.817,
         44.817,
         44.825
-      ],
-      "service_aggregate_ingestion_peak_mib": [
-        47.008
       ],
       "service_multi_repo_churn_resident_mib": [
         47.008

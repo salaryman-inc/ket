@@ -2,6 +2,7 @@
 import copy
 import json
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from report import (
@@ -206,6 +207,11 @@ class ServiceBudgetsContractTests(unittest.TestCase):
         self.assertTrue(runner.is_loopback_hex_ipv6("00000000000000000000000001000000"))
         self.assertFalse(runner.is_loopback_hex_ipv6("20014860486000000000000000008888"))
 
+    def test_unavailable_counters_are_not_zero(self):
+        with patch.object(runner.platform, "system", return_value="Darwin"):
+            with self.assertRaisesRegex(RuntimeError, "procfs"):
+                runner.sample_process_tree(1)
+
     def test_committed_baseline_report_matches_bundle(self):
         baseline_json = HERE / "baseline.json"
         baseline_md = HERE / "BASELINE.md"
@@ -213,6 +219,9 @@ class ServiceBudgetsContractTests(unittest.TestCase):
         self.assertTrue(baseline_md.is_file(), "BASELINE.md must exist")
         bundle = json.loads(baseline_json.read_text(encoding="utf-8"))
         rendered, _ = render(bundle)
+        self.assertEqual(rendered.count("endpoint proxy only (inconclusive)"), 2)
+        for measures in bundle["aggregate_service"].values():
+            self.assertNotIn("service_aggregate_ingestion_peak_mib", measures)
         self.assertEqual(rendered + "\n", baseline_md.read_text(encoding="utf-8"))
 
 

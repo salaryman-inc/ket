@@ -445,7 +445,11 @@ def render(bundle, contract=None):
     for key, values in qi["series"].items():
         rule = contract["quiet_idle_metrics"][key]
         typical, _, bounds, state = score_metric(rule, values, tier, reference_host, min_samples)
-        seen_quiet.add(key)
+        if (qi.get("endpoint_proxies") and key in ("service_idle_unsolicited_network", "service_idle_repo_polls")
+                and state == "proposed within target"):
+            state = "endpoint proxy only (inconclusive)"
+        else:
+            seen_quiet.add(key)
         if state == "proposed ceiling exceeded":
             proposed_ceiling_breaches.append(f"quiet_idle.{key}")
         elif state == "proposed target missed":
