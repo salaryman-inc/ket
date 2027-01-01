@@ -1,12 +1,12 @@
 use crate::incremental::{
     advance_past_line_ending, attach_ts_source_layouts, try_project_incremental_ts_module,
-    ResolvedTsImport,
+    ResolvedTsImport, TsLookupEntry,
 };
 use crate::ts_scope::{bind_ts_body_scoped, render_ts_node_capture_safe};
 use ket_core::{
     normalize_ws_with_spans, render_contract_signature_normalized, render_span_indexed,
     resolve_template, Contract, Edge, EdgeKind, ExternalImport, GraphOp, ModuleName, NodeId,
-    NodeKind, ProjectedModule, SemanticGraph, SemanticNode, SymbolSpanRef,
+    NodeKind, ProjectedModule, SemanticGraph, SemanticNode, SharedStr, SymbolSpanRef,
 };
 use ket_lang::registry::{
     BoundSymbol, LanguageBindRequest, LanguageBindResult, LanguageIngestOutput,
@@ -20,11 +20,13 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::thread;
 
 const PARALLEL_FILE_THRESHOLD: usize = 16;
-const MAX_PARALLEL_WORKERS: usize = 16;
+const MAX_PARALLEL_WORKERS: usize = 8;
 const PARSE_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -142,8 +144,8 @@ fn resolve_import_target_module(
     from_file: &Path,
     specifier: &str,
     tsconfig_paths: &[(String, PathBuf)],
-    known_files: &HashMap<PathBuf, ModuleName>,
-) -> Option<ModuleName> {
+    known_files: &HashMap<PathBuf, SharedStr>,
+) -> Option<SharedStr> {
     let mut candidates = Vec::new();
     if specifier.starts_with('.') {
         let base = from_file.parent().unwrap_or(source_dir).join(specifier);
@@ -701,7 +703,115 @@ const fn ts_decl_prefix(kind: &NodeKind) -> &'static str {
     }
 }
 
-type TsLookupEntry = (NodeId, ModuleName, NodeKind, String, String);
+fn format_ts_node_id(
+    kind: &NodeKind,
+    module: &str,
+    name: &str,
+    id_suffix: Option<NonZeroU32>,
+) -> NodeId {
+    let prefix = ts_decl_prefix(kind);
+    let suffix_extra = if id_suffix.is_some() { 12 } else { 0 };
+    let mut id = String::with_capacity(2 + prefix.len() + module.len() + name.len() + suffix_extra);
+    id.push_str(prefix);
+    id.push('_');
+    id.push_str(module);
+    id.push('_');
+    id.push_str(name);
+    if let Some(suffix) = id_suffix {
+        let _ = write!(id, "__{suffix}");
+    }
+    id
+}
+
+fn allocate_ts_id_suffix(
+    used_ids: &mut HashSet<Box<str>>,
+    kind: &NodeKind,
+    module: &str,
+    name: &str,
+) -> Option<NonZeroU32> {
+    let base_id = format_ts_node_id(kind, module, name, None);
+    if used_ids.insert(base_id.into_boxed_str()) {
+        return None;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let nz = NonZeroU32::new(suffix).expect("collision suffix >= 2");
+        let candidate = format_ts_node_id(kind, module, name, Some(nz));
+        if used_ids.insert(candidate.into_boxed_str()) {
+            return Some(nz);
+        }
+        suffix = suffix
+            .checked_add(1)
+            .expect("node ID collision suffix overflowed u32");
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompactTsSymbol {
+    file_path: SharedStr,
+    id_suffix: Option<NonZeroU32>,
+    kind: NodeKind,
+}
+
+#[derive(Debug, Default)]
+struct TsModuleSymbols {
+    entries: Vec<(Box<str>, CompactTsSymbol)>,
+    sorted: bool,
+}
+
+impl TsModuleSymbols {
+    fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
+    fn push(&mut self, name: Box<str>, symbol: CompactTsSymbol) {
+        self.entries.push((name, symbol));
+        self.sorted = false;
+    }
+
+    fn finalize(&mut self) {
+        if self.sorted {
+            return;
+        }
+        if self.entries.len() > 1 {
+            // Stable sort preserves insertion order for duplicate names so keeping the last
+            // entry of each equal-name run matches HashMap::insert overwrite semantics.
+            self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut write = 0usize;
+            for read in 0..self.entries.len() {
+                let is_last_of_run = read + 1 == self.entries.len()
+                    || self.entries[read].0 != self.entries[read + 1].0;
+                if is_last_of_run {
+                    if write != read {
+                        self.entries.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            self.entries.truncate(write);
+        }
+        self.entries.shrink_to_fit();
+        self.sorted = true;
+    }
+
+    fn get(&self, ident: &str) -> Option<(&str, &CompactTsSymbol)> {
+        if self.sorted {
+            let idx = self
+                .entries
+                .binary_search_by(|(name, _)| name.as_ref().cmp(ident))
+                .ok()?;
+            let (name, sym) = &self.entries[idx];
+            Some((name.as_ref(), sym))
+        } else {
+            self.entries
+                .iter()
+                .rev()
+                .find(|(name, _)| name.as_ref() == ident)
+                .map(|(name, sym)| (name.as_ref(), sym))
+        }
+    }
+}
+
 type ParsedTsEntry<'a> = (PathBuf, String, ModuleName, &'a str, ParsedTsFile);
 
 fn parse_ts_batch<'a>(
@@ -929,10 +1039,11 @@ fn index_ts_batch(
 struct TsStagedParse {
     root: PathBuf,
     tsconfig_paths: Vec<(String, PathBuf)>,
-    known_files: HashMap<PathBuf, ModuleName>,
-    mod_lookup: HashMap<String, HashMap<String, TsLookupEntry>>,
-    used_ids: HashSet<NodeId>,
-    override_ids: HashMap<(String, usize), NodeId>,
+    known_files: HashMap<PathBuf, SharedStr>,
+    mod_lookup: HashMap<SharedStr, TsModuleSymbols>,
+    used_ids: HashSet<Box<str>>,
+    override_ids: HashMap<(SharedStr, usize), NonZeroU32>,
+    indexing_finished: bool,
 }
 
 impl TsStagedParse {
@@ -944,59 +1055,97 @@ impl TsStagedParse {
             mod_lookup: HashMap::new(),
             used_ids: HashSet::new(),
             override_ids: HashMap::new(),
+            indexing_finished: false,
         }
+    }
+
+    fn finish_indexing(&mut self) {
+        if self.indexing_finished {
+            return;
+        }
+        self.indexing_finished = true;
+        self.used_ids = HashSet::new();
+        for symbols in self.mod_lookup.values_mut() {
+            symbols.finalize();
+        }
+        self.mod_lookup.shrink_to_fit();
+        self.override_ids.shrink_to_fit();
+        self.known_files.shrink_to_fit();
+    }
+
+    fn lookup_mod_sym(&self, module: &str, ident: &str) -> Option<TsLookupEntry> {
+        let (mod_key, symbols) = self.mod_lookup.get_key_value(module)?;
+        let (sym_name, entry) = symbols.get(ident)?;
+        Some(TsLookupEntry {
+            id: SharedStr::from(format_ts_node_id(
+                &entry.kind,
+                mod_key.as_str(),
+                sym_name,
+                entry.id_suffix,
+            )),
+            module: mod_key.clone(),
+            kind: entry.kind.clone(),
+            file_path: entry.file_path.clone(),
+            name: sym_name.to_owned(),
+        })
     }
 
     fn index_decl_summaries(&mut self, entries: Vec<IndexedTsEntry>) {
         for (abs, rel, module, decls) in entries {
-            self.known_files.insert(abs, module.clone());
-            let mod_entry = self.mod_lookup.entry(module.clone()).or_default();
+            let shared_module = self
+                .mod_lookup
+                .get_key_value(module.as_str())
+                .map_or_else(|| SharedStr::from(module.as_str()), |(k, _)| k.clone());
+            self.known_files.insert(abs, shared_module.clone());
+            if decls.is_empty() {
+                continue;
+            }
+            let shared_rel = SharedStr::from(rel);
+            let mod_entry = self.mod_lookup.entry(shared_module).or_default();
+            mod_entry.reserve(decls.len());
             for (idx, (kind, name)) in decls.into_iter().enumerate() {
-                let prefix = ts_decl_prefix(&kind);
-                let base_id = format!("{prefix}_{module}_{name}");
-                let id = if self.used_ids.insert(base_id.clone()) {
-                    base_id
-                } else {
-                    let mut suffix = 2usize;
-                    loop {
-                        let candidate = format!("{base_id}__{suffix}");
-                        if self.used_ids.insert(candidate.clone()) {
-                            self.override_ids
-                                .insert((rel.clone(), idx), candidate.clone());
-                            break candidate;
-                        }
-                        suffix += 1;
-                    }
-                };
-                mod_entry.insert(name.clone(), (id, module.clone(), kind, rel.clone(), name));
+                let id_suffix = allocate_ts_id_suffix(&mut self.used_ids, &kind, &module, &name);
+                if let Some(suffix) = id_suffix {
+                    self.override_ids.insert((shared_rel.clone(), idx), suffix);
+                }
+                mod_entry.push(
+                    name.into_boxed_str(),
+                    CompactTsSymbol {
+                        file_path: shared_rel.clone(),
+                        id_suffix,
+                        kind,
+                    },
+                );
             }
         }
     }
 
     fn index_parsed(&mut self, parsed_files: &[(PathBuf, String, ModuleName, &str, ParsedTsFile)]) {
         for (abs, rel, module, _, parsed) in parsed_files {
-            self.known_files.insert(abs.clone(), module.clone());
-            let mod_entry = self.mod_lookup.entry(module.clone()).or_default();
+            let shared_module = self
+                .mod_lookup
+                .get_key_value(module.as_str())
+                .map_or_else(|| SharedStr::new(module), |(k, _)| k.clone());
+            self.known_files.insert(abs.clone(), shared_module.clone());
+            if parsed.decls.is_empty() {
+                continue;
+            }
+            let shared_rel = SharedStr::new(rel);
+            let mod_entry = self.mod_lookup.entry(shared_module).or_default();
+            mod_entry.reserve(parsed.decls.len());
             for (idx, d) in parsed.decls.iter().enumerate() {
-                let prefix = ts_decl_prefix(&d.kind);
-                let base_id = format!("{prefix}_{module}_{}", d.name);
-                let id = if self.used_ids.insert(base_id.clone()) {
-                    base_id
-                } else {
-                    let mut suffix = 2usize;
-                    loop {
-                        let candidate = format!("{base_id}__{suffix}");
-                        if self.used_ids.insert(candidate.clone()) {
-                            self.override_ids
-                                .insert((rel.clone(), idx), candidate.clone());
-                            break candidate;
-                        }
-                        suffix += 1;
-                    }
-                };
-                mod_entry.insert(
-                    d.name.clone(),
-                    (id, module.clone(), d.kind.clone(), rel.clone(), d.name.clone()),
+                let id_suffix =
+                    allocate_ts_id_suffix(&mut self.used_ids, &d.kind, module, &d.name);
+                if let Some(suffix) = id_suffix {
+                    self.override_ids.insert((shared_rel.clone(), idx), suffix);
+                }
+                mod_entry.push(
+                    d.name.clone().into_boxed_str(),
+                    CompactTsSymbol {
+                        file_path: shared_rel.clone(),
+                        id_suffix,
+                        kind: d.kind.clone(),
+                    },
                 );
             }
         }
@@ -1011,7 +1160,7 @@ impl TsStagedParse {
         parsed: ParsedTsFile,
     ) -> Vec<SemanticNode> {
         let mut imported_symbols: BTreeMap<String, TsLookupEntry> = BTreeMap::new();
-        let mut resolved_targets: BTreeMap<NodeId, TsLookupEntry> = BTreeMap::new();
+        let mut resolved_targets: BTreeMap<SharedStr, TsLookupEntry> = BTreeMap::new();
         let mut resolved_imports: Vec<ResolvedTsImport> = Vec::new();
         let mut external_imports = Vec::new();
 
@@ -1023,55 +1172,56 @@ impl TsStagedParse {
                 &self.tsconfig_paths,
                 &self.known_files,
             ) {
-                if let Some(tmap) = self.mod_lookup.get(&target_mod) {
-                    if let Some(entry) = tmap.get(&imp.imported_name) {
-                        imported_symbols.insert(imp.local_name.clone(), entry.clone());
-                        resolved_targets.insert(entry.0.clone(), entry.clone());
-                        resolved_imports.push(ResolvedTsImport {
-                            specifier: imp.specifier.clone(),
-                            local_name: imp.local_name.clone(),
-                            imported_name: imp.imported_name.clone(),
-                            is_type_only: imp.is_type_only,
-                            is_default: imp.imported_name == "default",
-                            target: entry.clone(),
-                        });
-                        continue;
-                    }
+                if let Some(entry) = self.lookup_mod_sym(target_mod.as_str(), &imp.imported_name) {
+                    imported_symbols.insert(imp.local_name.clone(), entry.clone());
+                    resolved_targets.insert(entry.id.clone(), entry.clone());
+                    resolved_imports.push(ResolvedTsImport {
+                        specifier: imp.specifier.clone(),
+                        local_name: imp.local_name.clone(),
+                        imported_name: imp.imported_name.clone(),
+                        is_type_only: imp.is_type_only,
+                        is_default: imp.imported_name == "default",
+                        target: entry,
+                    });
+                    continue;
                 }
             }
             external_imports.push(ExternalImport {
-                specifier: ket_core::SharedStr::new(&imp.specifier),
-                clause: ket_core::SharedStr::new(&imp.clause),
+                specifier: SharedStr::new(&imp.specifier),
+                clause: SharedStr::new(&imp.clause),
                 is_type_only: imp.is_type_only,
             });
         }
 
-        let shared_module = ket_core::SharedStr::new(module);
-        let shared_lang = ket_core::SharedStr::new("ts");
-        let shared_file_path = Some(ket_core::SharedStr::new(rel));
-        let shared_directive = parsed.directive.as_deref().map(ket_core::SharedStr::new);
+        let shared_module = SharedStr::new(module);
+        let shared_lang = SharedStr::new("ts");
+        let shared_rel = SharedStr::new(rel);
+        let shared_file_path = Some(shared_rel.clone());
+        let shared_directive = parsed.directive.as_deref().map(SharedStr::new);
         let shared_ext_imports = ket_core::SharedExternalImports::from(external_imports);
         let header_end_floor = parsed.header_end_floor;
         let local_map = self.mod_lookup.get(module);
         let mut nodes = Vec::with_capacity(parsed.decls.len());
         let mut offsets = Vec::with_capacity(parsed.decls.len());
         for (idx, d) in parsed.decls.into_iter().enumerate() {
-            let self_id = self
-                .override_ids
-                .get(&(rel.to_owned(), idx))
-                .cloned()
-                .unwrap_or_else(|| {
-                    let prefix = ts_decl_prefix(&d.kind);
-                    format!("{prefix}_{module}_{}", d.name)
-                });
+            let id_suffix = if self.override_ids.is_empty() {
+                None
+            } else {
+                self.override_ids.get(&(shared_rel.clone(), idx)).copied()
+            };
+            let self_id = format_ts_node_id(&d.kind, module, &d.name, id_suffix);
 
             let (symbol_spans, edges, _) = bind_ts_body(&d.text, &self_id, &d.name, |ident| {
-                if let Some(v) = local_map.and_then(|m| m.get(ident)) {
-                    return Some((v.0.clone(), v.1.clone(), v.2.clone()));
+                if let Some((sym_name, sym)) = local_map.and_then(|m| m.get(ident)) {
+                    return Some((
+                        format_ts_node_id(&sym.kind, module, sym_name, sym.id_suffix),
+                        module.to_owned(),
+                        sym.kind.clone(),
+                    ));
                 }
                 imported_symbols
                     .get(ident)
-                    .map(|v| (v.0.clone(), v.1.clone(), v.2.clone()))
+                    .map(|v| (v.id.to_string(), v.module.to_string(), v.kind.clone()))
             });
 
             let contract = extract_ts_contract(&d.kind, &d.text, &symbol_spans, vec![]);
@@ -1183,12 +1333,22 @@ type EmitJsonPart = Vec<(usize, Vec<String>)>;
 
 impl crate::StagedParse for TsStagedParse {
     fn index_files(&mut self, files: &[PathBuf], sources: &crate::Sources<'_>) -> Result<(), String> {
+        if self.indexing_finished {
+            return Err("Cannot index TypeScript files after emit has begun".into());
+        }
         let indexed = index_ts_batch(&self.root, files, sources)?;
         self.index_decl_summaries(indexed);
         Ok(())
     }
 
+    fn finish_indexing(&mut self) {
+        Self::finish_indexing(self);
+    }
+
     fn index_files_owned(&mut self, files: &[(PathBuf, String)]) -> Result<(), String> {
+        if self.indexing_finished {
+            return Err("Cannot index TypeScript files after emit has begun".into());
+        }
         let index_one = |abs: &Path, src: &str| -> IndexedTsEntry {
             let rel = rel_posix(&self.root, abs);
             let module = file_to_ts_module(&self.root, abs);
@@ -1265,6 +1425,7 @@ impl crate::StagedParse for TsStagedParse {
         files: &[PathBuf],
         sources: &crate::Sources<'_>,
     ) -> Result<Vec<Vec<SemanticNode>>, String> {
+        self.finish_indexing();
         let emit_one = |abs: &Path| -> Result<Vec<SemanticNode>, String> {
             let rel = rel_posix(&self.root, abs);
             let module = file_to_ts_module(&self.root, abs);
@@ -1338,6 +1499,7 @@ impl crate::StagedParse for TsStagedParse {
         &mut self,
         files: &[(PathBuf, String)],
     ) -> Result<Vec<Vec<String>>, String> {
+        self.finish_indexing();
         let emit_one = |this: &Self, abs: &Path, src: &str| -> Result<Vec<String>, String> {
             let rel = rel_posix(&this.root, abs);
             let module = file_to_ts_module(&this.root, abs);
@@ -1457,6 +1619,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
         let parsed_files = parse_ts_batch(source_dir, ts_files, sources)?;
         let mut staged = TsStagedParse::new(source_dir.to_path_buf(), tsconfig_paths);
         staged.index_parsed(&parsed_files);
+        staged.finish_indexing();
         let per_file = staged.bind_parsed_batch(parsed_files)?;
 
         let mut nodes = Vec::new();
@@ -1931,7 +2094,7 @@ fn resolves_only_in_memory_package_imports() {
         r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#,
     )]);
     let aliases = load_tsconfig_paths(&config);
-    let known = HashMap::from([(PathBuf::from("src/lib/index.ts"), String::from("lib"))]);
+    let known = HashMap::from([(PathBuf::from("src/lib/index.ts"), SharedStr::new("lib"))]);
     let resolve = |specifier| {
         resolve_import_target_module(
             Path::new("src"),
@@ -1946,4 +2109,151 @@ fn resolves_only_in_memory_package_imports() {
     }
     assert_eq!(resolve("../../../src/lib"), None);
     assert_eq!(resolve("@/missing"), None);
+}
+
+#[test]
+fn staged_parse_interns_shared_paths_and_releases_used_ids_on_emit() {
+    use crate::{Adapter as _, StagedParse as _};
+
+    let root = PathBuf::new();
+    let tsconfig = r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}"#;
+    let aliases = load_tsconfig_paths_from_text(tsconfig);
+    let chunk0: Vec<(PathBuf, String)> = vec![
+        (
+            PathBuf::from("src/a_b.ts"),
+            "import { main } from '@/dup_mod';\nexport function c(): number { return main(); }\nexport function helper(): number { return 1; }\n"
+                .to_string(),
+        ),
+        (
+            PathBuf::from("src/dup.mod.ts"),
+            "export function main(): number { return 10; }\nexport function extra(): number { return 11; }\n"
+                .to_string(),
+        ),
+        (
+            PathBuf::from("src/empty.ts"),
+            "// comment-only file\n".to_string(),
+        ),
+    ];
+    let chunk1: Vec<(PathBuf, String)> = vec![
+        (
+            PathBuf::from("src/a.ts"),
+            "export function b_c(): number { return 42; }\n".to_string(),
+        ),
+        (
+            PathBuf::from("src/dup_mod.ts"),
+            "export function main(): number { return 20; }\n".to_string(),
+        ),
+        (
+            PathBuf::from("src/dups.ts"),
+            "export function dup(): number { return 1; }\nexport const sep = 0;\nexport function dup(): number { return 2; }\nexport function dup__2(): number { return 3; }\n"
+                .to_string(),
+        ),
+    ];
+
+    let mut staged = TsStagedParse::new(root.clone(), aliases);
+    staged.index_files_owned(&chunk0).unwrap();
+    staged.index_files_owned(&chunk1).unwrap();
+
+    assert!(
+        !staged.used_ids.is_empty(),
+        "Pass-1 collision set should be populated after indexing"
+    );
+
+    // `known_files` and `mod_lookup` must share the exact same `SharedStr` module allocation.
+    let (mod_key, mod_syms) = staged.mod_lookup.get_key_value("src__dup_mod").unwrap();
+    let known_dot = staged
+        .known_files
+        .get(Path::new("src/dup.mod.ts"))
+        .unwrap();
+    let known_under = staged
+        .known_files
+        .get(Path::new("src/dup_mod.ts"))
+        .unwrap();
+    assert!(
+        mod_key.ptr_eq(known_dot) && mod_key.ptr_eq(known_under),
+        "known_files and mod_lookup must share interned SharedStr module names"
+    );
+
+    // Multiple symbols in the same file must share a single `SharedStr` file_path.
+    let (_, extra_sym) = mod_syms
+        .entries
+        .iter()
+        .find(|(n, _)| n.as_ref() == "extra")
+        .unwrap();
+    let (_, first_main) = mod_syms
+        .entries
+        .iter()
+        .find(|(n, s)| n.as_ref() == "main" && s.id_suffix.is_none())
+        .unwrap();
+    assert!(
+        extra_sym.file_path.ptr_eq(&first_main.file_path),
+        "symbols in the same TS file must share a single SharedStr file_path"
+    );
+
+    // Colliding items in `override_ids` must reuse the file's `SharedStr` path.
+    let dup_override_key = staged
+        .override_ids
+        .keys()
+        .find(|(fp, _)| fp.as_str() == "src/dup_mod.ts")
+        .unwrap();
+    let (_, second_main) = mod_syms
+        .entries
+        .iter()
+        .find(|(n, s)| n.as_ref() == "main" && s.id_suffix.is_some())
+        .unwrap();
+    assert!(
+        dup_override_key.0.ptr_eq(&second_main.file_path),
+        "override_ids must reuse the file's SharedStr path"
+    );
+
+    let (paths0, sources0) = crate::borrow_owned_batch(&chunk0);
+    let (paths1, sources1) = crate::borrow_owned_batch(&chunk1);
+    let emitted0 = staged.emit_files(&paths0, &sources0).unwrap();
+
+    assert!(
+        staged.used_ids.is_empty() && staged.used_ids.capacity() == 0,
+        "Pass-1 collision set must be completely released once emit begins"
+    );
+    assert!(
+        staged.index_files_owned(&chunk1).is_err(),
+        "indexing after emit has begun must fail closed"
+    );
+
+    let emitted1 = staged.emit_files(&paths1, &sources1).unwrap();
+    let staged_nodes: Vec<SemanticNode> = emitted0
+        .into_iter()
+        .chain(emitted1)
+        .flatten()
+        .collect();
+    let staged_graph = SemanticGraph::new(staged_nodes).with_project_root(&root);
+
+    let all_owned: Vec<(PathBuf, String)> = chunk0.iter().chain(chunk1.iter()).cloned().collect();
+    let (all_paths, mut all_sources) = crate::borrow_owned_batch(&all_owned);
+    all_sources.insert(PathBuf::from("tsconfig.json"), tsconfig);
+    let single_pass = TypeScriptLanguageAdapter
+        .ingest_files(&root, &all_paths, &all_sources)
+        .unwrap()
+        .graph;
+
+    assert_eq!(
+        staged_graph, single_pass,
+        "staged multi-chunk TS emit must match single-pass ingest identically"
+    );
+
+    assert!(staged_graph.get_node("fn_src__a_b_c").is_some());
+    assert!(staged_graph.get_node("fn_src__a_b_c__2").is_some());
+    assert!(staged_graph.get_node("fn_src__dup_mod_main").is_some());
+    assert!(staged_graph.get_node("fn_src__dup_mod_main__2").is_some());
+    assert!(staged_graph.get_node("fn_src__dups_dup").is_some());
+    assert!(staged_graph.get_node("fn_src__dups_dup__2").is_some());
+    assert!(staged_graph.get_node("fn_src__dups_dup__2__2").is_some());
+
+    let c_node = staged_graph.get_node("fn_src__a_b_c").unwrap();
+    assert!(
+        c_node
+            .edges
+            .iter()
+            .any(|e| e.to == "fn_src__dup_mod_main__2"),
+        "cross-chunk TS tsconfig alias import must resolve deterministically"
+    );
 }

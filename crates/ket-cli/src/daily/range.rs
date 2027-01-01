@@ -6,25 +6,16 @@ use std::path::Path;
 #[derive(clap::Args)]
 pub(crate) struct Args {
     /// File, symbol, or FROM..TO range
-    target: Option<String>,
+    pub(super) target: Option<String>,
     /// Display format for local superpositions
     #[arg(long, value_enum)]
-    format: Option<DiffFormat>,
-    /// Emit structured JSON
-    #[arg(long, conflicts_with = "stat")]
-    json: bool,
+    pub(super) format: Option<DiffFormat>,
     /// Compare recorded operations and identities before interpretation.
     #[arg(long)]
-    recorded: bool,
+    pub(super) recorded: bool,
     /// Summarize range changes without hunks
     #[arg(long)]
-    stat: bool,
-}
-
-impl Args {
-    pub(super) fn is_range(&self) -> bool {
-        self.target.as_deref().is_some_and(|s| s.contains(".."))
-    }
+    pub(super) stat: bool,
 }
 
 fn label(s: &Surface) -> String {
@@ -40,6 +31,16 @@ fn label(s: &Surface) -> String {
 }
 
 pub(super) fn run(ws: &KetWorkspaceServer, lens: &Path, args: &Args) -> Result<(), String> {
+    let as_json = crate::cli_contract::is_json();
+    if as_json && args.stat {
+        return Err(
+            crate::cli_contract::CliError::invalid_invocation(
+                "--json cannot be combined with --stat",
+            )
+            .with_next_step("Use either `ket diff FROM..TO --json` or `ket diff FROM..TO --stat`.")
+            .into_tagged_string(),
+        );
+    }
     let Some((from, to)) = args
         .target
         .as_deref()
@@ -49,14 +50,7 @@ pub(super) fn run(ws: &KetWorkspaceServer, lens: &Path, args: &Args) -> Result<(
         if args.stat || args.recorded {
             return Err("--stat and --recorded require FROM..TO".into());
         }
-        return tree::inspect(
-            ws,
-            lens,
-            true,
-            args.target.as_deref(),
-            args.json,
-            args.format,
-        );
+        return tree::inspect(ws, lens, true, args.target.as_deref(), as_json, args.format);
     };
     if from.is_empty() || to.is_empty() || to.contains("..") || args.format.is_some() {
         return Err("Expected FROM..TO [--json | --stat]".into());
@@ -68,7 +62,7 @@ pub(super) fn run(ws: &KetWorkspaceServer, lens: &Path, args: &Args) -> Result<(
         ..DiffQuery::default()
     };
     let range = ws.range_diff(&query)?;
-    if args.json {
+    if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&range).map_err(|e| e.to_string())?
