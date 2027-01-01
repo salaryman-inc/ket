@@ -125,6 +125,7 @@ pub mod tauri_bridge;
 pub mod ts;
 mod verification;
 pub mod warm;
+pub mod worker_pool;
 pub mod suites;
 
 pub use cache::{
@@ -213,6 +214,15 @@ pub use ts::{
     verify_ts_syntax_and_witnesses_with_sandbox, TypeScriptLanguageAdapter,
 };
 pub use warm::{is_graph_typecheck_cached_clean, WarmVerificationPool, WarmVerifier};
+pub use worker_pool::{
+    compute_trust_boundary_digest, current_worker_scope, enter_worker_scope,
+    live_worker_snapshots, next_idle_worker_deadline, register_worker_lifecycle_notifier,
+    retire_actor_workers, retire_all_idle_workers, retire_expired_idle_workers,
+    retire_pressure_idle_workers, retire_store_workers, retire_trust_boundary_workers,
+    scoped_worker_diagnostics, set_worker_pool_policy, worker_pool_policy, worker_pool_telemetry,
+    LiveWorkerSnapshot, ScopedWorkerDiagnostics, WorkerIsolationScope, WorkerLifecycleNotifier,
+    WorkerPoolPolicy, WorkerPoolTelemetry, WorkerRetireReason, WorkerScopeGuard,
+};
 
 use std::sync::Arc;
 

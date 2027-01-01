@@ -211,6 +211,18 @@ pub(crate) struct ServiceResourceUse {
     pub(crate) cold_workspaces: usize,
     pub(crate) attributed_live_bytes: u64,
     pub(crate) scoped_cache_bytes: u64,
+    pub(crate) leased_resident_bytes: u64,
+    pub(crate) evictable_resident_bytes: u64,
+    pub(crate) in_flight_reserved_bytes: u64,
+    pub(crate) worker_pool_bytes: u64,
+    pub(crate) total_committed_bytes: u64,
+    pub(crate) pressure_level: String,
+    pub(crate) active_ops: usize,
+    pub(crate) queued_ops: usize,
+    pub(crate) live_workers: usize,
+    pub(crate) idle_workers: usize,
+    pub(crate) event_driven_wait_mode: bool,
+    pub(crate) idle_sweep_wakeups_total: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) aggregate_cache_limit_bytes: Option<u64>,
     pub(crate) active_leases: usize,
@@ -1448,7 +1460,7 @@ fn run_foreground_server(state_dir: PathBuf, flags: &LaunchFlags) -> Result<(), 
         server.descriptor().service_epoch
     );
     let _ = server
-        .serve_until_shutdown(Duration::from_millis(250), cli_contract::is_cancelled)
+        .serve_until_shutdown(cli_contract::is_cancelled)
         .map_err(cli_contract::map_workspace_err)?;
     Ok(())
 }
@@ -1991,7 +2003,20 @@ pub(crate) fn inspect_service_diagnostics(
         cold_workspaces: st.host.cold_count,
         attributed_live_bytes: st.host.total_attributed_live_bytes,
         scoped_cache_bytes: st.host.total_scoped_cache_bytes,
-        aggregate_cache_limit_bytes: configured_aggregate_cache_limit_bytes(),
+        leased_resident_bytes: st.host.total_leased_resident_bytes,
+        evictable_resident_bytes: st.host.total_evictable_resident_bytes,
+        in_flight_reserved_bytes: st.host.aggregate_memory.in_flight_reserved_bytes,
+        worker_pool_bytes: st.host.aggregate_memory.worker_pool_bytes,
+        total_committed_bytes: st.host.aggregate_memory.total_committed_bytes,
+        pressure_level: st.host.aggregate_memory.pressure_level.as_str().to_owned(),
+        active_ops: st.host.scheduler.active_ops,
+        queued_ops: st.host.scheduler.queued_ops,
+        live_workers: st.worker_pool.live_workers,
+        idle_workers: st.worker_pool.idle_workers,
+        event_driven_wait_mode: st.event_driven_wait_mode,
+        idle_sweep_wakeups_total: st.idle_sweep_wakeups_total,
+        aggregate_cache_limit_bytes: configured_aggregate_cache_limit_bytes()
+            .or(Some(st.host.aggregate_memory.aggregate_cache_budget_bytes)),
         active_leases: st.host.total_active_leases,
         active_sessions: st.active_sessions,
         connected_agents: st.connected_agents,
@@ -2069,13 +2094,23 @@ fn run_status(state_dir_override: Option<&Path>) -> Result<(), String> {
         }
         if let Some(ref res) = diag.resource_use {
             println!(
-                "Workspaces: registered={}, resident={}, cold={}  Connected agents: {}  Attributed bytes: {}  Cache bytes: {}  RSS bytes: {}",
+                "Workspaces: registered={}, resident={}, cold={}  Connected agents: {}  Pressure: {}  Active/Queued ops: {}/{}",
                 res.registered_workspaces,
                 res.resident_workspaces,
                 res.cold_workspaces,
                 res.connected_agents,
-                res.attributed_live_bytes,
-                res.scoped_cache_bytes,
+                res.pressure_level,
+                res.active_ops,
+                res.queued_ops
+            );
+            println!(
+                "Memory: leased={} B, evictable={} B, in_flight={} B, workers={} B (live={}, idle={}), rss={}",
+                res.leased_resident_bytes,
+                res.evictable_resident_bytes,
+                res.in_flight_reserved_bytes,
+                res.worker_pool_bytes,
+                res.live_workers,
+                res.idle_workers,
                 res.process_rss_bytes
                     .map_or_else(|| "unavailable".to_owned(), |b| b.to_string())
             );

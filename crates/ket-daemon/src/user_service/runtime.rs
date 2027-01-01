@@ -1,8 +1,9 @@
 //! Per-user persistent service runtime.
 //!
 //! Coordinates `#407` [`LocalWorkspaceHost`], `#410` [`ServiceIpcServer`] (with built-in bounded
-//! drain gate), authenticated loopback control endpoints, intentional stop, disable handoff, and
-//! periodic idle sweeps.
+//! drain gate), `#412` aggregate memory budgets and fair scheduling, authenticated loopback
+//! control endpoints, intentional stop, disable handoff, and zero-polling event-driven idle
+//! lifecycle waits.
 
 use super::handler::{PreMutationHook, UserServiceHandler, DEFAULT_SERVICE_EVENT_REPLAY_CAPACITY};
 use super::operations::{
@@ -30,9 +31,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use ket_crypto::persistence::write_private;
+use ket_lang::{
+    next_idle_worker_deadline, register_worker_lifecycle_notifier, set_worker_pool_policy,
+    worker_pool_telemetry, WorkerPoolPolicy,
+};
 use ket_workspace_host::{
-    DiscoveryResolution, DiscoveryTrigger, HostEvictionPolicy, LocalOpenOptions,
-    LocalWorkspaceHost, SweepReport,
+    AggregateBudgetConfig, DiscoveryResolution, DiscoveryTrigger, DisposableRegistry,
+    HostEvictionPolicy, LocalOpenOptions, LocalWorkspaceHost, SweepReport,
 };
 use ring::hmac;
 use serde::{Deserialize, Serialize};
@@ -40,7 +45,7 @@ use serde_json::json;
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -174,6 +179,109 @@ pub enum ServiceShutdownReason {
     Cancelled,
 }
 
+#[derive(Debug, Default)]
+struct WakeState {
+    shutdown_reason: Option<ServiceShutdownReason>,
+    wake_generation: u64,
+    idle_sweep_wakeups_total: u64,
+}
+
+/// Cloneable event-driven wakeup and shutdown handle for a running [`UserServiceServer`].
+#[derive(Clone)]
+pub struct ServiceShutdownHandle {
+    signal: Arc<(Mutex<WakeState>, Condvar)>,
+}
+
+impl std::fmt::Debug for ServiceShutdownHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceShutdownHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServiceShutdownHandle {
+    /// Wake the service event loop immediately so it recomputes its next idle deadline.
+    pub fn notify_lifecycle_event(&self) {
+        let (lock, cv) = &*self.signal;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.wake_generation = guard.wake_generation.saturating_add(1);
+        cv.notify_all();
+    }
+
+    /// Request a clean shutdown with `reason`, waking the event loop immediately.
+    pub fn request_shutdown(&self, reason: ServiceShutdownReason) {
+        let (lock, cv) = &*self.signal;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.shutdown_reason = Some(reason);
+        guard.wake_generation = guard.wake_generation.saturating_add(1);
+        cv.notify_all();
+    }
+
+    /// Signal external cancellation (`SIGINT`/`SIGTERM`), waking the event loop immediately.
+    pub fn cancel(&self) {
+        self.request_shutdown(ServiceShutdownReason::Cancelled);
+    }
+
+    fn wakeups_total(&self) -> u64 {
+        let (lock, _) = &*self.signal;
+        lock.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .idle_sweep_wakeups_total
+    }
+}
+
+type WakeSignalArc = Arc<(Mutex<WakeState>, Condvar)>;
+type WakeSignalWeak = Weak<(Mutex<WakeState>, Condvar)>;
+
+static ACTIVE_SERVICE_HANDLES: OnceLock<Mutex<Vec<WakeSignalWeak>>> = OnceLock::new();
+
+fn register_global_service_signal(signal: &WakeSignalArc) {
+    let list = ACTIVE_SERVICE_HANDLES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = list
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|w| w.strong_count() > 0);
+    guard.push(Arc::downgrade(signal));
+}
+
+/// Immediately wake every running [`UserServiceServer::serve_until_shutdown`] event loop
+/// in this process when an OS cancellation signal (`SIGINT` / `SIGTERM`) arrives.
+pub fn notify_all_services_cancelled() {
+    let Some(list) = ACTIVE_SERVICE_HANDLES.get() else {
+        return;
+    };
+    let live: Vec<WakeSignalArc> = {
+        let mut guard = list
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::new();
+        guard.retain(|w| {
+            if let Some(s) = w.upgrade() {
+                out.push(s);
+                true
+            } else {
+                false
+            }
+        });
+        out
+    };
+    for signal in live {
+        let (lock, cv) = &*signal;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.shutdown_reason.is_none() {
+            guard.shutdown_reason = Some(ServiceShutdownReason::Cancelled);
+        }
+        guard.wake_generation = guard.wake_generation.saturating_add(1);
+        cv.notify_all();
+    }
+}
+
 /// Configuration for starting a per-user [`UserServiceServer`].
 #[derive(Clone)]
 pub struct UserServiceConfig {
@@ -183,6 +291,10 @@ pub struct UserServiceConfig {
     pub port: u16,
     /// Multi-repository eviction and residency policy for `#407` [`LocalWorkspaceHost`].
     pub host_policy: HostEvictionPolicy,
+    /// Aggregate `#412`/`#423` proposed memory budget and fair bounded queueing configuration.
+    pub aggregate_budget: AggregateBudgetConfig,
+    /// Optional worker pool policy override for external language/evidence workers.
+    pub worker_pool_policy: Option<WorkerPoolPolicy>,
     /// Open options applied whenever a cold local repository activates.
     pub open_options: LocalOpenOptions,
     /// Protocol version range and capability offer advertised during `#410` handshakes.
@@ -202,6 +314,7 @@ impl std::fmt::Debug for UserServiceConfig {
         f.debug_struct("UserServiceConfig")
             .field("state_dir", &self.state_dir)
             .field("port", &self.port)
+            .field("aggregate_budget", &self.aggregate_budget)
             .field("event_replay_capacity", &self.event_replay_capacity)
             .field("auto_stop_legacy_daemons", &self.auto_stop_legacy_daemons)
             .finish_non_exhaustive()
@@ -215,6 +328,8 @@ impl UserServiceConfig {
             state_dir: state_dir.into(),
             port: 0,
             host_policy: HostEvictionPolicy::default(),
+            aggregate_budget: AggregateBudgetConfig::default(),
+            worker_pool_policy: None,
             open_options: LocalOpenOptions::default().with_profile(crate::McpProfile::Full),
             service_offer: NegotiationOffer::default_v1(),
             clock: Arc::new(SystemClock::new()),
@@ -232,7 +347,7 @@ struct ControlState {
     ipc_descriptor: ServiceEndpointDescriptor,
     handler: Arc<UserServiceHandler>,
     ipc_server: Arc<RwLock<Option<ServiceIpcServer>>>,
-    shutdown_signal: Arc<(Mutex<Option<ServiceShutdownReason>>, Condvar)>,
+    shutdown_handle: ServiceShutdownHandle,
 }
 
 /// Persistent per-user Ket service owning all accessible local repositories lazily on demand.
@@ -242,7 +357,7 @@ pub struct UserServiceServer {
     control_descriptor: ServiceControlDescriptor,
     handler: Arc<UserServiceHandler>,
     ipc_server: Arc<RwLock<Option<ServiceIpcServer>>>,
-    shutdown_signal: Arc<(Mutex<Option<ServiceShutdownReason>>, Condvar)>,
+    shutdown_handle: ServiceShutdownHandle,
     wait_policy: BoundedWaitPolicy,
     control_path: PathBuf,
     control_stop: Option<oneshot::Sender<()>>,
@@ -270,10 +385,23 @@ impl UserServiceServer {
         let registry_path = config.state_dir.join(SERVICE_REGISTRY_FILE);
         refuse_symlink(&registry_path)?;
 
-        let host = Arc::new(LocalWorkspaceHost::with_registry_path(
+        if let Some(worker_policy) = config.worker_pool_policy.clone() {
+            set_worker_pool_policy(worker_policy);
+        }
+
+        let mut aggregate_budget = config.aggregate_budget.clone();
+        if let Some(max_bytes) = config.host_policy.max_total_attributed_bytes {
+            if max_bytes > 0 && max_bytes < aggregate_budget.aggregate_cache_bytes {
+                aggregate_budget.aggregate_cache_bytes = max_bytes;
+            }
+        }
+
+        let registry = DisposableRegistry::load_or_empty(registry_path);
+        let host = Arc::new(LocalWorkspaceHost::with_clock_and_budget(
             config.host_policy,
             Arc::clone(&config.clock),
-            registry_path,
+            registry,
+            aggregate_budget,
         ));
         let handler = Arc::new(UserServiceHandler::new(
             Arc::clone(&host),
@@ -321,7 +449,21 @@ impl UserServiceServer {
             .map_err(WorkspaceError::from_legacy_message)?;
 
         let ipc_server_cell = Arc::new(RwLock::new(Some(ipc_server)));
-        let shutdown_signal = Arc::new((Mutex::new(None), Condvar::new()));
+        let wake_signal = Arc::new((Mutex::new(WakeState::default()), Condvar::new()));
+        register_global_service_signal(&wake_signal);
+        let shutdown_handle = ServiceShutdownHandle {
+            signal: Arc::clone(&wake_signal),
+        };
+        {
+            let h_host = shutdown_handle.clone();
+            host.register_wake_notifier(Arc::new(move || {
+                h_host.notify_lifecycle_event();
+            }));
+            let h_worker = shutdown_handle.clone();
+            register_worker_lifecycle_notifier(Arc::new(move || {
+                h_worker.notify_lifecycle_event();
+            }));
+        }
 
         let control_state = Arc::new(ControlState {
             bound_addr,
@@ -330,7 +472,7 @@ impl UserServiceServer {
             ipc_descriptor: descriptor.clone(),
             handler: Arc::clone(&handler),
             ipc_server: Arc::clone(&ipc_server_cell),
-            shutdown_signal: Arc::clone(&shutdown_signal),
+            shutdown_handle: shutdown_handle.clone(),
         });
 
         let app = build_control_router(control_state);
@@ -366,7 +508,7 @@ impl UserServiceServer {
             control_descriptor,
             handler,
             ipc_server: ipc_server_cell,
-            shutdown_signal,
+            shutdown_handle,
             wait_policy: config.wait_policy,
             control_path,
             control_stop: Some(control_stop),
@@ -399,6 +541,24 @@ impl UserServiceServer {
         &self.handler
     }
 
+    /// Return a cloneable event-driven wakeup and shutdown handle for this service instance.
+    pub fn shutdown_handle(&self) -> ServiceShutdownHandle {
+        self.shutdown_handle.clone()
+    }
+
+    /// Return the earliest scheduled idle unload or worker retirement deadline, or `None`
+    /// when the service is in quiet idle with zero timers armed.
+    pub fn next_idle_deadline(&self) -> Option<Duration> {
+        let host_deadline = self.handler.host().next_idle_deadline();
+        let worker_deadline = next_idle_worker_deadline();
+        match (host_deadline, worker_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
     /// Install an optional pre-mutation hook for deterministic fault-injection tests.
     pub fn set_pre_mutation_hook(&self, hook: Option<PreMutationHook>) {
         self.handler.set_pre_mutation_hook(hook);
@@ -429,6 +589,7 @@ impl UserServiceServer {
                 let (sessions, agents) = s.active_session_stats();
                 (s.is_draining(), s.in_flight_mutations(), sessions, agents)
             });
+        let next_deadline_ms = self.next_idle_deadline().map(|d| d.as_millis() as u64);
         ServiceStatusReport {
             service_id: self.descriptor.service_id.clone(),
             service_epoch: self.descriptor.service_epoch,
@@ -442,6 +603,10 @@ impl UserServiceServer {
             connected_agents,
             process_rss_bytes: current_process_rss_bytes(),
             host: self.handler.host().telemetry_report(),
+            worker_pool: worker_pool_telemetry(),
+            event_driven_wait_mode: true,
+            idle_sweep_wakeups_total: self.shutdown_handle.wakeups_total(),
+            next_idle_deadline_ms: next_deadline_ms,
         }
     }
 
@@ -520,30 +685,76 @@ impl UserServiceServer {
         }
     }
 
-    /// Run the persistent service event loop performing periodic idle sweeps until a control
-    /// stop/disable request or external cancellation arrives, then finalize ownership cleanly.
+    /// Run the persistent service event loop using blocking event-driven waits until a
+    /// control stop/disable request or external cancellation arrives, then finalize ownership.
+    ///
+    /// During quiet idle (zero resident workspaces and zero live idle workers), blocks
+    /// indefinitely on the lifecycle condition variable with zero periodic polling wakeups.
+    /// Whenever workspaces or idle workers have an upcoming retirement deadline, waits
+    /// strictly until the exact next deadline or an incoming lifecycle/shutdown event.
     pub fn serve_until_shutdown(
         self,
-        sweep_interval: Duration,
         is_cancelled: impl Fn() -> bool,
     ) -> WorkspaceResult<ServiceShutdownReason> {
-        let step = sweep_interval.clamp(Duration::from_millis(25), Duration::from_secs(5));
         let reason = loop {
             if is_cancelled() {
                 break ServiceShutdownReason::Cancelled;
             }
+            let observed_gen = {
+                let (lock, _) = &*self.shutdown_handle.signal;
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(sig) = guard.shutdown_reason.clone() {
+                    break sig;
+                }
+                guard.wake_generation
+            };
+
             let _ = self.sweep_idle();
-            let (lock, cv) = &*self.shutdown_signal;
-            let guard = lock
+            let next_deadline = self.next_idle_deadline();
+
+            let (lock, cv) = &*self.shutdown_handle.signal;
+            let mut guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(sig) = guard.clone() {
+            if let Some(sig) = guard.shutdown_reason.clone() {
                 break sig;
             }
-            let (next_guard, _) = cv
-                .wait_timeout(guard, step)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(sig) = next_guard.clone() {
+            if is_cancelled() {
+                break ServiceShutdownReason::Cancelled;
+            }
+            if guard.wake_generation != observed_gen {
+                continue;
+            }
+
+            match next_deadline {
+                None => {
+                    while guard.shutdown_reason.is_none()
+                        && guard.wake_generation == observed_gen
+                        && !is_cancelled()
+                    {
+                        guard = cv
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    guard.idle_sweep_wakeups_total =
+                        guard.idle_sweep_wakeups_total.saturating_add(1);
+                }
+                Some(wait_dur) if wait_dur.is_zero() => {
+                    guard.idle_sweep_wakeups_total =
+                        guard.idle_sweep_wakeups_total.saturating_add(1);
+                }
+                Some(wait_dur) => {
+                    let (next_guard, _) = cv
+                        .wait_timeout(guard, wait_dur)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard = next_guard;
+                    guard.idle_sweep_wakeups_total =
+                        guard.idle_sweep_wakeups_total.saturating_add(1);
+                }
+            }
+            if let Some(sig) = guard.shutdown_reason.clone() {
                 break sig;
             }
         };
@@ -745,6 +956,17 @@ async fn handle_control_status(
             let (sessions, agents) = s.active_session_stats();
             (s.is_draining(), s.in_flight_mutations(), sessions, agents)
         });
+    let next_deadline_ms = {
+        let host_d = state.handler.host().next_idle_deadline();
+        let worker_d = next_idle_worker_deadline();
+        match (host_d, worker_d) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+        .map(|d| d.as_millis() as u64)
+    };
     let report = ServiceStatusReport {
         service_id: state.ipc_descriptor.service_id.clone(),
         service_epoch: state.ipc_descriptor.service_epoch,
@@ -758,6 +980,10 @@ async fn handle_control_status(
         connected_agents,
         process_rss_bytes: current_process_rss_bytes(),
         host: state.handler.host().telemetry_report(),
+        worker_pool: worker_pool_telemetry(),
+        event_driven_wait_mode: true,
+        idle_sweep_wakeups_total: state.shutdown_handle.wakeups_total(),
+        next_idle_deadline_ms: next_deadline_ms,
     };
     let body = serde_json::to_vec(&report).unwrap_or_else(|_| b"{}".to_vec());
     control_signed_response(&state, StatusCode::OK, "/control/status", &nonce, body, None)
@@ -873,14 +1099,9 @@ async fn handle_control_stop(
         Ok(n) => n,
         Err(err) => return control_error_response(&state, "/control/stop", None, &err),
     };
-    {
-        let (lock, cv) = &*state.shutdown_signal;
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(ServiceShutdownReason::IntentionalStop);
-        cv.notify_all();
-    }
+    state
+        .shutdown_handle
+        .request_shutdown(ServiceShutdownReason::IntentionalStop);
     let bytes = serde_json::to_vec(&json!({ "ok": true, "stopping": true }))
         .unwrap_or_else(|_| b"{}".to_vec());
     control_signed_response(&state, StatusCode::OK, "/control/stop", &nonce, bytes, None)
@@ -895,14 +1116,9 @@ async fn handle_control_disable(
         Ok(n) => n,
         Err(err) => return control_error_response(&state, "/control/disable", None, &err),
     };
-    {
-        let (lock, cv) = &*state.shutdown_signal;
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(ServiceShutdownReason::DisableRelease);
-        cv.notify_all();
-    }
+    state
+        .shutdown_handle
+        .request_shutdown(ServiceShutdownReason::DisableRelease);
     let bytes = serde_json::to_vec(&json!({ "ok": true, "disabling": true }))
         .unwrap_or_else(|_| b"{}".to_vec());
     control_signed_response(
