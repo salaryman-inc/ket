@@ -2189,6 +2189,108 @@ mod tests {
     }
 
     #[test]
+    fn causal_heads_at_tracks_branched_dag_and_restores_identically() {
+        let graph = SemanticGraph::new([
+            make_fn("fn_a", "m0", "a", "return 0;"),
+            make_fn("fn_b", "m1", "b", "return 0;"),
+        ]);
+        let mut repo = KetRepo::new(graph, vec![]);
+        assert!(repo.causal_heads_at("F0").is_empty());
+
+        let mut p1 = make_patch(
+            "p1",
+            "alice",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "return 1;".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        p1.base_frontier = "F0".to_string();
+        p1.parents = repo.causal_heads_at("F0");
+        repo.submit_patch(p1);
+        let r1 = repo.solve(None);
+        assert_eq!(r1.new_frontier, "F1");
+        assert_eq!(repo.causal_heads_at("F1"), vec!["p1".to_string()]);
+
+        let mut p2 = make_patch(
+            "p2",
+            "bob",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "return 2;".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        p2.base_frontier = "F1".to_string();
+        p2.parents = repo.causal_heads_at("F1");
+        repo.submit_patch(p2);
+        let r2 = repo.solve(None);
+        assert_eq!(r2.new_frontier, "F2");
+        assert_eq!(repo.causal_heads_at("F2"), vec!["p2".to_string()]);
+
+        let mut p3 = make_patch(
+            "p3",
+            "alice",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "return 3;".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        p3.base_frontier = "F1".to_string();
+        p3.parents = repo.causal_heads_at("F1");
+        repo.submit_patch(p3);
+        let r3 = repo.solve(None);
+        assert_eq!(r3.new_frontier, "F3");
+        assert_eq!(repo.tip_patch_ids_at("F3"), vec!["p3".to_string()]);
+        assert_eq!(
+            repo.causal_heads_at("F3"),
+            vec!["p2".to_string(), "p3".to_string()]
+        );
+        assert_eq!(repo.causal_heads_at("F1"), vec!["p1".to_string()]);
+        assert_eq!(repo.causal_heads_at("F2"), vec!["p2".to_string()]);
+
+        let restored = CausalDag::from_restored(
+            repo.dag.parents_by_patch.clone(),
+            repo.dag.last_body_writer_by_node.clone(),
+            repo.dag.last_name_writer_by_node.clone(),
+            repo.dag.last_module_writer_by_node.clone(),
+        );
+        assert_eq!(restored, repo.dag);
+        assert_eq!(restored.heads(), vec!["p2".to_string(), "p3".to_string()]);
+
+        let mut p4 = make_patch(
+            "p4",
+            "bob",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "return 4;".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        p4.base_frontier = "F3".to_string();
+        p4.parents = repo.causal_heads_at("F3");
+        repo.submit_patch(p4);
+        let r4 = repo.solve(None);
+        assert_eq!(r4.new_frontier, "F4");
+        assert!(r4.active_superpositions.is_empty());
+        assert_eq!(repo.causal_heads_at("F4"), vec!["p4".to_string()]);
+        assert_eq!(
+            repo.causal_heads_at("F3"),
+            vec!["p2".to_string(), "p3".to_string()]
+        );
+    }
+
+    #[test]
     #[allow(clippy::literal_string_with_formatting_args)]
     fn differential_index_updates_match_fresh_graph_and_preserve_snapshot_isolation() {
         let mut n0 = make_fn("n0", "m0", "alpha", "return 0;");

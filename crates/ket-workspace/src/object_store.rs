@@ -274,12 +274,12 @@ impl CheckpointPrefixCache {
             }
             Some(out)
         };
-        let dag = CausalDag {
-            parents_by_patch: self.parents_by_patch,
-            last_body_writer_by_node: resolve(&self.last_body_writer_by_node)?,
-            last_name_writer_by_node: resolve(&self.last_name_writer_by_node)?,
-            last_module_writer_by_node: resolve(&self.last_module_writer_by_node)?,
-        };
+        let dag = CausalDag::from_restored(
+            self.parents_by_patch,
+            resolve(&self.last_body_writer_by_node)?,
+            resolve(&self.last_name_writer_by_node)?,
+            resolve(&self.last_module_writer_by_node)?,
+        );
         let last_writer_by_node = resolve(&self.last_writer_by_node)?;
         Some((
             dag,
