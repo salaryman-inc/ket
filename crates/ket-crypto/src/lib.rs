@@ -15,6 +15,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+pub mod change_set;
 pub mod crl;
 pub mod envelope;
 pub mod lms;

@@ -1,8 +1,12 @@
 //! Local agent signing for Ket MCP clients. The transport sees only public credentials.
 
+pub mod change_set_signer;
 mod client;
 mod renewal;
 mod subscription;
+pub use change_set_signer::{
+    ClientChangeSetSigner, IntendedMemberOperation, PreparedChangeSetCandidate,
+};
 pub use client::{AgentClient, ConnectionState, ReconnectConfig, CONNECTION_NOTIFICATION_METHOD};
 pub use renewal::{
     fetch_ca_public_key, parse_renewed_credential_json, split_command_args,
@@ -678,6 +682,20 @@ impl AgentSigner {
     /// Borrow the local ML-DSA-87 signing key strictly for in-process client-side proofs.
     pub fn signing_key(&self) -> &ActorKeyPair {
         &self.key
+    }
+
+    /// Construct a [`ClientChangeSetSigner`] bound to this agent's local ML-DSA-87 key and
+    /// active verified short-lived certificate (shared contract across `#406` and `#411`).
+    pub fn change_set_signer(
+        &self,
+    ) -> Result<ClientChangeSetSigner, ket_crypto::change_set::ChangeSetError> {
+        let cert = self.ensure_fresh_cert().map_err(|e| {
+            ket_crypto::change_set::ChangeSetError::new(
+                ket_crypto::change_set::ChangeSetErrorCode::CredentialRejected,
+                e,
+            )
+        })?;
+        ClientChangeSetSigner::from_shared(Arc::clone(&self.key), Some(cert))
     }
 
     /// Return the currently active delegation chain (if any).

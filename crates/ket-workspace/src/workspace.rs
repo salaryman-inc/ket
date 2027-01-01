@@ -4,6 +4,8 @@ pub(crate) mod bundles;
 pub use bundles::ReviewedOffer;
 mod candidate;
 pub use candidate::{BlockedLandingRecord, CandidateFingerprint, CandidateScopeMode, LensCheckOptions};
+mod change_set;
+pub use change_set::WorkspaceChangeSetVerifyOptions;
 mod check;
 pub mod commit;
 pub use commit::{
