@@ -18,6 +18,7 @@ Ordinary `ket` commands **never wait on unexpected stdin**.
 | Actor/goal excision | `ket excise <actor> --interactive`, `ket goal abort <slug> --interactive` | Preview with `--dry-run`, then authorize with `--plan <planId>` |
 | Irreversible DEK crypto-shredding | `ket gc --shred-scope <scope> --interactive`, `ket server gc <org> <repo> --shred-scope <scope> --interactive` | Preview with `--dry-run`, then authorize with `--plan <planId>` |
 | Closing a dirty lens | `ket lens close <dir> --dry-run` (review) | `ket land`, `ket lens close <dir> --plan <planId>`, or `ket lens close <dir> --force` |
+| Selective / change-set revert | — | `ket revert --dry-run <targets\|--change-set ID>`, then `ket revert --plan <previewId> <targets\|--change-set ID>` |
 
 ## 2. Output Modes, Stdout/Stderr Separation, and Pipe Behavior
 
@@ -103,10 +104,14 @@ Destructive commands never treat non-interactive mode as implicit consent:
 2. **Explicit authorization (`--plan <planId>`):** Re-computes the live plan digest immediately before execution.
    - Missing authorization on irreversible operations (`ket excise`, `ket goal abort`, `ket gc --shred-scope`, `ket server gc --shred-scope`) fails with `E_CONFIRMATION_REQUIRED` (exit code `2`) and prints the preview + exact `--plan <planId>` command.
    - A mismatched or outdated `--plan <planId>` fails with `E_STALE_PLAN` (exit code `5`, HTTP `409` on `ket-server`) without mutating any state.
-3. **Additional plan-supported commands:** `ket gc` (all sweeps), `ket lens close` (bound to exact dirty file hashes, frontier, and revocation target), `ket track delete`, `ket actor revoke`, `ket server gc`, `ket server actor revoke`, `ket server token revoke`, and `ket server release-root revoke` all support `--dry-run` + `--plan <planId>` with atomic stale-plan rejection.
+3. **Additional plan-supported commands:** `ket revert`, `ket gc` (all sweeps), `ket lens close` (bound to exact dirty file hashes, frontier, and revocation target), `ket track delete`, `ket actor revoke`, `ket server gc`, `ket server actor revoke`, `ket server token revoke`, and `ket server release-root revoke` all support `--dry-run` + `--plan <planId>` with atomic stale-plan rejection.
+4. **Selective and change-set revert (`ket revert`):**
+   - **Target selection:** Accepts one or more patch IDs (`ket revert <patch>...`) or one whole change set (`ket revert --change-set <cs1_...>` or positional `ket revert <cs1_...>`). Scope is never silently widened.
+   - **Frontier-pinned preview (`--dry-run`) and plan pinning (`--plan <previewId>`):** `--dry-run` previews affected nodes, siblings, downstream dependencies, unsafe overlaps, persistent invariants, verification scope, and authorization without mutating state, emitting a frontier- and log-tip-pinned `previewId` (`rev_...`). Passing `--plan <previewId>` rejects stale frontiers or changed scope before publication.
+   - **Execution options:** `-m`/`--message <text>` sets a custom inverse intent, `--track <name>` overrides the destination track, `--key-file <path>` / `--cert-file <path>` select the reverting actor's ML-DSA-87 signing credentials, and `--cosign-key-file <path>` / `--cosign-cert-file <path>` attach an independent ML-DSA-87 co-signature when required by track or actor policy.
 
 ## 5. Compatibility Rules
 
-- **Additive JSON evolution:** Existing JSON keys on `ket status --json`, `ket check --json`, `ket land --json`, `ket diff --json`, `ket log --json`, `ket gc --json`, `ket lens * --json`, `ket secret * --json`, and `ket push`/`ket pull` are preserved. Negative typed domain reports (`check --json`, `land --json`, `lens check-edit --json --fail-on-conflict`) keep their existing `stdout` JSON schema and add `errorCode`, `exitCategory`, `exitCode`, and `nextSteps` additively.
+- **Additive JSON evolution:** Existing JSON keys on `ket status --json`, `ket check --json`, `ket land --json`, `ket diff --json`, `ket log --json`, `ket revert --json`, `ket gc --json`, `ket lens * --json`, `ket secret * --json`, and `ket push`/`ket pull` are preserved. Negative typed domain reports (`check --json`, `land --json`, `lens check-edit --json --fail-on-conflict`) keep their existing `stdout` JSON schema and add `errorCode`, `exitCategory`, `exitCode`, and `nextSteps` additively.
 - **Stable exit codes and error codes:** Existing exit codes (`0..=10`) and `E_*` codes are never reassigned; future error codes will only be added within existing exit categories or new unused codes.
 - **Coordinated surfaces:** `ket check` / `ket land` parity (#401), standalone CI & ephemeral runner contract ([`ci-standalone-cli-contract.md`](ci-standalone-cli-contract.md), #427), and optional per-user service routing (#410, #411) inherit these exact exit codes, error identifiers, stdout/stderr separation, and JSON schemas.
