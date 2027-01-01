@@ -5,12 +5,12 @@
 //! strictly gated (`ChangeSetWriteGate::disabled()`) until `#390`–`#395` complete.
 
 use super::{unix_now_secs, KetWorkspaceServer};
-use ket_core::{ActorId, GraphOp};
+use ket_core::{ActorId, Assumption, GraphOp, SemanticNode};
 use ket_crypto::change_set::{
     generate_authorized_partial_read, verify_change_set_for_landing, verify_partial_change_set,
     AuthorizedPartialReadBundle, BoundedChangeSetVerificationCache, CandidateContentBinding,
     ChangeSetError, ChangeSetErrorCode, ChangeSetReplayGuard, ChangeSetWriteGate,
-    LiveAuthorityContext, MemberReadScope, MemberVerificationContext,
+    LiveAuthorityContext, MemberPatchPayload, MemberReadScope, MemberVerificationContext,
     PartialVerificationAuthorization, ReplayPolicy, RepositoryBinding, SignedChangeSet,
     VerificationOptions, VerifiedChangeSet, VerifiedPartialChangeSet,
 };
@@ -177,6 +177,59 @@ impl KetWorkspaceServer {
         verify_change_set_for_landing(signed, &verify_opts, &authority, replay_guard, cache)
     }
 
+    /// Caller-provided restrictions may narrow access but cannot relabel a signed target.
+    fn validate_read_scope(
+        &self,
+        member: &MemberPatchPayload,
+        scope: &MemberReadScope,
+    ) -> Result<(), ChangeSetError> {
+        let denied = || ChangeSetError::new(
+            ChangeSetErrorCode::UnauthorizedPartialRead,
+            "Member scope does not cover the signed workspace targets",
+        );
+        let covers_module = |module: &str| scope.modules.iter().any(|m| m == module);
+        let covers_node = |node: &SemanticNode| {
+            covers_module(&node.module) && node.confidentiality_scope().is_none_or(|secret| {
+                scope.secret_scopes.iter().any(|s| s == secret)
+            })
+        };
+        let covers_id = |id: &str| {
+            if let Some(node) = self.repo.graph.get_node(id) {
+                return covers_node(node);
+            }
+            member.mutates.iter().any(|op| matches!(op,
+                GraphOp::AddNode { node } if node.id == id && covers_node(node)))
+        };
+        for op in &member.mutates {
+            if !covers_id(op.target_node_id()) {
+                return Err(denied());
+            }
+            match op {
+                GraphOp::AddNode { node } if !covers_node(node) => return Err(denied()),
+                GraphOp::MoveNode { target_module, .. } if !covers_module(target_module) => {
+                    return Err(denied());
+                }
+                _ => {}
+            }
+        }
+        for assumption in &member.assumes {
+            let covered = match assumption {
+                Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => covers_id(node_id),
+                Assumption::Query { expected_node_ids, .. } => expected_node_ids.iter().all(|id| covers_id(id)),
+            };
+            if !covered {
+                return Err(denied());
+            }
+        }
+        if !member.read_deps.iter()
+            .chain(member.witnesses.iter().flat_map(|w| &w.target_nodes))
+            .all(|id| covers_id(id))
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     /// Generate on-demand Merkle inclusion evidence for an authorized partial read using
     /// `reader_actor_id`'s live effective workspace read policy.
     pub fn generate_authorized_partial_change_set_read(
@@ -198,6 +251,15 @@ impl KetWorkspaceServer {
                 let detail = decision.map_or(reason, |d| d.as_oracle_str());
                 ChangeSetError::new(ChangeSetErrorCode::CredentialRejected, detail)
             })?;
+        if signed.envelope.header.repository != self.repository_binding()? {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::UnauthorizedPartialRead,
+                "Partial read requires the workspace repository binding",
+            ));
+        }
+        for (member, scope) in signed.members.iter().zip(member_scopes) {
+            self.validate_read_scope(member, scope)?;
+        }
         generate_authorized_partial_read(signed, &eff.policy, member_scopes)
     }
 
@@ -227,6 +289,9 @@ impl KetWorkspaceServer {
                 let detail = decision.map_or(reason, |d| d.as_oracle_str());
                 ChangeSetError::new(ChangeSetErrorCode::CredentialRejected, detail)
             })?;
+        for (retained, scope) in bundle.retained_members.iter().zip(retained_member_scopes) {
+            self.validate_read_scope(&retained.member, scope)?;
+        }
         let auth = PartialVerificationAuthorization::AuthorizedRead {
             reader_policy: &eff.policy,
             member_scopes: retained_member_scopes,

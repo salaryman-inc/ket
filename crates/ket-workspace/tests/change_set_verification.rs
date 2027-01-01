@@ -263,6 +263,12 @@ fn workspace_generates_and_verifies_authorized_partial_reads_per_reader_policy()
         },
     ];
 
+    let mislabeled = vec![scopes[0].clone(), scopes[0].clone()];
+    let err = ws.generate_authorized_partial_change_set_read(
+        &signed, "reader-public", None, &mislabeled,
+    ).unwrap_err();
+    assert_eq!(err.code, ChangeSetErrorCode::UnauthorizedPartialRead);
+
     let bundle = ws
         .generate_authorized_partial_change_set_read(&signed, "reader-public", None, &scopes)
         .unwrap();
@@ -271,6 +277,12 @@ fn workspace_generates_and_verifies_authorized_partial_reads_per_reader_policy()
     assert_eq!(bundle.retained_members[0].member.patch_id, "p_1_alice");
 
     let empty_certs = BTreeMap::new();
+    let mut wrong_scope = scopes[0].clone();
+    wrong_scope.modules = vec!["public/other".to_owned()];
+    let err = ws.verify_authorized_partial_change_set_read(
+        &bundle, "reader-public", None, &[wrong_scope], None, &empty_certs, None,
+    ).unwrap_err();
+    assert_eq!(err.code, ChangeSetErrorCode::UnauthorizedPartialRead);
     let verified = ws
         .verify_authorized_partial_change_set_read(
             &bundle,
