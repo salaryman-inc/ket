@@ -1387,3 +1387,473 @@ fn mcp_allowlist_prepare_only_actor_binding_and_nested_scope_negative_tests() {
         .disable_and_release(BoundedWaitPolicy::default())
         .unwrap();
 }
+
+#[test]
+fn disjoint_agents_same_os_account_resources_events_rotation_revocation_eviction_and_redaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("key-home");
+    let state_dir = tmp.path().join("svc-state");
+    let repo = tmp.path().join("disjoint-repo");
+    fs::create_dir_all(&key_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("alpha.py"),
+        "def calcAlpha(x):\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("beta.py"),
+        "def calcBeta(y):\n    return y * 2\n",
+    )
+    .unwrap();
+
+    let (_, _, human_key) = init_ket_workspace_in(&repo, "os-human", Some(&key_home)).unwrap();
+    let ca_key = ActorKeyPair::generate("shared-ca").unwrap();
+    let alpha_key = ActorKeyPair::generate("alpha-agent").unwrap();
+    let beta_key = ActorKeyPair::generate("beta-agent").unwrap();
+
+    let alpha_node_id;
+    let beta_node_id;
+    {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &repo,
+            None,
+            McpProfile::Full,
+            Some(key_home),
+        )
+        .unwrap();
+        open_human_lens(&ws.registry, &ws.repo.graph, &repo, &ws.repo.frontier_id()).unwrap();
+        ws.add_trusted_ca(&ca_key.public_only());
+        ws.register_public_key_agent(
+            "alpha-agent",
+            &alpha_key.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                can_manage_policy: false,
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.register_public_key_agent(
+            "beta-agent",
+            &beta_key.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["beta".to_owned()],
+                can_manage_policy: false,
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.persist_all().unwrap();
+        alpha_node_id = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "calcAlpha")
+            .unwrap()
+            .id
+            .clone();
+        beta_node_id = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "calcBeta")
+            .unwrap()
+            .id
+            .clone();
+    }
+
+    let store_id = resolve_local_store_identity(&repo).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let clock = Arc::new(ManualClock::new(now));
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.host_policy = HostEvictionPolicy::default();
+    cfg.host_policy.workspace.idle_unload_after = Duration::from_secs(30);
+    cfg.host_policy.workspace.min_residency_after_wake = Duration::from_secs(5);
+    let server = UserServiceServer::start(cfg).unwrap();
+
+    let alpha_cert_1 = sign_cert(
+        &ca_key,
+        ShortLivedCert {
+            cert_id: "alpha-cert-1".to_owned(),
+            actor_id: "alpha-agent".to_owned(),
+            issuer_id: ca_key.actor_id.clone(),
+            not_before: now - 60,
+            not_after: now + 3600,
+            subject_public_key_b64: alpha_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".to_owned()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["alpha".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                allowed_tracks: vec!["*".to_owned()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: None,
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let beta_cert_1 = sign_cert(
+        &ca_key,
+        ShortLivedCert {
+            cert_id: "beta-cert-1".to_owned(),
+            actor_id: "beta-agent".to_owned(),
+            issuer_id: ca_key.actor_id.clone(),
+            not_before: now - 60,
+            not_after: now + 3600,
+            subject_public_key_b64: beta_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".to_owned()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["beta".to_owned()],
+                allowed_read_modules: vec!["beta".to_owned()],
+                allowed_tracks: vec!["*".to_owned()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: None,
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+
+    let alpha_signer_1 = CallerSigner::agent(alpha_key.clone(), alpha_cert_1).unwrap();
+    let beta_signer_1 = CallerSigner::agent(beta_key.clone(), beta_cert_1).unwrap();
+    let human_signer = CallerSigner::human(human_key).unwrap();
+
+    let alpha_client = connect_client(&state_dir, "cli-alpha", "alpha-agent", &clock);
+    let beta_client = connect_client(&state_dir, "cli-beta", "beta-agent", &clock);
+    let human_client = connect_client(&state_dir, "cli-human", "os-human", &clock);
+
+    let list_res = alpha_client
+        .call_mcp_rpc(
+            &store_id,
+            &alpha_signer_1,
+            None,
+            json!({"jsonrpc":"2.0","id":1,"method":"resources/list","params":{}}),
+            &*clock,
+        )
+        .unwrap();
+    assert!(list_res["result"]["resources"].is_array());
+
+    let alpha_read_ok = alpha_client
+        .call_mcp_rpc(
+            &store_id,
+            &alpha_signer_1,
+            None,
+            json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"ket://symbol/alpha::calcAlpha"}}),
+            &*clock,
+        )
+        .unwrap();
+    assert!(alpha_read_ok["error"].is_null());
+    assert!(alpha_read_ok["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("calcAlpha"));
+
+    let alpha_read_beta_err = alpha_client
+        .call_mcp_rpc(
+            &store_id,
+            &alpha_signer_1,
+            None,
+            json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ket://symbol/beta::calcBeta"}}),
+            &*clock,
+        )
+        .unwrap_err();
+    assert_eq!(alpha_read_beta_err.code, WorkspaceErrorCode::PermissionDenied);
+
+    let alpha_sub_beta_err = alpha_client
+        .call_mcp_rpc(
+            &store_id,
+            &alpha_signer_1,
+            None,
+            json!({"jsonrpc":"2.0","id":4,"method":"resources/subscribe","params":{"uri":format!("ket://node/{beta_node_id}")}}),
+            &*clock,
+        )
+        .unwrap_err();
+    assert_eq!(alpha_sub_beta_err.code, WorkspaceErrorCode::PermissionDenied);
+
+    let alpha_spoof_human_err = alpha_client
+        .call_mcp_rpc(
+            &store_id,
+            &alpha_signer_1,
+            None,
+            json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"ket://status","actorId":"os-human"}}),
+            &*clock,
+        )
+        .unwrap_err();
+    assert_eq!(alpha_spoof_human_err.code, WorkspaceErrorCode::PermissionDenied);
+
+    let beta_read_ok = beta_client
+        .call_mcp_rpc(
+            &store_id,
+            &beta_signer_1,
+            None,
+            json!({"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":format!("ket://node/{beta_node_id}")}}),
+            &*clock,
+        )
+        .unwrap();
+    assert!(beta_read_ok["error"].is_null());
+    assert!(beta_read_ok["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("calcBeta"));
+
+    let beta_read_alpha_err = beta_client
+        .call_mcp_rpc(
+            &store_id,
+            &beta_signer_1,
+            None,
+            json!({"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":format!("ket://node/{alpha_node_id}")}}),
+            &*clock,
+        )
+        .unwrap_err();
+    assert_eq!(beta_read_alpha_err.code, WorkspaceErrorCode::PermissionDenied);
+
+    let alpha_sub = alpha_client
+        .subscribe(&store_id, &alpha_signer_1, None, &*clock)
+        .unwrap();
+    let beta_sub = beta_client
+        .subscribe(&store_id, &beta_signer_1, None, &*clock)
+        .unwrap();
+
+    let alpha_edit_res = sign_mcp_tool(
+        &alpha_client,
+        &store_id,
+        &alpha_signer_1,
+        &alpha_key,
+        "ket_edit",
+        json!({
+            "symbol": "alpha::calcAlpha",
+            "code": "def calcAlpha(x):\n    return x + 10\n",
+            "intent": "alpha agent edit",
+        }),
+        "op-alpha-edit-1",
+        &clock,
+    );
+    assert_eq!(alpha_edit_res["ok"], true, "{alpha_edit_res}");
+
+    let alpha_resume_1 = alpha_client
+        .resume_subscription(&store_id, &alpha_signer_1, alpha_sub.cursor_token, None, &*clock)
+        .unwrap();
+    let alpha_cursor_2 = match alpha_resume_1 {
+        ResumeSubscriptionResponse::Replay {
+            events,
+            next_cursor_token,
+            ..
+        } => {
+            assert_eq!(events.len(), 1, "alpha should see its alpha edit event");
+            let serialized = serde_json::to_string(&events).unwrap();
+            assert!(serialized.contains("alpha"));
+            assert!(!serialized.contains("privateKeyB64"));
+            next_cursor_token
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected Replay for alpha, got {other:?}")
+        }
+    };
+
+    let beta_resume_1 = beta_client
+        .resume_subscription(&store_id, &beta_signer_1, beta_sub.cursor_token, None, &*clock)
+        .unwrap();
+    let beta_cursor_2 = match beta_resume_1 {
+        ResumeSubscriptionResponse::Replay {
+            events,
+            next_cursor_token,
+            ..
+        } => {
+            assert!(
+                events.is_empty(),
+                "disjoint beta agent must not see redacted alpha events: {events:?}"
+            );
+            next_cursor_token
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected Replay with redacted events for beta, got {other:?}")
+        }
+    };
+
+    let beta_edit_res = sign_mcp_tool(
+        &beta_client,
+        &store_id,
+        &beta_signer_1,
+        &beta_key,
+        "ket_edit",
+        json!({
+            "symbol": "beta::calcBeta",
+            "code": "def calcBeta(y):\n    return y * 3\n",
+            "intent": "beta agent edit",
+        }),
+        "op-beta-edit-1",
+        &clock,
+    );
+    assert_eq!(beta_edit_res["ok"], true, "{beta_edit_res}");
+
+    let alpha_cert_2 = sign_cert(
+        &ca_key,
+        ShortLivedCert {
+            cert_id: "alpha-cert-2".to_owned(),
+            actor_id: "alpha-agent".to_owned(),
+            issuer_id: ca_key.actor_id.clone(),
+            not_before: now - 60,
+            not_after: now + 7200,
+            subject_public_key_b64: alpha_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".to_owned()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["alpha".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                allowed_tracks: vec!["*".to_owned()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: None,
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let alpha_signer_2 = CallerSigner::agent(alpha_key, alpha_cert_2).unwrap();
+
+    let alpha_resume_after_rotate = alpha_client
+        .resume_subscription(&store_id, &alpha_signer_2, alpha_cursor_2, None, &*clock)
+        .unwrap();
+    let alpha_cursor_3 = match alpha_resume_after_rotate {
+        ResumeSubscriptionResponse::Replay {
+            events,
+            next_cursor_token,
+            ..
+        } => {
+            assert!(
+                events.is_empty(),
+                "disjoint alpha agent must not see beta events even after rotation: {events:?}"
+            );
+            next_cursor_token
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected Replay after cert rotation, got {other:?}")
+        }
+    };
+
+    let beta_resume_2 = beta_client
+        .resume_subscription(&store_id, &beta_signer_1, beta_cursor_2, None, &*clock)
+        .unwrap();
+    match beta_resume_2 {
+        ResumeSubscriptionResponse::Replay { events, .. } => {
+            assert_eq!(events.len(), 1, "beta should observe its own beta edit");
+            let serialized = serde_json::to_string(&events).unwrap();
+            assert!(serialized.contains("beta"));
+            assert!(!serialized.contains("alpha"));
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected Replay for beta, got {other:?}")
+        }
+    }
+
+    {
+        let sid = ket_workspace_host::CanonicalStoreId::local(store_id.canonical_store_root.clone());
+        let leased = server
+            .host()
+            .acquire_lease(
+                &sid,
+                &ket_daemon::user_service::LocalOpenOptions::default(),
+                ket_workspace_host::LeaseKind::WriteOperation,
+                "test-revoke",
+            )
+            .unwrap();
+        leased
+            .runtime()
+            .with_workspace(|ws| {
+                ws.revoke_actor("alpha-agent")?;
+                ws.persist_all()
+            })
+            .unwrap();
+    }
+
+    let alpha_after_revoke = alpha_client
+        .call_mcp_rpc(
+            &store_id,
+            &alpha_signer_2,
+            None,
+            json!({"jsonrpc":"2.0","id":20,"method":"resources/read","params":{"uri":"ket://symbol/alpha::calcAlpha"}}),
+            &*clock,
+        )
+        .unwrap_err();
+    assert_eq!(alpha_after_revoke.code, WorkspaceErrorCode::PermissionDenied);
+
+    let alpha_resume_after_revoke = alpha_client
+        .resume_subscription(&store_id, &alpha_signer_2, alpha_cursor_3, None, &*clock)
+        .unwrap_err();
+    assert_eq!(
+        alpha_resume_after_revoke.code,
+        WorkspaceErrorCode::PermissionDenied
+    );
+
+    clock.advance(Duration::from_secs(120));
+    let sweep = server.sweep_idle();
+    assert!(
+        !sweep.unloaded_stores.is_empty(),
+        "expected idle sweep to unload resident workspace"
+    );
+    assert_eq!(server.status_report().host.resident_count, 0);
+
+    let alpha_still_denied = alpha_client
+        .call_mcp_rpc(
+            &store_id,
+            &alpha_signer_2,
+            None,
+            json!({"jsonrpc":"2.0","id":21,"method":"resources/read","params":{"uri":"ket://symbol/alpha::calcAlpha"}}),
+            &*clock,
+        )
+        .unwrap_err();
+    assert_eq!(
+        alpha_still_denied.code,
+        WorkspaceErrorCode::PermissionDenied,
+        "cache eviction must not erase durable revocation state"
+    );
+
+    let beta_after_eviction = beta_client
+        .call_mcp_rpc(
+            &store_id,
+            &beta_signer_1,
+            None,
+            json!({"jsonrpc":"2.0","id":22,"method":"resources/read","params":{"uri":"ket://symbol/beta::calcBeta"}}),
+            &*clock,
+        )
+        .unwrap();
+    assert!(beta_after_eviction["error"].is_null());
+
+    let human_after_eviction = human_client
+        .workspace_status(&store_id, &human_signer, json!({}), &*clock)
+        .unwrap();
+    assert_eq!(human_after_eviction["frontier"], "F2");
+
+    let registry_raw = fs::read_to_string(state_dir.join(SERVICE_REGISTRY_FILE)).unwrap();
+    let status_raw = serde_json::to_string(&server.status_report()).unwrap();
+    for blob in [&registry_raw, &status_raw] {
+        assert!(!blob.contains("privateKeyB64"));
+        assert!(!blob.contains("sharedSecretHex"));
+        assert!(!blob.contains("controlSecretHex"));
+        assert!(!blob.contains("calcAlpha"));
+        assert!(!blob.contains("calcBeta"));
+    }
+
+    let sample_log = concat!(
+        "info startup ok\n",
+        "{\"privateKeyB64\":\"SUPER_SECRET_KEY\",\"controlSecretHex\":\"deadbeef\",\"ok\":true}\n",
+        "Authorization: Bearer tok_live_12345 failed\n",
+        "-----BEGIN PRIVATE KEY-----\nSECRET_PEM_BODY\n-----END PRIVATE KEY-----\n",
+    );
+    let redacted = ket_daemon::user_service::redact_diagnostic_text(sample_log);
+    assert!(!redacted.contains("SUPER_SECRET_KEY"));
+    assert!(!redacted.contains("deadbeef"));
+    assert!(!redacted.contains("tok_live_12345"));
+    assert!(!redacted.contains("SECRET_PEM_BODY"));
+    assert!(redacted.contains("<redacted>"));
+    assert!(redacted.contains("[REDACTED PRIVATE KEY]"));
+
+    server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+}

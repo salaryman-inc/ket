@@ -1449,18 +1449,29 @@ impl ServiceIpcClient {
         envelope: &AuthenticatedDispatchEnvelope,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<Value> {
+        self.dispatch_with_timeout(envelope, clock, None)
+    }
+
+    /// Dispatch a mutually authenticated request with an optional per-request timeout override.
+    pub fn dispatch_with_timeout(
+        &self,
+        envelope: &AuthenticatedDispatchEnvelope,
+        clock: &dyn LifecycleClock,
+        timeout: Option<Duration>,
+    ) -> WorkspaceResult<Value> {
         let raw = serde_json::to_value(&envelope.request.payload)
             .map_err(|e| WorkspaceError::invalid_invocation(format!("Inspect payload: {e}")))?;
         reject_private_key_material(&raw)?;
         let body = serde_json::to_vec(envelope)
             .map_err(|e| WorkspaceError::general(format!("Encode dispatch envelope: {e}")))?;
-        self.call_signed_json(
+        self.call_signed_json_with_timeout(
             "POST",
             "/v1/request",
             &envelope.request.store.workspace_id,
             &envelope.request.caller.caller_id,
             &body,
             clock,
+            timeout,
         )
     }
 
@@ -1519,6 +1530,28 @@ impl ServiceIpcClient {
         body: &[u8],
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<T> {
+        self.call_signed_json_with_timeout(
+            method,
+            path_and_query,
+            workspace_id,
+            caller_id,
+            body,
+            clock,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_signed_json_with_timeout<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        workspace_id: &str,
+        caller_id: &str,
+        body: &[u8],
+        clock: &dyn LifecycleClock,
+        timeout_override: Option<Duration>,
+    ) -> WorkspaceResult<T> {
         let timestamp_unix = clock.now_unix_secs();
         let nonce = random_hex(16)?;
         let mac_input = RequestMacInput {
@@ -1536,7 +1569,7 @@ impl ServiceIpcClient {
         };
         let client_mac = self.session.key.sign_request(&mac_input)?;
 
-        let agent = Self::build_agent(self.timeout);
+        let agent = Self::build_agent(timeout_override.unwrap_or(self.timeout));
         let url = format!("{}{path_and_query}", self.addr);
         let mut resp = if method == "GET" {
             agent

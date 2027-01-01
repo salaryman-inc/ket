@@ -602,7 +602,13 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         return Err("Workspace is not initialized. Run 'ket init' first".into());
     }
 
-    let active_daemon = crate::daemon::active_owner(store_root)?;
+    let service_backend = crate::service::select_backend_for_store(
+        store_root,
+        cwd_lens.as_ref().map(|l| l.lens_root.as_path()),
+        cwd_lens.as_ref().map(|l| &l.manifest),
+        args.issuer_key.as_deref(),
+        args.issuer_cert.as_deref(),
+    )?;
     let _work_guard =
         ket_core::startup_profile_guard("cli.command_work", || "cmd=lens_spawn".to_owned());
     let abs_dir = absolutize(&args.dir)?;
@@ -618,7 +624,158 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         allowed_tracks,
         base_frontier,
         files_count,
-    ) = if let Some(ref client) = active_daemon {
+    ) = if let crate::service::SelectedStoreBackend::PerUserService {
+        client: svc_client,
+        store: canonical_store,
+        signer: caller_signer,
+    } = service_backend
+    {
+        let clock = ket_daemon::SystemClock::new();
+        let ctx = svc_client
+            .workspace_context(&canonical_store, &caller_signer, &clock)
+            .map_err(cli_contract::map_workspace_err)?;
+        let canon_source = ctx
+            .source_dir
+            .canonicalize()
+            .unwrap_or_else(|_| ctx.source_dir.clone());
+        let canon_store = ctx
+            .store_root
+            .canonicalize()
+            .unwrap_or_else(|_| ctx.store_root.clone());
+        let (canon_lens, created_dir) =
+            validate_spawn_target_dir(&abs_dir, &canon_source, &canon_store)?;
+        let (key_path, cert_path, keypair) = match provision_agent_key_paths_inner(
+            &ctx.source_dir,
+            &ctx.store_root,
+            ctx.revoked_actors.contains(&args.actor),
+            ctx.public_keys.get(&args.actor).map(String::as_str),
+            &args.actor,
+            &canon_lens,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if created_dir {
+                    let _ = fs::remove_dir(&canon_lens);
+                }
+                return Err(err);
+            }
+        };
+        let allowed_modules = if args.modules.is_empty() {
+            vec!["*".to_string()]
+        } else {
+            args.modules
+        };
+        let allowed_tracks = if args.tracks.is_empty() {
+            vec![ctx.default_landing_track.clone()]
+        } else {
+            args.tracks
+        };
+        let (explicit_issuer_key, explicit_issuer_cert) = match resolve_spawn_issuer(
+            args.issuer_key.as_ref(),
+            args.issuer_cert.as_ref(),
+            cwd_lens.as_ref(),
+            &canon_source,
+            &canon_store,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if created_dir {
+                    let _ = fs::remove_dir(&canon_lens);
+                }
+                return Err(err);
+            }
+        };
+        let issuer_key = match explicit_issuer_key {
+            Some(key) => key,
+            None => match daily::local_signer_from_context(&ctx) {
+                Ok(key) => key,
+                Err(err) => {
+                    if created_dir {
+                        let _ = fs::remove_dir(&canon_lens);
+                    }
+                    return Err(err);
+                }
+            },
+        };
+        if !(1..=86400).contains(&args.ttl) {
+            if created_dir {
+                let _ = fs::remove_dir(&canon_lens);
+            }
+            return Err("TTL must be 1 to 86400 seconds".into());
+        }
+        let allowed_read_modules = explicit_issuer_cert
+            .as_ref()
+            .and_then(|c| c.scope.as_ref())
+            .map_or_else(|| vec!["*".to_string()], |s| s.allowed_read_modules.clone());
+        let scope = CertScope {
+            allowed_modules: allowed_modules.clone(),
+            allowed_read_modules,
+            allowed_tracks: allowed_tracks.clone(),
+            can_land_lens: true,
+            ..CertScope::default()
+        };
+        let now = now_secs();
+        let unsigned = ShortLivedCert {
+            cert_id: issuer_key.new_cert_id()?,
+            actor_id: keypair.actor_id.clone(),
+            issuer_id: issuer_key.actor_id.clone(),
+            not_before: now,
+            not_after: now + args.ttl,
+            subject_public_key_b64: keypair.public_key_b64.clone(),
+            allowed_nodes: vec!["*".to_string()],
+            scope: Some(scope),
+            issuer_cert_id: explicit_issuer_cert.as_ref().map(|c| c.cert_id.clone()),
+            issuer_signature: None,
+        };
+        let cert = sign_cert(&issuer_key, unsigned)?;
+        let binding = LensBinding {
+            store_root: Some(canon_store.clone()),
+            source_dir: Some(canon_source.clone()),
+            actor_id: Some(args.actor.clone()),
+            goal_id: correlation.goal_id.clone(),
+            session_id: correlation.session_id.clone(),
+            metadata: correlation.metadata.clone(),
+            key_file: Some(key_path.clone()),
+            cert_file: Some(cert_path.clone()),
+        };
+        let spawned = match svc_client.spawn_lens(
+            &canonical_store,
+            &caller_signer,
+            None,
+            &DaemonLensSpawnRequest {
+                work_dir: canon_lens.clone(),
+                cert: cert.clone(),
+                issuer_public_key: issuer_key.public_only(),
+                issuer_cert: explicit_issuer_cert,
+                subject_public_key: keypair.public_only(),
+                ttl: args.ttl,
+                binding,
+            },
+            &clock,
+        ) {
+            Ok(resp) => resp,
+            Err(err) => {
+                if created_dir {
+                    let _ = fs::remove_dir(&canon_lens);
+                }
+                return Err(cli_contract::map_workspace_err(err));
+            }
+        };
+        let cert_bytes = serde_json::to_vec_pretty(&cert).map_err(|e| e.to_string())?;
+        write_atomic(&cert_path, &cert_bytes)?;
+        (
+            canon_source,
+            canon_store,
+            canon_lens,
+            key_path,
+            cert_path,
+            cert,
+            allowed_modules,
+            allowed_tracks,
+            spawned.base_frontier,
+            spawned.files,
+        )
+    } else if let Some(ref client) = crate::daemon::active_owner(store_root)? {
         let ctx = client.workspace_context()?;
         let canon_source = ctx
             .source_dir
@@ -756,11 +913,6 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             spawned.files,
         )
     } else {
-        crate::service::fail_closed_if_service_enabled(
-            "lens spawn",
-            Some(store_opt.as_deref().unwrap_or(&src_dir)),
-            None,
-        )?;
         let mut ws = KetWorkspaceServer::new(&src_dir, store_opt, McpProfile::Full)?;
         let canon_source = ws
             .source_dir
@@ -1005,83 +1157,111 @@ fn inspect_cert_status(
 fn list(args: &ListArgs) -> Result<(), String> {
     let (src_dir, store_opt, _, _) =
         daily::resolve_workspace_context(args.src.clone(), args.store.clone())?;
-    crate::service::fail_closed_if_service_enabled(
-        "lens list",
-        Some(store_opt.as_deref().unwrap_or(&src_dir)),
-        None,
-    )?;
-    let ws = KetWorkspaceServer::open_for_inspection(src_dir, store_opt)?;
-    let registry = load_lens_registry(&ws.store_root)?;
-    let now = now_secs();
-    let mut rows = Vec::new();
+    let store_root = store_opt.as_deref().unwrap_or(&src_dir);
+    let (frontier, resolved_store_root, rows) =
+        if let crate::service::SelectedStoreBackend::PerUserService {
+            client: svc_client,
+            store: canonical_store,
+            signer: caller_signer,
+        } = crate::service::select_backend_for_store(store_root, None, None, None, None)?
+        {
+            let mut resp = svc_client
+                .list_lenses(&canonical_store, &caller_signer, &ket_daemon::SystemClock::new())
+                .map_err(cli_contract::map_workspace_err)?;
+            let frontier = resp["frontier"].as_str().unwrap_or("F0").to_owned();
+            let sr = resp["storeRoot"]
+                .as_str()
+                .map_or_else(|| store_root.to_path_buf(), PathBuf::from);
+            let mut rows = resp["lenses"]
+                .as_array_mut()
+                .map_or_default(std::mem::take);
+            for row in &mut rows {
+                if row["status"].as_str() == Some("active") {
+                    if let Some(p) = row["path"].as_str() {
+                        let watch_pid =
+                            read_watch_pid(Path::new(p)).filter(|&pid| is_process_alive(pid));
+                        row["watching"] = json!(watch_pid.is_some());
+                        row["watchPid"] = json!(watch_pid);
+                    }
+                }
+            }
+            (frontier, sr, rows)
+        } else {
+            let ws = KetWorkspaceServer::open_for_inspection(src_dir, store_opt)?;
+            let registry = load_lens_registry(&ws.store_root)?;
+            let now = now_secs();
+            let mut rows = Vec::new();
 
-    for entry in &registry.lenses {
-        let manifest_path = entry.path.join(".ket-lens/manifest.json");
-        if !manifest_path.is_file() {
-            let (cert_status, cert_id, cert_expires_at, cert_expires_in_secs) = inspect_cert_status(
-                &ws,
-                entry.cert_file.as_deref(),
-                entry.cert_id.as_deref(),
-                now,
-            );
-            rows.push(json!({
-                "path": entry.path,
-                "status": "missing",
-                "baseFrontier": null,
-                "dirtyFiles": 0,
-                "dirtySymbols": 0,
-                "actorId": entry.actor_id,
-                "goalId": entry.goal_id,
-                "certId": cert_id,
-                "certStatus": cert_status,
-                "certExpiresAt": cert_expires_at,
-                "certExpiresInSecs": cert_expires_in_secs,
-                "allowedModules": entry.allowed_modules,
-                "allowedTracks": entry.allowed_tracks,
-                "watching": false,
-                "watchPid": null,
-            }));
-            continue;
-        }
-        let manifest = LocalLensManifest::load(&entry.path)?;
-        let changed = manifest.changed_paths(&entry.path)?;
-        let dirty_files = changed.len();
-        let dirty_symbols = count_dirty_symbols(&ws, &entry.path, &manifest, &changed);
-        let actor_id = manifest.actor_id.clone().or_else(|| entry.actor_id.clone());
-        let goal_id = manifest.goal_id.clone().or_else(|| entry.goal_id.clone());
-        let cert_file = manifest.cert_file.as_deref().or(entry.cert_file.as_deref());
-        let (cert_status, cert_id, cert_expires_at, cert_expires_in_secs) =
-            inspect_cert_status(&ws, cert_file, entry.cert_id.as_deref(), now);
-        let watch_pid = read_watch_pid(&entry.path).filter(|&pid| is_process_alive(pid));
+            for entry in &registry.lenses {
+                let manifest_path = entry.path.join(".ket-lens/manifest.json");
+                if !manifest_path.is_file() {
+                    let (cert_status, cert_id, cert_expires_at, cert_expires_in_secs) =
+                        inspect_cert_status(
+                            &ws,
+                            entry.cert_file.as_deref(),
+                            entry.cert_id.as_deref(),
+                            now,
+                        );
+                    rows.push(json!({
+                        "path": entry.path,
+                        "status": "missing",
+                        "baseFrontier": null,
+                        "dirtyFiles": 0,
+                        "dirtySymbols": 0,
+                        "actorId": entry.actor_id,
+                        "goalId": entry.goal_id,
+                        "certId": cert_id,
+                        "certStatus": cert_status,
+                        "certExpiresAt": cert_expires_at,
+                        "certExpiresInSecs": cert_expires_in_secs,
+                        "allowedModules": entry.allowed_modules,
+                        "allowedTracks": entry.allowed_tracks,
+                        "watching": false,
+                        "watchPid": null,
+                    }));
+                    continue;
+                }
+                let manifest = LocalLensManifest::load(&entry.path)?;
+                let changed = manifest.changed_paths(&entry.path)?;
+                let dirty_files = changed.len();
+                let dirty_symbols = count_dirty_symbols(&ws, &entry.path, &manifest, &changed);
+                let actor_id = manifest.actor_id.clone().or_else(|| entry.actor_id.clone());
+                let goal_id = manifest.goal_id.clone().or_else(|| entry.goal_id.clone());
+                let cert_file = manifest.cert_file.as_deref().or(entry.cert_file.as_deref());
+                let (cert_status, cert_id, cert_expires_at, cert_expires_in_secs) =
+                    inspect_cert_status(&ws, cert_file, entry.cert_id.as_deref(), now);
+                let watch_pid = read_watch_pid(&entry.path).filter(|&pid| is_process_alive(pid));
 
-        rows.push(json!({
-            "path": entry.path,
-            "status": "active",
-            "baseFrontier": manifest.base_frontier,
-            "dirtyFiles": dirty_files,
-            "dirtySymbols": dirty_symbols,
-            "actorId": actor_id,
-            "goalId": goal_id,
-            "sessionId": manifest.session_id,
-            "metadata": manifest.metadata,
-            "certId": cert_id,
-            "certStatus": cert_status,
-            "certExpiresAt": cert_expires_at,
-            "certExpiresInSecs": cert_expires_in_secs,
-            "allowedModules": entry.allowed_modules,
-            "allowedTracks": entry.allowed_tracks,
-            "watching": watch_pid.is_some(),
-            "watchPid": watch_pid,
-        }));
-    }
+                rows.push(json!({
+                    "path": entry.path,
+                    "status": "active",
+                    "baseFrontier": manifest.base_frontier,
+                    "dirtyFiles": dirty_files,
+                    "dirtySymbols": dirty_symbols,
+                    "actorId": actor_id,
+                    "goalId": goal_id,
+                    "sessionId": manifest.session_id,
+                    "metadata": manifest.metadata,
+                    "certId": cert_id,
+                    "certStatus": cert_status,
+                    "certExpiresAt": cert_expires_at,
+                    "certExpiresInSecs": cert_expires_in_secs,
+                    "allowedModules": entry.allowed_modules,
+                    "allowedTracks": entry.allowed_tracks,
+                    "watching": watch_pid.is_some(),
+                    "watchPid": watch_pid,
+                }));
+            }
+            (ws.repo.frontier_id(), ws.store_root, rows)
+        };
 
     match cli_contract::output_mode() {
         OutputMode::Json => {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
-                    "frontier": ws.repo.frontier_id(),
-                    "storeRoot": ws.store_root,
+                    "frontier": frontier,
+                    "storeRoot": resolved_store_root,
                     "lenses": rows,
                 }))
                 .map_err(|e| e.to_string())?
@@ -1098,8 +1278,8 @@ fn list(args: &ListArgs) -> Result<(), String> {
             }
             cli_contract::emit_jsonl_value(&json!({
                 "type": "summary",
-                "frontier": ws.repo.frontier_id(),
-                "storeRoot": ws.store_root,
+                "frontier": frontier,
+                "storeRoot": resolved_store_root,
                 "count": rows.len(),
             }))?;
             return Ok(());
@@ -1122,7 +1302,7 @@ fn list(args: &ListArgs) -> Result<(), String> {
     println!(
         "Active lenses ({}, workspace Frontier {}):",
         rows.len(),
-        ws.repo.frontier_id()
+        frontier
     );
     for row in &rows {
         let path = row["path"].as_str().unwrap_or("");
@@ -1186,11 +1366,95 @@ fn close(args: &CloseArgs) -> Result<(), String> {
         let (s, st, _, _) = daily::resolve_workspace_context(None, resolved_store)?;
         (s, st)
     };
-    crate::service::fail_closed_if_service_enabled(
-        "lens close",
-        Some(store_opt.as_deref().unwrap_or(&src_dir)),
-        None,
-    )?;
+    let close_store_root = store_opt.as_deref().unwrap_or(&src_dir);
+    if let crate::service::SelectedStoreBackend::PerUserService {
+        client: svc_client,
+        store: canonical_store,
+        signer: caller_signer,
+    } = crate::service::select_backend_for_store(close_store_root, None, None, None, None)?
+    {
+        let watch_pid = exists
+            .then(|| read_watch_pid(&abs_dir).filter(|&pid| is_process_alive(pid)))
+            .flatten();
+        let stopped_watcher = !args.dry_run && exists && stop_watch_helper(&abs_dir);
+        let mut resp = svc_client
+            .close_lens(
+                &canonical_store,
+                &caller_signer,
+                &ket_daemon::user_service::LensCloseRequest {
+                    dir: abs_dir,
+                    dry_run: args.dry_run,
+                    plan: args.plan.clone(),
+                    force: args.force,
+                    revoke: args.revoke,
+                },
+                &ket_daemon::SystemClock::new(),
+            )
+            .map_err(cli_contract::map_workspace_err)?;
+        if args.dry_run {
+            let revoke_flag = if args.revoke { " --revoke" } else { "" };
+            let plan_id = resp["planId"].as_str().unwrap_or("").to_owned();
+            let path_str = resp["path"].as_str().unwrap_or("").to_owned();
+            let apply_cmd = format!("ket lens close {path_str}{revoke_flag} --plan {plan_id}");
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("watchPid".into(), json!(watch_pid));
+                obj.insert("nextSteps".into(), json!([apply_cmd]));
+            }
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&resp)?;
+            } else if !cli_contract::is_quiet() {
+                println!(
+                    "Lens close preview (dry-run): {path_str} (base={}, unlanded={})",
+                    resp["baseFrontier"].as_str().unwrap_or(""),
+                    resp["dirtyCount"].as_u64().unwrap_or(0)
+                );
+                let files: Vec<&str> = resp["dirtyFiles"]
+                    .as_array()
+                    .map_or_default(|a| a.iter().filter_map(Value::as_str).collect());
+                if !files.is_empty() {
+                    println!("  unlanded: [{}]", files.join(", "));
+                }
+                if let Some(pid) = watch_pid {
+                    println!("  watcher:  pid={pid} (will stop)");
+                }
+                if args.revoke {
+                    println!(
+                        "  revoke:   {}",
+                        resp["willRevokeActor"].as_str().unwrap_or("<none>")
+                    );
+                }
+                println!("  planId:   {plan_id}");
+                println!("Next: run `{apply_cmd}` to close this lens.");
+            }
+            return Ok(());
+        }
+        let was_removed = resp["removed"].as_bool() == Some(true);
+        if was_removed {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("stoppedWatcher".into(), json!(stopped_watcher));
+            }
+        }
+        if cli_contract::is_json() {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())?
+            );
+        } else if !cli_contract::is_quiet() {
+            let path_str = resp["path"].as_str().unwrap_or("");
+            if resp["removed"].as_bool() == Some(true) {
+                println!("Closed lens {path_str}");
+                if stopped_watcher {
+                    println!("  stopped background watcher");
+                }
+            } else {
+                println!("Pruned missing lens registry entry {path_str}");
+            }
+            if let Some(actor) = resp["revokedActor"].as_str() {
+                println!("  revoked credentials for {actor}");
+            }
+        }
+        return Ok(());
+    }
     let mut ws = KetWorkspaceServer::new(&src_dir, store_opt, McpProfile::Full)?;
     let canon_source = ws
         .source_dir
@@ -1594,12 +1858,33 @@ fn check_single_file(
         })?;
 
     let req = LensCheckEditRequest::from_lens_file(&lens.lens_root, &lens.manifest, &rel_path)?;
-    let report = match DaemonClient::discover(&store_root) {
-        Ok(Some(client)) => match client.check_edit(&req) {
-            Ok(report) => report,
-            Err(_) => check_lens_edit_offline(&store_root, &req)?,
+    let report = match crate::service::select_backend_for_store(
+        &store_root,
+        Some(&lens.lens_root),
+        Some(&lens.manifest),
+        None,
+        None,
+    )? {
+        crate::service::SelectedStoreBackend::PerUserService {
+            client: svc_client,
+            store: canonical_store,
+            signer: caller_signer,
+        } => svc_client
+            .check_edit(
+                &canonical_store,
+                &caller_signer,
+                &req,
+                &ket_daemon::SystemClock::new(),
+            )
+            .map_err(cli_contract::map_workspace_err)?,
+        crate::service::SelectedStoreBackend::Embedded => match DaemonClient::discover(&store_root)
+        {
+            Ok(Some(client)) => match client.check_edit(&req) {
+                Ok(report) => report,
+                Err(_) => check_lens_edit_offline(&store_root, &req)?,
+            },
+            Ok(None) | Err(_) => check_lens_edit_offline(&store_root, &req)?,
         },
-        Ok(None) | Err(_) => check_lens_edit_offline(&store_root, &req)?,
     };
     update_lens_conflicts_sidecar(&lens.lens_root, &report)?;
     Ok(Some(report))

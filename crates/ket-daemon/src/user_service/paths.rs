@@ -128,3 +128,113 @@ pub fn verify_private_file(path: &Path) -> WorkspaceResult<()> {
     }
     Ok(())
 }
+
+/// Redact private keys, IPC/control shared secrets, and bearer tokens from diagnostic text
+/// such as `ket service logs` output before presenting it to users or tools.
+pub fn redact_diagnostic_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_pem_private_key = false;
+    for (idx, line) in raw.split_inclusive('\n').enumerate() {
+        let _ = idx;
+        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+            in_pem_private_key = true;
+            out.push_str("[REDACTED PRIVATE KEY]\n");
+            continue;
+        }
+        if in_pem_private_key {
+            if line.contains("-----END ") && line.contains("PRIVATE KEY-----") {
+                in_pem_private_key = false;
+            }
+            continue;
+        }
+        let redacted_line = redact_line_secrets(line);
+        out.push_str(&redacted_line);
+    }
+    out
+}
+
+fn redact_line_secrets(line: &str) -> String {
+    const JSON_SECRET_KEYS: &[&str] = &[
+        "privateKeyB64",
+        "private_key_b64",
+        "sharedSecretHex",
+        "shared_secret_hex",
+        "controlSecretHex",
+        "control_secret_hex",
+        "sessionMac",
+        "bearerToken",
+        "bearer_token",
+        "clientSecret",
+        "client_secret",
+        "password",
+    ];
+    let mut current = line.to_owned();
+    for key in JSON_SECRET_KEYS {
+        current = redact_json_key_values(&current, key);
+    }
+    redact_bearer_tokens(&current)
+}
+
+fn redact_json_key_values(input: &str, key: &str) -> String {
+    let needle = format!("\"{key}\"");
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(&needle) {
+        let after_key_end = pos + needle.len();
+        out.push_str(&rest[..after_key_end]);
+        let tail = &rest[after_key_end..];
+        let trimmed_ws = tail.trim_start_matches([' ', '\t']);
+        if let Some(after_colon) = trimmed_ws.strip_prefix(':') {
+            let ws_before_colon = &tail[..tail.len() - trimmed_ws.len()];
+            out.push_str(ws_before_colon);
+            out.push(':');
+            let after_colon_trim = after_colon.trim_start_matches([' ', '\t']);
+            let ws_after_colon = &after_colon[..after_colon.len() - after_colon_trim.len()];
+            out.push_str(ws_after_colon);
+            if let Some(quoted) = after_colon_trim.strip_prefix('"') {
+                let mut escaped = false;
+                let mut end_idx = None;
+                for (i, ch) in quoted.char_indices() {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        end_idx = Some(i);
+                        break;
+                    }
+                }
+                if let Some(end) = end_idx {
+                    out.push_str("\"<redacted>\"");
+                    rest = &quoted[end + 1..];
+                    continue;
+                }
+            }
+            rest = after_colon_trim;
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("Bearer ") {
+        out.push_str(&rest[..pos + 7]);
+        let tail = &rest[pos + 7..];
+        let token_len = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']'))
+            .unwrap_or(tail.len());
+        if token_len > 0 {
+            out.push_str("<redacted>");
+            rest = &tail[token_len..];
+        } else {
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
