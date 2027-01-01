@@ -195,6 +195,33 @@ python3 -B benchmarks/search-partition/run.py \
   --out target/bench-380/results.json
 ```
 
+## Suite Cache Sharing (Shared Workspace Cache Capacity & Adaptive Borrowing, `#381`)
+
+[Shared workspace cache capacity study](docs/shared-workspace-cache-benchmark.md) and [cache-sharing runner docs](benchmarks/cache-sharing/README.md) compare `KET_WORKSPACE_CACHE_MODE=static` against `KET_WORKSPACE_CACHE_MODE=adaptive` on top of the compacted `#380`/`#383` derived indexes across standalone budgets (`4 MiB`, `16 MiB`, `64 MiB`, `80 MiB`, and locked host-tier defaults `48/80/128 MiB`), pooled per-user `ket service` execution (`128 MiB` aggregate cap), and tight multi-workspace pressure (`32 MiB` aggregate cap), verifying exact result parity while reporting reloads, reload time, evictions, bypasses, borrowed/lent bytes, retained overhead, pressure levels, RSS/PSS, and nearest-rank `p95` latency:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-core --lib cache
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test workspace_cache_sharing
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace-host --test aggregate_scheduler_invariants --test workspace_host_invariants
+python3 -B -m unittest discover -s benchmarks/cache-sharing
+
+# Manual / nightly static-vs-adaptive sweep on disposable Rust & Kibana stores
+python3 -B benchmarks/cache-sharing/run.py \
+  --ket-bin target/release/ket \
+  --rust-src /path/to/rust-archive \
+  --rust-store /path/to/disposable-rust-store \
+  --kibana-src /path/to/kibana-archive \
+  --kibana-store /path/to/disposable-kibana-store \
+  --budgets 4MiB,16MiB,64MiB,80MiB,default \
+  --samples 100 --read-samples 24 --repeats 3 \
+  --pooled-aggregate-caps 128MiB,32MiB --pooled-samples 30 \
+  --out target/bench-381/results.json
+```
+
 ## Suite Index Compaction (Derived Graph, Search & Witness Index Compaction, `#383`)
 
 [Derived index compaction study and component benchmarks](docs/index-compaction-benchmark.md) and [index-compaction runner docs](benchmarks/index-compaction/README.md) compare before/after logical and allocated bytes total, authoritative (`.ket/objects/`, `.ket/checkpoints/`, `.ket/log*` vs matching single-snapshot packed Git), and derived (`.kgraph` v3 -> v4, search `seg-*.v4.bin` -> `seg-*.v5.bin`, `witness-index.bin` v3 -> v4) alongside per-section breakdowns, independent rebuild time and peak RSS, reopen latency, and 100-sample cold/warm reads with strict result parity on disposable copies of pinned `rust-lang/rust` and `elastic/kibana` corpora:

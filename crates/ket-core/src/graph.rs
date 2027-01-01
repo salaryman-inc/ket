@@ -2866,6 +2866,11 @@ impl SemanticGraph {
         self.nodes.apply_cache_budgets(budgets);
     }
 
+    /// Attach a workspace shared cache pool to this graph's file backing store.
+    pub fn attach_cache_pool(&self, pool: &Arc<crate::cache_pool::WorkspaceCachePool>) {
+        self.nodes.attach_cache_pool(pool);
+    }
+
     /// Invalidate evictable caches on this graph's file backing store.
     pub fn invalidate_backing_caches(&self) {
         self.nodes.invalidate_backing_caches();

@@ -19,9 +19,10 @@ use crate::resource::{
 use crate::resource_structured::resolve_relative_resource_path;
 use crate::storage_codec::StorageCodecRegistry;
 use ket_core::{
-    Contract, Edge, EdgeKind, GraphOp, NodeId, NodeKind, SemanticGraph, SemanticNode,
-    SpanBindingMode, SymbolRefTarget, SymbolSpanKind, SymbolSpanRef, WitnessResult,
+    hash_key_merkle_with, Contract, Edge, EdgeKind, GraphOp, NodeId, NodeKind, SemanticGraph,
+    SemanticNode, SpanBindingMode, SymbolRefTarget, SymbolSpanKind, SymbolSpanRef, WitnessResult,
 };
+use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -1334,9 +1335,12 @@ impl<'a> GraphLookupIndex<'a> {
     where
         I: IntoIterator<Item = (&'a NodeId, Option<&'a str>, &'a NodeKind, &'a str, &'a str)>,
     {
-        let mut file_to_target: HashMap<&'a str, (u8, &'a NodeId)> =
+        let merkle_key_hash = |id: &str| -> [u8; 64] {
+            hash_key_merkle_with(id, |bytes| Sha512::digest(bytes).into())
+        };
+        let mut file_to_target: HashMap<&'a str, (u8, &'a NodeId, Option<[u8; 64]>)> =
             HashMap::with_capacity(hint_len / 4);
-        let mut qualified_symbols: HashMap<String, &'a NodeId> = HashMap::new();
+        let mut qualified_symbols: HashMap<String, (&'a NodeId, Option<[u8; 64]>)> = HashMap::new();
         let mut unique_symbols: HashMap<&'a str, Option<&'a NodeId>> =
             HashMap::with_capacity(hint_len / 2);
         let check_qualified = !qualified_modules.is_empty();
@@ -1349,11 +1353,23 @@ impl<'a> GraphLookupIndex<'a> {
                     NodeKind::Function | NodeKind::Type | NodeKind::Class | NodeKind::Const => 2,
                     _ => 3,
                 };
-                match file_to_target.get(fp) {
-                    Some((cur_prio, cur_id))
-                        if *cur_prio < prio || (*cur_prio == prio && *cur_id <= id) => {}
-                    _ => {
-                        file_to_target.insert(fp, (prio, id));
+                match file_to_target.get_mut(fp) {
+                    Some((cur_prio, cur_id, cur_hash)) => {
+                        if prio < *cur_prio {
+                            *cur_prio = prio;
+                            *cur_id = id;
+                            *cur_hash = None;
+                        } else if prio == *cur_prio && *cur_id != id {
+                            let existing_hash = *cur_hash.get_or_insert_with(|| merkle_key_hash(cur_id));
+                            let new_hash = merkle_key_hash(id);
+                            if (new_hash, id.as_str()) < (existing_hash, cur_id.as_str()) {
+                                *cur_id = id;
+                                *cur_hash = Some(new_hash);
+                            }
+                        }
+                    }
+                    None => {
+                        file_to_target.insert(fp, (prio, id, None));
                     }
                 }
             }
@@ -1370,24 +1386,24 @@ impl<'a> GraphLookupIndex<'a> {
                     | NodeKind::GraphQlOperation
             ) {
                 if check_qualified && qualified_modules.contains(module) {
-                    let qual = format!("{module}::{name}");
-                    qualified_symbols
-                        .entry(qual)
-                        .and_modify(|cur| {
-                            if *cur < id {
-                                *cur = id;
+                    for qual in [format!("{module}::{name}"), format!("{module}.{name}")] {
+                        match qualified_symbols.get_mut(&qual) {
+                            Some((cur_id, cur_hash)) => {
+                                if *cur_id != id {
+                                    let existing_hash =
+                                        *cur_hash.get_or_insert_with(|| merkle_key_hash(cur_id));
+                                    let new_hash = merkle_key_hash(id);
+                                    if (new_hash, id.as_str()) > (existing_hash, cur_id.as_str()) {
+                                        *cur_id = id;
+                                        *cur_hash = Some(new_hash);
+                                    }
+                                }
                             }
-                        })
-                        .or_insert(id);
-                    let dot_qual = format!("{module}.{name}");
-                    qualified_symbols
-                        .entry(dot_qual)
-                        .and_modify(|cur| {
-                            if *cur < id {
-                                *cur = id;
+                            None => {
+                                qualified_symbols.insert(qual, (id, None));
                             }
-                        })
-                        .or_insert(id);
+                        }
+                    }
                 }
                 match unique_symbols.get(name) {
                     None => {
@@ -1404,9 +1420,12 @@ impl<'a> GraphLookupIndex<'a> {
         Self {
             file_to_target: file_to_target
                 .into_iter()
-                .map(|(k, (_, id))| (k, id))
+                .map(|(k, (_, id, _))| (k, id))
                 .collect(),
-            qualified_symbols,
+            qualified_symbols: qualified_symbols
+                .into_iter()
+                .map(|(k, (id, _))| (k, id))
+                .collect(),
             unique_symbols,
         }
     }

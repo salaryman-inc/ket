@@ -1328,6 +1328,14 @@ impl ContentObjectStore {
             .set_max_bytes(max_bytes);
     }
 
+    /// Attach a shared workspace cache pool to the `.kpack` index catalog.
+    pub fn attach_cache_pool(&self, pool: &Arc<ket_core::WorkspaceCachePool>) {
+        self.pack_catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attach_cache_pool(pool);
+    }
+
     /// Return evictable cache metrics for the `.kpack` index catalog.
     pub fn pack_catalog_cache_metrics(&self) -> ket_core::CacheMetricsSnapshot {
         self.pack_catalog

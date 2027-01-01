@@ -3628,6 +3628,7 @@ impl SearchIndex {
 struct CacheInner {
     current: Option<Arc<SearchIndex>>,
     budgets: WorkspaceCacheBudgets,
+    pool: Option<Arc<ket_core::WorkspaceCachePool>>,
 }
 
 impl Default for CacheInner {
@@ -3635,6 +3636,7 @@ impl Default for CacheInner {
         Self {
             current: None,
             budgets: WorkspaceCacheBudgets::from_env(),
+            pool: None,
         }
     }
 }
@@ -3662,7 +3664,24 @@ impl SearchIndexCache {
         guard.budgets = budgets;
         if let Some(ref idx) = guard.current {
             if let BaseSegmentStorage::FileBacked(ref b) = idx.base.storage {
-                b.apply_cache_budgets(&budgets);
+                if let Some(ref pool) = guard.pool {
+                    b.attach_cache_pool(pool);
+                } else {
+                    b.apply_cache_budgets(&budgets);
+                }
+            }
+        }
+    }
+
+    pub fn attach_cache_pool(&self, pool: &Arc<ket_core::WorkspaceCachePool>) {
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.pool = Some(Arc::clone(pool));
+        if let Some(ref idx) = guard.current {
+            if let BaseSegmentStorage::FileBacked(ref b) = idx.base.storage {
+                b.attach_cache_pool(pool);
             }
         }
     }
@@ -3789,6 +3808,7 @@ impl SearchIndexCache {
         }
 
         let budgets = guard.budgets;
+        let pool = guard.pool.clone();
         if let Some(ref prev) = guard.current {
             let old_graph_ref = prev
                 .indexed_graph
@@ -3796,7 +3816,12 @@ impl SearchIndexCache {
                 .or_else(|| find_snapshot_by_merkle(prev.merkle_root()));
             if let Some(old_graph) = old_graph_ref {
                 let (updated, compacted) = prev.update_incremental(old_graph, graph);
-                let arc = self.persist_and_maybe_reopen_backed(updated, compacted, budgets);
+                let arc = self.persist_and_maybe_reopen_backed(
+                    updated,
+                    compacted,
+                    budgets,
+                    pool.as_ref(),
+                );
                 guard.current = Some(Arc::clone(&arc));
                 return arc;
             }
@@ -3815,7 +3840,11 @@ impl SearchIndexCache {
                     Arc::new(loaded_base)
                 };
                 if let BaseSegmentStorage::FileBacked(ref b) = base_arc.storage {
-                    b.apply_cache_budgets(&budgets);
+                    if let Some(ref pool) = guard.pool {
+                        b.attach_cache_pool(pool);
+                    } else {
+                        b.apply_cache_budgets(&budgets);
+                    }
                 }
                 if base_arc.base_merkle_root == target_merkle {
                     let loaded = Arc::new(SearchIndex {
@@ -3843,7 +3872,12 @@ impl SearchIndexCache {
                             indexed_graph: Some(snap_graph.clone()),
                         };
                         let (updated, compacted) = base_loaded.update_incremental(snap_graph, graph);
-                        let arc = self.persist_and_maybe_reopen_backed(updated, compacted, budgets);
+                        let arc = self.persist_and_maybe_reopen_backed(
+                            updated,
+                            compacted,
+                            budgets,
+                            pool.as_ref(),
+                        );
                         guard.current = Some(Arc::clone(&arc));
                         return arc;
                     }
@@ -3855,7 +3889,12 @@ impl SearchIndexCache {
                         indexed_graph: Some(snap_graph.clone()),
                     };
                     let (updated, compacted) = base_loaded.update_incremental(snap_graph, graph);
-                    let arc = self.persist_and_maybe_reopen_backed(updated, compacted, budgets);
+                    let arc = self.persist_and_maybe_reopen_backed(
+                        updated,
+                        compacted,
+                        budgets,
+                        pool.as_ref(),
+                    );
                     guard.current = Some(Arc::clone(&arc));
                     return arc;
                 }
@@ -3863,7 +3902,7 @@ impl SearchIndexCache {
         }
 
         let built = SearchIndex::build(graph);
-        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets);
+        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets, pool.as_ref());
         guard.current = Some(Arc::clone(&arc));
         arc
     }
@@ -3871,14 +3910,16 @@ impl SearchIndexCache {
     /// Prebuild and persist the v3 file-backed search index from `graph` without retaining
     /// `graph` in memory so callers can immediately swap to a file-backed [`SemanticGraph`].
     pub(crate) fn prewarm_from_graph(&self, graph: &SemanticGraph) {
-        let budgets = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .budgets;
+        let (budgets, pool) = {
+            let guard = self
+                .inner
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.budgets, guard.pool.clone())
+        };
         let mut built = SearchIndex::build(graph);
         built.indexed_graph = None;
-        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets);
+        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets, pool.as_ref());
         let mut guard = self
             .inner
             .write()
@@ -4517,8 +4558,9 @@ impl SearchIndexCache {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let budgets = guard.budgets;
+        let pool = guard.pool.clone();
         let built = SearchIndex::build(graph);
-        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets);
+        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets, pool.as_ref());
         guard.current = Some(Arc::clone(&arc));
         arc
     }
@@ -4528,6 +4570,7 @@ impl SearchIndexCache {
         mut index: SearchIndex,
         write_full_base: bool,
         budgets: WorkspaceCacheBudgets,
+        pool: Option<&Arc<ket_core::WorkspaceCachePool>>,
     ) -> Arc<SearchIndex> {
         let Some(ref dir) = self.persist_dir else {
             return Arc::new(index);
@@ -4554,7 +4597,11 @@ impl SearchIndexCache {
                         && reopened.base_merkle_root == index.base.base_merkle_root
                     {
                         if let BaseSegmentStorage::FileBacked(ref b) = reopened.storage {
-                            b.apply_cache_budgets(&budgets);
+                            if let Some(p) = pool {
+                                b.attach_cache_pool(p);
+                            } else {
+                                b.apply_cache_budgets(&budgets);
+                            }
                         }
                         index.base = Arc::new(reopened);
                     }

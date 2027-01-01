@@ -2980,6 +2980,8 @@ pub struct WorkspaceOpenSpec {
     pub key_home_override: Option<PathBuf>,
     pub hosted_mode: bool,
     pub cache_budgets: ket_core::WorkspaceCacheBudgets,
+    pub cache_hard_limits: ket_core::CacheHardLimits,
+    pub cache_mode: ket_core::WorkspaceCacheMode,
     pub unsafe_unsandboxed_witnesses: bool,
     pub sandbox_caps: EffectiveSandboxCaps,
     pub config_flag_overrides: Vec<(String, String, ket_core::ConfigValue)>,
@@ -3100,6 +3102,8 @@ pub struct KetWorkspaceServer {
     pub last_phase_timings: ket_core::PhaseTimings,
     pub search_index: SearchIndexCache,
     pub cache_budgets: ket_core::WorkspaceCacheBudgets,
+    cache_hard_limits: ket_core::CacheHardLimits,
+    cache_pool: Arc<ket_core::WorkspaceCachePool>,
     config_flag_overrides: Vec<(String, String, ket_core::ConfigValue)>,
     frontier_snapshot_cache: RefCell<ket_core::BoundedArcLru<FrontierId, ()>>,
 }
@@ -3439,6 +3443,7 @@ impl KetWorkspaceServer {
         server.key_home_override = key_home;
         server.resume_decisions(lock)?;
         server.resolve_legacy_tentative_records()?;
+        server.cache_pool.calibrate_baseline_rss();
         Ok(server)
     }
 
@@ -3578,7 +3583,10 @@ impl KetWorkspaceServer {
 
         let effective_cfg =
             config_inspect::resolve_workspace_config_strict(&store_root, None, &[])?;
-        let cache_budgets = config_inspect::cache_budgets_from_report(&effective_cfg);
+        let cache_config = config_inspect::cache_config_from_report(&effective_cfg);
+        let cache_budgets = cache_config.budgets;
+        let cache_hard_limits = cache_config.hard_limits;
+        let cache_pool = ket_core::WorkspaceCachePool::new(cache_config);
         let sandbox_caps = EffectiveSandboxCaps::from_report(&effective_cfg);
         let initial_unsandboxed = effective_cfg
             .value("sandbox.allowUnsandboxed")
@@ -3586,7 +3594,9 @@ impl KetWorkspaceServer {
             .unwrap_or_else(unsafe_unsandboxed_env_enabled);
         let search_index = SearchIndexCache::new((!read_only).then(|| ket_dir.join("search")));
         search_index.set_budgets(cache_budgets);
+        search_index.attach_cache_pool(&cache_pool);
         object_store.set_pack_catalog_budget_bytes(cache_budgets.pack_catalog_bytes);
+        object_store.attach_cache_pool(&cache_pool);
         let cp_start = Instant::now();
         let (genesis_graph, genesis_cp) =
             if let Some(genesis_cp) = object_store.load_checkpoint_meta("genesis")? {
@@ -4050,13 +4060,15 @@ impl KetWorkspaceServer {
             last_phase_timings: ket_core::PhaseTimings::default(),
             search_index,
             cache_budgets,
+            cache_hard_limits,
+            cache_pool,
             config_flag_overrides: Vec::new(),
             frontier_snapshot_cache: RefCell::new(ket_core::BoundedArcLru::new(
                 cache_budgets.frontier_snapshot_bytes,
             )),
         };
-        server.genesis_graph.apply_cache_budgets(&cache_budgets);
-        server.repo.graph.apply_cache_budgets(&cache_budgets);
+        server.genesis_graph.attach_cache_pool(&server.cache_pool);
+        server.repo.graph.attach_cache_pool(&server.cache_pool);
 
         if let Some(st) = parsed_state {
             server.apply_persisted_state(st)?;
@@ -4150,6 +4162,7 @@ impl KetWorkspaceServer {
             );
         }
 
+        server.cache_pool.calibrate_baseline_rss();
         Ok(server)
     }
 
@@ -8377,8 +8390,18 @@ impl KetWorkspaceServer {
             fresh.commit_retry_policy = self.commit_retry_policy;
             fresh.unsafe_unsandboxed_witnesses = self.unsafe_unsandboxed_witnesses;
             fresh.verification_cancel.clone_from(&self.verification_cancel);
-            if self.cache_budgets != fresh.cache_budgets {
-                fresh.set_cache_budgets(self.cache_budgets);
+            let current_cache_cfg = ket_core::ResolvedWorkspaceCacheConfig {
+                budgets: self.cache_budgets,
+                hard_limits: self.cache_hard_limits,
+                mode: self.cache_pool.mode(),
+            };
+            let fresh_cache_cfg = ket_core::ResolvedWorkspaceCacheConfig {
+                budgets: fresh.cache_budgets,
+                hard_limits: fresh.cache_hard_limits,
+                mode: fresh.cache_pool.mode(),
+            };
+            if current_cache_cfg != fresh_cache_cfg {
+                fresh.set_cache_policy(current_cache_cfg);
             }
             if !self.patch_catalog_needs_log_hydration.get() {
                 fresh.ensure_patch_catalog_hydrated()?;
@@ -9839,28 +9862,67 @@ impl KetWorkspaceServer {
         self.cache_budgets
     }
 
+    /// Return the isolated per-workspace [`ket_core::WorkspaceCachePool`] shared by all
+    /// in-memory evictable caches belonging to this workspace.
+    pub fn cache_pool(&self) -> Arc<ket_core::WorkspaceCachePool> {
+        Arc::clone(&self.cache_pool)
+    }
+
+    /// Return the active workspace cache sharing mode (`adaptive` vs `static`).
+    pub fn cache_mode(&self) -> ket_core::WorkspaceCacheMode {
+        self.cache_pool.mode()
+    }
+
+    /// Dynamically switch the workspace cache sharing mode (`adaptive` vs `static`) without
+    /// changing configured budgets or explicit hard limits.
+    pub fn set_cache_mode(&mut self, mode: ket_core::WorkspaceCacheMode) {
+        self.set_cache_policy(ket_core::ResolvedWorkspaceCacheConfig {
+            budgets: self.cache_budgets,
+            hard_limits: self.cache_hard_limits,
+            mode,
+        });
+    }
+
+    /// Dynamically apply an explicit [`ket_core::ResolvedWorkspaceCacheConfig`] (budgets,
+    /// per-cache hard limits, and adaptive-vs-static sharing mode) across all workspace caches.
+    pub fn set_cache_policy(&mut self, config: ket_core::ResolvedWorkspaceCacheConfig) {
+        self.cache_budgets = config.budgets;
+        self.cache_hard_limits = config.hard_limits;
+        self.cache_pool
+            .reconfigure(config.budgets, config.hard_limits, config.mode);
+        self.genesis_graph.attach_cache_pool(&self.cache_pool);
+        self.repo.graph.attach_cache_pool(&self.cache_pool);
+        for snap in self.repo.frontier_snapshots.values() {
+            snap.attach_cache_pool(&self.cache_pool);
+        }
+        self.search_index.set_budgets(config.budgets);
+        self.search_index.attach_cache_pool(&self.cache_pool);
+        if let Some(ref witness_state) = *self.cached_discovered_witnesses.borrow() {
+            witness_state.attach_cache_pool(&self.cache_pool);
+        }
+        self.object_store.attach_cache_pool(&self.cache_pool);
+        let frontier_limit = self
+            .cache_pool
+            .slot_effective_limit(ket_core::CacheSlotId::FrontierSnapshots);
+        self.frontier_snapshot_cache
+            .borrow_mut()
+            .set_max_bytes(frontier_limit);
+        let mut vc_cfg = self.verification_cache.config();
+        vc_cfg.max_bytes = config.budgets.verification_cache_bytes;
+        self.verification_cache.set_config(vc_cfg);
+        self.enforce_frontier_snapshot_budget();
+    }
+
     /// Dynamically update evictable cache byte budgets across all measured workspace caches
     /// and immediately evict non-authoritative entries above the new limits.
     pub fn set_cache_budgets(&mut self, budgets: ket_core::WorkspaceCacheBudgets) {
-        self.cache_budgets = budgets;
-        self.genesis_graph.apply_cache_budgets(&budgets);
-        self.repo.graph.apply_cache_budgets(&budgets);
-        for snap in self.repo.frontier_snapshots.values() {
-            snap.apply_cache_budgets(&budgets);
-        }
-        self.search_index.set_budgets(budgets);
-        if let Some(ref witness_state) = *self.cached_discovered_witnesses.borrow() {
-            witness_state.apply_cache_budgets(&budgets);
-        }
-        self.object_store
-            .set_pack_catalog_budget_bytes(budgets.pack_catalog_bytes);
-        self.frontier_snapshot_cache
-            .borrow_mut()
-            .set_max_bytes(budgets.frontier_snapshot_bytes);
-        let mut vc_cfg = self.verification_cache.config();
-        vc_cfg.max_bytes = budgets.verification_cache_bytes;
-        self.verification_cache.set_config(vc_cfg);
-        self.enforce_frontier_snapshot_budget();
+        let hard_limits = ket_core::CacheHardLimits::inferred_from_budgets(&budgets);
+        let mode = self.cache_pool.mode();
+        self.set_cache_policy(ket_core::ResolvedWorkspaceCacheConfig {
+            budgets,
+            hard_limits,
+            mode,
+        });
     }
 
     /// Invalidate all non-authoritative evictable caches without touching authoritative or unsaved state.
@@ -9878,6 +9940,7 @@ impl KetWorkspaceServer {
         self.repo
             .frontier_snapshots
             .retain(|fid, _| pinned.contains(fid));
+        self.sync_frontier_snapshot_pool_usage(&pinned);
     }
 
     fn pinned_frontier_ids(&self) -> BTreeSet<FrontierId> {
@@ -9912,9 +9975,28 @@ impl KetWorkspaceServer {
         (overlay_bytes as usize).max(1024)
     }
 
+    fn sync_frontier_snapshot_pool_usage(&self, pinned: &BTreeSet<FrontierId>) {
+        let pinned_bytes: usize = self
+            .repo
+            .frontier_snapshots
+            .iter()
+            .filter(|(fid, _)| pinned.contains(*fid))
+            .map(|(_, g)| Self::approx_frontier_snapshot_cost(g))
+            .fold(0usize, usize::saturating_add);
+        let (resident_bytes, _, pinned_evicted_bytes, reloads, reload_us) =
+            self.frontier_snapshot_cache.borrow_mut().live_accounting();
+        self.cache_pool.report_external_slot_usage(
+            ket_core::CacheSlotId::FrontierSnapshots,
+            resident_bytes,
+            pinned_bytes,
+            pinned_evicted_bytes,
+            reloads,
+            reload_us,
+        );
+    }
+
     pub(crate) fn enforce_frontier_snapshot_budget(&mut self) {
         let pinned = self.pinned_frontier_ids();
-        let mut tracker = self.frontier_snapshot_cache.borrow_mut();
         let evictable_keys: Vec<(FrontierId, usize)> = self
             .repo
             .frontier_snapshots
@@ -9923,10 +10005,38 @@ impl KetWorkspaceServer {
             .map(|(fid, g)| (fid.clone(), Self::approx_frontier_snapshot_cost(g)))
             .collect();
         for (fid, cost) in &evictable_keys {
-            if !tracker.contains_key(fid) {
-                tracker.insert(fid.clone(), Arc::new(()), *cost);
+            let already_tracked = self.frontier_snapshot_cache.borrow().contains_key(fid);
+            if !already_tracked {
+                let decision = self.cache_pool.prepare_slot_budget(
+                    ket_core::CacheSlotId::FrontierSnapshots,
+                    0,
+                    *cost,
+                    *cost as u64,
+                    0,
+                    0,
+                );
+                let mut tracker = self.frontier_snapshot_cache.borrow_mut();
+                match decision {
+                    ket_core::AdmissionDecision::OversizedBypass => {
+                        tracker.record_oversized_bypass(&Arc::new(()), *cost);
+                    }
+                    ket_core::AdmissionDecision::PressureBypass => {
+                        tracker.record_pressure_bypass(&Arc::new(()), *cost);
+                    }
+                    ket_core::AdmissionDecision::Admit { effective_limit } => {
+                        tracker.set_max_bytes_limit_only(effective_limit);
+                        tracker.insert(fid.clone(), Arc::new(()), *cost);
+                    }
+                }
             }
         }
+        let slot_limit = self
+            .cache_pool
+            .slot_effective_limit(ket_core::CacheSlotId::FrontierSnapshots);
+        self.frontier_snapshot_cache
+            .borrow_mut()
+            .set_max_bytes(slot_limit);
+        let tracker = self.frontier_snapshot_cache.borrow();
         let mut to_remove = Vec::new();
         for fid in self.repo.frontier_snapshots.keys() {
             if !pinned.contains(fid) && !tracker.contains_key(fid) {
@@ -9937,6 +10047,7 @@ impl KetWorkspaceServer {
         for fid in to_remove {
             self.repo.frontier_snapshots.remove(&fid);
         }
+        self.sync_frontier_snapshot_pool_usage(&pinned);
     }
 
     /// Compute complete baseline-vs-evictable-cache memory attribution for this workspace.
@@ -9963,30 +10074,22 @@ impl KetWorkspaceServer {
             collect_graph(snap);
         }
         if caches.is_empty() {
-            caches.push(ket_core::CacheMetricsSnapshot {
-                name: "graph_nodes".into(),
-                budget_bytes: self.cache_budgets.graph_node_bytes as u64,
-                shared_holders: 1,
-                ..ket_core::CacheMetricsSnapshot::default()
-            });
-            caches.push(ket_core::CacheMetricsSnapshot {
-                name: "graph_kpack_blocks".into(),
-                budget_bytes: self.cache_budgets.graph_kpack_block_bytes as u64,
-                shared_holders: 1,
-                ..ket_core::CacheMetricsSnapshot::default()
-            });
-            caches.push(ket_core::CacheMetricsSnapshot {
-                name: "graph_meta_blocks".into(),
-                budget_bytes: self.cache_budgets.graph_meta_block_bytes as u64,
-                shared_holders: 1,
-                ..ket_core::CacheMetricsSnapshot::default()
-            });
-            caches.push(ket_core::CacheMetricsSnapshot {
-                name: "graph_index_blocks".into(),
-                budget_bytes: self.cache_budgets.graph_index_bytes as u64,
-                shared_holders: 1,
-                ..ket_core::CacheMetricsSnapshot::default()
-            });
+            caches.push(
+                self.cache_pool
+                    .placeholder_snapshot(ket_core::CacheSlotId::GraphNodes, 1),
+            );
+            caches.push(
+                self.cache_pool
+                    .placeholder_snapshot(ket_core::CacheSlotId::GraphKpackBlocks, 1),
+            );
+            caches.push(
+                self.cache_pool
+                    .placeholder_snapshot(ket_core::CacheSlotId::GraphMetaBlocks, 1),
+            );
+            caches.push(
+                self.cache_pool
+                    .placeholder_snapshot(ket_core::CacheSlotId::GraphIndexBlocks, 1),
+            );
         }
 
         let (_, graph_overlay_bytes) = self.repo.graph.baseline_memory_bytes();
@@ -9998,18 +10101,14 @@ impl KetWorkspaceServer {
                 caches.extend(witness_state.cache_metrics(&self.cache_budgets));
                 witness_state.directory_bytes()
             } else {
-                caches.push(ket_core::CacheMetricsSnapshot {
-                    name: "witness_blocks".into(),
-                    budget_bytes: self.cache_budgets.witness_block_bytes as u64,
-                    shared_holders: 1,
-                    ..ket_core::CacheMetricsSnapshot::default()
-                });
-                caches.push(ket_core::CacheMetricsSnapshot {
-                    name: "witness_snapshots".into(),
-                    budget_bytes: self.cache_budgets.witness_snapshot_bytes as u64,
-                    shared_holders: 1,
-                    ..ket_core::CacheMetricsSnapshot::default()
-                });
+                caches.push(
+                    self.cache_pool
+                        .placeholder_snapshot(ket_core::CacheSlotId::WitnessBlocks, 1),
+                );
+                caches.push(
+                    self.cache_pool
+                        .placeholder_snapshot(ket_core::CacheSlotId::WitnessSnapshots, 1),
+                );
                 0
             };
 
@@ -10019,12 +10118,10 @@ impl KetWorkspaceServer {
                 .borrow_mut()
                 .snapshot("frontier_snapshots", 1),
         );
-        caches.push(ket_core::CacheMetricsSnapshot {
-            name: "snapshot_views".into(),
-            budget_bytes: self.cache_budgets.snapshot_view_bytes as u64,
-            shared_holders: 1,
-            ..ket_core::CacheMetricsSnapshot::default()
-        });
+        caches.push(
+            self.cache_pool
+                .placeholder_snapshot(ket_core::CacheSlotId::SnapshotViews, 1),
+        );
         caches.push(self.verified_certs.cache_metrics());
 
         let vc_stats = self.verification_cache.stats();
@@ -10033,6 +10130,8 @@ impl KetWorkspaceServer {
         caches.push(ket_core::CacheMetricsSnapshot {
             name: "verification_cache".into(),
             budget_bytes: vc_cfg.max_bytes,
+            baseline_budget_bytes: vc_cfg.max_bytes,
+            hard_limit_bytes: Some(vc_cfg.max_bytes),
             resident_bytes: vc_stats.stored_bytes,
             pinned_resident_bytes: 0,
             pinned_evicted_bytes: 0,
@@ -10056,7 +10155,10 @@ impl KetWorkspaceServer {
             reload_bytes: 0,
             reload_us_sum: 0,
             invalidations: 0,
+            ..ket_core::CacheMetricsSnapshot::default()
         });
+
+        self.cache_pool.enrich_snapshots(&mut caches);
 
         let audit_log_and_dag_bytes = (self.log.entries.suffix().len() as u64)
             .saturating_mul(1024)
@@ -10082,7 +10184,12 @@ impl KetWorkspaceServer {
             workspace_state_bytes,
             total_baseline_bytes: 0,
         };
-        ket_core::WorkspaceMemoryReport::build(self.cache_budgets, baseline, caches)
+        ket_core::WorkspaceMemoryReport::build_with_pool(
+            self.cache_budgets,
+            self.cache_pool.summary(),
+            baseline,
+            caches,
+        )
     }
 
     /// Return structural reasons why this workspace has unsaved state or active background
@@ -10148,6 +10255,8 @@ impl KetWorkspaceServer {
             key_home_override: self.key_home_override.clone(),
             hosted_mode: self.hosted_mode,
             cache_budgets: self.cache_budgets,
+            cache_hard_limits: self.cache_hard_limits,
+            cache_mode: self.cache_pool.mode(),
             unsafe_unsandboxed_witnesses: self.unsafe_unsandboxed_witnesses,
             sandbox_caps: self.sandbox_caps,
             config_flag_overrides: self.config_flag_overrides.clone(),
@@ -10180,7 +10289,11 @@ impl KetWorkspaceServer {
         self.set_sandbox_caps(spec.sandbox_caps);
         self.config_flag_overrides
             .clone_from(&spec.config_flag_overrides);
-        self.set_cache_budgets(spec.cache_budgets);
+        self.set_cache_policy(ket_core::ResolvedWorkspaceCacheConfig {
+            budgets: spec.cache_budgets,
+            hard_limits: spec.cache_hard_limits,
+            mode: spec.cache_mode,
+        });
         self.webhook_config = spec.webhook_config.clone();
         self.webhook_auto_dispatch = spec.webhook_auto_dispatch;
         self.max_metrics_events = spec.max_metrics_events;
@@ -10227,8 +10340,11 @@ impl KetWorkspaceServer {
     ) -> Result<Option<SemanticGraph>, String> {
         if let Some(graph) = self.repo.graph_at_frontier(frontier) {
             let fid = frontier.to_string();
-            if !self.pinned_frontier_ids().contains(&fid) {
-                let _ = self.frontier_snapshot_cache.borrow_mut().get(&fid);
+            if !self.pinned_frontier_ids().contains(&fid)
+                && self.frontier_snapshot_cache.borrow_mut().get(&fid).is_some()
+            {
+                self.cache_pool
+                    .record_hit_fast(ket_core::CacheSlotId::FrontierSnapshots);
             }
             return Ok(Some(graph.clone()));
         }
@@ -10293,9 +10409,28 @@ impl KetWorkspaceServer {
             if step == target_idx {
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 let cost = Self::approx_frontier_snapshot_cost(&graph);
+                let decision = self.cache_pool.prepare_slot_budget(
+                    ket_core::CacheSlotId::FrontierSnapshots,
+                    0,
+                    cost,
+                    cost as u64,
+                    elapsed_us,
+                    0,
+                );
                 let mut tracker = self.frontier_snapshot_cache.borrow_mut();
                 tracker.record_miss(&next, cost as u64, elapsed_us);
-                tracker.insert(next.clone(), Arc::new(()), cost);
+                match decision {
+                    ket_core::AdmissionDecision::OversizedBypass => {
+                        tracker.record_oversized_bypass(&Arc::new(()), cost);
+                    }
+                    ket_core::AdmissionDecision::PressureBypass => {
+                        tracker.record_pressure_bypass(&Arc::new(()), cost);
+                    }
+                    ket_core::AdmissionDecision::Admit { effective_limit } => {
+                        tracker.set_max_bytes_limit_only(effective_limit);
+                        tracker.insert(next.clone(), Arc::new(()), cost);
+                    }
+                }
                 drop(tracker);
                 self.repo.frontier_snapshots.insert(next, graph.clone());
             }
@@ -11018,7 +11153,7 @@ impl KetWorkspaceServer {
         )?;
         if was_empty {
             if let Some(ref st) = *slot {
-                st.apply_cache_budgets(&self.cache_budgets);
+                st.attach_cache_pool(&self.cache_pool);
             }
         }
         Ok(index)
@@ -11041,7 +11176,7 @@ impl KetWorkspaceServer {
         )?;
         if was_empty {
             if let Some(ref st) = *slot {
-                st.apply_cache_budgets(&self.cache_budgets);
+                st.attach_cache_pool(&self.cache_pool);
             }
         }
         Ok(idx)

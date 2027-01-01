@@ -1694,12 +1694,14 @@ fn build_server_config(
     if let Some(max_res) = flags.max_resident {
         host_policy.max_resident_workspaces = Some(max_res.max(1));
     }
+    let mut aggregate_cache_override = None;
     if let Some(agg_bytes) = resolved_cfg
         .value("service.aggregateCacheBytes")
         .and_then(ConfigValue::as_u64)
     {
         if agg_bytes > 0 {
             host_policy.max_total_attributed_bytes = Some(agg_bytes);
+            aggregate_cache_override = Some(agg_bytes);
         }
     }
 
@@ -1721,6 +1723,9 @@ fn build_server_config(
     let mut cfg = UserServiceConfig::new(state_dir);
     cfg.port = flags.port;
     cfg.host_policy = host_policy;
+    if let Some(agg_bytes) = aggregate_cache_override {
+        cfg.aggregate_budget = cfg.aggregate_budget.with_aggregate_cache_bytes(agg_bytes);
+    }
     cfg.open_options = open_options;
     cfg.clock = Arc::new(SystemClock::new());
     cfg.event_replay_capacity = event_replay_capacity;

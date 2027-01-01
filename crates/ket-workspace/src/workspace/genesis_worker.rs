@@ -88,6 +88,7 @@ const SAFE_KET_ENV_KEYS: &[&str] = &[
     "KET_OFFLINE",
     "KET_WORKER_IDLE_TIMEOUT_SECS",
     "KET_WORKSPACE_CACHE_BUDGET_BYTES",
+    "KET_WORKSPACE_CACHE_MODE",
 ];
 
 static GENESIS_STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

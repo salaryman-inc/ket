@@ -29,10 +29,10 @@ use crate::workspace::{
     WorkspaceDirFingerprint, WorkspaceOpenSpec, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
 };
 use ket_core::{
-    event_types, BoundedArcLru, CacheMetricsSnapshot, CausalPatch, EdgeKind, EventReplayBuffer,
+    event_types, CacheMetricsSnapshot, CacheSlotId, CausalPatch, EdgeKind, EventReplayBuffer,
     FrontierId, GraphOp, KetEvent, NodeId, PatchId, PhaseTimings, ReplayPlan, SemanticGraph,
-    SseCursor, StreamConnectedPayload, SuperpositionNode, WorkspaceCacheBudgets,
-    WorkspaceMemoryReport,
+    SharedBoundedCache, SseCursor, StreamConnectedPayload, SuperpositionNode,
+    WorkspaceCacheBudgets, WorkspaceMemoryReport,
 };
 use ket_crypto::{verify_landing_approval, verify_patch_signature};
 use ket_lang::{create_default_language_registry, LanguageRegistry};
@@ -363,14 +363,14 @@ fn approx_json_bytes(val: &Value) -> usize {
 /// Reads never acquire the solver's workspace mutex or the cross-process file lock.
 pub(crate) struct Snapshot {
     pub(crate) proposal_feedback_count: usize,
-    view_cache: Mutex<BoundedArcLru<SnapshotViewKind, Value>>,
+    view_cache: SharedBoundedCache<SnapshotViewKind, Value>,
     pub(crate) pending_patch_ids: Vec<String>,
     pub(crate) active_causal_conflicts: Vec<ket_core::CausalConflict>,
     pub(crate) quarantined_patches: Value,
     log_integrity: Value,
     secret_audit: Value,
     registry: Arc<LanguageRegistry>,
-    historical_witnesses: Mutex<BoundedArcLru<String, DiscoveredWitnessIndex>>,
+    historical_witnesses: SharedBoundedCache<String, DiscoveredWitnessIndex>,
     pub(crate) releases: crate::releases::Releases,
     pub(crate) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
     pub(crate) tracks: Value,
@@ -763,17 +763,26 @@ impl Snapshot {
         let log_integrity = json!(ws.log.verify_integrity(Some(&ws.keys)));
         let secret_audit = json!(ws.audit_secrets().ok());
         let budgets = ws.cache_budgets();
+        let pool = ws.cache_pool();
+        let view_cache =
+            SharedBoundedCache::new(CacheSlotId::SnapshotViews, budgets.snapshot_view_bytes);
+        view_cache.attach_pool(&pool);
+        let historical_witnesses = SharedBoundedCache::new(
+            CacheSlotId::WitnessSnapshots,
+            budgets.witness_snapshot_bytes,
+        );
+        historical_witnesses.attach_pool(&pool);
         Ok(Self {
             proposal_feedback_count: ws.proposal_feedback_count(),
             goals: json!(ws.goal_views(None, None)),
-            view_cache: Mutex::new(BoundedArcLru::new(budgets.snapshot_view_bytes)),
+            view_cache,
             pending_patch_ids,
             active_causal_conflicts,
             quarantined_patches,
             log_integrity,
             secret_audit,
             registry: Arc::clone(&ws.registry),
-            historical_witnesses: Mutex::new(BoundedArcLru::new(budgets.witness_snapshot_bytes)),
+            historical_witnesses,
             releases: ws.releases.clone(),
             release_roots: ws.release_trust_roots.clone(),
             tracks,
@@ -837,20 +846,12 @@ impl Snapshot {
     }
 
     pub(super) fn view_cache_metrics(&self, shared_holders: usize) -> CacheMetricsSnapshot {
-        self.view_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot("snapshot_views", shared_holders)
+        self.view_cache.snapshot("snapshot_views", shared_holders)
     }
 
     pub(super) fn apply_cache_budgets(&self, budgets: &WorkspaceCacheBudgets) {
-        self.view_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_max_bytes(budgets.snapshot_view_bytes);
+        self.view_cache.set_max_bytes(budgets.snapshot_view_bytes);
         self.historical_witnesses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_max_bytes(budgets.witness_snapshot_bytes);
     }
 
@@ -1227,14 +1228,8 @@ impl Snapshot {
     }
 
     pub(super) fn status_json(&self) -> Arc<Value> {
-        {
-            let mut cache = self
-                .view_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.get(&SnapshotViewKind::Status) {
-                return hit;
-            }
+        if let Some(hit) = self.view_cache.get(&SnapshotViewKind::Status) {
+            return hit;
         }
         let t0 = Instant::now();
         let built = self
@@ -1243,12 +1238,14 @@ impl Snapshot {
         let approx_bytes = approx_json_bytes(&built);
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let arc = Arc::new(built);
-        let mut cache = self
-            .view_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&SnapshotViewKind::Status, approx_bytes as u64, elapsed_us);
-        cache.insert(SnapshotViewKind::Status, Arc::clone(&arc), approx_bytes);
+        self.view_cache.record_miss_and_insert(
+            SnapshotViewKind::Status,
+            Arc::clone(&arc),
+            approx_bytes,
+            approx_bytes as u64,
+            elapsed_us,
+            None,
+        );
         arc
     }
 
@@ -2094,12 +2091,8 @@ impl Snapshot {
                     self.read_context.as_ref(),
                     |target_graph| {
                         let live_witnesses = self.discovered_witnesses()?;
-                        let mut cache = self
-                            .historical_witnesses
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         derive_snapshot_index(
-                            &mut cache,
+                            &self.historical_witnesses,
                             &self.graph,
                             &live_witnesses,
                             target_graph,
@@ -2192,7 +2185,9 @@ impl ActiveWorkspace {
         let mut caches = report.caches;
         caches.retain(|c| c.name != "snapshot_views");
         caches.push(snap_view_metrics);
-        WorkspaceMemoryReport::build(report.budgets, report.baseline, caches)
+        let pool = ws.cache_pool();
+        pool.enrich_snapshots(&mut caches);
+        WorkspaceMemoryReport::build_with_pool(report.budgets, pool.summary(), report.baseline, caches)
     }
 }
 
@@ -3196,14 +3191,8 @@ impl Dispatcher {
         self: &Arc<Self>,
         view: &Arc<Snapshot>,
     ) -> Result<Value, String> {
-        {
-            let mut cache = view
-                .view_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(cached) = cache.get(&SnapshotViewKind::UiState) {
-                return Ok((*cached).clone());
-            }
+        if let Some(cached) = view.view_cache.get(&SnapshotViewKind::UiState) {
+            return Ok((*cached).clone());
         }
         let t0 = Instant::now();
         let view_clone = Arc::clone(view);
@@ -3222,12 +3211,14 @@ impl Dispatcher {
         let approx_bytes = approx_json_bytes(&built);
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let arc = Arc::new(built);
-        let mut cache = view
-            .view_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&SnapshotViewKind::UiState, approx_bytes as u64, elapsed_us);
-        cache.insert(SnapshotViewKind::UiState, Arc::clone(&arc), approx_bytes);
+        view.view_cache.record_miss_and_insert(
+            SnapshotViewKind::UiState,
+            Arc::clone(&arc),
+            approx_bytes,
+            approx_bytes as u64,
+            elapsed_us,
+            None,
+        );
         Ok((*arc).clone())
     }
 

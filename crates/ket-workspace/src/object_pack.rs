@@ -11,12 +11,13 @@ use crate::checkpoint_codec::CompactHeaderOwned;
 use crate::object_store::{ContentObjectStore, NodeHeader};
 use ket_core::{
     compute_root_from_shard_summaries, compute_shard_summary_from_leaves, hash_contract_bytes,
-    prehash_semantic_node, prehash_semantic_node_with_digest, BoundedArcLru, CacheMetricsSnapshot,
+    prehash_semantic_node, prehash_semantic_node_with_digest, CacheMetricsSnapshot, CacheSlotId,
     GraphAuxMeta, MerkleShardLeaf, MerkleShardSummary, PrehashedMerkleEntry, ScopedNodeInterner,
-    SemanticGraph, SemanticNode, SharedStr, WorkspaceCacheBudgets,
+    SemanticGraph, SemanticNode, SharedBoundedCache, SharedStr, WorkspaceCacheBudgets,
+    WorkspaceCachePool,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 use ket_crypto::persistence::{ensure_directory, sync_directory};
 use ket_crypto::{fast_sha384, fast_sha512, schema, FastSha384};
@@ -169,7 +170,7 @@ impl ObjectPackIndex {
 #[derive(Debug)]
 pub(crate) struct PackCatalog {
     known_packs: Vec<(String, PathBuf)>,
-    cache: Mutex<BoundedArcLru<String, ObjectPackIndex>>,
+    cache: SharedBoundedCache<String, ObjectPackIndex>,
     initialized: bool,
 }
 
@@ -183,32 +184,27 @@ impl PackCatalog {
     pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             known_packs: Vec::new(),
-            cache: Mutex::new(BoundedArcLru::new(max_bytes)),
+            cache: SharedBoundedCache::new(CacheSlotId::PackCatalog, max_bytes),
             initialized: false,
         }
     }
 
     pub(crate) fn set_max_bytes(&self, max_bytes: usize) {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_max_bytes(max_bytes);
+        self.cache.set_max_bytes(max_bytes);
+    }
+
+    pub(crate) fn attach_cache_pool(&self, pool: &Arc<WorkspaceCachePool>) {
+        self.cache.attach_pool(pool);
     }
 
     pub(crate) fn cache_metrics(&self, shared_holders: usize) -> CacheMetricsSnapshot {
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot("pack_catalog", shared_holders)
+        self.cache.snapshot("pack_catalog", shared_holders)
     }
 
     pub(crate) fn invalidate(&mut self) {
         self.known_packs.clear();
         self.known_packs.shrink_to_fit();
-        self.cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidate_all();
+        self.cache.invalidate_all();
         self.initialized = false;
     }
 
@@ -238,27 +234,27 @@ impl PackCatalog {
     }
 
     fn load_pack(&self, pack_id: &str, path: &Path) -> Result<Arc<ObjectPackIndex>, String> {
-        {
-            let mut cache = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.get(&pack_id.to_owned()) {
-                return Ok(hit);
-            }
+        let key = pack_id.to_owned();
+        if let Some(hit) = self.cache.get(&key) {
+            return Ok(hit);
         }
+        let est_bytes = fs::metadata(path).map_or(64 * 1024, |m| {
+            usize::try_from((m.len() / 8).clamp(4096, 4 * 1024 * 1024)).unwrap_or(64 * 1024)
+        });
+        let reservation = self.cache.reserve_in_flight(est_bytes);
         let t0 = Instant::now();
         let index = ObjectPackIndex::open(path, pack_id)?;
         let approx_bytes = index.approx_heap_bytes();
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let arc = Arc::new(index);
-        let key = pack_id.to_owned();
-        let mut cache = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&key, approx_bytes as u64, elapsed_us);
-        cache.insert(key, Arc::clone(&arc), approx_bytes);
+        self.cache.record_miss_and_insert(
+            key,
+            Arc::clone(&arc),
+            approx_bytes,
+            approx_bytes as u64,
+            elapsed_us,
+            reservation,
+        );
         Ok(arc)
     }
 

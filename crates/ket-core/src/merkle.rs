@@ -252,6 +252,8 @@ pub trait MerkleBacking<V>: fmt::Debug + Send + Sync {
     }
     /// Dynamically update cache byte budgets on this backing store.
     fn apply_cache_budgets(&self, _budgets: &crate::cache::WorkspaceCacheBudgets) {}
+    /// Attach a shared workspace cache pool to this backing store.
+    fn attach_cache_pool(&self, _pool: &Arc<crate::cache_pool::WorkspaceCachePool>) {}
     /// Invalidate all evictable caches owned by this backing store.
     fn invalidate_caches(&self) {}
 }
@@ -1982,6 +1984,13 @@ impl<V> MerkleNodeMap<V> {
     pub fn apply_cache_budgets(&self, budgets: &crate::cache::WorkspaceCacheBudgets) {
         if let Some(ref state) = self.backed {
             state.backing.apply_cache_budgets(budgets);
+        }
+    }
+
+    /// Attach a shared workspace cache pool to the backing store, if file-backed.
+    pub fn attach_cache_pool(&self, pool: &Arc<crate::cache_pool::WorkspaceCachePool>) {
+        if let Some(ref state) = self.backed {
+            state.backing.attach_cache_pool(pool);
         }
     }
 

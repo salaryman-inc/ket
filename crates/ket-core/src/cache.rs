@@ -10,7 +10,439 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+
+/// Locked v1 (`#377`) default total workspace cache budget for 8 GiB hosts (`< 16 GiB` RAM): 48 MiB.
+pub const LOCKED_WORKSPACE_CACHE_BUDGET_8GIB_BYTES: usize = 48 * 1024 * 1024;
+/// Locked v1 (`#377`) default total workspace cache budget for 16 GiB hosts (`16..32 GiB` RAM): 80 MiB.
+pub const LOCKED_WORKSPACE_CACHE_BUDGET_16GIB_BYTES: usize = 80 * 1024 * 1024;
+/// Locked v1 (`#377`) default total workspace cache budget for 32+ GiB hosts (`>= 32 GiB` RAM): 128 MiB.
+pub const LOCKED_WORKSPACE_CACHE_BUDGET_32PLUS_GIB_BYTES: usize = 128 * 1024 * 1024;
+
+const GIB_U64: u64 = 1024 * 1024 * 1024;
+
+/// Host RAM tier governing locked `#377` per-workspace cache budget defaults (`48/80/128 MiB`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostMemoryTier {
+    /// `< 16 GiB` host RAM: locked `48 MiB` per-workspace default cache budget.
+    Budget8Gib,
+    /// `16 .. < 32 GiB` host RAM (or fallback when host RAM cannot be probed): locked `80 MiB` default.
+    #[default]
+    Standard16Gib,
+    /// `>= 32 GiB` host RAM: locked `128 MiB` per-workspace default cache budget.
+    Workstation32PlusGib,
+}
+
+impl HostMemoryTier {
+    /// Canonical lowercase tier name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Budget8Gib => "budget_8gib",
+            Self::Standard16Gib => "standard_16gib",
+            Self::Workstation32PlusGib => "workstation_32plus_gib",
+        }
+    }
+
+    /// Map physical host RAM in bytes to its locked `#377` tier.
+    pub const fn from_host_ram_bytes(ram_bytes: u64) -> Self {
+        if ram_bytes < 16 * GIB_U64 {
+            Self::Budget8Gib
+        } else if ram_bytes < 32 * GIB_U64 {
+            Self::Standard16Gib
+        } else {
+            Self::Workstation32PlusGib
+        }
+    }
+
+    /// Detect the current host's locked `#377` tier using cached OS memory metadata.
+    pub fn detect() -> Self {
+        detect_host_ram_bytes().map_or(Self::Standard16Gib, Self::from_host_ram_bytes)
+    }
+
+    /// Locked `#377` per-workspace in-memory evictable cache budget in bytes (`48/80/128 MiB`).
+    pub const fn locked_workspace_cache_bytes(self) -> usize {
+        match self {
+            Self::Budget8Gib => LOCKED_WORKSPACE_CACHE_BUDGET_8GIB_BYTES,
+            Self::Standard16Gib => LOCKED_WORKSPACE_CACHE_BUDGET_16GIB_BYTES,
+            Self::Workstation32PlusGib => LOCKED_WORKSPACE_CACHE_BUDGET_32PLUS_GIB_BYTES,
+        }
+    }
+}
+
+/// Detect total physical host RAM in bytes (cached across calls).
+pub fn detect_host_ram_bytes() -> Option<u64> {
+    static DETECTED: OnceLock<Option<u64>> = OnceLock::new();
+    *DETECTED.get_or_init(probe_host_ram_bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_host_ram_bytes() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            if let Some(kib) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                return Some(kib.saturating_mul(1024));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn probe_host_ram_bytes() -> Option<u64> {
+    None
+}
+
+/// Workspace cache capacity sharing policy (`adaptive` shared borrowing vs `static` fixed slices).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceCacheMode {
+    /// Reuse-, reload-cost-, and pressure-aware capacity borrowing across caches within one workspace.
+    #[default]
+    Adaptive,
+    /// Fixed per-cache static partitions (no cross-cache borrowing).
+    Static,
+}
+
+impl WorkspaceCacheMode {
+    /// Canonical lowercase mode string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            Self::Static => "static",
+        }
+    }
+
+    /// Parse a cache mode string (`adaptive`/`shared` or `static`/`fixed`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "adaptive" | "shared" | "dynamic" => Some(Self::Adaptive),
+            "static" | "fixed" | "partitioned" => Some(Self::Static),
+            _ => None,
+        }
+    }
+
+    /// Resolve mode from `KET_WORKSPACE_CACHE_MODE` (defaults to [`Self::Adaptive`]).
+    pub fn from_env() -> Self {
+        Self::from_env_with(|k| std::env::var(k).ok())
+    }
+
+    /// Resolve mode from an injected environment lookup function.
+    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Self {
+        get("KET_WORKSPACE_CACHE_MODE")
+            .as_deref()
+            .and_then(Self::parse)
+            .unwrap_or(Self::Adaptive)
+    }
+}
+
+/// Coarse per-cache or pool-wide pressure classification for telemetry and diagnostics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CachePressureLevel {
+    #[default]
+    Normal,
+    Elevated,
+    High,
+    Critical,
+}
+
+impl CachePressureLevel {
+    /// Canonical lowercase pressure label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Elevated => "elevated",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+
+    /// Map a numeric pressure score into a discrete [`CachePressureLevel`].
+    pub fn from_score(score: f64, is_over_budget: bool) -> Self {
+        if is_over_budget || score >= 0.95 {
+            Self::Critical
+        } else if score >= 0.80 {
+            Self::High
+        } else if score >= 0.60 {
+            Self::Elevated
+        } else {
+            Self::Normal
+        }
+    }
+}
+
+/// Identifier for each of the 12 in-memory evictable workspace caches managed by
+/// [`crate::cache_pool::WorkspaceCachePool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheSlotId {
+    GraphNodes = 0,
+    GraphKpackBlocks = 1,
+    GraphMetaBlocks = 2,
+    GraphIndexBlocks = 3,
+    SearchDocBlocks = 4,
+    SearchTrigramBlocks = 5,
+    SearchBuckets = 6,
+    WitnessBlocks = 7,
+    WitnessSnapshots = 8,
+    FrontierSnapshots = 9,
+    SnapshotViews = 10,
+    PackCatalog = 11,
+}
+
+impl CacheSlotId {
+    /// Total number of in-memory workspace cache slots.
+    pub const COUNT: usize = 12;
+
+    /// All 12 cache slots in canonical index order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::GraphNodes,
+        Self::GraphKpackBlocks,
+        Self::GraphMetaBlocks,
+        Self::GraphIndexBlocks,
+        Self::SearchDocBlocks,
+        Self::SearchTrigramBlocks,
+        Self::SearchBuckets,
+        Self::WitnessBlocks,
+        Self::WitnessSnapshots,
+        Self::FrontierSnapshots,
+        Self::SnapshotViews,
+        Self::PackCatalog,
+    ];
+
+    /// Numeric array index in `0..Self::COUNT`.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Canonical telemetry name matching `CacheMetricsSnapshot::name`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GraphNodes => "graph_nodes",
+            Self::GraphKpackBlocks => "graph_kpack_blocks",
+            Self::GraphMetaBlocks => "graph_meta_blocks",
+            Self::GraphIndexBlocks => "graph_index_blocks",
+            Self::SearchDocBlocks => "search_doc_blocks",
+            Self::SearchTrigramBlocks => "search_trigram_blocks",
+            Self::SearchBuckets => "search_buckets",
+            Self::WitnessBlocks => "witness_blocks",
+            Self::WitnessSnapshots => "witness_snapshots",
+            Self::FrontierSnapshots => "frontier_snapshots",
+            Self::SnapshotViews => "snapshot_views",
+            Self::PackCatalog => "pack_catalog",
+        }
+    }
+
+    /// Environment variable controlling an explicit per-cache hard cap for this slot.
+    pub const fn env_var(self) -> &'static str {
+        match self {
+            Self::GraphNodes => "KET_CACHE_GRAPH_NODE_BYTES",
+            Self::GraphKpackBlocks => "KET_CACHE_GRAPH_KPACK_BLOCK_BYTES",
+            Self::GraphMetaBlocks => "KET_CACHE_GRAPH_META_BLOCK_BYTES",
+            Self::GraphIndexBlocks => "KET_CACHE_GRAPH_INDEX_BYTES",
+            Self::SearchDocBlocks => "KET_CACHE_SEARCH_DOC_BLOCK_BYTES",
+            Self::SearchTrigramBlocks => "KET_CACHE_SEARCH_TRIGRAM_BLOCK_BYTES",
+            Self::SearchBuckets => "KET_CACHE_SEARCH_BUCKET_BYTES",
+            Self::WitnessBlocks => "KET_CACHE_WITNESS_BLOCK_BYTES",
+            Self::WitnessSnapshots => "KET_CACHE_WITNESS_SNAPSHOT_BYTES",
+            Self::FrontierSnapshots => "KET_CACHE_FRONTIER_SNAPSHOT_BYTES",
+            Self::SnapshotViews => "KET_CACHE_SNAPSHOT_VIEW_BYTES",
+            Self::PackCatalog => "KET_CACHE_PACK_CATALOG_BYTES",
+        }
+    }
+
+    /// Proportional weight out of 20 matching the locked `80 MiB` reference partition.
+    pub const fn proportional_weight(self) -> usize {
+        match self {
+            Self::GraphKpackBlocks | Self::WitnessSnapshots | Self::SnapshotViews => 1,
+            Self::GraphNodes
+            | Self::GraphMetaBlocks
+            | Self::GraphIndexBlocks
+            | Self::SearchDocBlocks
+            | Self::SearchTrigramBlocks
+            | Self::SearchBuckets
+            | Self::WitnessBlocks
+            | Self::FrontierSnapshots
+            | Self::PackCatalog => 2,
+        }
+    }
+
+    /// Look up a slot by its canonical telemetry name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "graph_nodes" => Some(Self::GraphNodes),
+            "graph_kpack_blocks" => Some(Self::GraphKpackBlocks),
+            "graph_meta_blocks" => Some(Self::GraphMetaBlocks),
+            "graph_index_blocks" => Some(Self::GraphIndexBlocks),
+            "search_doc_blocks" => Some(Self::SearchDocBlocks),
+            "search_trigram_blocks" => Some(Self::SearchTrigramBlocks),
+            "search_buckets" => Some(Self::SearchBuckets),
+            "witness_blocks" => Some(Self::WitnessBlocks),
+            "witness_snapshots" => Some(Self::WitnessSnapshots),
+            "frontier_snapshots" => Some(Self::FrontierSnapshots),
+            "snapshot_views" => Some(Self::SnapshotViews),
+            "pack_catalog" => Some(Self::PackCatalog),
+            _ => None,
+        }
+    }
+}
+
+/// Optional explicit per-cache hard limits that a cache may never exceed even when
+/// unused capacity exists elsewhere in the workspace pool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheHardLimits {
+    limits: [Option<usize>; CacheSlotId::COUNT],
+}
+
+impl CacheHardLimits {
+    /// No explicit per-cache hard caps; all caches may borrow freely within the workspace total.
+    pub const fn none() -> Self {
+        Self {
+            limits: [None; CacheSlotId::COUNT],
+        }
+    }
+
+    /// Hard cap every cache strictly to its exact slice in `budgets` (equivalent to static caps).
+    pub const fn all_from_budgets(budgets: &WorkspaceCacheBudgets) -> Self {
+        Self {
+            limits: [
+                Some(budgets.graph_node_bytes),
+                Some(budgets.graph_kpack_block_bytes),
+                Some(budgets.graph_meta_block_bytes),
+                Some(budgets.graph_index_bytes),
+                Some(budgets.search_doc_block_bytes),
+                Some(budgets.search_trigram_block_bytes),
+                Some(budgets.search_bucket_bytes),
+                Some(budgets.witness_block_bytes),
+                Some(budgets.witness_snapshot_bytes),
+                Some(budgets.frontier_snapshot_bytes),
+                Some(budgets.snapshot_view_bytes),
+                Some(budgets.pack_catalog_bytes),
+            ],
+        }
+    }
+
+    /// Read the explicit hard limit for `slot`, if configured.
+    pub const fn get(&self, slot: CacheSlotId) -> Option<usize> {
+        self.limits[slot.index()]
+    }
+
+    /// Set or clear the explicit hard limit for `slot`.
+    pub const fn set(&mut self, slot: CacheSlotId, limit: Option<usize>) {
+        self.limits[slot.index()] = limit;
+    }
+
+    /// Builder returning `self` with an explicit hard limit on `slot`.
+    pub const fn with_limit(mut self, slot: CacheSlotId, limit: usize) -> Self {
+        self.limits[slot.index()] = Some(limit);
+        self
+    }
+
+    /// Clamp every configured explicit hard limit to at most `max_total_bytes`.
+    pub fn clamp_to_total(&mut self, max_total_bytes: usize) {
+        for cap in self.limits.iter_mut().flatten() {
+            if *cap > max_total_bytes {
+                *cap = max_total_bytes;
+            }
+        }
+    }
+
+    /// Infer explicit per-cache hard limits when a caller constructs a custom
+    /// [`WorkspaceCacheBudgets`] via struct literal mutation rather than proportional scaling.
+    pub fn inferred_from_budgets(budgets: &WorkspaceCacheBudgets) -> Self {
+        let total = budgets.total_memory_budget_bytes();
+        if total == 0 {
+            return Self::none();
+        }
+        let proportional = WorkspaceCacheBudgets::from_total_memory_bytes(total);
+        if budgets.in_memory_slices_eq(&proportional) {
+            return Self::none();
+        }
+
+        let mut best_base_total = None;
+        let mut best_matches = 0usize;
+        for slot in CacheSlotId::ALL {
+            let val = budgets.slot_budget(slot);
+            if val == 0 {
+                continue;
+            }
+            let implied = (val as u128).saturating_mul(20) / (slot.proportional_weight() as u128);
+            let Ok(candidate_total) = usize::try_from(implied) else {
+                continue;
+            };
+            let candidate = WorkspaceCacheBudgets::from_total_memory_bytes(candidate_total);
+            let matches = CacheSlotId::ALL
+                .iter()
+                .filter(|&&s| budgets.slot_budget(s).abs_diff(candidate.slot_budget(s)) <= 24)
+                .count();
+            if matches > best_matches {
+                best_matches = matches;
+                best_base_total = Some(candidate_total);
+            }
+        }
+
+        if best_matches >= 10 {
+            if let Some(base_total) = best_base_total {
+                let candidate = WorkspaceCacheBudgets::from_total_memory_bytes(base_total);
+                let mut out = Self::none();
+                for slot in CacheSlotId::ALL {
+                    let val = budgets.slot_budget(slot);
+                    if val == 0 || val.abs_diff(candidate.slot_budget(slot)) > 24 {
+                        out.set(slot, Some(val));
+                    }
+                }
+                return out;
+            }
+        }
+
+        Self::all_from_budgets(budgets)
+    }
+}
+
+/// Complete resolved workspace cache policy combining budgets, explicit per-cache hard limits,
+/// and adaptive-vs-static sharing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedWorkspaceCacheConfig {
+    pub budgets: WorkspaceCacheBudgets,
+    pub hard_limits: CacheHardLimits,
+    pub mode: WorkspaceCacheMode,
+}
+
+impl Default for ResolvedWorkspaceCacheConfig {
+    fn default() -> Self {
+        Self {
+            budgets: WorkspaceCacheBudgets::default(),
+            hard_limits: CacheHardLimits::none(),
+            mode: WorkspaceCacheMode::Adaptive,
+        }
+    }
+}
+
+impl ResolvedWorkspaceCacheConfig {
+    /// Apply an explicit total workspace cache budget (e.g. from `cache.totalBudgetBytes` config
+    /// or `--cache-budget-bytes`) while preserving any explicit per-cache hard limits (clamped
+    /// so no per-cache override can exceed `total_bytes`).
+    pub fn apply_total_budget_bytes(&mut self, total_bytes: usize) {
+        let verification = self.budgets.verification_cache_bytes;
+        let mut scaled = WorkspaceCacheBudgets::from_total_memory_bytes(total_bytes);
+        scaled.verification_cache_bytes = verification;
+        self.hard_limits.clamp_to_total(total_bytes);
+        for slot in CacheSlotId::ALL {
+            if let Some(cap) = self.hard_limits.get(slot) {
+                scaled.set_slot_budget(slot, cap);
+            }
+        }
+        self.budgets = scaled;
+    }
+}
 
 /// Default byte budget for decoded `SemanticNode` bodies in `FileBackedGraphStore`.
 pub const DEFAULT_GRAPH_NODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -66,6 +498,13 @@ pub struct WorkspaceCacheBudgets {
 
 impl Default for WorkspaceCacheBudgets {
     fn default() -> Self {
+        Self::for_host_tier(HostMemoryTier::detect())
+    }
+}
+
+impl WorkspaceCacheBudgets {
+    /// Locked `16 GiB` reference per-cache proportional defaults summing to `80 MiB`.
+    pub const fn standard_16gib_defaults() -> Self {
         Self {
             graph_node_bytes: DEFAULT_GRAPH_NODE_CACHE_BYTES,
             graph_kpack_block_bytes: DEFAULT_GRAPH_KPACK_BLOCK_CACHE_BYTES,
@@ -82,9 +521,69 @@ impl Default for WorkspaceCacheBudgets {
             verification_cache_bytes: DEFAULT_VERIFICATION_CACHE_BYTES,
         }
     }
-}
 
-impl WorkspaceCacheBudgets {
+    /// Locked `#377` per-workspace defaults for `tier` (`48 / 80 / 128 MiB`).
+    pub fn for_host_tier(tier: HostMemoryTier) -> Self {
+        Self::from_total_memory_bytes(tier.locked_workspace_cache_bytes())
+    }
+
+    /// Locked `#377` per-workspace defaults derived from physical host RAM in bytes.
+    pub fn for_host_ram_bytes(ram_bytes: u64) -> Self {
+        Self::for_host_tier(HostMemoryTier::from_host_ram_bytes(ram_bytes))
+    }
+
+    /// Read the configured slice for one in-memory cache slot.
+    pub const fn slot_budget(&self, slot: CacheSlotId) -> usize {
+        match slot {
+            CacheSlotId::GraphNodes => self.graph_node_bytes,
+            CacheSlotId::GraphKpackBlocks => self.graph_kpack_block_bytes,
+            CacheSlotId::GraphMetaBlocks => self.graph_meta_block_bytes,
+            CacheSlotId::GraphIndexBlocks => self.graph_index_bytes,
+            CacheSlotId::SearchDocBlocks => self.search_doc_block_bytes,
+            CacheSlotId::SearchTrigramBlocks => self.search_trigram_block_bytes,
+            CacheSlotId::SearchBuckets => self.search_bucket_bytes,
+            CacheSlotId::WitnessBlocks => self.witness_block_bytes,
+            CacheSlotId::WitnessSnapshots => self.witness_snapshot_bytes,
+            CacheSlotId::FrontierSnapshots => self.frontier_snapshot_bytes,
+            CacheSlotId::SnapshotViews => self.snapshot_view_bytes,
+            CacheSlotId::PackCatalog => self.pack_catalog_bytes,
+        }
+    }
+
+    /// Update the configured slice for one in-memory cache slot.
+    pub const fn set_slot_budget(&mut self, slot: CacheSlotId, bytes: usize) {
+        match slot {
+            CacheSlotId::GraphNodes => self.graph_node_bytes = bytes,
+            CacheSlotId::GraphKpackBlocks => self.graph_kpack_block_bytes = bytes,
+            CacheSlotId::GraphMetaBlocks => self.graph_meta_block_bytes = bytes,
+            CacheSlotId::GraphIndexBlocks => self.graph_index_bytes = bytes,
+            CacheSlotId::SearchDocBlocks => self.search_doc_block_bytes = bytes,
+            CacheSlotId::SearchTrigramBlocks => self.search_trigram_block_bytes = bytes,
+            CacheSlotId::SearchBuckets => self.search_bucket_bytes = bytes,
+            CacheSlotId::WitnessBlocks => self.witness_block_bytes = bytes,
+            CacheSlotId::WitnessSnapshots => self.witness_snapshot_bytes = bytes,
+            CacheSlotId::FrontierSnapshots => self.frontier_snapshot_bytes = bytes,
+            CacheSlotId::SnapshotViews => self.snapshot_view_bytes = bytes,
+            CacheSlotId::PackCatalog => self.pack_catalog_bytes = bytes,
+        }
+    }
+
+    /// Return `true` when all 12 in-memory cache slices match `other`.
+    pub const fn in_memory_slices_eq(&self, other: &Self) -> bool {
+        self.graph_node_bytes == other.graph_node_bytes
+            && self.graph_kpack_block_bytes == other.graph_kpack_block_bytes
+            && self.graph_meta_block_bytes == other.graph_meta_block_bytes
+            && self.graph_index_bytes == other.graph_index_bytes
+            && self.search_doc_block_bytes == other.search_doc_block_bytes
+            && self.search_trigram_block_bytes == other.search_trigram_block_bytes
+            && self.search_bucket_bytes == other.search_bucket_bytes
+            && self.witness_block_bytes == other.witness_block_bytes
+            && self.witness_snapshot_bytes == other.witness_snapshot_bytes
+            && self.frontier_snapshot_bytes == other.frontier_snapshot_bytes
+            && self.snapshot_view_bytes == other.snapshot_view_bytes
+            && self.pack_catalog_bytes == other.pack_catalog_bytes
+    }
+
     /// Sum of all in-memory evictable cache budgets for one workspace.
     pub const fn total_memory_budget_bytes(&self) -> usize {
         self.graph_node_bytes
@@ -123,7 +622,7 @@ impl WorkspaceCacheBudgets {
                 verification_cache_bytes: DEFAULT_VERIFICATION_CACHE_BYTES,
             };
         }
-        let defaults = Self::default();
+        let defaults = Self::standard_16gib_defaults();
         let base_total = defaults.total_memory_budget_bytes() as u128;
         let target = total_bytes as u128;
         let scale = |default_val: usize| -> usize {
@@ -153,55 +652,44 @@ impl WorkspaceCacheBudgets {
         scaled
     }
 
-    /// Resolve workspace cache budgets from environment variables, falling back to defaults.
+    /// Resolve workspace cache budgets from environment variables, falling back to locked defaults.
     pub fn from_env() -> Self {
-        Self::from_env_with(|k| std::env::var(k).ok())
+        Self::from_env_resolved().budgets
     }
 
     /// Resolve workspace cache budgets from an injected lookup function.
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Self {
-        let mut cfg = parse_env_usize(&get, "KET_WORKSPACE_CACHE_BUDGET_BYTES")
-            .map_or_else(Self::default, Self::from_total_memory_bytes);
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_GRAPH_NODE_BYTES") {
-            cfg.graph_node_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_GRAPH_KPACK_BLOCK_BYTES") {
-            cfg.graph_kpack_block_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_GRAPH_META_BLOCK_BYTES") {
-            cfg.graph_meta_block_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_GRAPH_INDEX_BYTES") {
-            cfg.graph_index_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_SEARCH_DOC_BLOCK_BYTES") {
-            cfg.search_doc_block_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_SEARCH_TRIGRAM_BLOCK_BYTES") {
-            cfg.search_trigram_block_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_SEARCH_BUCKET_BYTES") {
-            cfg.search_bucket_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_WITNESS_BLOCK_BYTES") {
-            cfg.witness_block_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_WITNESS_SNAPSHOT_BYTES") {
-            cfg.witness_snapshot_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_FRONTIER_SNAPSHOT_BYTES") {
-            cfg.frontier_snapshot_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_SNAPSHOT_VIEW_BYTES") {
-            cfg.snapshot_view_bytes = v;
-        }
-        if let Some(v) = parse_env_usize(&get, "KET_CACHE_PACK_CATALOG_BYTES") {
-            cfg.pack_catalog_bytes = v;
+        Self::from_env_resolved_with(get).budgets
+    }
+
+    /// Resolve full cache configuration (budgets, explicit per-cache hard limits, and sharing mode)
+    /// from process environment variables.
+    pub fn from_env_resolved() -> ResolvedWorkspaceCacheConfig {
+        Self::from_env_resolved_with(|k| std::env::var(k).ok())
+    }
+
+    /// Resolve full cache configuration from an injected environment lookup function.
+    pub fn from_env_resolved_with(
+        get: impl Fn(&str) -> Option<String>,
+    ) -> ResolvedWorkspaceCacheConfig {
+        let mode = WorkspaceCacheMode::from_env_with(&get);
+        let explicit_total = parse_env_usize(&get, "KET_WORKSPACE_CACHE_BUDGET_BYTES");
+        let mut cfg = explicit_total.map_or_else(Self::default, Self::from_total_memory_bytes);
+        let mut hard_limits = CacheHardLimits::none();
+        for slot in CacheSlotId::ALL {
+            if let Some(v) = parse_env_usize(&get, slot.env_var()) {
+                cfg.set_slot_budget(slot, v);
+                hard_limits.set(slot, Some(v));
+            }
         }
         if let Some(v) = parse_env_u64(&get, "KET_CACHE_VERIFICATION_BYTES") {
             cfg.verification_cache_bytes = v;
         }
-        cfg
+        ResolvedWorkspaceCacheConfig {
+            budgets: cfg,
+            hard_limits,
+            mode,
+        }
     }
 }
 
@@ -289,15 +777,27 @@ pub fn parse_byte_size_str(raw: &str) -> Option<u64> {
     value.checked_mul(mult)
 }
 
-/// Point-in-time usage, efficiency, eviction, and pressure snapshot for one evictable cache.
+/// Point-in-time usage, efficiency, eviction, borrowing, and pressure snapshot for one evictable cache.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheMetricsSnapshot {
     pub name: String,
     pub budget_bytes: u64,
+    #[serde(default)]
+    pub baseline_budget_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_limit_bytes: Option<u64>,
+    #[serde(default)]
+    pub borrowed_bytes: u64,
+    #[serde(default)]
+    pub lent_bytes: u64,
     pub resident_bytes: u64,
     pub pinned_resident_bytes: u64,
     pub pinned_evicted_bytes: u64,
+    #[serde(default)]
+    pub in_flight_reserved_bytes: u64,
+    #[serde(default)]
+    pub in_flight_reservations: usize,
     pub effective_live_bytes: u64,
     pub entry_count: usize,
     pub pinned_entry_count: usize,
@@ -307,19 +807,75 @@ pub struct CacheMetricsSnapshot {
     pub hit_rate: f64,
     pub evictions: u64,
     pub pinned_evictions: u64,
+    #[serde(default)]
+    pub reclaim_evictions: u64,
     pub oversized_bypasses: u64,
+    #[serde(default)]
+    pub pressure_bypasses: u64,
+    #[serde(default)]
+    pub backpressure_events: u64,
+    #[serde(default)]
+    pub borrow_grants: u64,
     pub over_budget_events: u64,
     pub is_over_budget: bool,
     pub reloads: u64,
     pub reload_bytes: u64,
     pub reload_us_sum: u64,
     pub invalidations: u64,
+    #[serde(default)]
+    pub occupancy_ratio: f64,
+    #[serde(default)]
+    pub pressure_score: f64,
+    #[serde(default)]
+    pub pressure_level: CachePressureLevel,
 }
 
 impl CacheMetricsSnapshot {
+    /// Compute occupancy ratio and pressure classification from current counters.
+    pub fn recompute_pressure(&mut self) {
+        let live_and_reserved = self
+            .effective_live_bytes
+            .saturating_add(self.in_flight_reserved_bytes);
+        self.occupancy_ratio = if self.budget_bytes > 0 {
+            live_and_reserved as f64 / self.budget_bytes as f64
+        } else if live_and_reserved > 0 {
+            1.0
+        } else {
+            0.0
+        };
+        let pinned_ratio = if self.budget_bytes > 0 {
+            self.pinned_resident_bytes
+                .saturating_add(self.pinned_evicted_bytes)
+                .saturating_add(self.in_flight_reserved_bytes) as f64
+                / self.budget_bytes as f64
+        } else {
+            0.0
+        };
+        let lookups = self.hits.saturating_add(self.misses);
+        let reload_pressure = if lookups > 0 {
+            (self.reloads as f64 / lookups as f64).min(1.0) * 0.5
+        } else {
+            0.0
+        };
+        let bypass_pressure = if self.pressure_bypasses > 0 || self.backpressure_events > 0 {
+            0.25
+        } else {
+            0.0
+        };
+        self.pressure_score = (self.occupancy_ratio.max(pinned_ratio) + reload_pressure + bypass_pressure)
+            .clamp(0.0, 2.0);
+        self.pressure_level =
+            CachePressureLevel::from_score(self.pressure_score, self.is_over_budget);
+    }
+
     /// Merge another snapshot into `self` for aggregate cache reporting.
     pub fn accumulate(&mut self, other: &Self) {
         self.budget_bytes = self.budget_bytes.saturating_add(other.budget_bytes);
+        self.baseline_budget_bytes = self
+            .baseline_budget_bytes
+            .saturating_add(other.baseline_budget_bytes);
+        self.borrowed_bytes = self.borrowed_bytes.saturating_add(other.borrowed_bytes);
+        self.lent_bytes = self.lent_bytes.saturating_add(other.lent_bytes);
         self.resident_bytes = self.resident_bytes.saturating_add(other.resident_bytes);
         self.pinned_resident_bytes = self
             .pinned_resident_bytes
@@ -327,6 +883,12 @@ impl CacheMetricsSnapshot {
         self.pinned_evicted_bytes = self
             .pinned_evicted_bytes
             .saturating_add(other.pinned_evicted_bytes);
+        self.in_flight_reserved_bytes = self
+            .in_flight_reserved_bytes
+            .saturating_add(other.in_flight_reserved_bytes);
+        self.in_flight_reservations = self
+            .in_flight_reservations
+            .saturating_add(other.in_flight_reservations);
         self.effective_live_bytes = self
             .effective_live_bytes
             .saturating_add(other.effective_live_bytes);
@@ -345,9 +907,19 @@ impl CacheMetricsSnapshot {
         };
         self.evictions = self.evictions.saturating_add(other.evictions);
         self.pinned_evictions = self.pinned_evictions.saturating_add(other.pinned_evictions);
+        self.reclaim_evictions = self
+            .reclaim_evictions
+            .saturating_add(other.reclaim_evictions);
         self.oversized_bypasses = self
             .oversized_bypasses
             .saturating_add(other.oversized_bypasses);
+        self.pressure_bypasses = self
+            .pressure_bypasses
+            .saturating_add(other.pressure_bypasses);
+        self.backpressure_events = self
+            .backpressure_events
+            .saturating_add(other.backpressure_events);
+        self.borrow_grants = self.borrow_grants.saturating_add(other.borrow_grants);
         self.over_budget_events = self
             .over_budget_events
             .saturating_add(other.over_budget_events);
@@ -357,7 +929,31 @@ impl CacheMetricsSnapshot {
         self.reload_bytes = self.reload_bytes.saturating_add(other.reload_bytes);
         self.reload_us_sum = self.reload_us_sum.saturating_add(other.reload_us_sum);
         self.invalidations = self.invalidations.saturating_add(other.invalidations);
+        self.recompute_pressure();
     }
+}
+
+/// Workspace-wide summary of shared cache pool budgets, borrowing, in-flight reservations,
+/// and pressure state (`#381`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCachePoolSummary {
+    pub mode: WorkspaceCacheMode,
+    pub host_tier: HostMemoryTier,
+    pub configured_budget_bytes: u64,
+    pub effective_budget_bytes: u64,
+    pub total_resident_bytes: u64,
+    pub total_pinned_bytes: u64,
+    pub total_in_flight_reserved_bytes: u64,
+    pub total_borrowed_bytes: u64,
+    pub total_borrow_grants: u64,
+    pub total_reclaim_evictions: u64,
+    pub total_pressure_bypasses: u64,
+    pub total_backpressure_events: u64,
+    #[serde(default)]
+    pub retained_overhead_bytes: u64,
+    pub pressure_score: f64,
+    pub pressure_level: CachePressureLevel,
 }
 
 /// Non-evictable authoritative and structural baseline memory attribution for one workspace.
@@ -567,11 +1163,15 @@ impl BaselineMemoryBreakdown {
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceMemoryReport {
     pub budgets: WorkspaceCacheBudgets,
+    #[serde(default)]
+    pub cache_pool: WorkspaceCachePoolSummary,
     pub baseline: BaselineMemoryBreakdown,
     pub caches: Vec<CacheMetricsSnapshot>,
     pub total_cache_budget_bytes: u64,
     pub total_cache_resident_bytes: u64,
     pub total_cache_pinned_bytes: u64,
+    #[serde(default)]
+    pub total_in_flight_reserved_bytes: u64,
     pub total_cache_effective_live_bytes: u64,
     pub total_attributed_live_bytes: u64,
     pub any_over_budget: bool,
@@ -582,6 +1182,10 @@ pub struct WorkspaceMemoryReport {
     pub total_evictions: u64,
     pub total_pinned_evictions: u64,
     pub total_oversized_bypasses: u64,
+    #[serde(default)]
+    pub total_pressure_bypasses: u64,
+    #[serde(default)]
+    pub total_backpressure_events: u64,
     pub total_over_budget_events: u64,
     pub total_reloads: u64,
     pub total_reload_bytes: u64,
@@ -593,6 +1197,24 @@ impl WorkspaceMemoryReport {
     /// Assemble a report from baseline breakdown and per-cache snapshots.
     pub fn build(
         budgets: WorkspaceCacheBudgets,
+        baseline: BaselineMemoryBreakdown,
+        caches: Vec<CacheMetricsSnapshot>,
+    ) -> Self {
+        let configured = budgets.total_memory_budget_bytes() as u64;
+        let summary = WorkspaceCachePoolSummary {
+            mode: WorkspaceCacheMode::Adaptive,
+            host_tier: HostMemoryTier::detect(),
+            configured_budget_bytes: configured,
+            effective_budget_bytes: configured,
+            ..WorkspaceCachePoolSummary::default()
+        };
+        Self::build_with_pool(budgets, summary, baseline, caches)
+    }
+
+    /// Assemble a report with an explicit [`WorkspaceCachePoolSummary`].
+    pub fn build_with_pool(
+        budgets: WorkspaceCacheBudgets,
+        mut cache_pool: WorkspaceCachePoolSummary,
         mut baseline: BaselineMemoryBreakdown,
         mut caches: Vec<CacheMetricsSnapshot>,
     ) -> Self {
@@ -601,6 +1223,7 @@ impl WorkspaceMemoryReport {
         let mut total_cache_budget_bytes = 0u64;
         let mut total_cache_resident_bytes = 0u64;
         let mut total_cache_pinned_bytes = 0u64;
+        let mut total_in_flight_reserved_bytes = 0u64;
         let mut total_cache_effective_live_bytes = 0u64;
         let mut over_budget_caches = Vec::new();
         let mut total_hits = 0u64;
@@ -608,19 +1231,36 @@ impl WorkspaceMemoryReport {
         let mut total_evictions = 0u64;
         let mut total_pinned_evictions = 0u64;
         let mut total_oversized_bypasses = 0u64;
+        let mut total_pressure_bypasses = 0u64;
+        let mut total_backpressure_events = 0u64;
         let mut total_over_budget_events = 0u64;
         let mut total_reloads = 0u64;
         let mut total_reload_bytes = 0u64;
         let mut total_reload_us = 0u64;
         let mut total_invalidations = 0u64;
+        let mut pool_resident = 0u64;
+        let mut pool_pinned = 0u64;
+        let mut pool_in_flight = 0u64;
+        let mut pool_borrowed = 0u64;
+        let mut pool_borrow_grants = 0u64;
+        let mut pool_reclaim_evictions = 0u64;
+        let mut pool_pressure_bypasses = 0u64;
+        let mut pool_backpressure_events = 0u64;
 
-        for c in &caches {
+        for c in &mut caches {
+            if c.baseline_budget_bytes == 0 && c.budget_bytes > 0 && c.borrowed_bytes == 0 && c.lent_bytes == 0 {
+                c.baseline_budget_bytes = c.budget_bytes;
+            }
+            c.recompute_pressure();
             total_cache_budget_bytes = total_cache_budget_bytes.saturating_add(c.budget_bytes);
             total_cache_resident_bytes =
                 total_cache_resident_bytes.saturating_add(c.resident_bytes);
-            total_cache_pinned_bytes = total_cache_pinned_bytes
-                .saturating_add(c.pinned_resident_bytes)
+            let pinned = c
+                .pinned_resident_bytes
                 .saturating_add(c.pinned_evicted_bytes);
+            total_cache_pinned_bytes = total_cache_pinned_bytes.saturating_add(pinned);
+            total_in_flight_reserved_bytes =
+                total_in_flight_reserved_bytes.saturating_add(c.in_flight_reserved_bytes);
             total_cache_effective_live_bytes =
                 total_cache_effective_live_bytes.saturating_add(c.effective_live_bytes);
             if c.is_over_budget {
@@ -632,13 +1272,58 @@ impl WorkspaceMemoryReport {
             total_pinned_evictions = total_pinned_evictions.saturating_add(c.pinned_evictions);
             total_oversized_bypasses =
                 total_oversized_bypasses.saturating_add(c.oversized_bypasses);
+            total_pressure_bypasses =
+                total_pressure_bypasses.saturating_add(c.pressure_bypasses);
+            total_backpressure_events =
+                total_backpressure_events.saturating_add(c.backpressure_events);
             total_over_budget_events =
                 total_over_budget_events.saturating_add(c.over_budget_events);
             total_reloads = total_reloads.saturating_add(c.reloads);
             total_reload_bytes = total_reload_bytes.saturating_add(c.reload_bytes);
             total_reload_us = total_reload_us.saturating_add(c.reload_us_sum);
             total_invalidations = total_invalidations.saturating_add(c.invalidations);
+
+            if CacheSlotId::from_name(&c.name).is_some() {
+                pool_resident = pool_resident.saturating_add(c.resident_bytes);
+                pool_pinned = pool_pinned.saturating_add(pinned);
+                pool_in_flight = pool_in_flight.saturating_add(c.in_flight_reserved_bytes);
+                pool_borrowed = pool_borrowed.saturating_add(c.borrowed_bytes);
+                pool_borrow_grants = pool_borrow_grants.saturating_add(c.borrow_grants);
+                pool_reclaim_evictions =
+                    pool_reclaim_evictions.saturating_add(c.reclaim_evictions);
+                pool_pressure_bypasses =
+                    pool_pressure_bypasses.saturating_add(c.pressure_bypasses);
+                pool_backpressure_events =
+                    pool_backpressure_events.saturating_add(c.backpressure_events);
+            }
         }
+
+        cache_pool.total_resident_bytes = pool_resident;
+        cache_pool.total_pinned_bytes = pool_pinned;
+        cache_pool.total_in_flight_reserved_bytes = pool_in_flight;
+        cache_pool.total_borrowed_bytes = pool_borrowed;
+        cache_pool.total_borrow_grants = cache_pool.total_borrow_grants.max(pool_borrow_grants);
+        cache_pool.total_reclaim_evictions =
+            cache_pool.total_reclaim_evictions.max(pool_reclaim_evictions);
+        cache_pool.total_pressure_bypasses =
+            cache_pool.total_pressure_bypasses.max(pool_pressure_bypasses);
+        cache_pool.total_backpressure_events = cache_pool
+            .total_backpressure_events
+            .max(pool_backpressure_events);
+        let pool_live = pool_resident
+            .saturating_add(pool_in_flight);
+        let pool_ratio = if cache_pool.effective_budget_bytes > 0 {
+            pool_live as f64 / cache_pool.effective_budget_bytes as f64
+        } else if pool_live > 0 {
+            1.0
+        } else {
+            0.0
+        };
+        cache_pool.pressure_score = cache_pool.pressure_score.max(pool_ratio).clamp(0.0, 2.0);
+        cache_pool.pressure_level = CachePressureLevel::from_score(
+            cache_pool.pressure_score,
+            pool_live > cache_pool.effective_budget_bytes && cache_pool.effective_budget_bytes > 0,
+        );
 
         let lookups = total_hits.saturating_add(total_misses);
         let overall_hit_rate = if lookups > 0 {
@@ -651,11 +1336,13 @@ impl WorkspaceMemoryReport {
             .saturating_add(total_cache_effective_live_bytes);
         Self {
             budgets,
+            cache_pool,
             baseline,
             caches,
             total_cache_budget_bytes,
             total_cache_resident_bytes,
             total_cache_pinned_bytes,
+            total_in_flight_reserved_bytes,
             total_cache_effective_live_bytes,
             total_attributed_live_bytes,
             any_over_budget: !over_budget_caches.is_empty(),
@@ -666,6 +1353,8 @@ impl WorkspaceMemoryReport {
             total_evictions,
             total_pinned_evictions,
             total_oversized_bypasses,
+            total_pressure_bypasses,
+            total_backpressure_events,
             total_over_budget_events,
             total_reloads,
             total_reload_bytes,
@@ -840,6 +1529,93 @@ impl WorkspaceMemoryReport {
                 c.invalidations
             );
         }
+        let _ = writeln!(
+            out,
+            "# HELP ket_cache_reload_us_total Cumulative reload microseconds per evictable cache."
+        );
+        let _ = writeln!(out, "# TYPE ket_cache_reload_us_total counter");
+        for c in &self.caches {
+            let name = escape_prom_label(&c.name);
+            let _ = writeln!(
+                out,
+                "ket_cache_reload_us_total{{cache=\"{name}\"}} {}",
+                c.reload_us_sum
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ket_cache_bypasses_total Total cache admission bypasses by reason."
+        );
+        let _ = writeln!(out, "# TYPE ket_cache_bypasses_total counter");
+        for c in &self.caches {
+            let name = escape_prom_label(&c.name);
+            let _ = writeln!(
+                out,
+                "ket_cache_bypasses_total{{cache=\"{name}\",reason=\"oversized\"}} {}",
+                c.oversized_bypasses
+            );
+            let _ = writeln!(
+                out,
+                "ket_cache_bypasses_total{{cache=\"{name}\",reason=\"pressure\"}} {}",
+                c.pressure_bypasses
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ket_cache_borrowed_bytes Capacity currently borrowed above baseline share."
+        );
+        let _ = writeln!(out, "# TYPE ket_cache_borrowed_bytes gauge");
+        for c in &self.caches {
+            let name = escape_prom_label(&c.name);
+            let _ = writeln!(
+                out,
+                "ket_cache_borrowed_bytes{{cache=\"{name}\"}} {}",
+                c.borrowed_bytes
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ket_cache_in_flight_reserved_bytes Bytes reserved by in-flight loads per cache."
+        );
+        let _ = writeln!(out, "# TYPE ket_cache_in_flight_reserved_bytes gauge");
+        for c in &self.caches {
+            let name = escape_prom_label(&c.name);
+            let _ = writeln!(
+                out,
+                "ket_cache_in_flight_reserved_bytes{{cache=\"{name}\"}} {}",
+                c.in_flight_reserved_bytes
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ket_cache_pressure_score Normalized pressure score per evictable cache."
+        );
+        let _ = writeln!(out, "# TYPE ket_cache_pressure_score gauge");
+        for c in &self.caches {
+            let name = escape_prom_label(&c.name);
+            let _ = writeln!(
+                out,
+                "ket_cache_pressure_score{{cache=\"{name}\"}} {:.4}",
+                c.pressure_score
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ket_workspace_cache_pool_budget_bytes Shared workspace cache pool configured and effective bytes."
+        );
+        let _ = writeln!(out, "# TYPE ket_workspace_cache_pool_budget_bytes gauge");
+        let _ = writeln!(
+            out,
+            "ket_workspace_cache_pool_budget_bytes{{kind=\"configured\",mode=\"{}\"}} {}",
+            self.cache_pool.mode.as_str(),
+            self.cache_pool.configured_budget_bytes
+        );
+        let _ = writeln!(
+            out,
+            "ket_workspace_cache_pool_budget_bytes{{kind=\"effective\",mode=\"{}\"}} {}",
+            self.cache_pool.mode.as_str(),
+            self.cache_pool.effective_budget_bytes
+        );
         out
     }
 }
@@ -872,7 +1648,9 @@ pub struct BoundedArcLru<K, T> {
     misses: u64,
     evictions: u64,
     pinned_evictions: u64,
+    reclaim_evictions: u64,
     oversized_bypasses: u64,
+    pressure_bypasses: u64,
     over_budget_events: u64,
     reloads: u64,
     reload_bytes: u64,
@@ -899,7 +1677,9 @@ where
             misses: 0,
             evictions: 0,
             pinned_evictions: 0,
+            reclaim_evictions: 0,
             oversized_bypasses: 0,
+            pressure_bypasses: 0,
             over_budget_events: 0,
             reloads: 0,
             reload_bytes: 0,
@@ -921,6 +1701,11 @@ where
     /// Return current indexed entry count.
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Return total hits recorded by this cache.
+    pub const fn hits_count(&self) -> u64 {
+        self.hits
     }
 
     /// Return total reloads of previously evicted entries.
@@ -948,6 +1733,95 @@ where
         self.max_bytes = new_max_bytes;
         self.prune_dead_pinned();
         self.evict_to_fit(0);
+    }
+
+    /// Update the configured byte limit without forcing eviction yet (used right before insert).
+    pub const fn set_max_bytes_limit_only(&mut self, new_max_bytes: usize) {
+        self.max_bytes = new_max_bytes;
+    }
+
+    /// Record an explicit pressure-driven admission bypass while tracking live pinned readers.
+    pub fn record_pressure_bypass(&mut self, value: &Arc<T>, byte_cost: usize) {
+        self.prune_dead_pinned();
+        let cost = byte_cost.max(64);
+        self.pressure_bypasses = self.pressure_bypasses.saturating_add(1);
+        self.over_budget_events = self.over_budget_events.saturating_add(1);
+        if Arc::strong_count(value) > 1 {
+            self.pinned_evicted.push((Arc::downgrade(value), cost));
+        }
+    }
+
+    /// Record an explicit oversized or zero-cache admission bypass while tracking live pinned readers.
+    pub fn record_oversized_bypass(&mut self, value: &Arc<T>, byte_cost: usize) {
+        self.prune_dead_pinned();
+        let cost = byte_cost.max(64);
+        self.oversized_bypasses = self.oversized_bypasses.saturating_add(1);
+        self.over_budget_events = self.over_budget_events.saturating_add(1);
+        if Arc::strong_count(value) > 1 {
+            self.pinned_evicted.push((Arc::downgrade(value), cost));
+        }
+    }
+
+    /// Reclaim unpinned LRU entries until resident bytes are at most `target_bytes`,
+    /// never evicting entries currently pinned by active external `Arc` readers.
+    /// Returns the number of resident bytes actually freed.
+    pub fn evict_unpinned_to_bytes(&mut self, target_bytes: usize) -> usize {
+        self.prune_dead_pinned();
+        let before = self.cur_bytes;
+        if self.cur_bytes <= target_bytes {
+            return 0;
+        }
+        let mut deferred_pinned: Vec<(u64, K)> = Vec::new();
+        while self.cur_bytes > target_bytes {
+            let Some((evict_tick, evict_key)) = self.order.pop_first() else {
+                break;
+            };
+            let is_match = self
+                .entries
+                .get(&evict_key)
+                .is_some_and(|(_, _, tick)| *tick == evict_tick);
+            if !is_match {
+                continue;
+            }
+            let is_pinned = self
+                .entries
+                .get(&evict_key)
+                .is_some_and(|(arc, _, _)| Arc::strong_count(arc) > 1);
+            if is_pinned {
+                deferred_pinned.push((evict_tick, evict_key));
+                continue;
+            }
+            if let Some((_, evict_cost, _)) = self.entries.remove(&evict_key) {
+                self.cur_bytes = self.cur_bytes.saturating_sub(evict_cost);
+                self.evictions = self.evictions.saturating_add(1);
+                self.reclaim_evictions = self.reclaim_evictions.saturating_add(1);
+                self.record_evicted_key_hash(&evict_key);
+            }
+        }
+        for pair in deferred_pinned {
+            self.order.insert(pair);
+        }
+        self.shrink_entries_if_sparse();
+        before.saturating_sub(self.cur_bytes)
+    }
+
+    /// Return current live accounting tuple `(resident, pinned_resident, pinned_evicted, reloads, reload_us)`.
+    pub fn live_accounting(&mut self) -> (usize, usize, usize, u64, u64) {
+        self.prune_dead_pinned();
+        let mut pinned_resident = 0usize;
+        for (arc, cost, _) in self.entries.values() {
+            if Arc::strong_count(arc) > 1 {
+                pinned_resident = pinned_resident.saturating_add(*cost);
+            }
+        }
+        let pinned_evicted = self.pinned_evicted_bytes();
+        (
+            self.cur_bytes,
+            pinned_resident,
+            pinned_evicted,
+            self.reloads,
+            self.reload_us_sum,
+        )
     }
 
     /// Lookup `key`, updating recency and hit/miss counters.
@@ -1060,6 +1934,7 @@ where
         }
         self.order.clear();
         self.cur_bytes = 0;
+        self.shrink_entries_if_sparse();
         if had_entries {
             self.invalidations = self.invalidations.saturating_add(1);
         }
@@ -1092,12 +1967,18 @@ where
         } else {
             0.0
         };
-        CacheMetricsSnapshot {
+        let mut snap = CacheMetricsSnapshot {
             name: name.into(),
             budget_bytes,
+            baseline_budget_bytes: budget_bytes,
+            hard_limit_bytes: None,
+            borrowed_bytes: 0,
+            lent_bytes: 0,
             resident_bytes,
             pinned_resident_bytes,
             pinned_evicted_bytes,
+            in_flight_reserved_bytes: 0,
+            in_flight_reservations: 0,
             effective_live_bytes,
             entry_count: self.entries.len(),
             pinned_entry_count,
@@ -1107,14 +1988,23 @@ where
             hit_rate,
             evictions: self.evictions,
             pinned_evictions: self.pinned_evictions,
+            reclaim_evictions: self.reclaim_evictions,
             oversized_bypasses: self.oversized_bypasses,
+            pressure_bypasses: self.pressure_bypasses,
+            backpressure_events: 0,
+            borrow_grants: 0,
             over_budget_events: self.over_budget_events,
             is_over_budget: effective_live_bytes > budget_bytes,
             reloads: self.reloads,
             reload_bytes: self.reload_bytes,
             reload_us_sum: self.reload_us_sum,
             invalidations: self.invalidations,
-        }
+            occupancy_ratio: 0.0,
+            pressure_score: 0.0,
+            pressure_level: CachePressureLevel::Normal,
+        };
+        snap.recompute_pressure();
+        snap
     }
 
     fn prune_dead_pinned(&mut self) {
@@ -1191,6 +2081,15 @@ where
         }
         for pair in remaining_pinned {
             self.order.insert(pair);
+        }
+        self.shrink_entries_if_sparse();
+    }
+
+    fn shrink_entries_if_sparse(&mut self) {
+        let len = self.entries.len();
+        if self.entries.capacity() > len.saturating_mul(4).saturating_add(256) {
+            self.entries
+                .shrink_to(len.saturating_mul(2).saturating_add(64));
         }
     }
 }
@@ -1401,12 +2300,18 @@ impl<T> TenantBoundedArcLru<T> {
         } else {
             0.0
         };
-        CacheMetricsSnapshot {
+        let mut snap = CacheMetricsSnapshot {
             name: name.into(),
             budget_bytes,
+            baseline_budget_bytes: budget_bytes,
+            hard_limit_bytes: Some(budget_bytes),
+            borrowed_bytes: 0,
+            lent_bytes: 0,
             resident_bytes,
             pinned_resident_bytes,
             pinned_evicted_bytes,
+            in_flight_reserved_bytes: 0,
+            in_flight_reservations: 0,
             effective_live_bytes,
             entry_count: self.entries.len(),
             pinned_entry_count,
@@ -1416,14 +2321,23 @@ impl<T> TenantBoundedArcLru<T> {
             hit_rate,
             evictions: self.evictions,
             pinned_evictions: self.pinned_evictions,
+            reclaim_evictions: 0,
             oversized_bypasses: self.oversized_bypasses,
+            pressure_bypasses: 0,
+            backpressure_events: 0,
+            borrow_grants: 0,
             over_budget_events: self.over_budget_events,
             is_over_budget: effective_live_bytes > budget_bytes,
             reloads: self.reloads,
             reload_bytes: self.reload_bytes,
             reload_us_sum: self.reload_us_sum,
             invalidations: self.invalidations,
-        }
+            occupancy_ratio: 0.0,
+            pressure_score: 0.0,
+            pressure_level: CachePressureLevel::Normal,
+        };
+        snap.recompute_pressure();
+        snap
     }
 
     fn prune_dead_pinned(&mut self) {
