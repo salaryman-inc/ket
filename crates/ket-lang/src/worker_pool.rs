@@ -1020,7 +1020,7 @@ pub(crate) fn measure_pid_memory_bytes(pid: u32) -> Option<u64> {
 
 /// Fallback when OS child RSS measurement is not supported without unsafe FFI.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn measure_pid_memory_bytes(_pid: u32) -> Option<u64> {
+pub(crate) const fn measure_pid_memory_bytes(_pid: u32) -> Option<u64> {
     None
 }
 
