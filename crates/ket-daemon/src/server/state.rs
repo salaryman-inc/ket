@@ -49,26 +49,27 @@ const MIN_BROADCAST_CAPACITY: usize = 128;
 /// Structured scope and history metadata indexed alongside each [`KetEvent`] for
 /// scoped MCP subscriptions and bounded `ket_changes` replay.
 #[derive(Debug, Clone, Default)]
-pub(super) struct EventScopeMetadata {
-    pub(super) frontier: String,
-    pub(super) previous_frontier: Option<String>,
-    pub(super) changed_node_ids: BTreeSet<NodeId>,
-    pub(super) removed_node_ids: BTreeSet<NodeId>,
-    pub(super) touched_symbols: BTreeSet<String>,
-    pub(super) touched_modules: BTreeSet<String>,
-    pub(super) touched_tracks: BTreeSet<String>,
-    pub(super) touched_goal_ids: BTreeSet<String>,
-    pub(super) touched_proposals: BTreeSet<String>,
-    pub(super) touched_patch_ids: BTreeSet<PatchId>,
-    pub(super) history_rewritten: bool,
-    pub(super) access_changed: bool,
+pub(crate) struct EventScopeMetadata {
+    pub(crate) frontier: String,
+    pub(crate) previous_frontier: Option<String>,
+    pub(crate) changed_node_ids: BTreeSet<NodeId>,
+    pub(crate) removed_node_ids: BTreeSet<NodeId>,
+    pub(crate) touched_symbols: BTreeSet<String>,
+    pub(crate) touched_modules: BTreeSet<String>,
+    pub(crate) touched_tracks: BTreeSet<String>,
+    pub(crate) touched_goal_ids: BTreeSet<String>,
+    pub(crate) touched_proposals: BTreeSet<String>,
+    pub(crate) touched_patch_ids: BTreeSet<PatchId>,
+    pub(crate) touched_lens_ids: BTreeSet<String>,
+    pub(crate) history_rewritten: bool,
+    pub(crate) access_changed: bool,
 }
 
 /// Replayable workspace event pairing a canonical [`KetEvent`] with internal scope metadata.
 #[derive(Debug, Clone)]
-pub(super) struct EventRecord {
-    pub(super) event: KetEvent,
-    pub(super) scope: EventScopeMetadata,
+pub(crate) struct EventRecord {
+    pub(crate) event: KetEvent,
+    pub(crate) scope: EventScopeMetadata,
 }
 
 impl EventRecord {
@@ -122,6 +123,40 @@ impl EventHub {
                 buffer: EventReplayBuffer::new(capacity),
                 tx,
             }),
+        }
+    }
+
+    pub(crate) fn from_persisted(
+        tenant: impl Into<String>,
+        stream_epoch: impl Into<String>,
+        replay_capacity: usize,
+        latest_seq: u64,
+        persisted: Vec<(u64, EventRecord)>,
+    ) -> Self {
+        let capacity = replay_capacity.max(1);
+        let (tx, _) = broadcast::channel(capacity.max(MIN_BROADCAST_CAPACITY));
+        Self {
+            tenant: tenant.into(),
+            stream_epoch: stream_epoch.into(),
+            inner: Mutex::new(EventHubInner {
+                upstream: None,
+                buffer: EventReplayBuffer::from_persisted(capacity, latest_seq, persisted),
+                tx,
+            }),
+        }
+    }
+
+    pub(crate) fn push_persisted_record(&self, record: EventRecord) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = record.event.seq;
+        if guard.buffer.push_with_seq(seq, record.clone()) {
+            if record.event.event_type == "upstream.frontier" {
+                guard.upstream = Some(record.event.payload.clone());
+            }
+            let _ = guard.tx.send(record);
         }
     }
 
@@ -327,41 +362,41 @@ fn approx_json_bytes(val: &Value) -> usize {
 /// A structurally shared graph and its matching metadata, published as one unit.
 /// Reads never acquire the solver's workspace mutex or the cross-process file lock.
 pub(crate) struct Snapshot {
-    proposal_feedback_count: usize,
+    pub(crate) proposal_feedback_count: usize,
     view_cache: Mutex<BoundedArcLru<SnapshotViewKind, Value>>,
-    pub(super) pending_patch_ids: Vec<String>,
-    pub(super) active_causal_conflicts: Vec<ket_core::CausalConflict>,
-    quarantined_patches: Value,
+    pub(crate) pending_patch_ids: Vec<String>,
+    pub(crate) active_causal_conflicts: Vec<ket_core::CausalConflict>,
+    pub(crate) quarantined_patches: Value,
     log_integrity: Value,
     secret_audit: Value,
     registry: Arc<LanguageRegistry>,
     historical_witnesses: Mutex<BoundedArcLru<String, DiscoveredWitnessIndex>>,
-    pub(super) releases: crate::releases::Releases,
-    pub(super) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
-    pub(super) tracks: Value,
-    pub(super) goals: Value,
-    pub(super) frontier: String,
-    pub(super) graph: SemanticGraph,
-    pub(super) tips: Vec<String>,
+    pub(crate) releases: crate::releases::Releases,
+    pub(crate) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
+    pub(crate) tracks: Value,
+    pub(crate) goals: Value,
+    pub(crate) frontier: String,
+    pub(crate) graph: SemanticGraph,
+    pub(crate) tips: Vec<String>,
     tracking: ReadTracking,
     search_index: SearchIndexCache,
     read_context: ReadContextData,
     authority: ReadAuthoritySnapshot,
-    pub(super) authority_fingerprint: String,
-    pub(super) excised: BTreeSet<String>,
-    pub(super) finality: ket_core::FinalityController,
-    pub(super) patch_meta: BTreeMap<String, (String, ket_core::PatchCorrelation)>,
-    pub(super) patch_targets: BTreeMap<PatchId, BTreeSet<NodeId>>,
-    pub(super) proposal_journal_events: BTreeMap<String, Vec<KetEvent>>,
-    latest_patch_id: Option<String>,
-    pub(super) store_root: PathBuf,
+    pub(crate) authority_fingerprint: String,
+    pub(crate) excised: BTreeSet<String>,
+    pub(crate) finality: ket_core::FinalityController,
+    pub(crate) patch_meta: BTreeMap<String, (String, ket_core::PatchCorrelation)>,
+    pub(crate) patch_targets: BTreeMap<PatchId, BTreeSet<NodeId>>,
+    pub(crate) proposal_journal_events: BTreeMap<String, Vec<KetEvent>>,
+    pub(crate) latest_patch_id: Option<String>,
+    pub(crate) store_root: PathBuf,
     fingerprint: WorkspaceDirFingerprint,
     frontier_index: usize,
     log_entry_count: usize,
-    pub(super) frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
-    frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
-    pub(super) active_superpositions: Vec<SuperpositionNode>,
-    escalations: Vec<Value>,
+    pub(crate) frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
+    pub(crate) frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
+    pub(crate) active_superpositions: Vec<SuperpositionNode>,
+    pub(crate) escalations: Vec<Value>,
     node_provenance: BTreeMap<NodeId, NodeChangeProvenance>,
     pub(crate) revision: String,
 }
