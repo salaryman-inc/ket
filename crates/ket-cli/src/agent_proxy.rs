@@ -2251,10 +2251,7 @@ mod tests {
                 caller.actor_id(),
                 &NegotiationOffer::default_v1(),
                 &clock,
-                BoundedWaitPolicy {
-                    readiness_timeout_ms: 200,
-                    ..BoundedWaitPolicy::default()
-                },
+                BoundedWaitPolicy::default(),
                 false,
             )
             .map_err(|e| e.to_string())?;
