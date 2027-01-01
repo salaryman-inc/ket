@@ -1022,6 +1022,7 @@ impl StagedRepoIngest {
         if let Some(graph) = self.fallback_graph.take() {
             return Ok(graph);
         }
+        let mut interner = ket_core::ScopedNodeInterner::new();
         let mut arcs = Vec::with_capacity(self.total_node_count());
         let links = &self.links;
         self.spool.for_each_block_nodes(cancel, |nodes| {
@@ -1031,6 +1032,7 @@ impl StagedRepoIngest {
                 }
                 let mut owned = node.clone();
                 links.apply_to_node(&mut owned);
+                interner.intern_node(&mut owned);
                 arcs.push(std::sync::Arc::new(owned));
             }
             Ok(())
@@ -1064,8 +1066,10 @@ impl StagedRepoIngest {
                     }
                 }
             }
+            interner.intern_node(&mut node);
             arcs.push(std::sync::Arc::new(node));
         }
+        drop(interner);
         Ok(SemanticGraph::from_arcs(arcs).with_project_root(root_dir))
     }
 }
