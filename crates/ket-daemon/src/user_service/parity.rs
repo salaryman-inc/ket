@@ -12,8 +12,8 @@ use crate::{WorkspaceError, WorkspaceResult};
 use ket_core::diff::DiffQuery;
 use ket_core::{
     apply_patch_set, render_node_body, render_span_indexed, render_variant_body, CausalPatch,
-    FinalityState, GraphOp, NodeKind, PatchCorrelation, SemanticGraph, SuperpositionNode,
-    SuperpositionVariant,
+    FinalityState, GraphOp, MerkleInclusionProof, NodeId, NodeKind, PatchCorrelation,
+    SemanticGraph, SemanticNode, SuperpositionNode, SuperpositionVariant,
 };
 use ket_crypto::{allows_pattern, verify_patch_signature, CapabilityPolicy, CertDecision, CertScope, LogEntry, ShortLivedCert};
 use ket_lang::LanguageBindRequest;
@@ -27,6 +27,9 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 const LENS_MANIFEST_REL: &str = ".ket-lens/manifest.json";
+
+/// Maximum number of contiguous audit-log entries returned as bounded revert verification evidence.
+pub const MAX_REVERT_EVIDENCE_ENTRIES: usize = 2_048;
 
 /// Request payload for `lens.inspect` (`ket status` and local `ket diff`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,16 +211,33 @@ pub struct RevertPrepareRequest {
     pub operation_id: Option<String>,
 }
 
-/// Response payload for `workspace.revert.prepare`.
+/// Response payload for `workspace.revert.prepare` carrying bounded authenticated history evidence
+/// so the thin CLI client can independently validate the inverse patch before signing locally.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevertPrepareResponse {
+    /// Canonical genesis workspace identity (`ket-ws-v1:<merkle-root>`).
+    pub workspace_id: String,
     /// Unsigned inverse patch ready for local client verification and ML-DSA-87 signing.
     pub unsigned_patch: CausalPatch,
     /// Reverted patch ID.
     pub reverted_patch_id: String,
     /// Current workspace frontier when prepared.
     pub frontier: String,
+    /// Target landing track bound in `unsigned_patch.authorization`.
+    pub target_track: String,
+    /// Bounded contiguous SHA-512 hash-chained audit-log entries `0..log_entry_count`.
+    pub audit_entries: Vec<LogEntry>,
+    /// Excised patch IDs skipped during deterministic history replay.
+    #[serde(default)]
+    pub excised_patch_ids: BTreeSet<String>,
+    /// Genesis (`F0`) node preimages for touched nodes that existed at genesis.
+    #[serde(default)]
+    pub genesis_preimages: BTreeMap<NodeId, SemanticNode>,
+    /// Cryptographic `O(log_16 N)` Merkle inclusion proofs binding each entry of
+    /// `genesis_preimages` to `workspace_id`.
+    #[serde(default)]
+    pub genesis_proofs: BTreeMap<NodeId, MerkleInclusionProof>,
 }
 
 /// Action kind for `proposal.bundle` (`ket proposal export/import/review-bundle/reject-bundle/admit/submit`).
@@ -1883,6 +1903,8 @@ pub(crate) fn execute_superposition_inspect(
     };
     let expected_parents: Vec<String> = sup.variants.iter().map(|v| v.patch_id.clone()).collect();
     Ok(json!({
+        "workspaceId": ws.workspace_id(),
+        "defaultTrack": ws.default_landing_track(),
         "nodeId": sup.node_id,
         "module": sup.base.module,
         "name": sup.base.name,
@@ -2072,6 +2094,46 @@ pub(crate) fn execute_revert_prepare(
             req.patch_id
         )));
     }
+    let entry_index = entry.index;
+    let total_entries = ws.log.entries.len();
+    if total_entries > MAX_REVERT_EVIDENCE_ENTRIES {
+        return Err(WorkspaceError::resource_limit(format!(
+            "Audit log length {} for revert of {} exceeds bounded client verification limit {}",
+            total_entries,
+            req.patch_id,
+            MAX_REVERT_EVIDENCE_ENTRIES
+        )));
+    }
+    let audit_entries: Vec<LogEntry> = ws.log.entries.iter().cloned().collect();
+    if audit_entries.len() != total_entries
+        || audit_entries
+            .get(entry_index)
+            .is_none_or(|e| e.index != entry_index || e.patch.id != req.patch_id)
+    {
+        return Err(WorkspaceError::integrity_error(format!(
+            "Inconsistent audit log entries for patch {}",
+            req.patch_id
+        )));
+    }
+    let mut genesis_preimages = BTreeMap::new();
+    let mut genesis_proofs = BTreeMap::new();
+    for node_id in &touched {
+        if let Some(node) = ws.genesis_graph.get_node(node_id) {
+            let proof = ws
+                .genesis_graph
+                .prove_node_inclusion(node_id)
+                .ok_or_else(|| {
+                    WorkspaceError::integrity_error(format!(
+                        "Failed to construct genesis Merkle proof for node '{node_id}'"
+                    ))
+                })?;
+            genesis_preimages.insert((*node_id).to_owned(), node.clone());
+            genesis_proofs.insert((*node_id).to_owned(), proof);
+        }
+    }
+    let workspace_id = ws.workspace_id();
+    let target_track = ws.default_landing_track();
+    let excised_patch_ids = ws.excised_patch_ids.clone();
     let mut correlation = PatchCorrelation::default();
     if let Some(ref op_id) = req.operation_id {
         correlation
@@ -2087,14 +2149,20 @@ pub(crate) fn execute_revert_prepare(
         assumes: Vec::new(),
         ops,
         read_deps: Vec::new(),
-        target_track: None,
+        target_track: Some(target_track.clone()),
     };
     let unsigned_patch =
         build_next_lens_patch(ws, &patch_req).map_err(WorkspaceError::from_legacy_message)?;
     serde_json::to_value(RevertPrepareResponse {
+        workspace_id,
         unsigned_patch,
         reverted_patch_id: req.patch_id.clone(),
         frontier,
+        target_track,
+        audit_entries,
+        excised_patch_ids,
+        genesis_preimages,
+        genesis_proofs,
     })
     .map_err(|e| WorkspaceError::general(format!("Encode revert prepare: {e}")))
 }

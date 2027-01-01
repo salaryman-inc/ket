@@ -99,8 +99,8 @@ pub use intern::{
 };
 pub use merkle::{
     compute_root_from_shard_summaries, compute_shard_summary_from_leaves, default_sha512,
-    GraphReadTelemetry, MerkleBacking, MerkleNodeMap, MerkleShardLeaf, MerkleShardSummary,
-    MerkleValue, PersistentMap, PrehashedMerkleEntry, Sha512Fn,
+    GraphReadTelemetry, MerkleBacking, MerkleInclusionProof, MerkleNodeMap, MerkleShardLeaf,
+    MerkleShardSummary, MerkleValue, PersistentMap, PrehashedMerkleEntry, Sha512Fn,
 };
 pub use migration::{
     BilingualMigrationTracker, BilingualNode, DataWitness, EquivalenceEvidence, LivePairState,

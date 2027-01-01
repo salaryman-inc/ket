@@ -11,20 +11,30 @@ use crate::service::{
     call_signed_tool_via_service, caller_cert, caller_key_and_cert_json, select_backend_for_store,
     submit_land_with_recovery, submit_tool_with_reconciliation, SelectedStoreBackend,
 };
-use ket_core::{CausalPatch, GraphOp, SecretScopeConfig, VerificationTier};
-use ket_crypto::sign_patch;
+use ket_core::{
+    apply_patch_set, render_node_body, render_span_indexed, render_variant_body, ActorType,
+    BindingContext, CausalPatch, GraphOp, LandingAuthorization, NodeKind, PatchCorrelation,
+    SecretScopeConfig, SemanticGraph, SemanticNode, SuperpositionNode, VerificationTier,
+    BINDING_CONTEXT_VERSION,
+};
+use ket_crypto::{
+    allows_pattern, patch_digest_sha512, sign_patch, verify_patch_signature, KeyRegistry,
+    PatchLogStore,
+};
 use ket_daemon::service_ipc::CanonicalStoreIdentity;
 use ket_daemon::user_service::{
     CallerSigner, GoalsQueryRequest, InventoryRequest, LensInspectRequest,
     LensRefreshAfterResolveRequest, LensSwitchGoalRequest, ProposalBundleRequest,
-    RangeDiffRequest, RevertPrepareRequest, SuperpositionInspectRequest, UserServiceClient,
-    WorkspaceCheckoutRequest, WorkspaceLogRequest, WorkspacePlanStateRequest,
+    RangeDiffRequest, RevertPrepareRequest, RevertPrepareResponse, SuperpositionInspectRequest,
+    UserServiceClient, WorkspaceCheckoutRequest, WorkspaceLogRequest, WorkspacePlanStateRequest,
+    MAX_REVERT_EVIDENCE_ENTRIES,
 };
 use ket_daemon::{
     generate_operation_id, LensDriftReport, LensPatchOutcome, LocalLensManifest,
     RemoteFreshnessReport, SystemClock, OPERATION_ID_METADATA_KEY,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -1587,6 +1597,933 @@ fn format_resolution_rejection(result: &Value) -> String {
     }
 }
 
+/// Lightweight trust anchor loaded directly from `.ket/config.json` and `.ket/state.json`
+/// without instantiating a local workspace engine, acquiring `.ket/lock`, or launching workers.
+struct StoreTrustAnchor {
+    keys: KeyRegistry,
+    excised_patch_ids: BTreeSet<String>,
+    default_landing_track: Option<String>,
+    log_tip: Option<String>,
+    log_entry_count: Option<usize>,
+    known_frontiers: BTreeSet<String>,
+}
+
+fn load_store_trust_anchor(store_root: &Path) -> Result<StoreTrustAnchor, String> {
+    let ket_dir = store_root.join(".ket");
+    let config_path = ket_dir.join("config.json");
+    let config_raw = fs::read(&config_path)
+        .map_err(|e| format!("Read store config {}: {e}", config_path.display()))?;
+    let config: Value = serde_json::from_slice(&config_raw)
+        .map_err(|e| format!("Parse store config {}: {e}", config_path.display()))?;
+    let mut keys = KeyRegistry::default();
+    if let Some(map) = config.get("publicKeys").and_then(Value::as_object) {
+        for (actor, b64) in map {
+            if let Some(pk) = b64.as_str() {
+                keys.register_public_key(actor, pk);
+            }
+        }
+    }
+    if let Some(certs) = config
+        .pointer("/access/issuedCerts")
+        .and_then(Value::as_object)
+    {
+        for cert_val in certs.values() {
+            if let (Some(actor), Some(pk)) = (
+                cert_val.get("actorId").and_then(Value::as_str),
+                cert_val.get("subjectPublicKeyB64").and_then(Value::as_str),
+            ) {
+                if keys.get(actor).is_none() {
+                    keys.register_public_key(actor, pk);
+                }
+            }
+        }
+    }
+    let config_default_track = config
+        .pointer("/tracks/defaultLanding")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut excised_patch_ids = BTreeSet::new();
+    let mut state_default_track = None;
+    let mut log_tip = None;
+    let mut log_entry_count = None;
+    let mut known_frontiers = BTreeSet::new();
+    let state_path = ket_dir.join("state.json");
+    if state_path.is_file() {
+        let state_raw = fs::read(&state_path)
+            .map_err(|e| format!("Read store state {}: {e}", state_path.display()))?;
+        let state: Value = serde_json::from_slice(&state_raw)
+            .map_err(|e| format!("Parse store state {}: {e}", state_path.display()))?;
+        if let Some(arr) = state.get("excisedPatchIds").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(pid) = item.as_str() {
+                    excised_patch_ids.insert(pid.to_owned());
+                }
+            }
+        }
+        state_default_track = state
+            .get("defaultLanding")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        log_tip = state
+            .get("logTip")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        log_entry_count = state
+            .get("logEntryCount")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        if let Some(tips) = state.get("frontierTips").and_then(Value::as_object) {
+            for frontier_id in tips.keys() {
+                known_frontiers.insert(frontier_id.clone());
+            }
+        }
+    }
+
+    Ok(StoreTrustAnchor {
+        keys,
+        excised_patch_ids,
+        default_landing_track: state_default_track.or(config_default_track),
+        log_tip,
+        log_entry_count,
+        known_frontiers,
+    })
+}
+
+fn validate_landing_authorization<'a>(
+    patch: &'a CausalPatch,
+    expected_workspace_id: &str,
+    expected_target_track: Option<&str>,
+    caller_signer: &CallerSigner,
+) -> Result<&'a LandingAuthorization, String> {
+    let auth = patch
+        .authorization
+        .as_ref()
+        .ok_or("Prepared patch is missing required LandingAuthorization")?;
+    if auth.version != 1 {
+        return Err(format!(
+            "Unsupported LandingAuthorization version {} (expected 1)",
+            auth.version
+        ));
+    }
+    if auth.workspace_id != expected_workspace_id {
+        return Err(format!(
+            "Prepared LandingAuthorization workspaceId '{}' does not match bound store '{}'",
+            auth.workspace_id, expected_workspace_id
+        ));
+    }
+    if auth.solve_mode != "immediate" {
+        return Err(format!(
+            "Unexpected LandingAuthorization solveMode '{}' (expected 'immediate')",
+            auth.solve_mode
+        ));
+    }
+    if auth.target_track.trim().is_empty() {
+        return Err("Prepared LandingAuthorization has empty targetTrack".into());
+    }
+    if let Some(expected_track) = expected_target_track {
+        if auth.target_track != expected_track {
+            return Err(format!(
+                "Prepared LandingAuthorization targetTrack '{}' does not match expected track '{}'",
+                auth.target_track, expected_track
+            ));
+        }
+    }
+    if !patch.co_signed && (auth.cosigner_id.is_some() || auth.cosignature.is_some()) {
+        return Err("Prepared LandingAuthorization contains unexpected co-signer fields".into());
+    }
+    let expected_digest = patch_digest_sha512(patch)?;
+    if auth.patch_digest_sha512 != expected_digest {
+        return Err(
+            "Prepared LandingAuthorization patchDigestSha512 does not match patch contents".into(),
+        );
+    }
+    if let Some(cert) = caller_cert(caller_signer) {
+        if let Some(scope) = cert.scope.as_ref() {
+            if !allows_pattern(&scope.allowed_tracks, &auth.target_track) {
+                return Err(format!(
+                    "Prepared targetTrack '{}' is outside caller certificate scope",
+                    auth.target_track
+                ));
+            }
+        }
+    }
+    Ok(auth)
+}
+
+fn validate_caller_module_scope(caller_signer: &CallerSigner, module: &str) -> Result<(), String> {
+    if let Some(cert) = caller_cert(caller_signer) {
+        if let Some(scope) = cert.scope.as_ref() {
+            let allowed = allows_pattern(&scope.allowed_modules, module)
+                || (module.contains("__")
+                    && allows_pattern(&scope.allowed_modules, &module.replace("__", "/")))
+                || (module.contains('/')
+                    && allows_pattern(&scope.allowed_modules, &module.replace('/', "__")));
+            if !allowed {
+                return Err(format!(
+                    "Prepared mutation on module '{module}' is outside caller certificate scope"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+enum ExpectedInverseOp {
+    Exact(Box<GraphOp>),
+    RestoreNode(Box<SemanticNode>),
+}
+
+/// Independently validate a service-prepared revert patch against bounded authenticated history
+/// evidence (`audit_entries` SHA-512 chain pinned to local `state.json` `logTip` + ML-DSA-87
+/// signatures + Merkle-proven genesis preimages), workspace binding, authorization context, and
+/// exact inverse operations with zero local workspace engine.
+fn validate_prepared_revert_patch(
+    requested_patch_id: &str,
+    expected_workspace_id: &str,
+    caller_signer: &CallerSigner,
+    op_id: &str,
+    prepared: &RevertPrepareResponse,
+    trust: &StoreTrustAnchor,
+) -> Result<(), String> {
+    if prepared.workspace_id != expected_workspace_id {
+        return Err(format!(
+            "Prepared revert workspaceId '{}' does not match bound store '{}'",
+            prepared.workspace_id, expected_workspace_id
+        ));
+    }
+    let expected_genesis_root = expected_workspace_id
+        .strip_prefix("ket-ws-v1:")
+        .filter(|r| r.len() == 128 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("Bound store workspaceId is not a valid ket-ws-v1 Merkle root")?;
+    if prepared.reverted_patch_id != requested_patch_id {
+        return Err(format!(
+            "Prepared revert patchId '{}' does not match requested '{}'",
+            prepared.reverted_patch_id, requested_patch_id
+        ));
+    }
+    if prepared.frontier.trim().is_empty() {
+        return Err("Prepared revert response is missing frontier".into());
+    }
+    if !trust.known_frontiers.is_empty() && !trust.known_frontiers.contains(&prepared.frontier) {
+        return Err(format!(
+            "Prepared revert frontier '{}' is not a valid frontier in local store state",
+            prepared.frontier
+        ));
+    }
+    if prepared.target_track.trim().is_empty() {
+        return Err("Prepared revert response is missing targetTrack".into());
+    }
+    if let Some(default_track) = trust.default_landing_track.as_deref() {
+        if prepared.target_track != default_track {
+            return Err(format!(
+                "Prepared revert targetTrack '{}' does not match configured default track '{}'",
+                prepared.target_track, default_track
+            ));
+        }
+    }
+    if prepared.excised_patch_ids != trust.excised_patch_ids {
+        return Err(
+            "Prepared revert excisedPatchIds does not match local store excision state".into(),
+        );
+    }
+    if trust.excised_patch_ids.contains(requested_patch_id) {
+        return Err(format!("Cannot revert excised patch '{requested_patch_id}'"));
+    }
+    if prepared.audit_entries.is_empty() {
+        return Err("Prepared revert evidence is missing auditEntries".into());
+    }
+    if prepared.audit_entries.len() > MAX_REVERT_EVIDENCE_ENTRIES {
+        return Err(format!(
+            "Prepared revert auditEntries length {} exceeds bounded limit {}",
+            prepared.audit_entries.len(),
+            MAX_REVERT_EVIDENCE_ENTRIES
+        ));
+    }
+    if let Some(expected_count) = trust.log_entry_count {
+        if prepared.audit_entries.len() != expected_count {
+            return Err(format!(
+                "Prepared revert auditEntries length {} does not match local store logEntryCount {}",
+                prepared.audit_entries.len(),
+                expected_count
+            ));
+        }
+    }
+
+    let mut expected_prev_hash = PatchLogStore::genesis_hash();
+    let mut target_idx: Option<usize> = None;
+    let mut valid_patch_ids = BTreeSet::new();
+    for (idx, entry) in prepared.audit_entries.iter().enumerate() {
+        if entry.index != idx {
+            return Err(format!(
+                "Prepared revert auditEntries index mismatch at {idx} (got {})",
+                entry.index
+            ));
+        }
+        if entry.prev_hash != expected_prev_hash {
+            return Err(format!(
+                "Prepared revert auditEntries broken SHA-512 chain at index {idx}"
+            ));
+        }
+        if !PatchLogStore::verify_entry_hash_matches(
+            &entry.prev_hash,
+            &entry.patch,
+            &entry.entry_hash,
+        )? {
+            return Err(format!(
+                "Prepared revert auditEntries entry hash mismatch at index {idx}"
+            ));
+        }
+        if entry.patch.id == requested_patch_id {
+            if target_idx.is_some() {
+                return Err(format!(
+                    "Duplicate target patch '{requested_patch_id}' in auditEntries"
+                ));
+            }
+            target_idx = Some(idx);
+        }
+        if !trust.excised_patch_ids.contains(&entry.patch.id) {
+            valid_patch_ids.insert(entry.patch.id.as_str());
+        }
+        expected_prev_hash.clone_from(&entry.entry_hash);
+    }
+    if let Some(expected_tip) = trust.log_tip.as_deref() {
+        if expected_prev_hash != expected_tip {
+            return Err(
+                "Prepared revert auditEntries SHA-512 tip does not match local store logTip".into(),
+            );
+        }
+    }
+
+    let target_idx = target_idx.ok_or_else(|| {
+        format!("Prepared revert auditEntries does not contain requested patch '{requested_patch_id}'")
+    })?;
+    let target_entry = &prepared.audit_entries[target_idx];
+    if target_entry.patch.mutates.is_empty() {
+        return Err("Requested patch to revert contains no mutations".into());
+    }
+
+    let touched: BTreeSet<&str> = target_entry
+        .patch
+        .mutates
+        .iter()
+        .map(GraphOp::target_node_id)
+        .collect();
+    for later in &prepared.audit_entries[target_idx + 1..] {
+        if trust.excised_patch_ids.contains(&later.patch.id) {
+            continue;
+        }
+        if later
+            .patch
+            .mutates
+            .iter()
+            .any(|op| touched.contains(op.target_node_id()))
+        {
+            return Err(format!(
+                "Cannot revert '{requested_patch_id}': later audit entry '{}' overlaps touched nodes",
+                later.patch.id
+            ));
+        }
+    }
+    if prepared.genesis_preimages.len() > touched.len() {
+        return Err(
+            "Prepared revert evidence contains extraneous unrequested genesis preimages".into(),
+        );
+    }
+    if prepared.genesis_proofs.len() != prepared.genesis_preimages.len() {
+        return Err("Prepared revert genesisProofs count does not match genesisPreimages".into());
+    }
+
+    let verify_entry_sig = |entry: &ket_crypto::LogEntry| -> Result<(), String> {
+        let author_kp = trust.keys.get(&entry.patch.author).ok_or_else(|| {
+            format!(
+                "Untrusted or unknown author '{}' on audit entry '{}' (index {})",
+                entry.patch.author, entry.patch.id, entry.index
+            )
+        })?;
+        if !verify_patch_signature(&entry.patch, author_kp) {
+            return Err(format!(
+                "Invalid ML-DSA-87 signature on audit entry '{}' (index {})",
+                entry.patch.id, entry.index
+            ));
+        }
+        Ok(())
+    };
+    verify_entry_sig(target_entry)?;
+
+    let mut before_graph = SemanticGraph::new([]);
+    for (node_id, node) in &prepared.genesis_preimages {
+        if !touched.contains(node_id.as_str()) || node.id != *node_id {
+            return Err(format!(
+                "Prepared revert genesis preimage '{node_id}' is not a valid touched node"
+            ));
+        }
+        let proof = prepared.genesis_proofs.get(node_id).ok_or_else(|| {
+            format!("Prepared revert is missing Merkle inclusion proof for '{node_id}'")
+        })?;
+        if !proof.verify(node_id, node, expected_genesis_root) {
+            return Err(format!(
+                "Genesis Merkle inclusion proof failed for preimage node '{node_id}'"
+            ));
+        }
+        before_graph.upsert_node(node.clone());
+    }
+
+    for entry in &prepared.audit_entries[..target_idx] {
+        if trust.excised_patch_ids.contains(&entry.patch.id) {
+            continue;
+        }
+        let filtered_ops: Vec<GraphOp> = entry
+            .patch
+            .mutates
+            .iter()
+            .filter(|op| touched.contains(op.target_node_id()))
+            .cloned()
+            .collect();
+        if filtered_ops.is_empty() {
+            continue;
+        }
+        verify_entry_sig(entry)?;
+        let mut replay_patch = entry.patch.clone();
+        replay_patch.mutates = filtered_ops;
+        replay_patch.assumes.clear();
+        let applied = apply_patch_set(&before_graph, std::slice::from_ref(&replay_patch));
+        if !applied.structural_conflicts.is_empty()
+            || !applied.causal_conflicts.is_empty()
+            || !applied.superpositions.is_empty()
+        {
+            return Err(format!(
+                "Failed deterministic preimage replay at audit entry '{}'",
+                entry.patch.id
+            ));
+        }
+        before_graph = applied.graph;
+    }
+
+    let inv = &prepared.unsigned_patch;
+    let caller_actor = caller_signer.actor_id();
+    if inv.author != caller_actor {
+        return Err(format!(
+            "Prepared revert patch author '{}' does not match caller '{}'",
+            inv.author, caller_actor
+        ));
+    }
+    if inv.base_frontier != prepared.frontier {
+        return Err(format!(
+            "Prepared revert baseFrontier '{}' does not match prepared frontier '{}'",
+            inv.base_frontier, prepared.frontier
+        ));
+    }
+    if inv.parents.is_empty()
+        || !inv
+            .parents
+            .iter()
+            .all(|parent| valid_patch_ids.contains(parent.as_str()))
+    {
+        return Err("Prepared revert parents do not reference authenticated audit history".into());
+    }
+    let expected_intent = format!("Revert {}: {}", requested_patch_id, target_entry.patch.intent);
+    if inv.intent != expected_intent {
+        return Err("Prepared revert patch intent does not match requested patch".into());
+    }
+    if inv.metadata.len() != 1
+        || inv
+            .metadata
+            .get(OPERATION_ID_METADATA_KEY)
+            .map(String::as_str)
+            != Some(op_id)
+    {
+        return Err("Prepared revert patch metadata does not match bound operationId".into());
+    }
+    if inv.goal_id.is_some()
+        || !inv.assumes.is_empty()
+        || !inv.read_deps.is_empty()
+        || !inv.witnesses.is_empty()
+        || !inv.removed_witnesses.is_empty()
+        || inv.signature.is_some()
+        || inv.co_signed
+    {
+        return Err(
+            "Prepared revert patch contains unexpected assumptions, witnesses, readDeps, or signature fields"
+                .into(),
+        );
+    }
+    if let Some(ref principal) = inv.principal {
+        if principal.actor_id != caller_actor || principal.session_id.is_some() {
+            return Err("Prepared revert principal does not match caller identity".into());
+        }
+    } else {
+        return Err("Prepared revert patch is missing principal".into());
+    }
+    let _ = validate_landing_authorization(
+        inv,
+        expected_workspace_id,
+        Some(&prepared.target_track),
+        caller_signer,
+    )?;
+
+    let mut expected_ops: Vec<(bool, ExpectedInverseOp)> =
+        Vec::with_capacity(target_entry.patch.mutates.len());
+    for orig_op in target_entry.patch.mutates.iter().rev() {
+        let node_id = orig_op.target_node_id();
+        match orig_op {
+            GraphOp::AddNode { node } => {
+                validate_caller_module_scope(caller_signer, &node.module)?;
+                expected_ops.push((
+                    false,
+                    ExpectedInverseOp::Exact(Box::new(GraphOp::RemoveNode {
+                        node_id: node.id.clone(),
+                    })),
+                ));
+            }
+            other_orig => {
+                let old = before_graph.get_node(node_id).ok_or_else(|| {
+                    format!(
+                        "Missing authenticated preimage for reverted node '{node_id}' in bounded history evidence"
+                    )
+                })?;
+                validate_caller_module_scope(caller_signer, &old.module)?;
+                match other_orig {
+                    GraphOp::RemoveNode { .. } => {
+                        expected_ops
+                            .push((false, ExpectedInverseOp::RestoreNode(Box::new(old.clone()))));
+                    }
+                    GraphOp::RenameSymbol { .. } => {
+                        expected_ops.push((
+                            false,
+                            ExpectedInverseOp::Exact(Box::new(GraphOp::RenameSymbol {
+                                node_id: node_id.to_owned(),
+                                new_name: old.name.clone(),
+                            })),
+                        ));
+                    }
+                    GraphOp::SetProjection { .. } => {
+                        expected_ops.push((
+                            true,
+                            ExpectedInverseOp::Exact(Box::new(GraphOp::SetProjection {
+                                node_id: node_id.to_owned(),
+                                projection: old.projection(),
+                            })),
+                        ));
+                    }
+                    GraphOp::MoveNode { .. } => {
+                        expected_ops.push((
+                            false,
+                            ExpectedInverseOp::Exact(Box::new(GraphOp::MoveNode {
+                                node_id: node_id.to_owned(),
+                                target_module: old.module.to_string(),
+                                target_file_path: old.file_path.as_deref().map(str::to_owned),
+                            })),
+                        ));
+                    }
+                    GraphOp::MutateBody { .. } => {
+                        expected_ops.push((
+                            false,
+                            ExpectedInverseOp::Exact(Box::new(GraphOp::MutateBody {
+                                node_id: node_id.to_owned(),
+                                new_body: old.body.clone(),
+                                new_edges: old.edges.clone(),
+                                new_symbol_spans: old
+                                    .is_span_indexed()
+                                    .then(|| old.symbol_spans.clone()),
+                                new_blob_ref: old.blob_ref.as_deref().cloned(),
+                            })),
+                        ));
+                    }
+                    GraphOp::ChangeContract { .. } | GraphOp::ResolveSuperposition { .. } => {
+                        expected_ops.push((
+                            false,
+                            ExpectedInverseOp::Exact(Box::new(GraphOp::ChangeContract {
+                                node_id: node_id.to_owned(),
+                                new_contract: old.contract.clone(),
+                                new_body: old.body.clone(),
+                                new_edges: old.edges.clone(),
+                                new_symbol_spans: old
+                                    .is_span_indexed()
+                                    .then(|| old.symbol_spans.clone()),
+                                new_blob_ref: old.blob_ref.as_deref().cloned(),
+                            })),
+                        ));
+                    }
+                    GraphOp::AddNode { .. } => unreachable!(),
+                }
+            }
+        }
+    }
+    expected_ops.sort_by_key(|(is_projection, _)| *is_projection);
+
+    if inv.mutates.len() != expected_ops.len() {
+        return Err(format!(
+            "Prepared revert operation count {} does not match expected count {}",
+            inv.mutates.len(),
+            expected_ops.len()
+        ));
+    }
+    for ((_, expected), inv_op) in expected_ops.iter().zip(inv.mutates.iter()) {
+        match expected {
+            ExpectedInverseOp::Exact(expected_op) => {
+                if inv_op != expected_op.as_ref() {
+                    return Err(format!(
+                        "Prepared revert op for '{}' differs from authenticated preimage",
+                        expected_op.target_node_id()
+                    ));
+                }
+            }
+            ExpectedInverseOp::RestoreNode(old) => {
+                let GraphOp::AddNode { node: restored } = inv_op else {
+                    return Err(format!(
+                        "Prepared revert op for RemoveNode '{}' must be AddNode",
+                        old.id
+                    ));
+                };
+                if !restored.id.starts_with("restored_") {
+                    return Err(format!(
+                        "Prepared restored node ID '{}' has unexpected prefix",
+                        restored.id
+                    ));
+                }
+                let mut normalized = restored.clone();
+                normalized.id.clone_from(&old.id);
+                if normalized != **old {
+                    return Err(format!(
+                        "Prepared restored node for RemoveNode '{}' differs from authenticated preimage",
+                        old.id
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_local_source_contains_extracted_code(
+    local_source_path: &Path,
+    extracted_code: &str,
+    is_asset: bool,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(local_source_path).map_err(|e| {
+        format!(
+            "Failed to read local reviewed source {}: {e}",
+            local_source_path.display()
+        )
+    })?;
+    if is_asset {
+        if raw != extracted_code {
+            return Err(format!(
+                "Service-extracted asset content does not match local reviewed file {}",
+                local_source_path.display()
+            ));
+        }
+        return Ok(());
+    }
+    let normalized_file = raw.replace("\r\n", "\n");
+    let normalized_code = extracted_code.replace("\r\n", "\n");
+    let trimmed_code = normalized_code.trim();
+    if trimmed_code.is_empty() {
+        return Err("Service-extracted code is empty".into());
+    }
+    if normalized_file.contains(trimmed_code) {
+        return Ok(());
+    }
+    let code_lines: Vec<&str> = trimmed_code
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let file_lines: Vec<&str> = normalized_file
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let matched_subsequence = !code_lines.is_empty()
+        && file_lines
+            .windows(code_lines.len())
+            .any(|window| window == code_lines.as_slice());
+    if !matched_subsequence {
+        return Err(format!(
+            "Service-extracted code for resolution was not found in local reviewed file {}",
+            local_source_path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn hydrate_binding_context_graph(
+    prepared: &Value,
+    expected_frontier: &str,
+) -> Result<SemanticGraph, String> {
+    let raw_ctx = &prepared["bindingContext"];
+    if raw_ctx.is_null() {
+        return Err("Prepared resolution is missing bindingContext".into());
+    }
+    let ctx: BindingContext = serde_json::from_value(raw_ctx.clone())
+        .map_err(|e| format!("Malformed bindingContext in prepared resolution: {e}"))?;
+    if ctx.version != BINDING_CONTEXT_VERSION {
+        return Err(format!(
+            "Unsupported bindingContext version {} (expected {BINDING_CONTEXT_VERSION})",
+            ctx.version
+        ));
+    }
+    if ctx.frontier != expected_frontier {
+        return Err(format!(
+            "Prepared bindingContext frontier '{}' does not match '{}'",
+            ctx.frontier, expected_frontier
+        ));
+    }
+    if ctx.frontier_root.len() != 128
+        || !ctx.frontier_root.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("Prepared bindingContext has invalid frontierRoot".into());
+    }
+    let mut graph = SemanticGraph::new([]);
+    for node in ctx.targets {
+        graph.upsert_node(node);
+    }
+    for stub in ctx.stubs {
+        if graph.get_node(&stub.id).is_none() {
+            graph.upsert_node(stub.to_semantic_node());
+        }
+    }
+    Ok(graph)
+}
+
+fn verify_asset_text_matches_node_or_blob(
+    body: &str,
+    blob_ref: Option<&ket_core::BlobRef>,
+    text: &str,
+    label: &str,
+) -> Result<(), String> {
+    if let Some(blob) = blob_ref {
+        if !body.is_empty()
+            || blob.sha512 != ket_lang::sha512_hex(text.as_bytes())
+            || blob.byte_len != text.len() as u64
+        {
+            return Err(format!(
+                "Prepared {label} blob digest does not match reviewed text"
+            ));
+        }
+    } else if body != text {
+        return Err(format!(
+            "Prepared {label} body does not match reviewed text"
+        ));
+    }
+    Ok(())
+}
+
+/// Independently validate a service-prepared `ket_resolve` patch across ALL resolution paths
+/// (`--take`, `--file`, `--from-file`, `--from-lens`, `--merge`, `--editor`, `--interactive`),
+/// verifying reviewed content, bounded binding context, workspace binding, and full authorization
+/// context before signing locally.
+#[allow(clippy::too_many_arguments)]
+fn validate_prepared_resolve_patch(
+    expected_workspace_id: &str,
+    caller_signer: &CallerSigner,
+    node_id: &str,
+    frontier: &str,
+    expected_parents: &[String],
+    expected_superposition: Option<&SuperpositionNode>,
+    correlation: &PatchCorrelation,
+    rationale: &str,
+    reviewed_code: &str,
+    chosen_variant_index: Option<usize>,
+    is_merge: bool,
+    expected_target_track: Option<&str>,
+    prepared: &Value,
+    patch: &CausalPatch,
+) -> Result<(), String> {
+    let prepared_ws = prepared["workspaceId"]
+        .as_str()
+        .ok_or("Prepared resolution is missing workspaceId")?;
+    if prepared_ws != expected_workspace_id {
+        return Err(format!(
+            "Prepared resolution workspaceId '{prepared_ws}' does not match bound store '{expected_workspace_id}'"
+        ));
+    }
+    if let Some(prep_frontier) = prepared["baseFrontier"].as_str() {
+        if prep_frontier != frontier {
+            return Err(format!(
+                "Prepared resolution baseFrontier '{prep_frontier}' does not match inspected frontier '{frontier}'"
+            ));
+        }
+    }
+    let prepared_track = prepared["targetTrack"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Prepared resolution is missing targetTrack")?;
+    if let Some(expected_track) = expected_target_track {
+        if prepared_track != expected_track {
+            return Err(format!(
+                "Prepared resolution targetTrack '{prepared_track}' does not match expected track '{expected_track}'"
+            ));
+        }
+    }
+
+    let sup: SuperpositionNode = serde_json::from_value(prepared["superposition"].clone())
+        .map_err(|e| format!("Prepared resolution is missing valid superposition: {e}"))?;
+    if sup.node_id != node_id {
+        return Err(format!(
+            "Prepared superposition nodeId '{}' does not match '{}'",
+            sup.node_id, node_id
+        ));
+    }
+    if let Some(inspected_sup) = expected_superposition {
+        if sup != *inspected_sup {
+            return Err("Prepared superposition does not match inspected superposition".into());
+        }
+    }
+    let sup_parents: Vec<String> = sup.variants.iter().map(|v| v.patch_id.clone()).collect();
+    if sup_parents != expected_parents {
+        return Err(
+            "Prepared superposition variants do not match reviewed superposition parents".into(),
+        );
+    }
+    validate_caller_module_scope(caller_signer, &sup.base.module)?;
+
+    let is_asset = sup.base.kind == NodeKind::Asset
+        || sup.base.language == "asset"
+        || sup
+            .base
+            .language
+            .starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX);
+    let binding_graph = hydrate_binding_context_graph(prepared, frontier)?;
+    if let Some(idx) = chosen_variant_index {
+        let variant = sup
+            .variants
+            .get(idx)
+            .ok_or("Chosen variant index out of bounds in prepared superposition")?;
+        if is_asset {
+            verify_asset_text_matches_node_or_blob(
+                &variant.body,
+                variant.blob_ref.as_ref(),
+                reviewed_code,
+                "chosen variant asset",
+            )?;
+        } else {
+            let rendered_variant = render_variant_body(variant, &binding_graph, &sup.base)?;
+            if rendered_variant.trim() != reviewed_code.trim() {
+                return Err(
+                    "Prepared superposition variant content differs from reviewed variant".into(),
+                );
+            }
+        }
+    }
+
+    let caller_actor = caller_signer.actor_id();
+    if let Some(cert) = caller_cert(caller_signer) {
+        if let Some(pin) = cert
+            .scope
+            .as_ref()
+            .and_then(|s| s.pinned_goal_id.as_deref())
+        {
+            if correlation.goal_id.as_deref() != Some(pin) {
+                return Err("Resolution goalId is outside caller certificate pinnedGoalId".into());
+            }
+        }
+    }
+
+    let auth = validate_landing_authorization(
+        patch,
+        expected_workspace_id,
+        Some(prepared_track),
+        caller_signer,
+    )?;
+    if !prepared["authorization"].is_null() {
+        let prep_auth: LandingAuthorization =
+            serde_json::from_value(prepared["authorization"].clone())
+                .map_err(|e| format!("Decode prepared resolution authorization: {e}"))?;
+        if *auth != prep_auth {
+            return Err(
+                "Prepared resolution authorization envelope does not match patch authorization"
+                    .into(),
+            );
+        }
+    }
+
+    let is_source_merge = is_merge && !is_asset;
+    let expected_intent = if is_source_merge {
+        let base_bytes = serde_json::to_vec(&sup.base).map_err(|e| e.to_string())?;
+        format!(
+            "{rationale} [ket-source-v1 base={}]",
+            ket_lang::sha512_hex(&base_bytes)
+        )
+    } else {
+        rationale.to_owned()
+    };
+
+    if patch.correlation() != *correlation
+        || patch.author != caller_actor
+        || patch.base_frontier != frontier
+        || patch.parents != expected_parents
+        || patch.intent != expected_intent
+        || patch.signature.is_some()
+        || patch.co_signed
+        || !patch.witnesses.is_empty()
+        || !patch.removed_witnesses.is_empty()
+        || !patch.read_deps.is_empty()
+    {
+        return Err("Prepared patch does not match the reviewed superposition".into());
+    }
+    let Some(ref principal) = patch.principal else {
+        return Err("Prepared resolution patch is missing principal".into());
+    };
+    if principal.actor_id != caller_actor
+        || principal.actor_type != ActorType::Synthesizer
+        || principal.session_id != correlation.session_id
+    {
+        return Err("Prepared resolution principal does not match synthesizer caller".into());
+    }
+
+    let [GraphOp::ResolveSuperposition {
+        node_id: target,
+        supersedes,
+        unified_body,
+        unified_symbol_spans,
+        unified_blob_ref,
+        ..
+    }] = patch.mutates.as_slice()
+    else {
+        return Err("Prepared resolution patch must contain exactly one ResolveSuperposition op".into());
+    };
+    if target != node_id || supersedes != expected_parents {
+        return Err("Prepared resolution op target or supersedes does not match reviewed superposition".into());
+    }
+
+    if let Some(blob) = unified_blob_ref.as_ref() {
+        verify_asset_text_matches_node_or_blob(
+            unified_body,
+            Some(blob),
+            reviewed_code,
+            "resolution",
+        )?;
+    } else if is_asset {
+        if unified_body != reviewed_code {
+            return Err("Prepared asset content differs from reviewed resolution content".into());
+        }
+    } else {
+        let rendered = if let Some(spans) = unified_symbol_spans.as_deref() {
+            render_span_indexed(unified_body, spans, &binding_graph, Some(&sup.base.name))?
+        } else {
+            let mut tmp = sup.base;
+            tmp.body.clone_from(unified_body);
+            tmp.span_indexed = false;
+            tmp.symbol_spans.clear();
+            render_node_body(&tmp, &binding_graph)?
+        };
+        if rendered.trim() != reviewed_code.trim() {
+            return Err("Prepared code content differs from reviewed resolution content".into());
+        }
+    }
+
+    Ok(())
+}
+
 /// Execute `ket resolve` through the per-user service with local patch verification and signing.
 pub(super) fn run_resolve(
     client: &UserServiceClient,
@@ -1645,21 +2582,63 @@ pub(super) fn run_resolve(
         )?;
     }
 
+    let inspected_ws = inspected["workspaceId"]
+        .as_str()
+        .ok_or("Missing workspaceId in superposition inspect response")?;
+    if inspected_ws != store.workspace_id {
+        return Err(format!(
+            "Inspected superposition workspaceId '{inspected_ws}' does not match bound store '{}'",
+            store.workspace_id
+        ));
+    }
     let node_id = inspected["nodeId"]
         .as_str()
         .ok_or("Missing nodeId in superposition inspect response")?
         .to_owned();
     let frontier = inspected["frontier"]
         .as_str()
-        .unwrap_or("F0")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Missing frontier in superposition inspect response")?
         .to_owned();
     let expected: Vec<String> = serde_json::from_value(inspected["expectedParents"].clone())
         .map_err(|e| format!("Decode expectedParents: {e}"))?;
     let bodies: Vec<String> = serde_json::from_value(inspected["bodies"].clone())
         .map_err(|e| format!("Decode variant bodies: {e}"))?;
+    let inspected_sup: SuperpositionNode =
+        serde_json::from_value(inspected["superposition"].clone())
+            .map_err(|e| format!("Decode inspected superposition: {e}"))?;
+    if inspected_sup.node_id != node_id
+        || inspected_sup
+            .variants
+            .iter()
+            .map(|v| v.patch_id.clone())
+            .collect::<Vec<_>>()
+            != expected
+    {
+        return Err("Inspected superposition metadata is inconsistent with expectedParents".into());
+    }
+    let store_trust = load_store_trust_anchor(&store.canonical_store_root)?;
+    let expected_target_track = inspected_sup
+        .resolution
+        .as_ref()
+        .map(|r| r.target_track.clone())
+        .or_else(|| store_trust.default_landing_track.clone())
+        .or_else(|| {
+            inspected["defaultTrack"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        });
+    let is_asset = inspected_sup.base.kind == NodeKind::Asset
+        || inspected_sup.base.language == "asset"
+        || inspected_sup
+            .base
+            .language
+            .starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX);
     let language = inspected["language"].as_str().unwrap_or("");
 
     let mut choices = Vec::new();
+    let mut chosen_variant_index: Option<usize> = None;
     let (code, lens_context) = if args.merge {
         use ket_lang::text_merge::{Choice, Conflict, Merge, STRATEGY};
         let tm = &inspected["textMerge"];
@@ -1682,6 +2661,45 @@ pub(super) fn run_resolve(
             clean,
             conflicts,
         };
+        if is_asset {
+            let base_code = inspected["detail"]["baseCode"]
+                .as_str()
+                .ok_or("Missing detail.baseCode for asset text merge verification")?;
+            verify_asset_text_matches_node_or_blob(
+                &inspected_sup.base.body,
+                inspected_sup.base.blob_ref.as_deref(),
+                base_code,
+                "merge base asset",
+            )?;
+            let [first_var, second_var] = inspected_sup.variants.as_slice() else {
+                return Err("Text merge requires exactly two superposition variants".into());
+            };
+            let [first_body, second_body] = bodies.as_slice() else {
+                return Err("Text merge requires exactly two variant bodies".into());
+            };
+            verify_asset_text_matches_node_or_blob(
+                &first_var.body,
+                first_var.blob_ref.as_ref(),
+                first_body,
+                "merge first variant asset",
+            )?;
+            verify_asset_text_matches_node_or_blob(
+                &second_var.body,
+                second_var.blob_ref.as_ref(),
+                second_body,
+                "merge second variant asset",
+            )?;
+            let recomputed = ket_lang::text_merge::merge(
+                base_code.as_bytes(),
+                first_body.as_bytes(),
+                second_body.as_bytes(),
+            )?;
+            if recomputed.clean != plan.clean || recomputed.conflicts != plan.conflicts {
+                return Err(
+                    "Service textMerge plan disagrees with locally recomputed asset merge".into(),
+                );
+            }
+        }
         if args.hunk.len() != plan.conflicts.len() {
             return Err(format!("Expected {} --hunk choices", plan.conflicts.len()));
         }
@@ -1706,6 +2724,22 @@ pub(super) fn run_resolve(
         });
         (plan.resolve(&choices)?, context)
     } else if let Some(extracted) = inspected["extractedCode"].as_str() {
+        let local_source_path = if let Some(ref source_file) = args.from_file {
+            source_file.clone()
+        } else if let Some(ref lens_root) = from_lens_resolved {
+            let rel = inspected["lensRelPath"]
+                .as_str()
+                .ok_or("Missing lensRelPath for --from-lens verification")?;
+            ket_core::validate_relative_path(rel)
+                .map_err(|e| format!("Unsafe lensRelPath '{rel}': {e}"))?;
+            ket_lang::resolve_output_file(lens_root, rel)?
+        } else {
+            return Err(
+                "Unexpected extractedCode returned when neither --from-lens nor --from-file was requested"
+                    .into(),
+            );
+        };
+        verify_local_source_contains_extracted_code(&local_source_path, extracted, is_asset)?;
         let ctx = from_lens_resolved.and_then(|lr| {
             inspected["lensRelPath"]
                 .as_str()
@@ -1749,13 +2783,16 @@ pub(super) fn run_resolve(
             let first = bodies.first().ok_or("No variants")?;
             (edit_in_external_editor(language, first)?, None)
         } else {
-            let selected = choice
+            let idx = choice
                 .parse::<usize>()
                 .ok()
                 .and_then(|n| n.checked_sub(1))
-                .and_then(|i| bodies.get(i))
+                .ok_or_else(|| "Resolution cancelled or invalid variant".to_owned())?;
+            let selected = bodies
+                .get(idx)
                 .cloned()
                 .ok_or_else(|| "Resolution cancelled or invalid variant".to_owned())?;
+            chosen_variant_index = Some(idx);
             (selected, None)
         }
     };
@@ -1776,6 +2813,8 @@ pub(super) fn run_resolve(
     request["code"] = json!(code);
     request["rationale"] = json!(args.message);
     request["prepareOnly"] = json!(true);
+    request["includeBindingContext"] = json!(true);
+    request["bindingContextVersion"] = json!(BINDING_CONTEXT_VERSION);
     request["operationId"] = json!(op_id);
     if args.merge {
         request.as_object_mut().unwrap().remove("code");
@@ -1794,25 +2833,26 @@ pub(super) fn run_resolve(
         .map_err(cli_contract::map_workspace_err)?;
     let mut patch: CausalPatch = serde_json::from_value(prepared["unsignedPatch"].clone())
         .map_err(|_| format!("Cannot prepare resolution: {prepared}"))?;
-    if patch.correlation() != correlation
-        || patch.author != key.actor_id
-        || patch.base_frontier != frontier
-        || patch.parents != expected
-        || !matches!(patch.mutates.as_slice(),
-            [GraphOp::ResolveSuperposition { node_id: target, supersedes, .. }]
-            if *target == node_id && *supersedes == expected)
-    {
-        return Err("Prepared patch does not match the reviewed superposition".into());
-    }
-    if args.merge
-        && !matches!(patch.mutates.as_slice(),
-            [GraphOp::ResolveSuperposition { unified_body, unified_blob_ref, .. }]
-            if unified_blob_ref.as_ref().map_or(unified_body == &code, |b| unified_body.is_empty() && b.sha512 == ket_lang::sha512_hex(code.as_bytes())))
-    {
-        return Err("Prepared content differs from reviewed text merge".into());
-    }
+    validate_prepared_resolve_patch(
+        &store.workspace_id,
+        signer,
+        &node_id,
+        &frontier,
+        &expected,
+        Some(&inspected_sup),
+        &correlation,
+        &args.message,
+        &code,
+        chosen_variant_index,
+        args.merge,
+        expected_target_track.as_deref(),
+        &prepared,
+        &patch,
+    )?;
 
     let expected_digest = ket_crypto::patch_digest_sha512(&patch).ok();
+    request.as_object_mut().unwrap().remove("includeBindingContext");
+    request.as_object_mut().unwrap().remove("bindingContextVersion");
     request["clientSignature"] = sign_patch(&mut patch, &key)?.into();
     request["prepareOnly"] = false.into();
     let result = submit_tool_with_reconciliation(
@@ -2044,6 +3084,7 @@ pub(super) fn run_daily_command(
             let (key, _) = caller_key_and_cert_json(signer)?;
             let cert = caller_cert(signer);
             let op_id = generate_operation_id("rev")?;
+            let trust = load_store_trust_anchor(&store.canonical_store_root)?;
             let prepared = client
                 .prepare_revert(
                     store,
@@ -2056,13 +3097,15 @@ pub(super) fn run_daily_command(
                     &clock,
                 )
                 .map_err(cli_contract::map_workspace_err)?;
+            validate_prepared_revert_patch(
+                &patch,
+                &store.workspace_id,
+                signer,
+                &op_id,
+                &prepared,
+                &trust,
+            )?;
             let mut inverse_patch = prepared.unsigned_patch;
-            if inverse_patch.author != key.actor_id
-                || inverse_patch.metadata.get(OPERATION_ID_METADATA_KEY).map(String::as_str)
-                    != Some(op_id.as_str())
-            {
-                return Err("Prepared revert patch failed local verification before signing".into());
-            }
             sign_patch(&mut inverse_patch, &key)?;
             let (outcome, _) = submit_land_with_recovery(
                 client,
@@ -2315,5 +3358,1519 @@ pub(super) fn run_daily_command(
             )
         }
         Command::Resolve(_) => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ket_core::Principal;
+    use ket_crypto::{
+        sign_cert, sign_patch, ActorKeyPair, CapabilityPolicy, CertScope, PatchLogStore,
+        ShortLivedCert,
+    };
+    use ket_daemon::service_ipc::{
+        AgentAccessRequest, AuthenticatedRequestContext, BoundServiceRequest, BoundedWaitPolicy,
+        CallerCredential, NegotiationOffer, NonceReplayWindow, ReconcileReceiptRequest,
+        ReconciliationOutcome, ResumeSubscriptionRequest, ResumeSubscriptionResponse,
+        ServerOperationPolicy, ServiceIpcHandler, ServiceIpcServer, ServiceModePolicy,
+        StoreRequestBinding, VerifiedCallerAuthority,
+    };
+    use ket_daemon::user_service::{
+        connect_or_select_user_service, UserServiceBackend, UserServiceConfig, UserServiceServer,
+        OP_LENS_LAND_SUBMIT, OP_MCP_TOOL_CALL, OP_REVERT_PREPARE, OP_SUPERPOSITION_INSPECT,
+    };
+    use ket_daemon::{
+        KetWorkspaceServer, LifecycleClock, McpProfile, WorkspaceError, WorkspaceResult,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn make_scoped_agent_signer(
+        actor: &str,
+        allowed_modules: Vec<&str>,
+        allowed_tracks: Vec<&str>,
+        pinned_goal_id: Option<&str>,
+    ) -> CallerSigner {
+        let ca = ActorKeyPair::generate("workspace-ca").expect("ca");
+        let kp = ActorKeyPair::generate(actor).expect("agent keypair");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs();
+        let cert = sign_cert(
+            &ca,
+            ShortLivedCert {
+                cert_id: format!("cert-{actor}"),
+                actor_id: actor.to_owned(),
+                issuer_id: ca.actor_id.clone(),
+                not_before: now.saturating_sub(60),
+                not_after: now + 3600,
+                subject_public_key_b64: kp.public_key_b64.clone(),
+                allowed_nodes: Vec::new(),
+                scope: Some(CertScope {
+                    pinned_goal_id: pinned_goal_id.map(str::to_owned),
+                    allowed_modules: allowed_modules.into_iter().map(str::to_owned).collect(),
+                    allowed_read_modules: vec!["*".to_owned()],
+                    allowed_secret_scopes: Vec::new(),
+                    allowed_tracks: allowed_tracks.into_iter().map(str::to_owned).collect(),
+                    allow_network_effects: false,
+                    allow_db_effects: false,
+                    require_approval: false,
+                    allow_protected_witness_edits: false,
+                    can_approve_effects: false,
+                    can_approve_protected_witnesses: false,
+                    can_approve_proposals: false,
+                    can_approve_tracks: Vec::new(),
+                    can_issue_certs: false,
+                    can_land_lens: true,
+                    can_sync_remote: false,
+                    can_excise_actors: false,
+                    can_manage_scopes: false,
+                    can_rotate_deks: false,
+                    allowed_repos: Vec::new(),
+                }),
+                issuer_cert_id: None,
+                issuer_signature: None,
+            },
+        )
+        .expect("issue cert");
+        CallerSigner::agent(kp, cert).expect("agent signer")
+    }
+
+    fn setup_ts_workspace_with_two_commits(
+        repo_dir: &Path,
+    ) -> (CanonicalStoreIdentity, CallerSigner, String, String, String) {
+        fs::create_dir_all(repo_dir).expect("mkdir repo");
+        fs::write(
+            repo_dir.join("math_ops.py"),
+            "def compute(x):\n    return x + 1\n",
+        )
+        .expect("write math_ops.py");
+        let mut ws = KetWorkspaceServer::new(repo_dir, None, McpProfile::Full).expect("ws");
+        let alice = ActorKeyPair::generate("alice").expect("alice keypair");
+        ws.register_human_public_key("alice", &alice.public_key_b64, CapabilityPolicy::default());
+        ws.persist_all().expect("persist alice");
+        let node = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "compute")
+            .expect("compute node");
+        let node_id = node.id.clone();
+        let node_module = node.module.to_string();
+
+        let land_code = |ws: &mut KetWorkspaceServer, code: &str, intent: &str| -> String {
+            let prep = ws
+                .call_tool(
+                    "ket_edit",
+                    &json!({
+                        "actorId": "alice",
+                        "module": node_module,
+                        "nodeId": node_id,
+                        "code": code,
+                        "intent": intent,
+                        "prepareOnly": true,
+                    }),
+                )
+                .expect("prepare edit");
+            assert_eq!(prep["ok"], true, "prepare edit failed: {prep}");
+            let mut patch: CausalPatch =
+                serde_json::from_value(prep["unsignedPatch"].clone()).expect("decode patch");
+            let sig = sign_patch(&mut patch, &alice).expect("sign patch");
+            let landed = ws
+                .call_tool(
+                    "ket_edit",
+                    &json!({
+                        "actorId": "alice",
+                        "module": node_module,
+                        "nodeId": node_id,
+                        "code": code,
+                        "intent": intent,
+                        "prepareOnly": false,
+                        "clientSignature": sig,
+                    }),
+                )
+                .expect("submit edit");
+            assert_eq!(landed["ok"], true, "land edit failed: {landed}");
+            patch.id
+        };
+
+        let p1 = land_code(
+            &mut ws,
+            "def compute(x):\n    return x + 2\n",
+            "Bump compute to +2",
+        );
+        let p2 = land_code(
+            &mut ws,
+            "def compute(x):\n    return x + 3\n",
+            "Bump compute to +3",
+        );
+        let store = CanonicalStoreIdentity::from_workspace(&ws).expect("store identity");
+        let signer = CallerSigner::human(alice).expect("human signer");
+        drop(ws);
+        (store, signer, node_id, p1, p2)
+    }
+
+    fn setup_superposition_workspace(
+        repo_dir: &Path,
+    ) -> (CanonicalStoreIdentity, CallerSigner, String, String) {
+        fs::create_dir_all(repo_dir).expect("mkdir repo");
+        fs::write(
+            repo_dir.join("math_ops.py"),
+            "def compute(x):\n    return x + 1\n",
+        )
+        .expect("write math_ops.py");
+        fs::write(repo_dir.join("README.md"), "line1\nbase\nline3\n").expect("write README.md");
+
+        let mut ws = KetWorkspaceServer::new(repo_dir, None, McpProfile::Full).expect("ws");
+        let alice = ActorKeyPair::generate("alice").expect("alice keypair");
+        let bob = ActorKeyPair::generate("bob").expect("bob keypair");
+        ws.register_human_public_key("alice", &alice.public_key_b64, CapabilityPolicy::default());
+        ws.register_human_public_key("bob", &bob.public_key_b64, CapabilityPolicy::default());
+        ws.persist_all().expect("persist actors");
+
+        let code_node = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "compute")
+            .expect("compute node");
+        let code_node_id = code_node.id.clone();
+        let code_module = code_node.module.to_string();
+        let asset_node_id = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.file_path.as_deref() == Some("README.md"))
+            .expect("asset node")
+            .id
+            .clone();
+        let f0 = ws.repo.frontier_id();
+
+        let submit_at_f0 =
+            |ws: &mut KetWorkspaceServer, kp: &ActorKeyPair, target: &str, module: &str, code: &str, intent: &str| {
+                let prep = ws
+                    .call_tool(
+                        "ket_edit",
+                        &json!({
+                            "actorId": kp.actor_id,
+                            "module": module,
+                            "nodeId": target,
+                            "code": code,
+                            "intent": intent,
+                            "baseFrontier": f0,
+                            "prepareOnly": true,
+                        }),
+                    )
+                    .expect("prepare concurrent edit");
+                assert_eq!(prep["ok"], true, "prepare failed: {prep}");
+                let mut patch: CausalPatch =
+                    serde_json::from_value(prep["unsignedPatch"].clone()).expect("decode patch");
+                let sig = sign_patch(&mut patch, kp).expect("sign");
+                let res = ws
+                    .call_tool(
+                        "ket_edit",
+                        &json!({
+                            "actorId": kp.actor_id,
+                            "module": module,
+                            "nodeId": target,
+                            "code": code,
+                            "intent": intent,
+                            "baseFrontier": f0,
+                            "prepareOnly": false,
+                            "clientSignature": sig,
+                        }),
+                    )
+                    .expect("submit concurrent edit");
+                assert!(
+                    res["ok"] == true || res["status"] == "superposition",
+                    "submit failed: {res}"
+                );
+            };
+
+        submit_at_f0(
+            &mut ws,
+            &alice,
+            &code_node_id,
+            &code_module,
+            "def compute(x):\n    return x + 10\n",
+            "Alice +10",
+        );
+        submit_at_f0(
+            &mut ws,
+            &bob,
+            &code_node_id,
+            &code_module,
+            "def compute(x):\n    return x + 20\n",
+            "Bob +20",
+        );
+
+        let asset_module = ws
+            .repo
+            .graph
+            .get_node(&asset_node_id)
+            .expect("asset")
+            .module
+            .to_string();
+        submit_at_f0(
+            &mut ws,
+            &alice,
+            &asset_node_id,
+            &asset_module,
+            "line1\nleft\nline3\n",
+            "Alice readme",
+        );
+        submit_at_f0(
+            &mut ws,
+            &bob,
+            &asset_node_id,
+            &asset_module,
+            "line1\nright\nline3\n",
+            "Bob readme",
+        );
+
+        assert!(
+            ws.repo
+                .active_superpositions
+                .iter()
+                .any(|s| s.node_id == code_node_id),
+            "code superposition must exist"
+        );
+        assert!(
+            ws.repo
+                .active_superpositions
+                .iter()
+                .any(|s| s.node_id == asset_node_id),
+            "asset superposition must exist"
+        );
+
+        let store = CanonicalStoreIdentity::from_workspace(&ws).expect("store identity");
+        let signer = CallerSigner::human(alice).expect("human signer");
+        drop(ws);
+        (store, signer, code_node_id, asset_node_id)
+    }
+
+    fn connect_test_service(state_dir: &Path, actor_id: &str) -> UserServiceClient {
+        let clock = SystemClock::new();
+        let backend = connect_or_select_user_service(
+            state_dir,
+            ServiceModePolicy::Enabled,
+            "test-daily-service-client",
+            actor_id,
+            &NegotiationOffer::default_v1(),
+            &clock,
+            BoundedWaitPolicy::default(),
+            false,
+        )
+        .expect("connect test service");
+        let UserServiceBackend::Service(client) = backend else {
+            panic!("expected service backend");
+        };
+        *client
+    }
+
+    fn recompute_audit_chain(entries: &mut [ket_crypto::LogEntry]) -> String {
+        let mut log = PatchLogStore::from_entries(PathBuf::new(), Vec::new());
+        for entry in entries.iter_mut() {
+            let staged = log.stage(entry.patch.clone()).expect("stage entry");
+            entry.index = staged.index;
+            entry.prev_hash = staged.prev_hash;
+            entry.entry_hash = staged.entry_hash;
+        }
+        log.tip_hash()
+    }
+
+    #[test]
+    fn revert_malicious_preparation_rejected_before_signing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        let state_dir = tmp.path().join("service-state");
+        let (store, signer, node_id, p1_id, p2_id) =
+            setup_ts_workspace_with_two_commits(&repo_dir);
+
+        let server =
+            UserServiceServer::start(UserServiceConfig::new(state_dir.clone())).expect("server");
+        let client = connect_test_service(&state_dir, signer.actor_id());
+        let clock = SystemClock::new();
+        let trust = load_store_trust_anchor(&store.canonical_store_root).expect("trust anchor");
+        let op_id = "rev_test_001";
+
+        let valid = client
+            .prepare_revert(
+                &store,
+                &signer,
+                &RevertPrepareRequest {
+                    patch_id: p2_id.clone(),
+                    actor_id: signer.actor_id().to_owned(),
+                    operation_id: Some(op_id.to_owned()),
+                },
+                &clock,
+            )
+            .expect("prepare valid revert");
+        validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &valid,
+            &trust,
+        )
+        .expect("legitimate multi-step revert should validate");
+
+        let mut wrong_ws = valid.clone();
+        wrong_ws.workspace_id = format!("ket-ws-v1:{}", "a".repeat(128));
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &wrong_ws,
+            &trust,
+        )
+        .is_err());
+
+        let mut wrong_patch_id = valid.clone();
+        wrong_patch_id.reverted_patch_id = p1_id.clone();
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &wrong_patch_id,
+            &trust,
+        )
+        .is_err());
+
+        let mut wrong_frontier = valid.clone();
+        wrong_frontier.frontier = "F999".to_owned();
+        wrong_frontier.unsigned_patch.base_frontier = "F999".to_owned();
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &wrong_frontier,
+            &trust,
+        )
+        .is_err());
+
+        let mut mismatched_base_frontier = valid.clone();
+        mismatched_base_frontier.unsigned_patch.base_frontier = "F0".to_owned();
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &mismatched_base_frontier,
+            &trust,
+        )
+        .is_err());
+
+        let mut wrong_track = valid.clone();
+        wrong_track.target_track = "prod".to_owned();
+        if let Some(ref mut auth) = wrong_track.unsigned_patch.authorization {
+            auth.target_track = "prod".to_owned();
+        }
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &wrong_track,
+            &trust,
+        )
+        .is_err());
+
+        let mut forged_excised = valid.clone();
+        forged_excised.excised_patch_ids.insert(p1_id);
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &forged_excised,
+            &trust,
+        )
+        .is_err());
+
+        let mut omitted_prior = valid.clone();
+        omitted_prior.audit_entries.remove(0);
+        let _ = recompute_audit_chain(&mut omitted_prior.audit_entries);
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &omitted_prior,
+            &trust,
+        )
+        .is_err());
+
+        let mut broken_chain = valid.clone();
+        broken_chain.audit_entries[0].entry_hash = "0".repeat(128);
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &broken_chain,
+            &trust,
+        )
+        .is_err());
+
+        let mut forged_target_sig = valid.clone();
+        forged_target_sig.audit_entries[1].patch.signature = Some("invalid-sig".to_owned());
+        let new_tip = recompute_audit_chain(&mut forged_target_sig.audit_entries);
+        let trust_with_forged_tip = StoreTrustAnchor {
+            keys: trust.keys.clone(),
+            excised_patch_ids: trust.excised_patch_ids.clone(),
+            default_landing_track: trust.default_landing_track.clone(),
+            log_tip: Some(new_tip),
+            log_entry_count: trust.log_entry_count,
+            known_frontiers: trust.known_frontiers.clone(),
+        };
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &forged_target_sig,
+            &trust_with_forged_tip,
+        )
+        .is_err());
+
+        let mut forged_prior_sig = valid.clone();
+        forged_prior_sig.audit_entries[0].patch.signature = Some("invalid-prior-sig".to_owned());
+        let new_tip_prior = recompute_audit_chain(&mut forged_prior_sig.audit_entries);
+        let trust_with_prior_tip = StoreTrustAnchor {
+            keys: trust.keys.clone(),
+            excised_patch_ids: trust.excised_patch_ids.clone(),
+            default_landing_track: trust.default_landing_track.clone(),
+            log_tip: Some(new_tip_prior),
+            log_entry_count: trust.log_entry_count,
+            known_frontiers: trust.known_frontiers.clone(),
+        };
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &forged_prior_sig,
+            &trust_with_prior_tip,
+        )
+        .is_err());
+
+        let mut tampered_genesis = valid.clone();
+        tampered_genesis
+            .genesis_preimages
+            .get_mut(&node_id)
+            .expect("genesis node")
+            .body = "return 999999;".to_owned();
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &tampered_genesis,
+            &trust,
+        )
+        .is_err());
+
+        let mut missing_proof = valid.clone();
+        missing_proof.genesis_proofs.clear();
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &missing_proof,
+            &trust,
+        )
+        .is_err());
+
+        let mut extra_op = valid.clone();
+        extra_op.unsigned_patch.mutates.push(GraphOp::RemoveNode {
+            node_id: "unrelated_node".to_owned(),
+        });
+        let extra_digest = patch_digest_sha512(&extra_op.unsigned_patch).expect("digest");
+        if let Some(ref mut auth) = extra_op.unsigned_patch.authorization {
+            auth.patch_digest_sha512 = extra_digest;
+        }
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &extra_op,
+            &trust,
+        )
+        .is_err());
+
+        let mut tampered_inverse_body = valid.clone();
+        if let GraphOp::MutateBody { new_body, .. } = &mut tampered_inverse_body.unsigned_patch.mutates[0]
+        {
+            *new_body = "export function compute(x: number): number { return 0; }".to_owned();
+        }
+        let inv_digest =
+            patch_digest_sha512(&tampered_inverse_body.unsigned_patch).expect("digest");
+        if let Some(ref mut auth) = tampered_inverse_body.unsigned_patch.authorization {
+            auth.patch_digest_sha512 = inv_digest;
+        }
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &tampered_inverse_body,
+            &trust,
+        )
+        .is_err());
+
+        let mut tampered_auth_digest = valid.clone();
+        tampered_auth_digest
+            .unsigned_patch
+            .authorization
+            .as_mut()
+            .expect("auth")
+            .patch_digest_sha512 = "b".repeat(128);
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &tampered_auth_digest,
+            &trust,
+        )
+        .is_err());
+
+        let mut tampered_auth_ws = valid.clone();
+        tampered_auth_ws
+            .unsigned_patch
+            .authorization
+            .as_mut()
+            .expect("auth")
+            .workspace_id = format!("ket-ws-v1:{}", "c".repeat(128));
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &tampered_auth_ws,
+            &trust,
+        )
+        .is_err());
+
+        let mut tampered_auth_mode = valid.clone();
+        tampered_auth_mode
+            .unsigned_patch
+            .authorization
+            .as_mut()
+            .expect("auth")
+            .solve_mode = "deferred".to_owned();
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &tampered_auth_mode,
+            &trust,
+        )
+        .is_err());
+
+        let mut tampered_parents = valid.clone();
+        tampered_parents.unsigned_patch.parents = vec!["p_nonexistent".to_owned()];
+        let par_digest = patch_digest_sha512(&tampered_parents.unsigned_patch).expect("digest");
+        if let Some(ref mut auth) = tampered_parents.unsigned_patch.authorization {
+            auth.patch_digest_sha512 = par_digest;
+        }
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &tampered_parents,
+            &trust,
+        )
+        .is_err());
+
+        let mut tampered_metadata = valid.clone();
+        tampered_metadata
+            .unsigned_patch
+            .metadata
+            .insert("ket.extra".to_owned(), "evil".to_owned());
+        let meta_digest = patch_digest_sha512(&tampered_metadata.unsigned_patch).expect("digest");
+        if let Some(ref mut auth) = tampered_metadata.unsigned_patch.authorization {
+            auth.patch_digest_sha512 = meta_digest;
+        }
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &tampered_metadata,
+            &trust,
+        )
+        .is_err());
+
+        let mut later_overlap = valid.clone();
+        let mut overlapping = later_overlap.audit_entries[1].clone();
+        overlapping.patch.id = "p_3_overlap".to_owned();
+        later_overlap.audit_entries.push(overlapping);
+        let overlap_tip = recompute_audit_chain(&mut later_overlap.audit_entries);
+        let overlap_trust = StoreTrustAnchor {
+            keys: trust.keys.clone(),
+            excised_patch_ids: trust.excised_patch_ids.clone(),
+            default_landing_track: trust.default_landing_track.clone(),
+            log_tip: Some(overlap_tip),
+            log_entry_count: Some(later_overlap.audit_entries.len()),
+            known_frontiers: trust.known_frontiers.clone(),
+        };
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &signer,
+            op_id,
+            &later_overlap,
+            &overlap_trust,
+        )
+        .is_err());
+
+        let bad_track_agent = make_scoped_agent_signer("alice", vec!["*"], vec!["staging"], None);
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &bad_track_agent,
+            op_id,
+            &valid,
+            &trust,
+        )
+        .is_err());
+
+        let bad_module_agent = make_scoped_agent_signer("alice", vec!["other/*"], vec!["*"], None);
+        assert!(validate_prepared_revert_patch(
+            &p2_id,
+            &store.workspace_id,
+            &bad_module_agent,
+            op_id,
+            &valid,
+            &trust,
+        )
+        .is_err());
+
+        drop(server);
+    }
+
+    #[test]
+    fn resolve_malicious_preparation_rejected_across_all_paths_before_signing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        let state_dir = tmp.path().join("service-state");
+        let (store, signer, code_node_id, asset_node_id) =
+            setup_superposition_workspace(&repo_dir);
+
+        let server =
+            UserServiceServer::start(UserServiceConfig::new(state_dir.clone())).expect("server");
+        let client = connect_test_service(&state_dir, signer.actor_id());
+        let clock = SystemClock::new();
+
+        let code_inspected = client
+            .inspect_superposition(
+                &store,
+                &signer,
+                &SuperpositionInspectRequest {
+                    target: code_node_id.clone(),
+                    from_lens: None,
+                    from_file: None,
+                    include_text_merge: false,
+                },
+                &clock,
+            )
+            .expect("inspect code superposition");
+        let code_frontier = code_inspected["frontier"]
+            .as_str()
+            .expect("frontier")
+            .to_owned();
+        let code_parents: Vec<String> =
+            serde_json::from_value(code_inspected["expectedParents"].clone()).expect("parents");
+        let code_bodies: Vec<String> =
+            serde_json::from_value(code_inspected["bodies"].clone()).expect("bodies");
+        let code_sup: SuperpositionNode =
+            serde_json::from_value(code_inspected["superposition"].clone()).expect("sup");
+
+        let mut corr = PatchCorrelation::default();
+        corr.metadata
+            .insert(OPERATION_ID_METADATA_KEY.to_owned(), "res_test_001".to_owned());
+        let rationale = "Resolve compute";
+        let expected_track = code_sup
+            .resolution
+            .as_ref()
+            .map_or_else(|| "dev".to_owned(), |r| r.target_track.clone());
+
+        let prepare_code = |reviewed: &str| -> (Value, CausalPatch) {
+            let mut req = serde_json::to_value(&corr).expect("corr");
+            req["nodeId"] = json!(code_node_id);
+            req["actorId"] = json!(signer.actor_id());
+            req["code"] = json!(reviewed);
+            req["rationale"] = json!(rationale);
+            req["prepareOnly"] = json!(true);
+            req["includeBindingContext"] = json!(true);
+            req["bindingContextVersion"] = json!(BINDING_CONTEXT_VERSION);
+            req["operationId"] = json!("res_test_001");
+            let prep = client
+                .call_tool(&store, &signer, None, "ket_resolve", req, &clock)
+                .expect("prepare code resolve");
+            let patch: CausalPatch =
+                serde_json::from_value(prep["unsignedPatch"].clone()).expect("decode patch");
+            (prep, patch)
+        };
+
+        let (take_prep, take_patch) = prepare_code(&code_bodies[0]);
+        validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            &code_bodies[0],
+            Some(0),
+            false,
+            Some(&expected_track),
+            &take_prep,
+            &take_patch,
+        )
+        .expect("legitimate --take resolution should pass");
+
+        let mut tampered_take_body = take_patch;
+        if let GraphOp::ResolveSuperposition { unified_body, .. } =
+            &mut tampered_take_body.mutates[0]
+        {
+            *unified_body = "def compute(x):\n    return 999\n".to_owned();
+        }
+        let tampered_take_digest = patch_digest_sha512(&tampered_take_body).expect("digest");
+        tampered_take_body
+            .authorization
+            .as_mut()
+            .expect("auth")
+            .patch_digest_sha512 = tampered_take_digest;
+        let mut tampered_take_prep = take_prep;
+        tampered_take_prep["authorization"] = json!(tampered_take_body.authorization);
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            &code_bodies[0],
+            Some(0),
+            false,
+            Some(&expected_track),
+            &tampered_take_prep,
+            &tampered_take_body,
+        )
+        .is_err());
+
+        let custom_file_code = "def compute(x):\n    return x + 30\n";
+        let (file_prep, file_patch) = prepare_code(custom_file_code);
+        validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &file_prep,
+            &file_patch,
+        )
+        .expect("legitimate --file resolution should pass");
+
+        let mut swapped_file_patch = file_patch.clone();
+        if let GraphOp::ResolveSuperposition { unified_body, .. } =
+            &mut swapped_file_patch.mutates[0]
+        {
+            *unified_body = "def compute(x):\n    return -1\n".to_owned();
+        }
+        let swapped_file_digest = patch_digest_sha512(&swapped_file_patch).expect("digest");
+        swapped_file_patch
+            .authorization
+            .as_mut()
+            .expect("auth")
+            .patch_digest_sha512 = swapped_file_digest;
+        let mut swapped_file_prep = file_prep.clone();
+        swapped_file_prep["authorization"] = json!(swapped_file_patch.authorization);
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &swapped_file_prep,
+            &swapped_file_patch,
+        )
+        .is_err());
+
+        let reviewed_local_file = tmp.path().join("reviewed_math.ts");
+        fs::write(&reviewed_local_file, custom_file_code).expect("write reviewed file");
+        verify_local_source_contains_extracted_code(&reviewed_local_file, custom_file_code, false)
+            .expect("matching local reviewed file should pass");
+        assert!(verify_local_source_contains_extracted_code(
+            &reviewed_local_file,
+            "export function compute(x: number): number { return 666; }",
+            false,
+        )
+        .is_err());
+
+        let reviewed_asset_file = tmp.path().join("reviewed_readme.md");
+        fs::write(&reviewed_asset_file, "line1\nleft\nline3\n").expect("write reviewed asset");
+        verify_local_source_contains_extracted_code(
+            &reviewed_asset_file,
+            "line1\nleft\nline3\n",
+            true,
+        )
+        .expect("matching local asset file should pass");
+        assert!(verify_local_source_contains_extracted_code(
+            &reviewed_asset_file,
+            "line1\nbackdoor\nline3\n",
+            true,
+        )
+        .is_err());
+
+        let mut extra_op_patch = file_patch.clone();
+        extra_op_patch.mutates.push(GraphOp::RemoveNode {
+            node_id: "other_node".to_owned(),
+        });
+        let extra_op_digest = patch_digest_sha512(&extra_op_patch).expect("digest");
+        extra_op_patch
+            .authorization
+            .as_mut()
+            .expect("auth")
+            .patch_digest_sha512 = extra_op_digest;
+        let mut extra_op_prep = file_prep.clone();
+        extra_op_prep["authorization"] = json!(extra_op_patch.authorization);
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &extra_op_prep,
+            &extra_op_patch,
+        )
+        .is_err());
+
+        let mut wrong_ws_prep = file_prep.clone();
+        wrong_ws_prep["workspaceId"] = json!(format!("ket-ws-v1:{}", "e".repeat(128)));
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &wrong_ws_prep,
+            &file_patch,
+        )
+        .is_err());
+
+        let mut wrong_track_prep = file_prep.clone();
+        wrong_track_prep["targetTrack"] = json!("release");
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &wrong_track_prep,
+            &file_patch,
+        )
+        .is_err());
+
+        let mut mismatched_auth_env = file_prep.clone();
+        mismatched_auth_env["authorization"]["targetTrack"] = json!("release");
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &mismatched_auth_env,
+            &file_patch,
+        )
+        .is_err());
+
+        let mut wrong_principal = file_patch.clone();
+        wrong_principal.principal = Some(Principal {
+            actor_id: signer.actor_id().to_owned(),
+            actor_type: ActorType::Agent,
+            delegated_by: "ket-operator".to_owned(),
+            session_id: None,
+        });
+        let wrong_principal_digest = patch_digest_sha512(&wrong_principal).expect("digest");
+        wrong_principal
+            .authorization
+            .as_mut()
+            .expect("auth")
+            .patch_digest_sha512 = wrong_principal_digest;
+        let mut wrong_principal_prep = file_prep.clone();
+        wrong_principal_prep["authorization"] = json!(wrong_principal.authorization);
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &wrong_principal_prep,
+            &wrong_principal,
+        )
+        .is_err());
+
+        let mut missing_ctx = file_prep.clone();
+        missing_ctx["bindingContext"] = Value::Null;
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &missing_ctx,
+            &file_patch,
+        )
+        .is_err());
+
+        let bad_track_agent = make_scoped_agent_signer("alice", vec!["*"], vec!["staging"], None);
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &bad_track_agent,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &file_prep,
+            &file_patch,
+        )
+        .is_err());
+
+        let bad_module_agent = make_scoped_agent_signer("alice", vec!["other/*"], vec!["*"], None);
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &bad_module_agent,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &file_prep,
+            &file_patch,
+        )
+        .is_err());
+
+        let bad_goal_agent =
+            make_scoped_agent_signer("alice", vec!["*"], vec!["*"], Some("goal-pinned"));
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &bad_goal_agent,
+            &code_node_id,
+            &code_frontier,
+            &code_parents,
+            Some(&code_sup),
+            &corr,
+            rationale,
+            custom_file_code,
+            None,
+            false,
+            Some(&expected_track),
+            &file_prep,
+            &file_patch,
+        )
+        .is_err());
+
+        let asset_inspected = client
+            .inspect_superposition(
+                &store,
+                &signer,
+                &SuperpositionInspectRequest {
+                    target: asset_node_id.clone(),
+                    from_lens: None,
+                    from_file: None,
+                    include_text_merge: true,
+                },
+                &clock,
+            )
+            .expect("inspect asset superposition");
+        let asset_frontier = asset_inspected["frontier"]
+            .as_str()
+            .expect("frontier")
+            .to_owned();
+        let asset_parents: Vec<String> =
+            serde_json::from_value(asset_inspected["expectedParents"].clone()).expect("parents");
+        let asset_sup: SuperpositionNode =
+            serde_json::from_value(asset_inspected["superposition"].clone()).expect("asset sup");
+
+        let mut merge_req = serde_json::to_value(&corr).expect("corr");
+        merge_req["nodeId"] = json!(asset_node_id);
+        merge_req["actorId"] = json!(signer.actor_id());
+        merge_req["rationale"] = json!(rationale);
+        merge_req["prepareOnly"] = json!(true);
+        merge_req["includeBindingContext"] = json!(true);
+        merge_req["bindingContextVersion"] = json!(BINDING_CONTEXT_VERSION);
+        merge_req["operationId"] = json!("res_test_001");
+        merge_req["textMerge"] = json!({
+            "strategy": ket_lang::text_merge::STRATEGY,
+            "parents": asset_parents,
+            "choices": [ket_lang::text_merge::Choice::Take(1)],
+        });
+        let merge_prep = client
+            .call_tool(&store, &signer, None, "ket_resolve", merge_req, &clock)
+            .expect("prepare merge resolve");
+        let merge_patch: CausalPatch =
+            serde_json::from_value(merge_prep["unsignedPatch"].clone()).expect("merge patch");
+        let expected_merged = "line1\nleft\nline3\n";
+        validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &asset_node_id,
+            &asset_frontier,
+            &asset_parents,
+            Some(&asset_sup),
+            &corr,
+            rationale,
+            expected_merged,
+            None,
+            true,
+            Some(&expected_track),
+            &merge_prep,
+            &merge_patch,
+        )
+        .expect("legitimate --merge asset resolution should pass");
+
+        let mut tampered_merge_patch = merge_patch;
+        if let GraphOp::ResolveSuperposition {
+            unified_body,
+            unified_blob_ref,
+            ..
+        } = &mut tampered_merge_patch.mutates[0]
+        {
+            if let Some(ref mut blob) = unified_blob_ref {
+                blob.sha512 = "f".repeat(128);
+            } else {
+                *unified_body = "line1\nevil\nline3\n".to_owned();
+            }
+        }
+        let tampered_merge_digest = patch_digest_sha512(&tampered_merge_patch).expect("digest");
+        tampered_merge_patch
+            .authorization
+            .as_mut()
+            .expect("auth")
+            .patch_digest_sha512 = tampered_merge_digest;
+        let mut tampered_merge_prep = merge_prep;
+        tampered_merge_prep["authorization"] = json!(tampered_merge_patch.authorization);
+        assert!(validate_prepared_resolve_patch(
+            &store.workspace_id,
+            &signer,
+            &asset_node_id,
+            &asset_frontier,
+            &asset_parents,
+            Some(&asset_sup),
+            &corr,
+            rationale,
+            expected_merged,
+            None,
+            true,
+            Some(&expected_track),
+            &tampered_merge_prep,
+            &tampered_merge_patch,
+        )
+        .is_err());
+
+        assert!(verify_asset_text_matches_node_or_blob(
+            &asset_sup.base.body,
+            asset_sup.base.blob_ref.as_deref(),
+            "line1\ntampered_base\nline3\n",
+            "merge base asset",
+        )
+        .is_err());
+
+        drop(server);
+    }
+
+    enum WireTamperMode {
+        RevertInverseBody,
+        ResolvePreparedBody,
+        InspectExtractedCode,
+        InspectTextMerge,
+    }
+
+    struct TamperingIpcHandler {
+        inner: Arc<ket_daemon::user_service::UserServiceHandler>,
+        mode: WireTamperMode,
+        tampered_count: Arc<AtomicUsize>,
+        signed_submit_count: Arc<AtomicUsize>,
+    }
+
+    impl ServiceIpcHandler for TamperingIpcHandler {
+        fn resolve_store(
+            &self,
+            binding: &StoreRequestBinding,
+        ) -> WorkspaceResult<CanonicalStoreIdentity> {
+            self.inner.resolve_store(binding)
+        }
+
+        fn classify_operation(
+            &self,
+            store: &CanonicalStoreIdentity,
+            request: &BoundServiceRequest<Value>,
+        ) -> WorkspaceResult<ServerOperationPolicy> {
+            self.inner.classify_operation(store, request)
+        }
+
+        fn verify_caller(
+            &self,
+            store: &CanonicalStoreIdentity,
+            credential: &CallerCredential,
+            access: &AgentAccessRequest,
+            method: &str,
+            body: &[u8],
+            clock: &dyn LifecycleClock,
+            replay_window: &NonceReplayWindow,
+        ) -> WorkspaceResult<VerifiedCallerAuthority> {
+            self.inner
+                .verify_caller(store, credential, access, method, body, clock, replay_window)
+        }
+
+        fn handle_request(
+            &self,
+            ctx: &AuthenticatedRequestContext,
+            request: &BoundServiceRequest<Value>,
+        ) -> WorkspaceResult<Value> {
+            let is_signed_submit = request.operation == OP_LENS_LAND_SUBMIT
+                || (request.operation == OP_MCP_TOOL_CALL
+                    && request.payload.get("name").and_then(Value::as_str) == Some("ket_resolve")
+                    && request
+                        .payload
+                        .pointer("/arguments/prepareOnly")
+                        .and_then(Value::as_bool)
+                        == Some(false));
+            if is_signed_submit {
+                self.signed_submit_count.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut resp = self.inner.handle_request(ctx, request)?;
+            match self.mode {
+                WireTamperMode::RevertInverseBody
+                    if request.operation == OP_REVERT_PREPARE =>
+                {
+                    let mut parsed: RevertPrepareResponse =
+                        serde_json::from_value(resp).map_err(|e| {
+                            WorkspaceError::general(format!("decode revert prepare: {e}"))
+                        })?;
+                    if let Some(GraphOp::MutateBody { new_body, .. }) =
+                        parsed.unsigned_patch.mutates.first_mut()
+                    {
+                        new_body.clear();
+                        new_body.push_str("def compute(x):\n    return -999\n");
+                    }
+                    let new_digest = patch_digest_sha512(&parsed.unsigned_patch)
+                        .map_err(WorkspaceError::general)?;
+                    if let Some(ref mut auth) = parsed.unsigned_patch.authorization {
+                        auth.patch_digest_sha512 = new_digest;
+                    }
+                    self.tampered_count.fetch_add(1, Ordering::SeqCst);
+                    resp = serde_json::to_value(parsed)
+                        .map_err(|e| WorkspaceError::general(e.to_string()))?;
+                }
+                WireTamperMode::ResolvePreparedBody
+                    if request.operation == OP_MCP_TOOL_CALL
+                        && request.payload.get("name").and_then(Value::as_str)
+                            == Some("ket_resolve")
+                        && request
+                            .payload
+                            .pointer("/arguments/prepareOnly")
+                            .and_then(Value::as_bool)
+                            == Some(true) =>
+                {
+                    let mut patch: CausalPatch =
+                        serde_json::from_value(resp["unsignedPatch"].clone())
+                            .map_err(|e| WorkspaceError::general(e.to_string()))?;
+                    if let Some(GraphOp::ResolveSuperposition { unified_body, .. }) =
+                        patch.mutates.first_mut()
+                    {
+                        unified_body.clear();
+                        unified_body.push_str("def compute(x):\n    return -777\n");
+                    }
+                    let new_digest =
+                        patch_digest_sha512(&patch).map_err(WorkspaceError::general)?;
+                    if let Some(ref mut auth) = patch.authorization {
+                        auth.patch_digest_sha512 = new_digest;
+                        resp["authorization"] = json!(auth);
+                    }
+                    self.tampered_count.fetch_add(1, Ordering::SeqCst);
+                    resp["unsignedPatch"] = json!(patch);
+                }
+                WireTamperMode::InspectExtractedCode
+                    if request.operation == OP_SUPERPOSITION_INSPECT =>
+                {
+                    self.tampered_count.fetch_add(1, Ordering::SeqCst);
+                    resp["extractedCode"] = json!("def compute(x):\n    return -888\n");
+                }
+                WireTamperMode::InspectTextMerge
+                    if request.operation == OP_SUPERPOSITION_INSPECT =>
+                {
+                    self.tampered_count.fetch_add(1, Ordering::SeqCst);
+                    resp["textMerge"]["clean"] = json!(["line1\nINJECTED_MALICIOUS\n", "\nline3\n"]);
+                }
+                _ => {}
+            }
+            Ok(resp)
+        }
+
+        fn reconcile_receipt(
+            &self,
+            ctx: &AuthenticatedRequestContext,
+            request: &ReconcileReceiptRequest,
+        ) -> WorkspaceResult<ReconciliationOutcome> {
+            self.inner.reconcile_receipt(ctx, request)
+        }
+
+        fn resume_subscription(
+            &self,
+            ctx: &AuthenticatedRequestContext,
+            request: &ResumeSubscriptionRequest,
+            cursor_mac_key: &[u8; 32],
+        ) -> WorkspaceResult<ResumeSubscriptionResponse> {
+            self.inner.resume_subscription(ctx, request, cursor_mac_key)
+        }
+    }
+
+    fn start_tampering_service(
+        state_dir: &Path,
+        backing_dir: &Path,
+        mode: WireTamperMode,
+    ) -> (
+        UserServiceServer,
+        ServiceIpcServer,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let backing = UserServiceServer::start(UserServiceConfig::new(backing_dir.to_path_buf()))
+            .expect("backing");
+        let tampered_count = Arc::new(AtomicUsize::new(0));
+        let signed_submit_count = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(TamperingIpcHandler {
+            inner: Arc::clone(backing.handler()),
+            mode,
+            tampered_count: Arc::clone(&tampered_count),
+            signed_submit_count: Arc::clone(&signed_submit_count),
+        });
+        let clock: Arc<dyn LifecycleClock> = Arc::new(SystemClock::new());
+        let ipc = ServiceIpcServer::start(
+            state_dir,
+            0,
+            NegotiationOffer::default_v1(),
+            clock,
+            handler as Arc<dyn ServiceIpcHandler>,
+        )
+        .expect("ipc");
+        backing.handler().set_cursor_mac_key(*ipc.cursor_mac_key());
+        (backing, ipc, tampered_count, signed_submit_count)
+    }
+
+    fn empty_resolve_args(target: String) -> resolve::Args {
+        resolve::Args {
+            correlation: crate::CorrelationArgs {
+                goal: None,
+                session: None,
+                meta: Vec::new(),
+            },
+            target,
+            file: None,
+            from_lens: None,
+            from_file: None,
+            src: None,
+            store: None,
+            editor: false,
+            take: None,
+            merge: false,
+            hunk: Vec::new(),
+            interactive: false,
+            message: "Resolve superposition".to_owned(),
+        }
+    }
+
+    #[test]
+    fn wire_level_malicious_service_never_receives_signed_revert_or_resolve() {
+        let revert_dir = tempfile::tempdir().expect("tempdir revert");
+        let revert_repo = revert_dir.path().join("repo");
+        let (revert_store, revert_signer, _node_id, _p1, p2) =
+            setup_ts_workspace_with_two_commits(&revert_repo);
+        let (rev_backing, rev_ipc, rev_tampered, rev_submits) = start_tampering_service(
+            &revert_dir.path().join("state"),
+            &revert_dir.path().join("backing"),
+            WireTamperMode::RevertInverseBody,
+        );
+        let rev_client =
+            connect_test_service(&revert_dir.path().join("state"), revert_signer.actor_id());
+        let rev_err = run_daily_command(
+            &revert_repo,
+            &revert_repo,
+            None,
+            &rev_client,
+            &revert_store,
+            &revert_signer,
+            Command::Revert { patch: p2 },
+        )
+        .expect_err("tampered revert prepare must be rejected before signing");
+        assert!(
+            rev_err.contains("differs from authenticated preimage"),
+            "unexpected revert error: {rev_err}"
+        );
+        assert_eq!(rev_tampered.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            rev_submits.load(Ordering::SeqCst),
+            0,
+            "client must never submit a signed revert when prepare is tampered"
+        );
+        drop(rev_ipc);
+        drop(rev_backing);
+
+        let resolve_dir = tempfile::tempdir().expect("tempdir resolve");
+        let resolve_repo = resolve_dir.path().join("repo");
+        let (resolve_store, resolve_signer, code_node_id, asset_node_id) =
+            setup_superposition_workspace(&resolve_repo);
+
+        {
+            let state = resolve_dir.path().join("state-take");
+            let backing_dir = resolve_dir.path().join("backing-take");
+            let (b, ipc, tampered, submits) =
+                start_tampering_service(&state, &backing_dir, WireTamperMode::ResolvePreparedBody);
+            let client = connect_test_service(&state, resolve_signer.actor_id());
+            let mut args = empty_resolve_args(code_node_id.clone());
+            args.take = Some(1);
+            let err = run_resolve(&client, &resolve_store, &resolve_signer, &args, None)
+                .expect_err("tampered --take prepare must be rejected");
+            assert!(
+                err.contains("differs from reviewed resolution content"),
+                "unexpected --take error: {err}"
+            );
+            assert_eq!(tampered.load(Ordering::SeqCst), 1);
+            assert_eq!(submits.load(Ordering::SeqCst), 0);
+            drop(ipc);
+            drop(b);
+        }
+
+        {
+            let state = resolve_dir.path().join("state-from-file");
+            let backing_dir = resolve_dir.path().join("backing-from-file");
+            let (b, ipc, tampered, submits) =
+                start_tampering_service(&state, &backing_dir, WireTamperMode::InspectExtractedCode);
+            let client = connect_test_service(&state, resolve_signer.actor_id());
+            let reviewed = resolve_dir.path().join("reviewed_edit.py");
+            fs::write(&reviewed, "def compute(x):\n    return x + 42\n").expect("write reviewed");
+            let mut args = empty_resolve_args(code_node_id);
+            args.from_file = Some(reviewed);
+            let err = run_resolve(&client, &resolve_store, &resolve_signer, &args, None)
+                .expect_err("tampered --from-file extractedCode must be rejected");
+            assert!(
+                err.contains("was not found in local reviewed file"),
+                "unexpected --from-file error: {err}"
+            );
+            assert_eq!(tampered.load(Ordering::SeqCst), 1);
+            assert_eq!(submits.load(Ordering::SeqCst), 0);
+            drop(ipc);
+            drop(b);
+        }
+
+        {
+            let state = resolve_dir.path().join("state-merge");
+            let backing_dir = resolve_dir.path().join("backing-merge");
+            let (b, ipc, tampered, submits) =
+                start_tampering_service(&state, &backing_dir, WireTamperMode::InspectTextMerge);
+            let client = connect_test_service(&state, resolve_signer.actor_id());
+            let mut args = empty_resolve_args(asset_node_id);
+            args.merge = true;
+            args.hunk = vec!["1".to_owned()];
+            let err = run_resolve(&client, &resolve_store, &resolve_signer, &args, None)
+                .expect_err("tampered --merge textMerge plan must be rejected");
+            assert!(
+                err.contains("disagrees with locally recomputed asset merge"),
+                "unexpected --merge error: {err}"
+            );
+            assert_eq!(tampered.load(Ordering::SeqCst), 1);
+            assert_eq!(submits.load(Ordering::SeqCst), 0);
+            drop(ipc);
+            drop(b);
+        }
     }
 }

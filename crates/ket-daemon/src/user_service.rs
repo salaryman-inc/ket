@@ -44,7 +44,7 @@ pub use parity::{
     LensOpenRequest, LensRefreshAfterResolveRequest, LensSwitchGoalRequest, ProposalBundleRequest,
     RangeDiffRequest, RevertPrepareRequest, RevertPrepareResponse, SuperpositionInspectRequest,
     WorkspaceCheckoutRequest, WorkspaceDepsRequest, WorkspaceLogRequest, WorkspacePlanStateRequest,
-    WorkspaceRemotesRequest,
+    WorkspaceRemotesRequest, MAX_REVERT_EVIDENCE_ENTRIES,
 };
 pub use paths::{
     default_user_service_state_dir, ensure_private_state_dir, redact_diagnostic_text,
