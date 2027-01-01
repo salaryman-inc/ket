@@ -446,6 +446,123 @@ fn record_permitted_for_policy(
     true
 }
 
+fn event_revision_fully_visible_for_policy(
+    record: &EventRecord,
+    view: &Snapshot,
+    pol: &CapabilityPolicy,
+) -> bool {
+    if pol.allowed_read_modules.is_empty() {
+        return false;
+    }
+    if !record.scope.removed_node_ids.is_empty() {
+        return false;
+    }
+    if !record.scope.changed_node_ids.iter().all(|nid| {
+        view.graph
+            .get_node(nid)
+            .is_some_and(|n| classify_node_read_access(n, Some(pol)) == NodeReadAccess::Full)
+    }) {
+        return false;
+    }
+    if !record
+        .scope
+        .touched_modules
+        .iter()
+        .all(|m| pol.allows_read_module(m))
+    {
+        return false;
+    }
+    if let Some(syms) = record.event.payload["affectedSymbols"].as_array() {
+        if !syms.iter().all(|v| {
+            v.as_str().is_some_and(|nid| {
+                view.graph
+                    .get_node(nid)
+                    .is_some_and(|n| classify_node_read_access(n, Some(pol)) == NodeReadAccess::Full)
+            })
+        }) {
+            return false;
+        }
+    }
+
+    let mut relevant_patch_ids: BTreeSet<&str> = record
+        .scope
+        .touched_patch_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if let Some(pids) = record.event.payload["patchIds"].as_array() {
+        for item in pids {
+            let Some(pid) = item.as_str() else {
+                return false;
+            };
+            relevant_patch_ids.insert(pid);
+        }
+    }
+    if let Some(pid) = record.event.payload["patchId"].as_str() {
+        relevant_patch_ids.insert(pid);
+    }
+
+    let mut slugs: BTreeSet<&str> = record
+        .scope
+        .touched_proposals
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if let Some(slug) = record.event.payload["slug"].as_str() {
+        slugs.insert(slug);
+    }
+    if let Some(proposals) = view.tracks["proposals"].as_array() {
+        for slug in &slugs {
+            if let Some(prop) = proposals
+                .iter()
+                .find(|p| p["slug"].as_str() == Some(*slug))
+            {
+                if !view.proposal_fully_visible_for_policy(prop, pol) {
+                    return false;
+                }
+                if let Some(ids) = prop["patchIds"].as_array() {
+                    for id in ids.iter().filter_map(Value::as_str) {
+                        relevant_patch_ids.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    !relevant_patch_ids.is_empty()
+        && relevant_patch_ids
+            .iter()
+            .all(|pid| view.patch_fully_visible_for_policy(pid, pol))
+}
+
+fn sanitize_payload_object_for_policy(
+    obj: &mut serde_json::Map<String, Value>,
+    view: &Snapshot,
+    pol: &CapabilityPolicy,
+    revision_fully_visible: bool,
+) {
+    if let Some(syms) = obj.get_mut("affectedSymbols").and_then(Value::as_array_mut) {
+        syms.retain(|v| {
+            v.as_str().is_some_and(|nid| {
+                view.graph.get_node(nid).is_some_and(|n| {
+                    classify_node_read_access(n, Some(pol)) != NodeReadAccess::Denied
+                })
+            })
+        });
+    }
+    if let Some(pids) = obj.get_mut("patchIds").and_then(Value::as_array_mut) {
+        pids.retain(|v| {
+            v.as_str()
+                .is_some_and(|pid| view.patch_fully_visible_for_policy(pid, pol))
+        });
+    }
+    if !revision_fully_visible {
+        obj.remove("changeSetIds");
+        obj.remove("finalitySeparation");
+        obj.remove("counterexample");
+    }
+}
+
 fn sanitize_event_for_policy(
     record: &EventRecord,
     view: &Snapshot,
@@ -453,16 +570,9 @@ fn sanitize_event_for_policy(
 ) -> Value {
     let mut payload = record.event.payload.clone();
     if let Some(pol) = policy {
+        let revision_fully_visible = event_revision_fully_visible_for_policy(record, view, pol);
         if let Some(obj) = payload.as_object_mut() {
-            if let Some(syms) = obj.get_mut("affectedSymbols").and_then(Value::as_array_mut) {
-                syms.retain(|v| {
-                    v.as_str().is_some_and(|nid| {
-                        view.graph.get_node(nid).is_some_and(|n| {
-                            classify_node_read_access(n, Some(pol)) != NodeReadAccess::Denied
-                        })
-                    })
-                });
-            }
+            sanitize_payload_object_for_policy(obj, view, pol, revision_fully_visible);
             if record.event.event_type == event_types::SUPERPOSITION_ESCALATED {
                 if let Some(nid) = obj.get("nodeId").and_then(Value::as_str) {
                     if let Some(node) = view.graph.get_node(nid) {
@@ -533,6 +643,11 @@ fn build_scoped_status(
         .records
         .iter()
         .filter(|(pid, _)| {
+            if let Some(pol) = policy {
+                if !view.patch_fully_visible_for_policy(pid, pol) {
+                    return false;
+                }
+            }
             if !scope.is_unscoped() {
                 if scope.goal_id.is_some() && !goal_patch_ids.contains(*pid) {
                     return false;
@@ -556,18 +671,6 @@ fn build_scoped_status(
                         return false;
                     }
                 }
-            } else if let Some(pol) = policy {
-                if let Some(targets) = view.patch_targets.get(*pid) {
-                    if !targets.is_empty()
-                        && !targets.iter().any(|nid| {
-                            view.graph.get_node(nid).is_some_and(|n| {
-                                classify_node_read_access(n, Some(pol)) != NodeReadAccess::Denied
-                            })
-                        })
-                    {
-                        return false;
-                    }
-                }
             }
             true
         })
@@ -582,6 +685,11 @@ fn build_scoped_status(
             let Some(slug) = prop["slug"].as_str() else {
                 return false;
             };
+            if let Some(pol) = policy {
+                if !view.proposal_fully_visible_for_policy(prop, pol) {
+                    return false;
+                }
+            }
             if let Some(ref track) = scope.track {
                 if prop["baseTrack"].as_str() != Some(track.as_str()) {
                     return false;
@@ -613,25 +721,6 @@ fn build_scoped_status(
                     return false;
                 }
             }
-            if let Some(pol) = policy {
-                if let Some(ids) = prop["patchIds"].as_array() {
-                    let any_targets = ids
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .filter_map(|pid| view.patch_targets.get(pid))
-                        .flatten()
-                        .collect::<Vec<_>>();
-                    if !any_targets.is_empty()
-                        && !any_targets.iter().any(|nid| {
-                            view.graph.get_node(nid).is_some_and(|n| {
-                                classify_node_read_access(n, Some(pol)) != NodeReadAccess::Denied
-                            })
-                        })
-                    {
-                        return false;
-                    }
-                }
-            }
             !slug.is_empty()
         })
         .filter_map(|prop| {
@@ -643,7 +732,27 @@ fn build_scoped_status(
                     .rev()
                     .find(|ev| ev.event_type == "proposal.verification")
                 {
-                    enriched["latestVerification"] = last_ver.payload.clone();
+                    let mut ver_payload = last_ver.payload.clone();
+                    if let Some(pol) = policy {
+                        let syms_visible = ver_payload["affectedSymbols"]
+                            .as_array()
+                            .is_none_or(|syms| {
+                                syms.iter().all(|v| {
+                                    v.as_str().is_some_and(|nid| {
+                                        view.graph.get_node(nid).is_some_and(|n| {
+                                            classify_node_read_access(n, Some(pol))
+                                                == NodeReadAccess::Full
+                                        })
+                                    })
+                                })
+                            });
+                        let full =
+                            view.proposal_fully_visible_for_policy(prop, pol) && syms_visible;
+                        if let Some(obj) = ver_payload.as_object_mut() {
+                            sanitize_payload_object_for_policy(obj, view, pol, full);
+                        }
+                    }
+                    enriched["latestVerification"] = ver_payload;
                 }
                 enriched["feedbackCount"] = json!(events.len());
             }
@@ -1297,4 +1406,763 @@ pub(crate) fn execute_changes(
         "eventsTruncated": events_truncated,
         "status": status,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::state::EventScopeMetadata;
+    use crate::workspace::{KetWorkspaceServer, McpProfile};
+    use ket_core::KetEvent;
+    use ket_crypto::ActorKeyPair;
+    use std::fs;
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    fn make_restricted_policy() -> CapabilityPolicy {
+        CapabilityPolicy {
+            allowed_read_modules: vec!["public_mod".to_owned()],
+            allowed_nodes: vec!["public_mod".to_owned()],
+            ..CapabilityPolicy::default()
+        }
+    }
+
+    fn make_fixture() -> (Snapshot, String, String, String, CapabilityPolicy) {
+        let src = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        fs::write(
+            src.path().join("public_mod.ts"),
+            "export function pubFn(): number { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.path().join("secret_mod.ts"),
+            "export function secFn(): number { return 2; }\n",
+        )
+        .unwrap();
+        let mut ws = KetWorkspaceServer::new(
+            src.path(),
+            Some(store.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+            ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+        })));
+        let reader_kp = ActorKeyPair::generate("reader").unwrap();
+        let pol = make_restricted_policy();
+        ws.register_public_key_agent("reader", &reader_kp.public_key_b64, pol.clone());
+
+        let pub_nid = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "pubFn")
+            .unwrap()
+            .id
+            .clone();
+        let sec_nid = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "secFn")
+            .unwrap()
+            .id
+            .clone();
+        let removed_nid = "node_removed_after_landing".to_owned();
+
+        let mut snap = Snapshot::capture(&ws).unwrap();
+        snap.patch_targets
+            .insert("p_pub".to_owned(), BTreeSet::from([pub_nid.clone()]));
+        snap.patch_targets
+            .insert("p_sec".to_owned(), BTreeSet::from([sec_nid.clone()]));
+        snap.patch_targets.insert(
+            "p_removed".to_owned(),
+            BTreeSet::from([removed_nid.clone()]),
+        );
+        snap.patch_targets
+            .insert("p_empty".to_owned(), BTreeSet::new());
+        snap.patch_targets.insert(
+            "p_mixed_removed".to_owned(),
+            BTreeSet::from([pub_nid.clone(), removed_nid.clone()]),
+        );
+
+        snap.tracks = json!({
+            "tracks": [{"name": "dev", "patchIds": []}],
+            "proposals": [
+                {
+                    "slug": "prop-visible",
+                    "baseTrack": "dev",
+                    "patchIds": ["p_pub"],
+                },
+                {
+                    "slug": "prop-mixed-secret",
+                    "baseTrack": "dev",
+                    "patchIds": ["p_pub", "p_sec"],
+                },
+                {
+                    "slug": "prop-mixed-removed",
+                    "baseTrack": "dev",
+                    "patchIds": ["p_pub", "p_removed"],
+                },
+                {
+                    "slug": "prop-missing-targets",
+                    "baseTrack": "dev",
+                    "patchIds": ["p_pub", "p_unknown"],
+                }
+            ]
+        });
+        snap.finality.settle("p_pub");
+        snap.finality.settle("p_sec");
+        snap.finality.settle("p_removed");
+        snap.finality.settle("p_unknown");
+
+        (snap, pub_nid, sec_nid, removed_nid, pol)
+    }
+
+    fn make_record(
+        seq: u64,
+        event_type: &str,
+        payload: Value,
+        touched_patches: &[&str],
+        changed_nodes: &[&str],
+        removed_nodes: &[&str],
+        slug: Option<&str>,
+    ) -> EventRecord {
+        let mut scope = EventScopeMetadata {
+            frontier: "F1".to_owned(),
+            ..EventScopeMetadata::default()
+        };
+        for p in touched_patches {
+            scope.touched_patch_ids.insert((*p).to_owned());
+        }
+        for n in changed_nodes {
+            scope.changed_node_ids.insert((*n).to_owned());
+        }
+        for n in removed_nodes {
+            scope.removed_node_ids.insert((*n).to_owned());
+        }
+        if let Some(s) = slug {
+            scope.touched_proposals.insert(s.to_owned());
+        }
+        EventRecord {
+            event: KetEvent::new(seq, event_type, "local", payload),
+            scope,
+        }
+    }
+
+    #[test]
+    fn sanitize_event_gates_change_set_ids_and_finality_separation_fail_closed() {
+        let (snap, pub_nid, sec_nid, removed_nid, pol) = make_fixture();
+        let base_payload = || {
+            json!({
+                "slug": "prop-test",
+                "patchIds": ["p_pub", "p_sec"],
+                "changeSetIds": ["cs-1", "cs-2"],
+                "finalitySeparation": {
+                    "localSettledCount": 2,
+                    "localTentativeCount": 0,
+                    "localExcisedCount": 0,
+                    "hostedReviewStatus": "pending_review",
+                },
+                "counterexample": {"propertyName": "secret_prop"},
+            })
+        };
+
+        let mixed_secret = make_record(
+            1,
+            "proposal.verification",
+            base_payload(),
+            &["p_pub", "p_sec"],
+            &[&pub_nid, &sec_nid],
+            &[],
+            Some("prop-mixed-secret"),
+        );
+        let out_secret = sanitize_event_for_policy(&mixed_secret, &snap, Some(&pol));
+        assert!(out_secret["payload"].get("changeSetIds").is_none());
+        assert!(out_secret["payload"].get("finalitySeparation").is_none());
+        assert!(out_secret["payload"].get("counterexample").is_none());
+        assert_eq!(out_secret["payload"]["patchIds"], json!(["p_pub"]));
+
+        let mixed_removed = make_record(
+            2,
+            "proposal.verification",
+            json!({
+                "slug": "prop-mixed-removed",
+                "patchIds": ["p_pub", "p_removed"],
+                "changeSetIds": ["cs-1"],
+                "finalitySeparation": {"localSettledCount": 2},
+            }),
+            &["p_pub", "p_removed"],
+            &[&pub_nid],
+            &[&removed_nid],
+            Some("prop-mixed-removed"),
+        );
+        let out_removed = sanitize_event_for_policy(&mixed_removed, &snap, Some(&pol));
+        assert!(out_removed["payload"].get("changeSetIds").is_none());
+        assert!(out_removed["payload"].get("finalitySeparation").is_none());
+        assert_eq!(out_removed["payload"]["patchIds"], json!(["p_pub"]));
+
+        let single_patch_removed_node = make_record(
+            3,
+            "proposal.verification",
+            json!({
+                "patchIds": ["p_mixed_removed"],
+                "changeSetIds": ["cs-1"],
+                "finalitySeparation": {"localSettledCount": 1},
+            }),
+            &["p_mixed_removed"],
+            &[&pub_nid],
+            &[],
+            None,
+        );
+        let out_single_removed =
+            sanitize_event_for_policy(&single_patch_removed_node, &snap, Some(&pol));
+        assert!(out_single_removed["payload"].get("changeSetIds").is_none());
+        assert!(out_single_removed["payload"]
+            .get("finalitySeparation")
+            .is_none());
+
+        let missing_targets = make_record(
+            4,
+            "proposal.verification",
+            json!({
+                "slug": "prop-missing-targets",
+                "changeSetIds": ["cs-1"],
+                "finalitySeparation": {"localSettledCount": 2},
+            }),
+            &["p_pub", "p_unknown"],
+            &[&pub_nid],
+            &[],
+            Some("prop-missing-targets"),
+        );
+        let out_missing = sanitize_event_for_policy(&missing_targets, &snap, Some(&pol));
+        assert!(out_missing["payload"].get("changeSetIds").is_none());
+        assert!(out_missing["payload"].get("finalitySeparation").is_none());
+
+        let empty_targets = make_record(
+            5,
+            "proposal.verification",
+            json!({
+                "changeSetIds": ["cs-1"],
+                "finalitySeparation": {"localSettledCount": 1},
+            }),
+            &["p_pub", "p_empty"],
+            &[&pub_nid],
+            &[],
+            None,
+        );
+        let out_empty_targets = sanitize_event_for_policy(&empty_targets, &snap, Some(&pol));
+        assert!(out_empty_targets["payload"].get("changeSetIds").is_none());
+        assert!(out_empty_targets["payload"]
+            .get("finalitySeparation")
+            .is_none());
+
+        let legacy_no_cs_ids = make_record(
+            6,
+            "proposal.verification",
+            json!({
+                "slug": "prop-mixed-secret",
+                "finalitySeparation": {
+                    "localSettledCount": 2,
+                    "localTentativeCount": 1,
+                },
+            }),
+            &["p_pub", "p_sec"],
+            &[&pub_nid],
+            &[],
+            Some("prop-mixed-secret"),
+        );
+        let out_legacy = sanitize_event_for_policy(&legacy_no_cs_ids, &snap, Some(&pol));
+        assert!(
+            out_legacy["payload"].get("finalitySeparation").is_none(),
+            "legacy finalitySeparation without changeSetIds must still be stripped when not fully visible"
+        );
+
+        let empty_scope = make_record(
+            7,
+            "proposal.updated",
+            json!({
+                "changeSetIds": ["cs-unknown"],
+                "finalitySeparation": {"localSettledCount": 5},
+            }),
+            &[],
+            &[],
+            &[],
+            None,
+        );
+        let out_empty_scope = sanitize_event_for_policy(&empty_scope, &snap, Some(&pol));
+        assert!(out_empty_scope["payload"].get("changeSetIds").is_none());
+        assert!(out_empty_scope["payload"]
+            .get("finalitySeparation")
+            .is_none());
+
+        let fully_visible = make_record(
+            8,
+            "proposal.verification",
+            json!({
+                "slug": "prop-visible",
+                "patchIds": ["p_pub"],
+                "changeSetIds": ["cs-visible"],
+                "finalitySeparation": {
+                    "localSettledCount": 1,
+                    "hostedReviewStatus": "pending_review",
+                },
+            }),
+            &["p_pub"],
+            &[&pub_nid],
+            &[],
+            Some("prop-visible"),
+        );
+        let out_visible = sanitize_event_for_policy(&fully_visible, &snap, Some(&pol));
+        assert_eq!(
+            out_visible["payload"]["changeSetIds"],
+            json!(["cs-visible"])
+        );
+        assert_eq!(
+            out_visible["payload"]["finalitySeparation"]["localSettledCount"],
+            json!(1)
+        );
+    }
+
+    #[test]
+    fn execute_changes_and_tracks_filter_fail_closed_for_mixed_and_removed_targets() {
+        let (snap, pub_nid, sec_nid, removed_nid, pol) = make_fixture();
+        let hub = EventHub::new("local", 32);
+        let mut mixed_scope = EventScopeMetadata {
+            frontier: snap.frontier.clone(),
+            ..EventScopeMetadata::default()
+        };
+        mixed_scope.touched_patch_ids.insert("p_pub".to_owned());
+        mixed_scope.touched_patch_ids.insert("p_sec".to_owned());
+        mixed_scope.changed_node_ids.insert(pub_nid.clone());
+        mixed_scope.changed_node_ids.insert(sec_nid);
+        mixed_scope
+            .touched_proposals
+            .insert("prop-mixed-secret".to_owned());
+        hub.publish_scoped(
+            "proposal.verification",
+            None,
+            None,
+            json!({
+                "slug": "prop-mixed-secret",
+                "patchIds": ["p_pub", "p_sec"],
+                "changeSetIds": ["cs-pub", "cs-sec"],
+                "finalitySeparation": {"localSettledCount": 2},
+            }),
+            mixed_scope,
+        );
+
+        let mut removed_scope = EventScopeMetadata {
+            frontier: snap.frontier.clone(),
+            ..EventScopeMetadata::default()
+        };
+        removed_scope.touched_patch_ids.insert("p_pub".to_owned());
+        removed_scope
+            .touched_patch_ids
+            .insert("p_removed".to_owned());
+        removed_scope.changed_node_ids.insert(pub_nid);
+        removed_scope.removed_node_ids.insert(removed_nid);
+        removed_scope
+            .touched_proposals
+            .insert("prop-mixed-removed".to_owned());
+        hub.publish_scoped(
+            "proposal.verification",
+            None,
+            None,
+            json!({
+                "slug": "prop-mixed-removed",
+                "finalitySeparation": {"localSettledCount": 2},
+            }),
+            removed_scope,
+        );
+
+        let delta = execute_changes(
+            &snap,
+            &hub,
+            &json!({
+                "actorId": "reader",
+                "sinceSeq": 0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(delta["ok"], true);
+        let prop_changes = delta["proposalChanges"].as_array().unwrap();
+        assert_eq!(prop_changes.len(), 2);
+        for ev in prop_changes {
+            assert!(
+                ev["payload"].get("changeSetIds").is_none(),
+                "restricted delta event leaked changeSetIds: {ev}"
+            );
+            assert!(
+                ev["payload"].get("finalitySeparation").is_none(),
+                "restricted delta event leaked finalitySeparation: {ev}"
+            );
+        }
+
+        let status_props = delta["status"]["proposals"].as_object().unwrap();
+        assert!(status_props.contains_key("prop-visible"));
+        assert!(!status_props.contains_key("prop-mixed-secret"));
+        assert!(!status_props.contains_key("prop-mixed-removed"));
+        assert!(!status_props.contains_key("prop-missing-targets"));
+
+        let status_fin = delta["status"]["finality"].as_object().unwrap();
+        assert!(status_fin.contains_key("p_pub"));
+        assert!(!status_fin.contains_key("p_sec"));
+        assert!(!status_fin.contains_key("p_removed"));
+        assert!(!status_fin.contains_key("p_unknown"));
+
+        let filtered_tracks = snap.tracks_for_policy(Some(&pol));
+        let slugs: Vec<&str> = filtered_tracks["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["slug"].as_str())
+            .collect();
+        assert_eq!(slugs, vec!["prop-visible"]);
+        assert_eq!(filtered_tracks["filtered"], true);
+
+        let mut subs = BTreeSet::new();
+        let tracks_res = crate::server::resources::rpc(
+            &snap,
+            Some(&hub),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "resources/read",
+                "params": {"uri": "ket://tracks", "actorId": "reader"},
+            }),
+            &mut subs,
+        );
+        let tracks_body: Value = serde_json::from_str(
+            tracks_res["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let res_slugs: Vec<&str> = tracks_body["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["slug"].as_str())
+            .collect();
+        assert_eq!(res_slugs, vec!["prop-visible"]);
+
+        let track_dev_res = crate::server::resources::rpc(
+            &snap,
+            Some(&hub),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "resources/read",
+                "params": {"uri": "ket://track/dev", "actorId": "reader"},
+            }),
+            &mut subs,
+        );
+        let track_dev_body: Value = serde_json::from_str(
+            track_dev_res["result"]["contents"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let dev_slugs: Vec<&str> = track_dev_body["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["slug"].as_str())
+            .collect();
+        assert_eq!(dev_slugs, vec!["prop-visible"]);
+    }
+
+    #[tokio::test]
+    async fn dispatcher_restricted_reader_never_leaks_mixed_or_removed_proposal_journal_fields() {
+        use crate::server::state::Dispatcher;
+        use ket_core::GraphOp;
+        use std::sync::Mutex;
+
+        let src = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        fs::write(
+            src.path().join("public_mod.ts"),
+            "export function pubFn(): number { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.path().join("secret_mod.ts"),
+            "export function secFn(): number { return 2; }\n",
+        )
+        .unwrap();
+        fs::write(
+            src.path().join("ephemeral_mod.ts"),
+            "export function goneFn(): number { return 3; }\n",
+        )
+        .unwrap();
+
+        let mut ws = KetWorkspaceServer::new(
+            src.path(),
+            Some(store.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+            ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+        })));
+        let author_kp = ActorKeyPair::generate("author").unwrap();
+        let reader_kp = ActorKeyPair::generate("reader").unwrap();
+        ws.register_public_key_agent(
+            "author",
+            &author_kp.public_key_b64,
+            CapabilityPolicy::operator_full(),
+        );
+        ws.register_public_key_agent(
+            "reader",
+            &reader_kp.public_key_b64,
+            make_restricted_policy(),
+        );
+
+        let pub_node = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "pubFn")
+            .unwrap()
+            .clone();
+        let sec_node = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "secFn")
+            .unwrap()
+            .clone();
+        let gone_node = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.name == "goneFn")
+            .unwrap()
+            .clone();
+
+        let p_pub_1 = ws
+            .land_ops_patch_with_signer(
+                "author",
+                "Update public fn",
+                ws.repo.frontier_id(),
+                vec![],
+                vec![GraphOp::MutateBody {
+                    node_id: pub_node.id.clone(),
+                    new_body: "export function pubFn(): number { return 10; }".to_owned(),
+                    new_edges: pub_node.edges.clone(),
+                    new_symbol_spans: None,
+                    new_blob_ref: None,
+                }],
+                Some(&author_kp),
+            )
+            .unwrap()
+            .unwrap();
+        let p_sec_1 = ws
+            .land_ops_patch_with_signer(
+                "author",
+                "Update secret fn",
+                ws.repo.frontier_id(),
+                vec![],
+                vec![GraphOp::MutateBody {
+                    node_id: sec_node.id.clone(),
+                    new_body: "export function secFn(): number { return 20; }".to_owned(),
+                    new_edges: sec_node.edges.clone(),
+                    new_symbol_spans: None,
+                    new_blob_ref: None,
+                }],
+                Some(&author_kp),
+            )
+            .unwrap()
+            .unwrap();
+        let p_gone_1 = ws
+            .land_ops_patch_with_signer(
+                "author",
+                "Remove ephemeral fn",
+                ws.repo.frontier_id(),
+                vec![],
+                vec![GraphOp::RemoveNode {
+                    node_id: gone_node.id.clone(),
+                }],
+                Some(&author_kp),
+            )
+            .unwrap()
+            .unwrap();
+
+        ws.persist_all().unwrap();
+        let shared = Arc::new(Mutex::new(ws));
+        let dispatcher = Arc::new(
+            Dispatcher::new(shared, ket_core::DEFAULT_EVENT_REPLAY_CAPACITY).unwrap(),
+        );
+
+        let sign_rpc = |tool: &str, mut args: Value| {
+            let dispatcher = Arc::clone(&dispatcher);
+            let author_kp = author_kp.clone();
+            let tool = tool.to_owned();
+            async move {
+                use base64::Engine as _;
+                args["prepareOnly"] = json!(true);
+                let prep_rpc = dispatcher
+                    .rpc(json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool, "arguments": args},
+                    }))
+                    .await
+                    .unwrap();
+                let prep: Value = serde_json::from_str(
+                    prep_rpc["result"]["content"][0]["text"].as_str().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(prep["ok"], true, "{prep}");
+                let payload = base64::engine::general_purpose::STANDARD
+                    .decode(prep["canonicalPayloadB64"].as_str().unwrap())
+                    .unwrap();
+                args["prepareOnly"] = json!(false);
+                args["signature"] = json!(author_kp.sign_bytes(&payload).unwrap());
+                args["nonce"] = prep["nonce"].clone();
+                args["timestamp"] = prep["timestamp"].clone();
+                let res_rpc = dispatcher
+                    .rpc(json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": tool, "arguments": args},
+                    }))
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_str(
+                    res_rpc["result"]["content"][0]["text"].as_str().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(body["ok"], true, "{body}");
+                body
+            }
+        };
+
+        sign_rpc(
+            "ket_proposal_create",
+            json!({
+                "slug": "pub-only",
+                "actorId": "author",
+                "baseTrack": "prod",
+                "patchIds": [p_pub_1.clone()],
+            }),
+        )
+        .await;
+        sign_rpc(
+            "ket_proposal_create",
+            json!({
+                "slug": "mixed-secret",
+                "actorId": "author",
+                "baseTrack": "prod",
+                "patchIds": [p_pub_1.clone(), p_sec_1.clone()],
+            }),
+        )
+        .await;
+        sign_rpc(
+            "ket_proposal_create",
+            json!({
+                "slug": "mixed-removed",
+                "actorId": "author",
+                "baseTrack": "prod",
+                "patchIds": [p_pub_1.clone(), p_gone_1.clone()],
+            }),
+        )
+        .await;
+
+        let changes_rpc = dispatcher
+            .rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "ket_changes",
+                    "arguments": {
+                        "actorId": "reader",
+                        "sinceSeq": 0,
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        let changes: Value = serde_json::from_str(
+            changes_rpc["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(changes["ok"], true, "{changes}");
+        for ev in changes["proposalChanges"].as_array().unwrap() {
+            let slug = ev["payload"]["slug"].as_str().unwrap_or_default();
+            if slug == "mixed-secret" || slug == "mixed-removed" {
+                assert!(
+                    ev["payload"].get("changeSetIds").is_none(),
+                    "restricted reader saw changeSetIds on {slug}: {ev}"
+                );
+                assert!(
+                    ev["payload"].get("finalitySeparation").is_none(),
+                    "restricted reader saw finalitySeparation on {slug}: {ev}"
+                );
+            }
+        }
+        let status_props = changes["status"]["proposals"].as_object().unwrap();
+        assert!(status_props.contains_key("pub-only"));
+        assert!(!status_props.contains_key("mixed-secret"));
+        assert!(!status_props.contains_key("mixed-removed"));
+
+        let tracks_rpc = dispatcher
+            .rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "ket_tracks",
+                    "arguments": { "actorId": "reader" }
+                }
+            }))
+            .await
+            .unwrap();
+        let tracks: Value = serde_json::from_str(
+            tracks_rpc["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        let track_slugs: Vec<&str> = tracks["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["slug"].as_str())
+            .collect();
+        assert_eq!(track_slugs, vec!["pub-only"]);
+
+        let status_rpc = dispatcher
+            .rpc(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "ket_status",
+                    "arguments": { "actorId": "reader" }
+                }
+            }))
+            .await
+            .unwrap();
+        let status: Value = serde_json::from_str(
+            status_rpc["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        let fin_map = status["finality"].as_object().unwrap();
+        assert!(fin_map.contains_key(&p_pub_1));
+        assert!(!fin_map.contains_key(&p_sec_1));
+        assert!(!fin_map.contains_key(&p_gone_1));
+        assert_eq!(
+            status["finalitySeparation"]["hostedGates"]["openProposals"],
+            json!(1)
+        );
+    }
 }

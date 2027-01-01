@@ -257,7 +257,10 @@ fn read_goal_payload(
         .finality
         .records
         .iter()
-        .filter(|(pid, _)| patch_ids.contains(*pid))
+        .filter(|(pid, _)| {
+            patch_ids.contains(*pid)
+                && policy.is_none_or(|pol| view.patch_fully_visible_for_policy(pid, pol))
+        })
         .map(|(_, rec)| json!(rec))
         .collect();
     let proposals: Vec<Value> = view.tracks["proposals"]
@@ -268,7 +271,7 @@ fn read_goal_payload(
             prop["patchIds"].as_array().is_some_and(|ids| {
                 ids.iter()
                     .any(|id| id.as_str().is_some_and(|s| patch_ids.contains(s)))
-            })
+            }) && policy.is_none_or(|pol| view.proposal_fully_visible_for_policy(prop, pol))
         })
         .cloned()
         .collect();
@@ -328,7 +331,10 @@ fn read_track_payload(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|p| p["baseTrack"].as_str() == Some(track_name))
+        .filter(|p| {
+            p["baseTrack"].as_str() == Some(track_name)
+                && policy.is_none_or(|pol| view.proposal_fully_visible_for_policy(p, pol))
+        })
         .cloned()
         .collect();
     let (epoch, earliest, latest) = cursor_window;
@@ -512,7 +518,10 @@ fn dispatch(
             crate::releases::discovery(&view.releases, &view.release_roots, &read_args)
                 .map_err(|e| (-32602, e))?
         }
-        "ket://tracks" => bound_tracks_response(&view.tracks, &read_args).map_err(|e| (-32602, e))?,
+        "ket://tracks" => {
+            bound_tracks_response(&view.tracks_for_policy(policy.as_ref()), &read_args)
+                .map_err(|e| (-32602, e))?
+        }
         "ket://goals" => build_goals_resource_response(&view.goals, policy.as_ref(), &read_args)
             .map_err(|e| (-32602, e))?,
         "ket://frontier" => json!({

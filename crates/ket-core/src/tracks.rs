@@ -492,6 +492,27 @@ pub struct ProposalApprovalRecord {
     pub nonce: String,
     pub timestamp: u64,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_merkle_root_sha512: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_digest_sha512: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_cert_digest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_public_key_sha512: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_context_digest_sha512: Option<String>,
+}
+
+impl ProposalApprovalRecord {
+    /// Returns `true` when this record carries a `ket-proposal-approve-v3:` signature.
+    pub const fn is_v3(&self) -> bool {
+        matches!(self.approval_version, Some(3))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,11 +589,13 @@ impl Proposal {
         let authors = self.all_authors();
         if !self.approvals.is_empty() {
             let digest = self.patch_ids_digest();
+            let current_rev = self.revision.unwrap_or(1);
             return self.approvals.iter().any(|rec| {
                 rec.slug == self.slug
                     && rec.target_track == to_track
                     && rec.base_frontier == self.base_frontier
                     && rec.patch_ids_digest == digest
+                    && rec.revision.is_none_or(|rev| rev == current_rev)
                     && !authors.contains(&rec.approver_id)
             });
         }
@@ -1046,6 +1069,108 @@ fn record_patch_delta_impact(
             | GraphOp::SetProjection { .. }
             | GraphOp::ResolveSuperposition { .. } => {}
         }
+    }
+}
+
+fn patch_reverts_any(patch: &CausalPatch, protected_ids: &BTreeSet<&str>) -> bool {
+    TrackManager::patch_revert_targets(patch)
+        .iter()
+        .any(|target| protected_ids.contains(target.as_str()))
+}
+
+fn assumption_touched_by_op(assumes: &[Assumption], op: &GraphOp) -> bool {
+    let op_target = op.target_node_id();
+    let mut op_refs = BTreeSet::new();
+    visit_graph_op_refs(op, |r| {
+        op_refs.insert(r.to_owned());
+    });
+    assumes.iter().any(|assumption| match assumption {
+        Assumption::Contract { node_id, .. } | Assumption::BehaviorTag { node_id, .. } => {
+            node_id == op_target
+        }
+        Assumption::Query {
+            query,
+            target,
+            expected_node_ids,
+        } => {
+            if target == op_target || expected_node_ids.iter().any(|id| id == op_target) {
+                return true;
+            }
+            match query {
+                QueryKind::ModuleNodes => match op {
+                    GraphOp::AddNode { node } => node.module.as_str() == target.as_str(),
+                    GraphOp::MoveNode { target_module, .. } => target_module == target,
+                    GraphOp::RemoveNode { .. } | GraphOp::RenameSymbol { .. } => true,
+                    GraphOp::MutateBody { .. }
+                    | GraphOp::ChangeContract { .. }
+                    | GraphOp::SetProjection { .. }
+                    | GraphOp::ResolveSuperposition { .. } => false,
+                },
+                QueryKind::Implementors | QueryKind::Callers => {
+                    op_refs.contains(target)
+                        || matches!(op, GraphOp::RemoveNode { .. } | GraphOp::AddNode { .. })
+                }
+            }
+        }
+    })
+}
+
+fn evaluate_proposal_patches_conflicts(
+    base_graph: &SemanticGraph,
+    patches: &[CausalPatch],
+) -> crate::algebra::ApplyPatchSetResult {
+    let patch_ids: HashSet<&str> = patches.iter().map(|p| p.id.as_str()).collect();
+    let has_intra_parent = patches
+        .iter()
+        .any(|p| p.parents.iter().any(|par| patch_ids.contains(par.as_str())));
+    if !has_intra_parent {
+        return apply_patch_set_conflicts_only(base_graph, patches);
+    }
+
+    let mut placed: HashSet<&str> = HashSet::new();
+    let mut remaining: Vec<usize> = (0..patches.len()).collect();
+    let mut current_graph = base_graph.clone();
+    let mut all_structural = Vec::new();
+    let mut all_superpositions = Vec::new();
+    let mut all_causal = Vec::new();
+
+    while !remaining.is_empty() {
+        let mut layer_indices = Vec::new();
+        let mut next_remaining = Vec::new();
+        for idx in remaining {
+            let ready = patches[idx]
+                .parents
+                .iter()
+                .all(|par| !patch_ids.contains(par.as_str()) || placed.contains(par.as_str()));
+            if ready {
+                layer_indices.push(idx);
+            } else {
+                next_remaining.push(idx);
+            }
+        }
+        if layer_indices.is_empty() {
+            layer_indices = std::mem::take(&mut next_remaining);
+        }
+        let layer: Vec<CausalPatch> = layer_indices
+            .iter()
+            .map(|&idx| patches[idx].clone())
+            .collect();
+        for &idx in &layer_indices {
+            placed.insert(patches[idx].id.as_str());
+        }
+        let res = apply_patch_set(&current_graph, &layer);
+        all_structural.extend(res.structural_conflicts);
+        all_superpositions.extend(res.superpositions);
+        all_causal.extend(res.causal_conflicts);
+        current_graph = res.graph;
+        remaining = next_remaining;
+    }
+
+    crate::algebra::ApplyPatchSetResult {
+        graph: current_graph,
+        structural_conflicts: all_structural,
+        superpositions: all_superpositions,
+        causal_conflicts: all_causal,
     }
 }
 
@@ -2136,7 +2261,7 @@ impl TrackManager {
             .filter(|id| !base_set.contains(*id))
             .filter_map(|id| self.patch_catalog.get(id).cloned())
             .collect();
-        let res = apply_patch_set_conflicts_only(&base_track_graph, &proposal_patches);
+        let res = evaluate_proposal_patches_conflicts(&base_track_graph, &proposal_patches);
         let conflicts =
             res.structural_conflicts.len() + res.superpositions.len() + res.causal_conflicts.len();
         let (footprint, missing) = compute_proposal_footprint(
@@ -2287,7 +2412,7 @@ impl TrackManager {
             .filter(|id| !base_set.contains(*id))
             .filter_map(|id| self.patch_catalog.get(id).cloned())
             .collect();
-        let res = apply_patch_set_conflicts_only(&base_track_graph, &combined_patches);
+        let res = evaluate_proposal_patches_conflicts(&base_track_graph, &combined_patches);
         let conflicts =
             res.structural_conflicts.len() + res.superpositions.len() + res.causal_conflicts.len();
         let (footprint, missing) = compute_proposal_footprint(
@@ -2514,6 +2639,9 @@ impl TrackManager {
             || !target.patch_ids.starts_with(&base.patch_ids)
             || record.slug != prop.slug
             || record.patch_ids_digest != prop.patch_ids_digest()
+            || record
+                .revision
+                .is_some_and(|rev| rev != prop.revision.unwrap_or(1))
             || prop.all_authors().contains(&record.approver_id)
             || !prop.clean
         {
@@ -2524,13 +2652,39 @@ impl TrackManager {
     }
 
     pub fn compatible_extension(&self, delta: &[PatchId], selected: &[PatchId]) -> bool {
+        let mut protected_ids: BTreeSet<&str> = selected.iter().map(String::as_str).collect();
+        let mut ancestor_storage = Vec::new();
+        for pid in selected {
+            ancestor_storage.push(self.causal_ancestors(pid));
+        }
+        for set in &ancestor_storage {
+            for anc in set {
+                protected_ids.insert(anc.as_str());
+            }
+        }
         delta.iter().all(|id| {
             selected.contains(id)
                 || self.patch_catalog.get(id).is_some_and(|change| {
+                    if change.intent.starts_with(crate::schema_change::PREFIX) {
+                        return false;
+                    }
+                    if patch_reverts_any(change, &protected_ids) {
+                        return false;
+                    }
                     selected.iter().all(|pid| {
                         self.patch_catalog.get(pid).is_some_and(|patch| {
                             change.mutates.iter().all(|op| {
-                                !patch.read_deps.iter().any(|dep| dep == op.target_node_id())
+                                if let GraphOp::ResolveSuperposition { supersedes, .. } = op {
+                                    if supersedes
+                                        .iter()
+                                        .any(|sup| protected_ids.contains(sup.as_str()))
+                                    {
+                                        return false;
+                                    }
+                                }
+                                let target = op.target_node_id();
+                                !patch.read_deps.iter().any(|dep| dep == target)
+                                    && !assumption_touched_by_op(&patch.assumes, op)
                                     && patch.mutates.iter().all(|other| {
                                         matches!(
                                             crate::classify_op_pair(op, other),
@@ -2548,6 +2702,36 @@ impl TrackManager {
                     })
                 })
         })
+    }
+
+    /// Return the set of patch IDs explicitly referenced as revert targets by `patch`.
+    pub fn patch_revert_targets(patch: &CausalPatch) -> BTreeSet<PatchId> {
+        let mut targets = BTreeSet::new();
+        for key in ["ket.revertOf", "ket.revertOfPatchId"] {
+            if let Some(val) = patch.metadata.get(key) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    targets.insert(trimmed.to_owned());
+                }
+            }
+        }
+        if let Some(raw) = patch.metadata.get("ket.revertedPatchIds") {
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    targets.insert(trimmed.to_owned());
+                }
+            }
+        }
+        if let Some(rest) = patch.intent.strip_prefix("Revert ") {
+            if let Some((pid, _)) = rest.split_once(':') {
+                let trimmed = pid.trim();
+                if !trimmed.is_empty() {
+                    targets.insert(trimmed.to_owned());
+                }
+            }
+        }
+        targets
     }
 
     fn causal_ancestors(&self, pid: &str) -> BTreeSet<PatchId> {
@@ -2727,6 +2911,23 @@ impl TrackManager {
             if record.patch_ids_digest != expected_digest {
                 return Err(
                     "Approval patchIdsDigest does not match current proposal patches".into(),
+                );
+            }
+            if let Some(rev) = record.revision {
+                if rev != prop.revision.unwrap_or(1) {
+                    return Err(format!(
+                        "Approval revision mismatch: expected {}, got {rev}",
+                        prop.revision.unwrap_or(1)
+                    ));
+                }
+            }
+            if record.is_v3()
+                && (record.selection_digest_sha512.is_none()
+                    || record.genesis_merkle_root_sha512.is_none())
+            {
+                return Err(
+                    "v3 proposal approval requires selectionDigestSha512 and genesisMerkleRootSha512"
+                        .into(),
                 );
             }
             if prop.all_authors().contains(&record.approver_id) {
@@ -2941,7 +3142,7 @@ impl TrackManager {
                     .filter(|id| !base_set.contains(id.as_str()))
                     .filter_map(|id| self.patch_catalog.get(id).cloned())
                     .collect();
-                let res = apply_patch_set(&base_track_graph, &proposal_patches);
+                let res = evaluate_proposal_patches_conflicts(&base_track_graph, &proposal_patches);
                 report.proposal_evaluations += 1;
                 report.recomputed_count += 1;
                 let conflicts = res.structural_conflicts.len()
@@ -3228,7 +3429,7 @@ impl TrackManager {
                 .filter(|id| !ctx.base_set.contains(*id))
                 .filter_map(|id| self.patch_catalog.get(id).cloned())
                 .collect();
-            let res = apply_patch_set_conflicts_only(ctx.graph.as_ref(), &proposal_patches);
+            let res = evaluate_proposal_patches_conflicts(ctx.graph.as_ref(), &proposal_patches);
             let conflicts = res.structural_conflicts.len()
                 + res.superpositions.len()
                 + res.causal_conflicts.len();
@@ -3693,7 +3894,7 @@ impl TrackManager {
                         .cloned()
                 })
                 .collect();
-            let res = apply_patch_set_conflicts_only(ctx.graph.as_ref(), &proposal_patches);
+            let res = evaluate_proposal_patches_conflicts(ctx.graph.as_ref(), &proposal_patches);
             (
                 res.structural_conflicts.len(),
                 res.superpositions.len(),
@@ -3785,12 +3986,25 @@ impl TrackManager {
             }
         }
         let mut modified_slugs = Vec::new();
+        let mut dependency_invalidated_slugs = Vec::new();
+        for (slug, prop) in &self.proposals {
+            let ancestor_excised = prop.patch_ids.iter().any(|pid| {
+                self.causal_ancestors(pid)
+                    .iter()
+                    .any(|anc| excised.contains(anc))
+            });
+            if ancestor_excised {
+                dependency_invalidated_slugs.push(slug.clone());
+            }
+        }
         for (slug, prop) in &mut self.proposals {
             let before = prop.patch_ids.len();
             prop.patch_ids.retain(|pid| !excised.contains(pid));
             if prop.patch_ids.len() != before {
                 prop.clear_approvals();
                 modified_slugs.push(slug.clone());
+            } else if dependency_invalidated_slugs.contains(slug) {
+                prop.clear_approvals();
             }
         }
         if let Ok(cache) = self.runtime_cache.get_mut() {
@@ -3813,7 +4027,7 @@ impl TrackManager {
                                 .filter(|id| !base_set.contains(*id))
                                 .filter_map(|id| self.patch_catalog.get(id).cloned())
                                 .collect();
-                            let res = apply_patch_set_conflicts_only(
+                            let res = evaluate_proposal_patches_conflicts(
                                 &base_track_graph,
                                 &proposal_patches,
                             );

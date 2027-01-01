@@ -577,9 +577,7 @@ fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Valu
                 return Err(format!("Proposal {slug} already exists"));
             }
             for id in &patches {
-                if !ws.log.entries.iter().any(|e| e.patch.id == *id)
-                    || ws.excised_patch_ids.contains(id)
-                {
+                if !ws.has_active_committed_patch(id) {
                     return Err(format!("Unknown or excised patch {id}"));
                 }
             }

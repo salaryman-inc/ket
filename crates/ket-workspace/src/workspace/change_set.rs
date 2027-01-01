@@ -1395,6 +1395,7 @@ impl KetWorkspaceServer {
             let old_metrics = self.metrics.clone();
             let old_narrative = self.narrative.clone();
             let old_goals = self.goals.clone();
+            let old_journal = self.proposal_journal.clone();
             let old_mixed = self.mixed_audit_entries.clone();
             let old_mixed_sealed = self.mixed_sealed_len;
             let old_index = self.change_set_index.clone();
@@ -1485,6 +1486,8 @@ impl KetWorkspaceServer {
             self.change_set_index =
                 ChangeSetIndex::rebuild_from_entries(&self.mixed_audit_entries, sealed_opt.as_ref());
             self.refresh_goals();
+            self.record_proposal_refreshes();
+            self.reevaluate_open_proposals("landing", &member_patches);
 
             if let Err(err) = self.publish_locked() {
                 self.repo = old_repo;
@@ -1493,6 +1496,7 @@ impl KetWorkspaceServer {
                 self.metrics = old_metrics;
                 self.narrative = old_narrative;
                 self.goals = old_goals;
+                self.proposal_journal = old_journal;
                 self.mixed_audit_entries = old_mixed;
                 self.mixed_sealed_len = old_mixed_sealed;
                 self.change_set_index = old_index;
@@ -2409,6 +2413,7 @@ impl KetWorkspaceServer {
             let old_track_state = self.tracks.export_persisted_state();
             let old_finality = self.finality.clone();
             let old_metrics = self.metrics.clone();
+            let old_journal = self.proposal_journal.clone();
             let old_mixed = self.mixed_audit_entries.clone();
             let old_mixed_sealed = self.mixed_sealed_len;
             let old_index = self.change_set_index.clone();
@@ -2482,12 +2487,15 @@ impl KetWorkspaceServer {
             self.mixed_audit_entries.push(audit_entry);
             self.change_set_index =
                 ChangeSetIndex::rebuild_from_entries(&self.mixed_audit_entries, sealed_opt.as_ref());
+            self.record_proposal_refreshes();
+            self.reevaluate_open_proposals("landing", &member_patches);
 
             if let Err(err) = self.publish_locked() {
                 self.repo = old_repo;
                 self.tracks.restore_persisted_state(old_track_state);
                 self.finality = old_finality;
                 self.metrics = old_metrics;
+                self.proposal_journal = old_journal;
                 self.mixed_audit_entries = old_mixed;
                 self.mixed_sealed_len = old_mixed_sealed;
                 self.change_set_index = old_index;

@@ -2,7 +2,10 @@ use super::{KetWorkspaceServer, KeyRegistry, Result, WorkspaceState};
 use crate::FrontierCheckpoint;
 use ket_core::{CausalPatch, FinalityState, GraphOp, SemanticGraph, TrackManager};
 use ket_crypto::change_set::{
-    mixed_log_tip_hash, verify_atomic_change_set_crypto, AuditLogEntry, RepositoryBinding,
+    member_patch_digest_hex, mixed_log_tip_hash, proposal_approval_v3_signing_payload,
+    proposal_selection_digest, verify_atomic_change_set_crypto, AuditLogEntry,
+    ProposalApprovalV3Payload, ProposalSelection, ProposalSelectionMember, RepositoryBinding,
+    PROPOSAL_APPROVAL_V3_VERSION, PROTOCOL_VERSION,
 };
 use ket_crypto::{
     canonical_proposal_approval_payload, verify_landing_approval, verify_patch_signature,
@@ -420,6 +423,33 @@ fn check_state(
         }
         manager.materialize_graph_with(&track.patch_ids, relink_step)?;
     }
+    let mut v2_member_meta: BTreeMap<String, (String, u32, String)> = BTreeMap::new();
+    for entry in audit_entries {
+        match entry {
+            AuditLogEntry::V2(v2) => {
+                for (idx, m) in v2.members.iter().enumerate() {
+                    if let Ok(d) = member_patch_digest_hex(m) {
+                        v2_member_meta.insert(
+                            m.patch_id.clone(),
+                            (v2.envelope.change_set_id.clone(), idx as u32, d),
+                        );
+                    }
+                }
+            }
+            AuditLogEntry::V2Shredded(shredded) => {
+                for (idx, m) in &shredded.retained_members {
+                    if let Ok(d) = member_patch_digest_hex(m) {
+                        v2_member_meta.insert(
+                            m.patch_id.clone(),
+                            (shredded.envelope.change_set_id.clone(), *idx, d),
+                        );
+                    }
+                }
+            }
+            AuditLogEntry::V1(_) => {}
+        }
+    }
+    let genesis_root_hex = genesis.merkle_root_hex();
     for (name, proposal) in &hydrated_track_state.proposals {
         let mut authors = proposal.all_authors();
         for pid in &proposal.patch_ids {
@@ -428,27 +458,108 @@ fn check_state(
             }
         }
         let digest = proposal.patch_ids_digest();
+        let selection_digest_opt = {
+            let mut members = Vec::with_capacity(proposal.patch_ids.len());
+            let mut ok = true;
+            for pid in &proposal.patch_ids {
+                if let Some((cs_id, member_index, patch_digest_sha512)) = v2_member_meta.get(pid) {
+                    members.push(ProposalSelectionMember {
+                        change_set_id: cs_id.clone(),
+                        member_index: *member_index,
+                        patch_digest_sha512: patch_digest_sha512.clone(),
+                        patch_id: pid.clone(),
+                    });
+                } else if let Some(patch) = hydrated_track_state.patch_catalog.get(pid) {
+                    if let Ok(patch_digest_sha512) = ket_crypto::patch_digest_sha512(patch) {
+                        members.push(ProposalSelectionMember {
+                            change_set_id: format!("v1:{pid}"),
+                            member_index: 0,
+                            patch_digest_sha512,
+                            patch_id: pid.clone(),
+                        });
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && !members.is_empty() {
+                proposal_selection_digest(&ProposalSelection {
+                    members,
+                    protocol_version: PROTOCOL_VERSION,
+                })
+                .ok()
+            } else {
+                None
+            }
+        };
         let approvals_valid = proposal.approvals.iter().all(|rec| {
-            rec.workspace_id == expected_workspace_id
+            let base_ok = rec.workspace_id == expected_workspace_id
                 && rec.slug == proposal.slug
                 && track_state.tracks.contains_key(&rec.target_track)
                 && rec.base_frontier == proposal.base_frontier
                 && rec.patch_ids_digest == digest
-                && !authors.contains(&rec.approver_id)
-                && keys.get(&rec.approver_id).is_some_and(|kp| {
-                    canonical_proposal_approval_payload(
-                        &rec.workspace_id,
-                        &rec.slug,
-                        &rec.target_track,
-                        &rec.base_frontier,
-                        &rec.patch_ids_digest,
-                        &rec.approver_id,
-                        rec.cert_id.as_deref(),
-                        &rec.nonce,
-                        rec.timestamp,
-                    )
-                    .is_ok_and(|payload| kp.verify_bytes(&payload, &rec.signature))
-                })
+                && rec
+                    .revision
+                    .is_none_or(|rev| rev == proposal.revision.unwrap_or(1))
+                && !authors.contains(&rec.approver_id);
+            if !base_ok {
+                return false;
+            }
+            let Some(kp) = keys.get(&rec.approver_id) else {
+                return false;
+            };
+            let key_alias = authors.iter().any(|author| {
+                keys.get(author)
+                    .is_some_and(|ak| ak.public_key_b64 == kp.public_key_b64)
+            });
+            if key_alias {
+                return false;
+            }
+            if rec.is_v3() {
+                let Some(ref sel_digest) = rec.selection_digest_sha512 else {
+                    return false;
+                };
+                if selection_digest_opt.as_deref() != Some(sel_digest.as_str()) {
+                    return false;
+                }
+                let payload = ProposalApprovalV3Payload {
+                    approver_cert_digest_sha256: rec.approver_cert_digest_sha256.clone(),
+                    approver_cert_id: rec.cert_id.clone(),
+                    approver_id: rec.approver_id.clone(),
+                    base_frontier: rec.base_frontier.clone(),
+                    genesis_merkle_root_sha512: rec
+                        .genesis_merkle_root_sha512
+                        .clone()
+                        .unwrap_or_else(|| genesis_root_hex.clone()),
+                    nonce: rec.nonce.clone(),
+                    protocol_version: PROPOSAL_APPROVAL_V3_VERSION,
+                    revision: rec.revision.unwrap_or_else(|| proposal.revision.unwrap_or(1)),
+                    selection_digest_sha512: sel_digest.clone(),
+                    slug: rec.slug.clone(),
+                    target_track: rec.target_track.clone(),
+                    timestamp: rec.timestamp,
+                    workspace_id: rec.workspace_id.clone(),
+                };
+                proposal_approval_v3_signing_payload(&payload)
+                    .is_ok_and(|bytes| kp.verify_bytes(&bytes, &rec.signature))
+            } else {
+                canonical_proposal_approval_payload(
+                    &rec.workspace_id,
+                    &rec.slug,
+                    &rec.target_track,
+                    &rec.base_frontier,
+                    &rec.patch_ids_digest,
+                    &rec.approver_id,
+                    rec.cert_id.as_deref(),
+                    &rec.nonce,
+                    rec.timestamp,
+                )
+                .is_ok_and(|payload| kp.verify_bytes(&payload, &rec.signature))
+            }
         });
         if name != &proposal.slug
             || !track_state.tracks.contains_key(&proposal.base_track)

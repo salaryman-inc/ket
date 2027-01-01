@@ -30,6 +30,7 @@ pub use deps::DependencyConfig;
 mod diagnostics;
 pub mod genesis_worker;
 mod goals;
+mod proposal_change_sets;
 mod revisions;
 pub use goals::{
     add_goals, add_goals_bounded, build_goals_resource_response, external_selection,
@@ -5527,6 +5528,21 @@ impl KetWorkspaceServer {
     }
 
     fn evaluate_proposal(&self, slug: &str) -> Result<(VerificationResult, bool), String> {
+        let (result, unavailable, _) = self.evaluate_proposal_with_scope(slug)?;
+        Ok((result, unavailable))
+    }
+
+    pub(in crate::workspace) fn evaluate_proposal_with_scope(
+        &self,
+        slug: &str,
+    ) -> Result<
+        (
+            VerificationResult,
+            bool,
+            proposal_change_sets::VerificationScopeAssessment,
+        ),
+        String,
+    > {
         let prop = self
             .tracks
             .proposals
@@ -5543,7 +5559,7 @@ impl KetWorkspaceServer {
                 merged_ids.push(pid.clone());
             }
         }
-        self.verify_track_transition_for_track(
+        self.verify_track_transition_with_scope(
             &base_track.patch_ids,
             &merged_ids,
             Some(&prop.base_track),
@@ -5580,6 +5596,24 @@ impl KetWorkspaceServer {
         merged_ids: &[String],
         target_track: Option<&str>,
     ) -> Result<(VerificationResult, bool), String> {
+        let (result, unavailable, _) =
+            self.verify_track_transition_with_scope(base_ids, merged_ids, target_track)?;
+        Ok((result, unavailable))
+    }
+
+    fn verify_track_transition_with_scope(
+        &self,
+        base_ids: &[String],
+        merged_ids: &[String],
+        target_track: Option<&str>,
+    ) -> Result<
+        (
+            VerificationResult,
+            bool,
+            proposal_change_sets::VerificationScopeAssessment,
+        ),
+        String,
+    > {
         let relink_step = |graph: &mut SemanticGraph, patch: &CausalPatch| {
             let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
             self.registry.relink_incremental(graph, &touched).map(|_| ())
@@ -5611,7 +5645,16 @@ impl KetWorkspaceServer {
             self.tracks
                 .materialize_graph_with(merged_ids, relink_step)?
         };
-        self.verify_selected_graph(&base_graph, &candidate_graph, merged_ids, target_track)
+        let scope =
+            self.assess_verification_scope(&base_graph, &candidate_graph, base_ids, merged_ids);
+        let (result, unavailable) = self.verify_selected_graph_with_scope(
+            &base_graph,
+            &candidate_graph,
+            merged_ids,
+            target_track,
+            Some(&scope),
+        )?;
+        Ok((result, unavailable, scope))
     }
 
     pub(crate) fn check_release_gates(
@@ -5652,6 +5695,23 @@ impl KetWorkspaceServer {
         merged_ids: &[String],
         target_track: Option<&str>,
     ) -> Result<(VerificationResult, bool), String> {
+        self.verify_selected_graph_with_scope(
+            base_graph,
+            candidate_graph,
+            merged_ids,
+            target_track,
+            None,
+        )
+    }
+
+    fn verify_selected_graph_with_scope(
+        &self,
+        base_graph: &SemanticGraph,
+        candidate_graph: &SemanticGraph,
+        merged_ids: &[String],
+        target_track: Option<&str>,
+        scope_override: Option<&proposal_change_sets::VerificationScopeAssessment>,
+    ) -> Result<(VerificationResult, bool), String> {
         if candidate_graph
             .collect_stale_assumption_conflicts(merged_ids)
             .iter()
@@ -5669,6 +5729,7 @@ impl KetWorkspaceServer {
             return Err("Resulting Track has stale assumptions".into());
         }
         let changed = base_graph.diff_node_ids(candidate_graph);
+        let conservative_fallback = scope_override.is_some_and(|s| s.conservative_fallback);
         let mut removed = BTreeSet::new();
         let mut track_by_id: BTreeMap<String, Witness> = BTreeMap::new();
         for pid in merged_ids {
@@ -5682,7 +5743,7 @@ impl KetWorkspaceServer {
             }
         }
         let mut by_id: BTreeMap<String, Witness> = BTreeMap::new();
-        let affected: Vec<Witness> = if changed.is_empty() {
+        let affected: Vec<Witness> = if changed.is_empty() || conservative_fallback {
             for w in &self.repo.registered_witnesses {
                 by_id.insert(w.id.clone(), w.clone());
             }
@@ -6064,8 +6125,8 @@ impl KetWorkspaceServer {
         let migrations_before = self.migrations.clone();
         let mut report =
             match self.solve_repo_after_quarantine_with_options(trigger_env, bypass_cache) {
-            Ok(report) => report,
-            Err(err) => {
+                Ok(report) => report,
+                Err(err) => {
                 self.repo = repo_before;
                 self.migrations = migrations_before;
                 return Err(err);
@@ -6270,8 +6331,10 @@ impl KetWorkspaceServer {
         self.tracks
             .validate_land_batch_with(&validation_batch, relink_step)?;
 
+        let mut landed_batch_for_reeval: Vec<CausalPatch> = Vec::with_capacity(pending_commits.len());
         for (track_name, landed_patch) in pending_commits {
             let pid = landed_patch.id.clone();
+            landed_batch_for_reeval.push(landed_patch.clone());
             self.tracks
                 .land_in_track_with(&track_name, landed_patch.clone(), relink_step)?;
             for op in &landed_patch.mutates {
@@ -6343,6 +6406,9 @@ impl KetWorkspaceServer {
                 });
             }
             self.metrics.record("edit_collapsed", None, &pid);
+        }
+        if !landed_batch_for_reeval.is_empty() {
+            self.reevaluate_open_proposals("landing", &landed_batch_for_reeval);
         }
         Ok(())
     }
@@ -9632,29 +9698,8 @@ impl KetWorkspaceServer {
     fn derive_verified_patch_authors(&self, patch_ids: &[String]) -> Result<BTreeSet<String>, String> {
         let mut authors = BTreeSet::new();
         for pid in patch_ids {
-            if self.excised_patch_ids.contains(pid) {
-                return Err(format!("Patch {pid} has been excised"));
-            }
-            let patch = self
-                .tracks
-                .patch_catalog
-                .get(pid)
-                .ok_or_else(|| format!("Unknown patch: {pid}"))?;
-            let signer_id = patch
-                .principal
-                .as_ref()
-                .map_or(&patch.author, |p| &p.actor_id);
-            if signer_id != &patch.author {
-                return Err(format!("Signer and author disagree for patch {pid}"));
-            }
-            let key = self
-                .keys
-                .get(signer_id)
-                .ok_or_else(|| format!("Missing audit public key for signer '{signer_id}' of patch {pid}"))?;
-            if !verify_patch_signature(patch, key) {
-                return Err(format!("Invalid ML-DSA-87 signature on patch {pid}"));
-            }
-            authors.insert(patch.author.clone());
+            let verified = self.verify_committed_patch_authenticity(pid)?;
+            authors.insert(verified.author);
         }
         Ok(authors)
     }
@@ -9676,13 +9721,29 @@ impl KetWorkspaceServer {
             || rec.target_track != to_track
             || (rec.base_frontier != prop.base_frontier && self.reviewed_base(prop, rec).is_none())
             || rec.patch_ids_digest != prop.patch_ids_digest()
+            || rec
+                .revision
+                .is_some_and(|rev| rev != prop.revision.unwrap_or(1))
         {
             return false;
+        }
+        if let Some(ref stored_ctx) = rec.integration_context_digest_sha512 {
+            let Ok(current_ctx) = self.integration_context_digest(prop, to_track) else {
+                return false;
+            };
+            if stored_ctx != &current_ctx {
+                return false;
+            }
         }
         let Ok(mut authors) = self.derive_verified_patch_authors(&prop.patch_ids) else {
             return false;
         };
         authors.extend(prop.all_authors());
+        if let Some(h) = self.proposal_journal.get(&prop.slug) {
+            if !h.proposer.is_empty() {
+                authors.insert(h.proposer.clone());
+            }
+        }
         if authors.contains(&rec.approver_id) {
             return false;
         }
@@ -9702,6 +9763,7 @@ impl KetWorkspaceServer {
             return false;
         };
         if self.external_author(&prop.patch_ids, &kp)
+            || self.has_key_alias_with_authors(&kp, &authors)
             || rec.cert_id.as_deref() != eff.cert.as_ref().map(|c| c.cert_id.as_str())
         {
             return false;
@@ -9716,6 +9778,18 @@ impl KetWorkspaceServer {
             if !allows_pattern(&scope.allowed_tracks, to_track) {
                 return false;
             }
+        }
+        if rec.is_v3() {
+            return self
+                .verify_v3_proposal_approval_record(
+                    prop,
+                    to_track,
+                    rec,
+                    &kp,
+                    eff.cert.as_ref(),
+                    &authors,
+                )
+                .is_ok();
         }
         let Ok(payload) = canonical_proposal_approval_payload(
             &rec.workspace_id,
@@ -11443,11 +11517,26 @@ impl KetWorkspaceServer {
                     &input, actor_policy.as_ref(), args, &blocked,
                 )?;
                 if status.get("section").is_none() {
+                    let include_details = args["includeDetails"].as_bool().unwrap_or(false);
                     discovery::merge_status_counterexamples(
                         &mut status,
                         blocked,
-                        args["includeDetails"].as_bool().unwrap_or(false),
+                        include_details,
                     );
+                    let finality_filtered = self
+                        .filter_status_finality_for_policy(&mut status, actor_policy.as_ref());
+                    let (provenance, prov_filtered) = self
+                        .build_status_provenance_summary(actor_policy.as_ref(), include_details);
+                    if let (Some(dst), Some(src)) =
+                        (status.as_object_mut(), provenance.as_object())
+                    {
+                        for (k, v) in src {
+                            dst.insert(k.clone(), v.clone());
+                        }
+                        if prov_filtered || finality_filtered {
+                            dst.insert("filtered".to_owned(), json!(true));
+                        }
+                    }
                 }
                 Ok(status)
             }
@@ -12930,8 +13019,30 @@ impl KetWorkspaceServer {
                 crate::releases::discovery(&self.releases, &self.release_trust_roots, args)
             }
             "ket_tracks" => {
-                let raw = self.tracks_full_snapshot_json();
-                discovery::bound_tracks_response(&raw, args)
+                let actor_policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.resolve_actor_authority_from_args(actor_id, args) {
+                        Ok((_, eff, _)) => Some(eff.policy),
+                        Err((reason, cert_decision)) => {
+                            self.metrics.record("security_rejected", None, actor_id);
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                let raw = self.filter_tracks_snapshot_for_policy(
+                    self.tracks_full_snapshot_json(),
+                    actor_policy.as_ref(),
+                );
+                let mut bounded = discovery::bound_tracks_response(&raw, args)?;
+                if raw["filtered"] == true {
+                    bounded["filtered"] = json!(true);
+                }
+                Ok(bounded)
             }
             "ket_track_show" => {
                 let name = args["name"]
@@ -13189,6 +13300,7 @@ impl KetWorkspaceServer {
                 if let Some(ref scope_id) = updated.resolved_secret_scope() {
                     let _ = self.maybe_init_track_secret_scope(scope_id, &actor, false)?;
                 }
+                self.reevaluate_open_proposals("track_policy_updated", &[]);
                 let default_landing = self.default_landing_track();
                 let default_proposal_base = self.default_proposal_base();
                 Ok(json!({
@@ -13580,6 +13692,11 @@ impl KetWorkspaceServer {
                 }
                 let mut all_authors = self.derive_verified_patch_authors(&prop_snapshot.patch_ids)?;
                 all_authors.extend(prop_snapshot.all_authors());
+                if let Some(h) = self.proposal_journal.get(slug) {
+                    if !h.proposer.is_empty() {
+                        all_authors.insert(h.proposer.clone());
+                    }
+                }
                 if all_authors.contains(&approver) {
                     return Ok(self.reject(
                         &approver,
@@ -13604,8 +13721,13 @@ impl KetWorkspaceServer {
                         return Ok(rej);
                     }
                 };
-                if self.external_author(&prop_snapshot.patch_ids, &kp) {
-                    return Ok(self.reject(&approver, "Contributor cannot approve own Proposal"));
+                if self.external_author(&prop_snapshot.patch_ids, &kp)
+                    || self.has_key_alias_with_authors(&kp, &all_authors)
+                {
+                    return Ok(self.reject(
+                        &approver,
+                        "COSIGNER_KEY_ALIAS_FORBIDDEN: Approver cannot share a signing key with any proposal author or proposer",
+                    ));
                 }
                 if !self.may_review_revision(&prop_snapshot, &approver_eff) {
                     return Ok(self.reject(&approver, "Proposal read access denied"));
@@ -13639,12 +13761,21 @@ impl KetWorkspaceServer {
                 let base_frontier = prop_snapshot.base_frontier.clone();
                 let patch_ids_digest = prop_snapshot.patch_ids_digest();
                 let cert_id = approver_eff.cert.as_ref().map(|c| c.cert_id.clone());
+                let (_, has_v2) = self.build_proposal_selection(&prop_snapshot.patch_ids)?;
+                let use_v3 = has_v2 || args["approvalVersion"].as_u64() == Some(3);
+                let integration_context =
+                    self.integration_context_json(&prop_snapshot, &target_track)?;
+                let integration_context_digest =
+                    self.integration_context_digest(&prop_snapshot, &target_track)?;
                 let target = json!({
                     "slug": slug,
                     "targetTrack": target_track,
                     "baseFrontier": base_frontier,
                     "patchIdsDigest": patch_ids_digest,
+                    "revision": prop_snapshot.revision.unwrap_or(1),
                     "certId": cert_id,
+                    "approvalVersion": if use_v3 { 3 } else { 2 },
+                    "integrationContextDigestSha512": integration_context_digest,
                 });
                 let now_unix = unix_now_secs();
                 if args["prepareOnly"].as_bool() == Some(true) {
@@ -13663,6 +13794,35 @@ impl KetWorkspaceServer {
                         },
                     };
                     let timestamp = args["timestamp"].as_u64().unwrap_or(now_unix);
+                    if use_v3 {
+                        let (selection, v3_payload, payload) = self
+                            .build_proposal_approval_v3_payload(
+                                &prop_snapshot,
+                                &target_track,
+                                &approver,
+                                approver_eff.cert.as_ref(),
+                                &nonce,
+                                timestamp,
+                            )?;
+                        return Ok(json!({
+                            "ok": true,
+                            "action": "ket_proposal_approve",
+                            "approvalVersion": 3,
+                            "workspaceId": workspace_id,
+                            "frontier": frontier,
+                            "actorId": approver,
+                            "target": target,
+                            "nonce": nonce,
+                            "timestamp": timestamp,
+                            "proposalSelection": selection,
+                            "selectionDigestSha512": v3_payload.selection_digest_sha512,
+                            "approvalPayload": v3_payload,
+                            "integrationContext": integration_context,
+                            "integrationContextDigestSha512": integration_context_digest,
+                            "canonicalPayload": String::from_utf8_lossy(&payload),
+                            "canonicalPayloadB64": B64.encode(&payload),
+                        }));
+                    }
                     let payload = canonical_proposal_approval_payload(
                         &workspace_id,
                         slug,
@@ -13677,12 +13837,15 @@ impl KetWorkspaceServer {
                     return Ok(json!({
                         "ok": true,
                         "action": "ket_proposal_approve",
+                        "approvalVersion": 2,
                         "workspaceId": workspace_id,
                         "frontier": frontier,
                         "actorId": approver,
                         "target": target,
                         "nonce": nonce,
                         "timestamp": timestamp,
+                        "integrationContext": integration_context,
+                        "integrationContextDigestSha512": integration_context_digest,
                         "canonicalPayload": String::from_utf8_lossy(&payload),
                         "canonicalPayloadB64": B64.encode(&payload),
                     }));
@@ -13745,25 +13908,92 @@ impl KetWorkspaceServer {
                         &format!("Replay rejected: nonce '{nonce}' has already been consumed"),
                     ));
                 }
-                let payload = canonical_proposal_approval_payload(
-                    &workspace_id,
-                    slug,
-                    &target_track,
-                    &base_frontier,
-                    &patch_ids_digest,
-                    &approver,
-                    cert_id.as_deref(),
-                    nonce,
-                    timestamp,
-                )?;
-                if !kp.verify_bytes(&payload, sig) {
-                    let mut rej = self.reject(
+                let record = if use_v3 {
+                    let (_, v3_payload, _) = self.build_proposal_approval_v3_payload(
+                        &prop_snapshot,
+                        &target_track,
                         &approver,
-                        "Invalid ML-DSA-87 signature for ket_proposal_approve",
-                    );
-                    rej["retryPreparation"] = json!(true);
-                    return Ok(rej);
-                }
+                        approver_eff.cert.as_ref(),
+                        nonce,
+                        timestamp,
+                    )?;
+                    let pk_sha512 = ket_crypto::change_set::public_key_sha512_hex(&kp)
+                        .map_err(|e| e.to_string())?;
+                    let rec = ProposalApprovalRecord {
+                        workspace_id,
+                        slug: slug.to_string(),
+                        target_track,
+                        base_frontier,
+                        patch_ids_digest,
+                        approver_id: approver.clone(),
+                        cert_id,
+                        nonce: nonce.to_string(),
+                        timestamp,
+                        signature: sig.to_string(),
+                        approval_version: Some(3),
+                        revision: Some(v3_payload.revision),
+                        genesis_merkle_root_sha512: Some(v3_payload.genesis_merkle_root_sha512),
+                        selection_digest_sha512: Some(v3_payload.selection_digest_sha512),
+                        approver_cert_digest_sha256: v3_payload.approver_cert_digest_sha256,
+                        approver_public_key_sha512: Some(pk_sha512),
+                        integration_context_digest_sha512: Some(integration_context_digest),
+                    };
+                    if let Err(err) = self.verify_v3_proposal_approval_record(
+                        &prop_snapshot,
+                        &rec.target_track,
+                        &rec,
+                        &kp,
+                        approver_eff.cert.as_ref(),
+                        &all_authors,
+                    ) {
+                        let mut rej = self.reject(
+                            &approver,
+                            &format!("Invalid ML-DSA-87 v3 signature for ket_proposal_approve: {err}"),
+                        );
+                        rej["retryPreparation"] = json!(true);
+                        return Ok(rej);
+                    }
+                    rec
+                } else {
+                    let payload = canonical_proposal_approval_payload(
+                        &workspace_id,
+                        slug,
+                        &target_track,
+                        &base_frontier,
+                        &patch_ids_digest,
+                        &approver,
+                        cert_id.as_deref(),
+                        nonce,
+                        timestamp,
+                    )?;
+                    if !kp.verify_bytes(&payload, sig) {
+                        let mut rej = self.reject(
+                            &approver,
+                            "Invalid ML-DSA-87 signature for ket_proposal_approve",
+                        );
+                        rej["retryPreparation"] = json!(true);
+                        return Ok(rej);
+                    }
+                    ProposalApprovalRecord {
+                        workspace_id,
+                        slug: slug.to_string(),
+                        target_track,
+                        base_frontier,
+                        patch_ids_digest,
+                        approver_id: approver,
+                        cert_id,
+                        nonce: nonce.to_string(),
+                        timestamp,
+                        signature: sig.to_string(),
+                        approval_version: Some(2),
+                        revision: prop_snapshot.revision,
+                        genesis_merkle_root_sha512: None,
+                        selection_digest_sha512: None,
+                        approver_cert_digest_sha256: None,
+                        approver_public_key_sha512: None,
+                        integration_context_digest_sha512: Some(integration_context_digest),
+                    }
+                };
                 self.record_consumed_action_nonce(nonce, timestamp, now_unix);
                 self.remember_signer(&kp);
                 if let Some(cert) = approver_eff.cert {
@@ -13772,18 +14002,6 @@ impl KetWorkspaceServer {
                         .entry(cert.cert_id.clone())
                         .or_insert(cert);
                 }
-                let record = ProposalApprovalRecord {
-                    workspace_id,
-                    slug: slug.to_string(),
-                    target_track,
-                    base_frontier,
-                    patch_ids_digest,
-                    approver_id: approver,
-                    cert_id,
-                    nonce: nonce.to_string(),
-                    timestamp,
-                    signature: sig.to_string(),
-                };
                 let prop = self.tracks.record_proposal_approval(slug, record.clone())?;
                 self.record_approval(slug, record);
                 Ok(json!({ "ok": true, "proposal": prop }))
@@ -13888,17 +14106,28 @@ impl KetWorkspaceServer {
                     return Ok(prep);
                 }
                 if let Some(slug) = proposal_slug {
-                    if self
+                    let prop = self
+                        .tracks
+                        .proposals
+                        .get(slug)
+                        .ok_or_else(|| format!("Unknown proposal: {slug}"))?;
+                    let constraints = self.evaluate_proposal_constraints(prop, &to_track);
+                    if !constraints.violations.is_empty() {
+                        return Ok(self.reject(
+                            &by,
+                            &format!(
+                                "Integration into {to_track} blocked by application constraints: {}",
+                                constraints.violations.join("; ")
+                            ),
+                        ));
+                    }
+                    let requires_approval = self
                         .tracks
                         .tracks
                         .get(&to_track)
                         .is_some_and(|t| t.require_approval)
-                    {
-                        let prop = self
-                            .tracks
-                            .proposals
-                            .get(slug)
-                            .ok_or_else(|| format!("Unknown proposal: {slug}"))?;
+                        || constraints.is_subset_of_change_set;
+                    if requires_approval {
                         let has_valid_approver = prop
                             .approvals
                             .iter()
@@ -13928,17 +14157,27 @@ impl KetWorkspaceServer {
                 {
                     return Ok(json!({"ok":false,"status":"protected","reason":reason}));
                 }
-                let (verification, unavailable) = self.verify_track_transition_for_track(
+                let (verification, unavailable, scope) = self.verify_track_transition_with_scope(
                     &base_ids,
                     &merged_ids,
                     Some(&to_track),
                 )?;
                 if let Some(slug) = proposal_slug {
                     let checked = self.tracks.proposals[slug].clone();
-                    self.record_verification(&checked, &verification, unavailable)?;
+                    self.record_verification_with_scope(
+                        &checked,
+                        &verification,
+                        unavailable,
+                        Some(&scope),
+                    )?;
                 }
                 if !verification.ok {
                     let mut reasons = verification.type_errors.clone();
+                    let counterexample = verification
+                        .witness_results
+                        .iter()
+                        .find_map(|w| (!w.passed).then_some(w.counterexample.as_ref()).flatten())
+                        .cloned();
                     for wr in verification.witness_results.iter().filter(|w| !w.passed) {
                         reasons.push(format!(
                             "witness {} failed: {}",
@@ -13954,13 +14193,18 @@ impl KetWorkspaceServer {
                             reasons.join("; ")
                         )
                     };
-                    return Ok(json!({
+                    let mut resp = json!({
                         "ok": false,
                         "status": if unavailable { "infrastructure_unavailable" } else { "verification_failed" },
                         "retryable": unavailable,
                         "reason": reason,
                         "verification": verification,
-                    }));
+                        "verificationScope": scope.to_json(verification.witness_results.len()),
+                    });
+                    if let Some(ce) = counterexample {
+                        resp["counterexample"] = json!(ce);
+                    }
+                    return Ok(resp);
                 }
                 if let Err(reason) = self.attestation_gate(
                     &to_track,
@@ -14221,6 +14465,27 @@ impl KetWorkspaceServer {
                 }
 
                 self.tracks.excise_patches(&self.excised_patch_ids);
+                let mut excised_approvers = BTreeSet::new();
+                if bad_actor != "@goal" {
+                    excised_approvers.insert(bad_actor.to_string());
+                    if let Some(bad_pk) = self.keys.get(bad_actor).map(|k| k.public_key_b64.clone())
+                    {
+                        for (actor_name, key) in &self.keys.keys {
+                            if key.public_key_b64 == bad_pk {
+                                excised_approvers.insert(actor_name.clone());
+                            }
+                        }
+                    }
+                }
+                for prop in self.tracks.proposals.values_mut() {
+                    for actor_name in &excised_approvers {
+                        prop.remove_approvals_for(actor_name);
+                    }
+                }
+                for hist in self.proposal_journal.values_mut() {
+                    let _ = hist.remove_approvals_for_actors(&excised_approvers);
+                }
+                self.reevaluate_open_proposals("excision", &[]);
                 self.read_tracking.remove(bad_actor);
                 for id in aborted {
                     if let Some(g) = self.goals.get_mut(&id) {

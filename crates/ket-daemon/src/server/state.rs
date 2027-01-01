@@ -339,6 +339,7 @@ pub(crate) struct Snapshot {
     pub(super) release_roots: Vec<ket_crypto::ReleaseTrustRoot>,
     pub(super) tracks: Value,
     pub(super) goals: Value,
+    pub(super) status_provenance: Value,
     pub(super) frontier: String,
     pub(super) graph: SemanticGraph,
     pub(super) tips: Vec<String>,
@@ -668,24 +669,24 @@ fn build_ui_state(
 impl Snapshot {
     pub(crate) fn capture(ws: &KetWorkspaceServer) -> Result<Self, String> {
         let tracks = ws.tracks_full_snapshot_json();
+        let (status_provenance, _) = ws.build_status_provenance_summary(None, false);
         let frontier = ws.repo.frontier_id();
         let tips = ws.repo.tip_patch_ids_at(&frontier);
         let read_context = ws.build_read_context_data();
         let entries = ws.log.entries.try_as_slice()?;
+        let mixed_entries = ws.audit_entries()?;
         let mut patch_meta = BTreeMap::new();
         let mut patch_targets: BTreeMap<PatchId, BTreeSet<NodeId>> = BTreeMap::new();
-        for entry in entries {
-            patch_meta.insert(
-                entry.patch.id.clone(),
-                (entry.patch.author.clone(), entry.patch.correlation()),
-            );
-            let targets: BTreeSet<NodeId> = entry
-                .patch
-                .mutates
-                .iter()
-                .map(|op| op.target_node_id().to_owned())
-                .collect();
-            patch_targets.insert(entry.patch.id.clone(), targets);
+        for audit_entry in &mixed_entries {
+            for patch in audit_entry.causal_patches() {
+                let targets: BTreeSet<NodeId> = patch
+                    .mutates
+                    .iter()
+                    .map(|op| op.target_node_id().to_owned())
+                    .collect();
+                patch_meta.insert(patch.id.clone(), (patch.author.clone(), patch.correlation()));
+                patch_targets.insert(patch.id, targets);
+            }
         }
         for patch in &ws.repo.pending_patches {
             patch_meta.insert(
@@ -699,8 +700,11 @@ impl Snapshot {
                 .collect();
             patch_targets.insert(patch.id.clone(), targets);
         }
-        let latest_patch_id = entries.last().map(|e| e.patch.id.clone());
-        let log_entry_count = entries.len();
+        let latest_patch_id = mixed_entries
+            .last()
+            .and_then(|e| e.patch_ids().into_iter().last())
+            .or_else(|| entries.last().map(|e| e.patch.id.clone()));
+        let log_entry_count = mixed_entries.len();
         let node_provenance =
             compute_node_provenance(entries, &ws.excised_patch_ids, &ws.repo.frontier_tips);
         let mut frontier_snapshots = ws.repo.frontier_snapshots.clone();
@@ -737,6 +741,7 @@ impl Snapshot {
             releases: ws.releases.clone(),
             release_roots: ws.release_trust_roots.clone(),
             tracks,
+            status_provenance,
             frontier,
             graph: ws.repo.graph.clone(),
             tips,
@@ -842,7 +847,308 @@ impl Snapshot {
         if policy.is_none() {
             self.append_blocked_counterexamples(&mut status);
         }
+        if status.get("section").is_none() {
+            self.merge_scoped_status_provenance(&mut status, policy);
+        }
         Ok(status)
+    }
+
+    pub(super) fn patch_fully_visible_for_policy(
+        &self,
+        pid: &str,
+        pol: &ket_crypto::CapabilityPolicy,
+    ) -> bool {
+        if pol.allowed_read_modules.is_empty() {
+            return false;
+        }
+        let Some(targets) = self.patch_targets.get(pid) else {
+            return false;
+        };
+        !targets.is_empty()
+            && targets.iter().all(|nid| {
+                self.graph.get_node(nid).is_some_and(|n| {
+                    crate::workspace::classify_node_read_access(n, Some(pol))
+                        == crate::workspace::NodeReadAccess::Full
+                })
+            })
+    }
+
+    pub(super) fn proposal_fully_visible_for_policy(
+        &self,
+        prop: &Value,
+        pol: &ket_crypto::CapabilityPolicy,
+    ) -> bool {
+        let Some(ids) = prop["patchIds"].as_array() else {
+            return false;
+        };
+        !ids.is_empty()
+            && ids
+                .iter()
+                .all(|id| id.as_str().is_some_and(|pid| self.patch_fully_visible_for_policy(pid, pol)))
+    }
+
+    pub(super) fn tracks_for_policy(
+        &self,
+        policy: Option<&ket_crypto::CapabilityPolicy>,
+    ) -> Value {
+        let Some(pol) = policy else {
+            return self.tracks.clone();
+        };
+        let mut raw = self.tracks.clone();
+        let mut acl_filtered = false;
+        if let Some(arr) = raw["proposals"].as_array_mut() {
+            let before = arr.len();
+            arr.retain(|prop| self.proposal_fully_visible_for_policy(prop, pol));
+            if arr.len() < before {
+                acl_filtered = true;
+            }
+        }
+        if let Some(obj) = raw.as_object_mut() {
+            obj.remove("emittedEvents");
+        }
+        if acl_filtered {
+            raw["filtered"] = json!(true);
+        }
+        raw
+    }
+
+    fn merge_scoped_status_provenance(
+        &self,
+        status: &mut Value,
+        policy: Option<&ket_crypto::CapabilityPolicy>,
+    ) {
+        let Some(dst) = status.as_object_mut() else {
+            return;
+        };
+        let Some(src) = self.status_provenance.as_object() else {
+            return;
+        };
+        let Some(pol) = policy else {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+            return;
+        };
+        let mut filtered = false;
+        let visible_patches: Vec<Value> = src
+            .get("patchSummaries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                let ok = item["patchId"]
+                    .as_str()
+                    .is_some_and(|pid| self.patch_fully_visible_for_policy(pid, pol));
+                if !ok {
+                    filtered = true;
+                }
+                ok
+            })
+            .cloned()
+            .collect();
+        let visible_patch_map: BTreeMap<&str, &Value> = visible_patches
+            .iter()
+            .filter_map(|item| item["patchId"].as_str().map(|pid| (pid, item)))
+            .collect();
+        let visible_cs: Vec<Value> = src
+            .get("changeSetSummaries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let members = item["memberIds"].as_array()?;
+                let kept_ids: Vec<&str> = members
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|pid| self.patch_fully_visible_for_policy(pid, pol))
+                    .collect();
+                let item_filtered = kept_ids.len() < members.len();
+                if item_filtered {
+                    filtered = true;
+                }
+                if kept_ids.is_empty() {
+                    return None;
+                }
+                let mut cs_settled = 0usize;
+                let mut cs_tentative = 0usize;
+                let mut cs_excised = 0usize;
+                let mut cs_rolled_back = 0usize;
+                let mut cs_parents = BTreeSet::new();
+                let mut cs_conflict_count = 0usize;
+                for pid in &kept_ids {
+                    if let Some(pview) = visible_patch_map.get(pid) {
+                        match pview["finality"]["localState"].as_str() {
+                            Some("settled") => cs_settled += 1,
+                            Some("tentative") => cs_tentative += 1,
+                            Some("excised") => cs_excised += 1,
+                            Some("rolled_back") => cs_rolled_back += 1,
+                            _ => {}
+                        }
+                        if pview["conflicts"]["hasConflict"] == true {
+                            cs_conflict_count += 1;
+                        }
+                        if let Some(pars) = pview["dependencies"]["parents"].as_array() {
+                            for par in pars.iter().filter_map(Value::as_str) {
+                                if self.patch_fully_visible_for_policy(par, pol) {
+                                    cs_parents.insert(par.to_owned());
+                                }
+                            }
+                        }
+                    } else if let Some(rec) = self.finality.records.get(*pid) {
+                        match rec.state {
+                            ket_core::FinalityState::Settled => cs_settled += 1,
+                            ket_core::FinalityState::Tentative => cs_tentative += 1,
+                            ket_core::FinalityState::Excised => cs_excised += 1,
+                            ket_core::FinalityState::RolledBack => cs_rolled_back += 1,
+                        }
+                    }
+                }
+                let mut cloned = item.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.insert(
+                        "memberIds".to_owned(),
+                        Value::Array(kept_ids.iter().map(|id| json!(id)).collect()),
+                    );
+                    obj.insert(
+                        "dependencies".to_owned(),
+                        json!({"parents": cs_parents.into_iter().collect::<Vec<_>>()}),
+                    );
+                    obj.insert("conflicts".to_owned(), json!({"count": cs_conflict_count}));
+                    obj.insert(
+                        "finality".to_owned(),
+                        json!({
+                            "local": {
+                                "settledCount": cs_settled,
+                                "tentativeCount": cs_tentative,
+                                "excisedCount": cs_excised,
+                                "rolledBackCount": cs_rolled_back,
+                            },
+                            "excised": cs_excised > 0,
+                        }),
+                    );
+                    obj.remove("totalMemberCount");
+                    if item_filtered {
+                        obj.insert("filtered".to_owned(), json!(true));
+                    }
+                }
+                Some(cloned)
+            })
+            .collect();
+        let visible_proposals: Vec<Value> = src
+            .get("proposalSummaries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                let ok = item["memberIds"].as_array().is_some_and(|arr| {
+                    !arr.is_empty()
+                        && arr.iter().all(|v| {
+                            v.as_str()
+                                .is_some_and(|pid| self.patch_fully_visible_for_policy(pid, pol))
+                        })
+                });
+                if !ok {
+                    filtered = true;
+                }
+                ok
+            })
+            .cloned()
+            .collect();
+        let mut settled = 0usize;
+        let mut tentative = 0usize;
+        let mut excised = 0usize;
+        let mut rolled_back = 0usize;
+        let mut visible_excised_ids = Vec::new();
+        if let Some(map) = dst.get_mut("finality").and_then(Value::as_object_mut) {
+            let before = map.len();
+            map.retain(|pid, _| self.patch_fully_visible_for_policy(pid, pol));
+            if map.len() < before {
+                filtered = true;
+            }
+            let mut total_visible = 0usize;
+            for (pid, rec) in &self.finality.records {
+                if !self.patch_fully_visible_for_policy(pid, pol) {
+                    filtered = true;
+                    continue;
+                }
+                total_visible += 1;
+                match rec.state {
+                    ket_core::FinalityState::Settled => settled += 1,
+                    ket_core::FinalityState::Tentative => tentative += 1,
+                    ket_core::FinalityState::Excised => {
+                        excised += 1;
+                        visible_excised_ids.push(pid.clone());
+                    }
+                    ket_core::FinalityState::RolledBack => rolled_back += 1,
+                }
+            }
+            dst.insert("finalityCount".to_owned(), json!(total_visible));
+            dst.insert(
+                "finalityByState".to_owned(),
+                json!({
+                    "tentative": tentative,
+                    "settled": settled,
+                    "excised": excised,
+                    "rolled_back": rolled_back,
+                }),
+            );
+        }
+        let mut pending_review_count = 0usize;
+        let mut checks_failed_count = 0usize;
+        let mut ready_count = 0usize;
+        let mut blocked_count = 0usize;
+        for pview in &visible_proposals {
+            if pview["finality"]["hostedGates"]["reviewStatus"].as_str() == Some("pending_review")
+            {
+                pending_review_count += 1;
+            }
+            match pview["finality"]["hostedGates"]["verificationStatus"].as_str() {
+                Some("checks_failed") => checks_failed_count += 1,
+                Some("passed")
+                    if pview["conflicts"]["clean"] == true
+                        && (pview["finality"]["hostedGates"]["approvalRequired"] == false
+                            || pview["finality"]["hostedGates"]["approved"] == true) =>
+                {
+                    ready_count += 1;
+                }
+                _ => {}
+            }
+            if pview["conflicts"]["clean"] == false {
+                blocked_count += 1;
+            }
+        }
+        dst.insert("changeSetSummaries".to_owned(), Value::Array(visible_cs));
+        dst.insert("patchSummaries".to_owned(), Value::Array(visible_patches));
+        dst.insert(
+            "proposalSummaries".to_owned(),
+            Value::Array(visible_proposals.clone()),
+        );
+        dst.insert(
+            "finalitySeparation".to_owned(),
+            json!({
+                "local": {
+                    "settledCount": settled,
+                    "tentativeCount": tentative,
+                    "excisedCount": excised,
+                    "rolledBackCount": rolled_back,
+                    "legacyTentativePresent": tentative > 0,
+                },
+                "excisions": {
+                    "count": visible_excised_ids.len(),
+                    "excisedPatchIds": visible_excised_ids,
+                },
+                "hostedGates": {
+                    "openProposals": visible_proposals.len(),
+                    "pendingReview": pending_review_count,
+                    "checksFailed": checks_failed_count,
+                    "ready": ready_count,
+                    "blocked": blocked_count,
+                },
+            }),
+        );
+        if filtered {
+            dst.insert("filtered".to_owned(), json!(true));
+        }
     }
 
     fn append_blocked_counterexamples(&self, status: &mut Value) {
@@ -1712,7 +2018,35 @@ impl Snapshot {
                 )
             }
             "ket_releases" => crate::releases::discovery(&self.releases, &self.release_roots, args),
-            "ket_tracks" => bound_tracks_response(&self.tracks, args),
+            "ket_tracks" => {
+                let policy = if let Some(actor_id) = args["actorId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let cred_start = Instant::now();
+                    let res = self.authority.resolve_actor_policy_from_args(actor_id, args);
+                    timings.credential_us += PhaseTimings::elapsed_us(cred_start);
+                    match res {
+                        Ok((_, pol, hit)) => {
+                            if !args["cert"].is_null() || !args["certRef"].is_null() {
+                                if hit {
+                                    timings.cache_hits = timings.cache_hits.saturating_add(1);
+                                } else {
+                                    timings.cache_misses = timings.cache_misses.saturating_add(1);
+                                }
+                            }
+                            Some(pol)
+                        }
+                        Err((reason, cert_decision)) => {
+                            return Ok(reject_read(&reason, cert_decision));
+                        }
+                    }
+                } else {
+                    None
+                };
+                bound_tracks_response(&self.tracks_for_policy(policy.as_ref()), args)
+            }
             "ket_read" => {
                 let mut cred_us = 0.0;
                 let mut cert_hit = None;
