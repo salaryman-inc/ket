@@ -40,20 +40,39 @@ fn configured_max_concurrent_per_session() -> usize {
         .clamp(1, 128)
 }
 
-#[derive(Default)]
-struct CancelHandle {
-    cancelled: AtomicBool,
+pub(super) struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
     notify: Notify,
 }
 
+impl Default for CancelHandle {
+    fn default() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            notify: Notify::new(),
+        }
+    }
+}
+
 impl CancelHandle {
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(super) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    pub(super) async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        self.notify.notified().await;
     }
 }
 
@@ -72,7 +91,7 @@ impl Drop for InFlightGuard {
     }
 }
 
-fn canonical_request_id(id: &Value) -> Option<String> {
+pub(super) fn canonical_request_id(id: &Value) -> Option<String> {
     if id.is_string() || id.is_number() {
         serde_json::to_string(id).ok()
     } else {
@@ -80,7 +99,12 @@ fn canonical_request_id(id: &Value) -> Option<String> {
     }
 }
 
-fn progress_notification(token: &Value, progress: u64, total: u64, message: &str) -> Value {
+pub(super) fn progress_notification(
+    token: &Value,
+    progress: u64,
+    total: u64,
+    message: &str,
+) -> Value {
     json!({
         "jsonrpc": "2.0",
         "method": "notifications/progress",
@@ -380,7 +404,7 @@ async fn execute_session_request(
             pre_snapshot.capture_notice_certificate(&mut req_args);
         }
         let (mut rpc_resp, t) = state
-            .rpc_timed(req)
+            .rpc_timed_cancellable(req, Some(cancel.flag()))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if !prepare_only
@@ -616,13 +640,13 @@ async fn request(
     Ok((session_header, Json(response)).into_response())
 }
 
-enum CallerReadPolicy {
+pub(super) enum CallerReadPolicy {
     Anonymous,
     Policy(ket_crypto::CapabilityPolicy),
     Denied,
 }
 
-fn resolve_caller_policy(snapshot: &Snapshot, args: &Value) -> CallerReadPolicy {
+pub(super) fn resolve_caller_policy(snapshot: &Snapshot, args: &Value) -> CallerReadPolicy {
     let Some(actor_id) = args["actorId"]
         .as_str()
         .map(str::trim)
@@ -669,7 +693,7 @@ async fn terminate(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn coalesce_records(
+pub(super) fn coalesce_records(
     records: &[EventRecord],
     subscriptions: &Subscriptions,
     snapshot: &Snapshot,

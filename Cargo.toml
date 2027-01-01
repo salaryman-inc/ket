@@ -15,6 +15,8 @@ members = [
     "crates/ket-core",
     "crates/ket-crypto",
     "crates/ket-lang",
+    "crates/ket-workspace",
+    "crates/ket-workspace-host",
     "crates/ket-daemon",
     "crates/ket-cli",
     "crates/ket-server",
@@ -96,6 +98,8 @@ ket-core = { path = "crates/ket-core" }
 ket-agent = { path = "crates/ket-agent" }
 ket-crypto = { path = "crates/ket-crypto" }
 ket-lang = { path = "crates/ket-lang" }
+ket-workspace = { path = "crates/ket-workspace" }
+ket-workspace-host = { path = "crates/ket-workspace-host" }
 ket-daemon = { path = "crates/ket-daemon" }
 ket-server = { path = "crates/ket-server" }
 proptest = "1"

@@ -150,6 +150,7 @@ impl CloneArgs {
             }
             return Err(error.to_string());
         }
+        crate::service::notify_clone_if_enabled(&dest)?;
         println!("Cloned {url} into {} ({track})", dest.display());
         Ok(())
     }
