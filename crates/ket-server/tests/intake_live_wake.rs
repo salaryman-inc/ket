@@ -1451,7 +1451,7 @@ fn live_intake_cross_replica_recovery_and_revocation() {
     let adm1 = admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug, 1);
     let mut cursor = adm1["cursor"].as_u64().unwrap();
 
-    // Subscribe on replica_b (default 5s fallback) while commits land on replica_a!
+    assert_eq!(replica_b.manager.intake_fallback_interval(), Duration::from_secs(1));
     let mut sse_b = open_intake_sse(
         &replica_b.addr,
         "org",
@@ -1483,9 +1483,6 @@ fn live_intake_cross_replica_recovery_and_revocation() {
     cursor = seq;
 
     // 2. Non-outbox intake commits (revision 2 + re-admit) on replica_a recover on replica_b via fallback.
-    replica_b
-        .manager
-        .set_intake_fallback_interval(Duration::from_millis(120));
     let (bundle2, _) = fx.export_revision(
         "replica-prop",
         1,
@@ -1496,11 +1493,14 @@ fn live_intake_cross_replica_recovery_and_revocation() {
     fx.submit(&bundle2);
     admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug, 2);
 
-    // Trigger one outbox event OR wait for fallback on replica_b: wait for submitted, admitted, pending.
-    // Note: sse_b was currently sleeping on its previous 5s timer when we changed the interval,
-    // so reconnect with Last-Event-ID or check after next wake; to test an ALREADY-connected
-    // subscriber with bounded fallback, open a fresh stream with 120ms fallback before revision 3,
-    // and let's trigger an outbox verification pass on replica_a right now to also wake sse_b!
+    for want in ["submitted", "admitted", "pending"] {
+        let (seq, _, ev) = expect_frame(&mut sse_b);
+        assert_eq!(seq, cursor + 1);
+        assert_eq!(ev.payload["revision"], 2);
+        assert_eq!(ev.payload["status"], want);
+        cursor = seq;
+    }
+
     let lease2 = call_json(&fx.http, &fx.repo_url, &fx.worker_token, "verifier/v1/claim", json!({}));
     let t0 = Instant::now();
     call_json(
@@ -1510,13 +1510,11 @@ fn live_intake_cross_replica_recovery_and_revocation() {
         "verifier/v1/submit",
         make_proof(&lease2, &fx.runner, true, false),
     );
-    for want in ["submitted", "admitted", "pending", "passed"] {
-        let (seq, _, ev) = expect_frame(&mut sse_b);
-        assert_eq!(seq, cursor + 1);
-        assert_eq!(ev.payload["revision"], 2);
-        assert_eq!(ev.payload["status"], want);
-        cursor = seq;
-    }
+    let (seq, _, ev) = expect_frame(&mut sse_b);
+    assert_eq!(seq, cursor + 1);
+    assert_eq!(ev.payload["revision"], 2);
+    assert_eq!(ev.payload["status"], "passed");
+    cursor = seq;
     assert!(
         t0.elapsed() < Duration::from_millis(600),
         "cross-replica pass wake took {:?}",

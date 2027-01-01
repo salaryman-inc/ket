@@ -857,10 +857,15 @@ impl TenantManager {
         let repo_events = Arc::new(Mutex::new(BTreeMap::<String, Arc<RepoEventHub>>::new()));
         let event_replay_capacity = Arc::new(AtomicUsize::new(default_replay_capacity));
         let event_retention_secs = Arc::new(Mutex::new(default_retention_secs));
+        let fallback_ms = if metadata.supports_fast_outbox_poll() {
+            1_000
+        } else {
+            DEFAULT_INTAKE_FALLBACK_INTERVAL_MS
+        };
         let default_intake_fallback_ms = std::env::var("KET_INTAKE_FALLBACK_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(DEFAULT_INTAKE_FALLBACK_INTERVAL_MS, |ms| {
+            .map_or(fallback_ms, |ms| {
                 ms.clamp(
                     MIN_INTAKE_FALLBACK_INTERVAL_MS,
                     MAX_INTAKE_FALLBACK_INTERVAL_MS,
