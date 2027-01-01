@@ -3,18 +3,25 @@
 //! Uses `#410` session caller pinning, full [`StoreRequestBinding`], separate human/agent
 //! cryptographic [`CallerCredential`] proofs, durable reconciliation, and bound cursors.
 
+use super::background_sync::{
+    BackgroundSyncStatusEntry, BackgroundSyncSummary, QueueSubmissionOutcome,
+};
 use super::operations::{
-    CallerSigner, DrainControlRequest, DrainControlResponse, DryCheckRequest,
-    LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, LandSubmitRequest,
-    McpToolCallRequest, RegisterStoreRequest, RegisterStoreResponse, ServiceStatusReport,
-    ServiceWorkspaceDiagnostics, SubscribeRequest, SubscribeResponse, OP_GOAL_POLICY,
-    OP_LENS_CLOSE, OP_LENS_INSPECT, OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH,
-    OP_LENS_LAND_PREPARE, OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LIST, OP_LENS_OPEN,
-    OP_LENS_LAND_SUBMIT_CHANGE_SET,
-    OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
-    OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
-    OP_REVERT_PREPARE, OP_REVERT_PREVIEW, OP_REVERT_SUBMIT, OP_SUBSCRIPTION_SUBSCRIBE,
-    OP_SUPERPOSITION_INSPECT,
+    BackgroundSyncDisableRequest, BackgroundSyncEnrollRequest, BackgroundSyncOfflineControlRequest,
+    BackgroundSyncQueueSubmissionRequest, BackgroundSyncStatusRequest,
+    BackgroundSyncStatusResponse, BackgroundSyncTriggerRequest, CallerSigner, DrainControlRequest,
+    DrainControlResponse, DryCheckRequest, LandChangeSetOutcomeResponse,
+    LandChangeSetSubmitRequest, LandSubmitRequest, McpToolCallRequest, RegisterStoreRequest,
+    RegisterStoreResponse, ServiceStatusReport, ServiceWorkspaceDiagnostics, SubscribeRequest,
+    SubscribeResponse, OP_BACKGROUND_SYNC_DISABLE, OP_BACKGROUND_SYNC_ENROLL,
+    OP_BACKGROUND_SYNC_QUEUE_SUBMISSION, OP_BACKGROUND_SYNC_STATUS, OP_BACKGROUND_SYNC_TRIGGER,
+    OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT, OP_LENS_LAND_CLEAN_RESOLUTION,
+    OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE, OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT,
+    OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST, OP_LENS_OPEN, OP_LENS_REFRESH_AFTER_RESOLVE,
+    OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE, OP_MCP_RPC, OP_MCP_TOOL_CALL,
+    OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC, OP_REVERT_PREPARE,
+    OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
+    OP_REVERT_PREVIEW, OP_REVERT_SUBMIT,
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
     OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
@@ -238,6 +245,144 @@ impl UserServiceClient {
     /// Request bounded drain + disable release back to standalone mode (`ket service disable`).
     pub fn disable(&self) -> WorkspaceResult<Value> {
         self.control_call("POST", "/control/disable", Some(&json!({})))
+    }
+
+    /// Query all enrolled background sync pairs across the per-user service without waking cold stores.
+    pub fn control_background_sync_status(&self) -> WorkspaceResult<BackgroundSyncStatusResponse> {
+        self.control_call("GET", "/control/sync/status", Option::<&Value>::None)
+    }
+
+    /// Toggle global offline mode for background `KetKeep` synchronization across the per-user service.
+    pub fn control_set_background_sync_offline(
+        &self,
+        offline: bool,
+    ) -> WorkspaceResult<BackgroundSyncSummary> {
+        let req = BackgroundSyncOfflineControlRequest { offline };
+        self.control_call("POST", "/control/sync/offline", Some(&req))
+    }
+
+    /// Explicitly enroll one `(repository, remote)` pair for background `KetKeep` synchronization.
+    pub fn background_sync_enroll(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &BackgroundSyncEnrollRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<BackgroundSyncStatusEntry> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!("Encode background sync enroll: {e}"))
+        })?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_BACKGROUND_SYNC_ENROLL,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!("Decode background sync enroll: {e}"))
+        })
+    }
+
+    /// Disable background `KetKeep` synchronization for one `(repository, remote)` pair.
+    pub fn background_sync_disable(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &BackgroundSyncDisableRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<BackgroundSyncStatusEntry> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!("Encode background sync disable: {e}"))
+        })?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_BACKGROUND_SYNC_DISABLE,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!("Decode background sync disable: {e}"))
+        })
+    }
+
+    /// Query visible background synchronization status and freshness for one repository.
+    pub fn background_sync_status(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &BackgroundSyncStatusRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<BackgroundSyncStatusResponse> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!("Encode background sync status: {e}"))
+        })?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_BACKGROUND_SYNC_STATUS,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!("Decode background sync status: {e}"))
+        })
+    }
+
+    /// Trigger one bounded background synchronization reconciliation pass for an enrolled pair.
+    pub fn background_sync_trigger(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &BackgroundSyncTriggerRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<BackgroundSyncStatusEntry> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!("Encode background sync trigger: {e}"))
+        })?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_BACKGROUND_SYNC_TRIGGER,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!("Decode background sync trigger: {e}"))
+        })
+    }
+
+    /// Queue/submit an explicit signed proposal bundle with durable deduplication.
+    pub fn background_sync_queue_submission(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &BackgroundSyncQueueSubmissionRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<QueueSubmissionOutcome> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!(
+                "Encode background sync queue submission: {e}"
+            ))
+        })?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_BACKGROUND_SYNC_QUEUE_SUBMISSION,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!(
+                "Decode background sync queue submission: {e}"
+            ))
+        })
     }
 
     /// Build a [`BoundServiceRequest`] pinned to `(store, caller_id, client_id, service_epoch)`.

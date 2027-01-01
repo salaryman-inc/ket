@@ -3399,6 +3399,7 @@ impl Dispatcher {
             remote,
             frontier,
             seq,
+            diverged: false,
         })
     }
 

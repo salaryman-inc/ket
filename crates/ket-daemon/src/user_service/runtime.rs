@@ -5,10 +5,11 @@
 //! control endpoints, intentional stop, disable handoff, and zero-polling event-driven idle
 //! lifecycle waits.
 
+use super::background_sync::{BackgroundSyncAuthProvider, BackgroundSyncManager};
 use super::handler::{PreMutationHook, UserServiceHandler, DEFAULT_SERVICE_EVENT_REPLAY_CAPACITY};
 use super::operations::{
-    DrainControlRequest, DrainControlResponse, RegisterStoreRequest, RegisterStoreResponse,
-    ServiceStatusReport,
+    BackgroundSyncOfflineControlRequest, BackgroundSyncStatusResponse, DrainControlRequest,
+    DrainControlResponse, RegisterStoreRequest, RegisterStoreResponse, ServiceStatusReport,
 };
 use super::paths::{
     current_process_rss_bytes, ensure_private_state_dir, refuse_symlink, verify_private_file,
@@ -310,6 +311,12 @@ pub struct UserServiceConfig {
     pub auto_stop_legacy_daemons: bool,
     /// Bounded wait policy for drain and readiness handoffs.
     pub wait_policy: BoundedWaitPolicy,
+    /// Optional explicit initial offline mode override for opt-in background `KetKeep` sync.
+    pub offline: Option<bool>,
+    /// Whether background sync should also honor `plugins.offline` / `KET_OFFLINE` from environment.
+    pub respect_env_offline: bool,
+    /// Optional injectable credential resolver for background `KetKeep` sync tests and integrations.
+    pub background_sync_auth_provider: Option<BackgroundSyncAuthProvider>,
 }
 
 impl std::fmt::Debug for UserServiceConfig {
@@ -340,6 +347,9 @@ impl UserServiceConfig {
             event_replay_capacity: DEFAULT_SERVICE_EVENT_REPLAY_CAPACITY,
             auto_stop_legacy_daemons: true,
             wait_policy: BoundedWaitPolicy::default(),
+            offline: None,
+            respect_env_offline: true,
+            background_sync_auth_provider: None,
         }
     }
 }
@@ -350,6 +360,7 @@ struct ControlState {
     secret: [u8; 32],
     ipc_descriptor: ServiceEndpointDescriptor,
     handler: Arc<UserServiceHandler>,
+    background_sync: Arc<BackgroundSyncManager>,
     ipc_server: Arc<RwLock<Option<ServiceIpcServer>>>,
     shutdown_handle: ServiceShutdownHandle,
 }
@@ -360,6 +371,7 @@ pub struct UserServiceServer {
     descriptor: ServiceEndpointDescriptor,
     control_descriptor: ServiceControlDescriptor,
     handler: Arc<UserServiceHandler>,
+    background_sync: Arc<BackgroundSyncManager>,
     ipc_server: Arc<RwLock<Option<ServiceIpcServer>>>,
     shutdown_handle: ServiceShutdownHandle,
     wait_policy: BoundedWaitPolicy,
@@ -419,6 +431,15 @@ impl UserServiceServer {
             registry,
             aggregate_budget,
         ));
+        let background_sync = BackgroundSyncManager::open(
+            config.state_dir.clone(),
+            Arc::clone(&host),
+            config.open_options.clone(),
+            Arc::clone(&config.clock),
+            config.offline,
+            config.background_sync_auth_provider,
+            config.respect_env_offline,
+        )?;
         let handler = Arc::new(UserServiceHandler::new(
             Arc::clone(&host),
             config.open_options,
@@ -426,6 +447,21 @@ impl UserServiceServer {
             config.event_replay_capacity,
             config.auto_stop_legacy_daemons,
         ));
+        handler.set_background_sync(Arc::clone(&background_sync));
+        let event_handler_weak = Arc::downgrade(&handler);
+        let ws_handler_weak = Arc::downgrade(&handler);
+        background_sync.set_hooks(
+            Arc::new(move |notification| {
+                if let Some(h) = event_handler_weak.upgrade() {
+                    h.publish_background_sync_event(notification);
+                }
+            }),
+            Arc::new(move |store, ws| {
+                if let Some(h) = ws_handler_weak.upgrade() {
+                    h.sync_store_events_from_background_pull(store, ws);
+                }
+            }),
+        );
 
         let ipc_server = ServiceIpcServer::start(
             &config.state_dir,
@@ -493,6 +529,7 @@ impl UserServiceServer {
             secret,
             ipc_descriptor: descriptor.clone(),
             handler: Arc::clone(&handler),
+            background_sync: Arc::clone(&background_sync),
             ipc_server: Arc::clone(&ipc_server_cell),
             shutdown_handle: shutdown_handle.clone(),
         });
@@ -527,11 +564,14 @@ impl UserServiceServer {
             })
             .map_err(|e| WorkspaceError::general(format!("Spawn service control thread: {e}")))?;
 
+        background_sync.start_enrolled_workers();
+
         Ok(Self {
             state_dir: config.state_dir,
             descriptor,
             control_descriptor,
             handler,
+            background_sync,
             ipc_server: ipc_server_cell,
             shutdown_handle,
             wait_policy: config.wait_policy,
@@ -565,6 +605,11 @@ impl UserServiceServer {
     /// Borrow the [`UserServiceHandler`].
     pub const fn handler(&self) -> &Arc<UserServiceHandler> {
         &self.handler
+    }
+
+    /// Borrow the opt-in [`BackgroundSyncManager`].
+    pub const fn background_sync(&self) -> &Arc<BackgroundSyncManager> {
+        &self.background_sync
     }
 
     /// Borrow the shared verification job coordinator (`#413`).
@@ -636,6 +681,7 @@ impl UserServiceServer {
             connected_agents,
             process_rss_bytes: current_process_rss_bytes(),
             host: self.handler.host().telemetry_report(),
+            background_sync: self.background_sync.summary(),
             worker_pool: worker_pool_telemetry(),
             verification_jobs: self.handler.verification_coordinator().telemetry_report(),
             event_driven_wait_mode: true,
@@ -668,6 +714,7 @@ impl UserServiceServer {
         mut self,
         policy: BoundedWaitPolicy,
     ) -> WorkspaceResult<OwnershipFenceRecord> {
+        self.background_sync.shutdown();
         self.shutdown_control();
         let server = self
             .ipc_server
@@ -690,6 +737,7 @@ impl UserServiceServer {
         mut self,
         policy: BoundedWaitPolicy,
     ) -> WorkspaceResult<OwnershipFenceRecord> {
+        self.background_sync.shutdown();
         self.shutdown_control();
         let server = self
             .ipc_server
@@ -708,6 +756,7 @@ impl UserServiceServer {
 
     /// Simulate an abrupt crash (dropping locks without updating `ownership.json`) for recovery tests.
     pub fn simulate_crash(mut self) {
+        self.background_sync.shutdown();
         self.crashed = true;
         self.shutdown_control_leaving_stale();
         self.handler
@@ -832,6 +881,7 @@ impl UserServiceServer {
 
 impl Drop for UserServiceServer {
     fn drop(&mut self) {
+        self.background_sync.shutdown();
         if self.crashed {
             return;
         }
@@ -855,6 +905,8 @@ fn build_control_router(state: Arc<ControlState>) -> Router {
         .route("/control/drain", post(handle_control_drain))
         .route("/control/stop", post(handle_control_stop))
         .route("/control/disable", post(handle_control_disable))
+        .route("/control/sync/status", get(handle_control_sync_status))
+        .route("/control/sync/offline", post(handle_control_sync_offline))
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY_BYTES))
         .with_state(state)
 }
@@ -1024,6 +1076,7 @@ async fn handle_control_status(
         connected_agents,
         process_rss_bytes: current_process_rss_bytes(),
         host: state.handler.host().telemetry_report(),
+        background_sync: state.background_sync.summary(),
         worker_pool: worker_pool_telemetry(),
         verification_jobs: state.handler.verification_coordinator().telemetry_report(),
         event_driven_wait_mode: true,
@@ -1032,6 +1085,65 @@ async fn handle_control_status(
     };
     let body = serde_json::to_vec(&report).unwrap_or_else(|_| b"{}".to_vec());
     control_signed_response(&state, StatusCode::OK, "/control/status", &nonce, body, None)
+}
+
+async fn handle_control_sync_status(
+    State(state): State<Arc<ControlState>>,
+    headers: HeaderMap,
+) -> Response {
+    let nonce = match check_control_auth(&state, &headers, "GET", "/control/sync/status", &[]) {
+        Ok(n) => n,
+        Err(err) => return control_error_response(&state, "/control/sync/status", None, &err),
+    };
+    let report = BackgroundSyncStatusResponse {
+        offline: state.background_sync.is_offline(),
+        enrollments: state.background_sync.list_all(),
+    };
+    let body = serde_json::to_vec(&report).unwrap_or_else(|_| b"{}".to_vec());
+    control_signed_response(
+        &state,
+        StatusCode::OK,
+        "/control/sync/status",
+        &nonce,
+        body,
+        None,
+    )
+}
+
+async fn handle_control_sync_offline(
+    State(state): State<Arc<ControlState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let nonce = match check_control_auth(&state, &headers, "POST", "/control/sync/offline", &body) {
+        Ok(n) => n,
+        Err(err) => return control_error_response(&state, "/control/sync/offline", None, &err),
+    };
+    let req: BackgroundSyncOfflineControlRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return control_error_response(
+                &state,
+                "/control/sync/offline",
+                Some(&nonce),
+                &WorkspaceError::invalid_invocation(format!("Invalid sync offline JSON: {e}")),
+            );
+        }
+    };
+    match state.background_sync.set_offline(req.offline) {
+        Ok(summary) => {
+            let bytes = serde_json::to_vec(&summary).unwrap_or_else(|_| b"{}".to_vec());
+            control_signed_response(
+                &state,
+                StatusCode::OK,
+                "/control/sync/offline",
+                &nonce,
+                bytes,
+                None,
+            )
+        }
+        Err(err) => control_error_response(&state, "/control/sync/offline", Some(&nonce), &err),
+    }
 }
 
 async fn handle_control_register(

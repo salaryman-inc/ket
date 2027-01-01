@@ -601,6 +601,10 @@ fn ketkeep_independently_accepts_v2_change_sets_and_rejects_forgeries_smuggling_
 
 #[test]
 fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_parity() {
+    const BILLING_MARKER: &str = "777713582469153";
+    const FORMULA_MARKER: &str = "424242857319604";
+    const KERNEL_MARKER: &str = "999993164802751";
+
     let admin_token = "issue-395-admin-token-2";
     let (_srv_dir, server, ca_kp, base_url) =
         start_server_with_repo(admin_token, "acme", "vault");
@@ -623,7 +627,7 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
     .unwrap();
     fs::write(
         root.join("proprietary_algo.ts"),
-        "export function secretFormula(x: number): number { return x * 424242; }\n",
+        format!("export function secretFormula(x: number): number {{ return x * {FORMULA_MARKER}; }}\n"),
     )
     .unwrap();
 
@@ -682,7 +686,7 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
             behavior_tags: vec!["classified".into()],
             signature_spans: vec![],
         },
-        body: "export function hiddenKernel(n: number): number { return n + 99999; }".into(),
+        body: format!("export function hiddenKernel(n: number): number {{ return n + {KERNEL_MARKER}; }}"),
         edges: vec![],
         external_imports: ket_core::SharedExternalImports::default(),
         symbol_spans: vec![],
@@ -722,7 +726,7 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
         &base_f,
         vec![],
         &bill_id,
-        "export function internalCalc(x: number): number { return x * 7777; }",
+        &format!("export function internalCalc(x: number): number {{ return x * {BILLING_MARKER}; }}"),
         false,
     );
     let cs = build_signed_cs_with_parents(
@@ -869,7 +873,7 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
         "p_http_restricted_billing_1",
         "internal_billing",
         "internalCalc",
-        "7777",
+        BILLING_MARKER,
         "PROD_API_KEY",
         "super_secret_prod_token_888",
         "hiddenKernel",
@@ -928,13 +932,13 @@ fn ketkeep_partial_sync_enforces_auth_restricted_visibility_header_hygiene_and_p
         "p_http_restricted_billing_1",
         "internal_billing",
         "internalCalc",
-        "7777",
-        "424242",
+        BILLING_MARKER,
+        FORMULA_MARKER,
         "PROD_API_KEY",
         "super_secret_prod_token_888",
         "hiddenKernel",
         "stealth_ops",
-        "99999",
+        KERNEL_MARKER,
     ] {
         assert!(
             !raw_wire.contains(forbidden),

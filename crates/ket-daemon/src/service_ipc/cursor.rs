@@ -66,6 +66,8 @@ pub enum SemanticEventCategory {
     Release,
     /// Authorized security, excision, and access-policy change signals (`security.*`, `crl.*`).
     Security,
+    /// Opt-in background remote synchronization drift, conflict, update, and lifecycle notifications (`sync.*`).
+    Sync,
 }
 
 impl SemanticEventCategory {
@@ -83,6 +85,7 @@ impl SemanticEventCategory {
             Self::Track => "track",
             Self::Release => "release",
             Self::Security => "security",
+            Self::Sync => "sync",
         }
     }
 
@@ -108,6 +111,7 @@ impl SemanticEventCategory {
             t if t.starts_with("track.") || t == "tracks" => Some(Self::Track),
             t if t.starts_with("release.") => Some(Self::Release),
             t if t.starts_with("security.") || t.starts_with("crl.") => Some(Self::Security),
+            t if t.starts_with("sync.") => Some(Self::Sync),
             _ => None,
         }
     }

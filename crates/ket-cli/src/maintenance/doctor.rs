@@ -372,9 +372,26 @@ fn emit_service_and_execution_checks(
     )?;
 
     let configured_remotes = count_configured_remotes(ket_dir);
-    let sync_detail = format!(
-        "disabled (explicit opt-in per repository; service installation does not opt repositories into remote sync; configured_remotes={configured_remotes})"
-    );
+    let (bg_offline, enrolled_for_repo) = load_repo_background_sync_enrollments(ket_dir);
+    let enabled_enrollments: Vec<_> = enrolled_for_repo
+        .iter()
+        .filter(|e| e.enabled)
+        .collect();
+    let bg_enabled = !enabled_enrollments.is_empty();
+    let sync_detail = if bg_enabled {
+        let remotes_summary: Vec<String> = enabled_enrollments
+            .iter()
+            .map(|e| format!("{}({:?})", e.remote_name, e.state))
+            .collect();
+        format!(
+            "enabled (opt-in enrolled_remotes=[{}]; offline={bg_offline}; configured_remotes={configured_remotes})",
+            remotes_summary.join(", ")
+        )
+    } else {
+        format!(
+            "disabled (explicit opt-in per repository; service installation does not opt repositories into remote sync; configured_remotes={configured_remotes})"
+        )
+    };
     if mode == OutputMode::Human {
         println!("Background sync: {sync_detail}");
     }
@@ -383,12 +400,40 @@ fn emit_service_and_execution_checks(
         "ok",
         &sync_detail,
         Some(json!({
-            "backgroundSyncEnabled": false,
+            "backgroundSyncEnabled": bg_enabled,
             "optInPerRepository": true,
+            "offline": bg_offline,
             "configuredRemotes": configured_remotes,
+            "enrolledCount": enabled_enrollments.len(),
+            "enrollments": enrolled_for_repo,
         })),
     )?;
     Ok(())
+}
+
+fn load_repo_background_sync_enrollments(
+    ket_dir: &Path,
+) -> (bool, Vec<ket_daemon::user_service::BackgroundSyncStatusEntry>) {
+    let Ok(state_dir) = ket_daemon::user_service::default_user_service_state_dir() else {
+        return (false, Vec::new());
+    };
+    let Ok(persisted) = ket_daemon::user_service::load_background_sync_state(&state_dir) else {
+        return (false, Vec::new());
+    };
+    let repo_root = ket_dir
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .or_else(|| ket_dir.parent().map(Path::to_path_buf));
+    let Some(repo_root) = repo_root else {
+        return (persisted.offline, Vec::new());
+    };
+    let entries = persisted
+        .enrollments
+        .values()
+        .filter(|rec| rec.store_root == repo_root)
+        .map(ket_daemon::user_service::BackgroundSyncStatusEntry::from_record)
+        .collect();
+    (persisted.offline, entries)
 }
 
 fn count_configured_remotes(ket_dir: &Path) -> usize {

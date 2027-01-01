@@ -493,6 +493,7 @@ fn remote_freshness_distinguishes_offline_unknown_unverified_ahead_behind_and_di
         remote: "origin".into(),
         frontier: "F4".into(),
         seq: Some(12),
+        diverged: false,
     };
     let behind = compute_remote_freshness(&ws, Some(&observed_behind)).unwrap();
     assert_eq!(behind.state, RemoteFreshnessState::Behind);
