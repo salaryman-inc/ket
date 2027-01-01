@@ -1683,6 +1683,19 @@ fn native_backend_error_classification_covers_apfs_linux_and_windows_codes() {
 }
 
 #[test]
+fn native_clone_preserves_an_existing_destination_on_failure() {
+    let tmp = native_test_tempdir();
+    let src = tmp.path().join("source");
+    let dst = tmp.path().join("existing");
+    fs::write(&src, b"source bytes").unwrap();
+    fs::write(&dst, b"keep these bytes").unwrap();
+
+    assert!(native_clone_backend().clone_file(&src, &dst).is_err());
+    assert_eq!(fs::read(&dst).unwrap(), b"keep these bytes");
+    assert_eq!(fs::read(&src).unwrap(), b"source bytes");
+}
+
+#[test]
 fn native_clone_handles_empty_unaligned_sparse_metadata_and_records_actual_operations() {
     let tmp = native_test_tempdir();
     let cache = tmp.path().join("cache");

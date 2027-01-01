@@ -389,7 +389,6 @@ fn apfs_clone_file(src: &Path, dst: &Path) -> Result<CloneOutcome, CloneFailure>
         dst_name,
         rustix::fs::CloneFlags::NOOWNERCOPY,
     ) {
-        let _ = fs::remove_file(dst);
         let io_err = io::Error::from(errno);
         return Err(classify_apfs_errno(errno.raw_os_error(), io_err.to_string()));
     }
