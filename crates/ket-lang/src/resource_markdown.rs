@@ -1350,7 +1350,8 @@ impl<'a> GraphLookupIndex<'a> {
                     _ => 3,
                 };
                 match file_to_target.get(fp) {
-                    Some((cur_prio, _)) if *cur_prio <= prio => {}
+                    Some((cur_prio, cur_id))
+                        if *cur_prio < prio || (*cur_prio == prio && *cur_id <= id) => {}
                     _ => {
                         file_to_target.insert(fp, (prio, id));
                     }
@@ -1370,9 +1371,23 @@ impl<'a> GraphLookupIndex<'a> {
             ) {
                 if check_qualified && qualified_modules.contains(module) {
                     let qual = format!("{module}::{name}");
-                    qualified_symbols.insert(qual, id);
+                    qualified_symbols
+                        .entry(qual)
+                        .and_modify(|cur| {
+                            if *cur < id {
+                                *cur = id;
+                            }
+                        })
+                        .or_insert(id);
                     let dot_qual = format!("{module}.{name}");
-                    qualified_symbols.insert(dot_qual, id);
+                    qualified_symbols
+                        .entry(dot_qual)
+                        .and_modify(|cur| {
+                            if *cur < id {
+                                *cur = id;
+                            }
+                        })
+                        .or_insert(id);
                 }
                 match unique_symbols.get(name) {
                     None => {

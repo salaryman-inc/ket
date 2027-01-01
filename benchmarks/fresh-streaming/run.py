@@ -428,18 +428,31 @@ def run_fresh_serve(
 
         status_res, _ = rpc(proc, 2, "ket_status")
         nodes = int(status_res.get("nodeCount", 0))
+        genesis_manifest = ket_dir / "checkpoints" / "genesis.json"
+        if not genesis_manifest.is_file():
+            raise RuntimeError(f"Missing published genesis manifest at {genesis_manifest}")
+        manifest_bytes = genesis_manifest.read_bytes()
+        genesis_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+        if manifest_bytes.startswith(b"KETCP1\x00\x00"):
+            if len(manifest_bytes) < 32:
+                raise RuntimeError(f"Truncated KETCP1 genesis manifest at {genesis_manifest}")
+            meta_json_len = int.from_bytes(manifest_bytes[16:20], "little")
+            meta_slice = manifest_bytes[32 : 32 + meta_json_len]
+            manifest_doc = json.loads(meta_slice.decode("utf-8"))
+        else:
+            manifest_doc = json.loads(manifest_bytes.decode("utf-8"))
         merkle = (
             status_res.get("merkleRoot")
             or status_res.get("graphMerkleRoot")
             or status_res.get("merkleRootHex")
+            or manifest_doc.get("merkleRootHex")
+            or manifest_doc.get("merkle_root_hex")
             or ""
         )
-        genesis_manifest = ket_dir / "checkpoints" / "genesis.json"
-        genesis_sha256 = (
-            hashlib.sha256(genesis_manifest.read_bytes()).hexdigest()
-            if genesis_manifest.is_file()
-            else ""
-        )
+        if not merkle:
+            raise RuntimeError(
+                f"Fail-closed: empty merkle_root from status and {genesis_manifest}"
+            )
 
         warm_lat = []
         for i in range(25):
@@ -697,8 +710,23 @@ def main():
             serve_res["within_peak_ceiling"] = serve_res["peak_tree_rss_mib"] <= ceiling
             serve_res["within_temp_target_0_5x"] = serve_res["peak_temp_ratio"] <= 0.5
             serve_res["within_temp_ceiling_1_0x"] = serve_res["peak_temp_ratio"] <= 1.0
+            before_serve = results["before_serve"]
+            if not serve_res["merkle_root"] or not before_serve["merkle_root"]:
+                raise RuntimeError("Fail-closed: missing merkle_root during parity check")
+            if (
+                not serve_res["genesis_manifest_sha256"]
+                or not before_serve["genesis_manifest_sha256"]
+            ):
+                raise RuntimeError(
+                    "Fail-closed: missing genesis_manifest_sha256 during parity check"
+                )
             serve_res["merkle_matches_before"] = (
-                serve_res["merkle_root"] == results["before_serve"]["merkle_root"]
+                serve_res["merkle_root"] == before_serve["merkle_root"]
+                and serve_res["nodes"] == before_serve["nodes"]
+            )
+            serve_res["manifest_sha256_matches_before"] = (
+                serve_res["genesis_manifest_sha256"]
+                == before_serve["genesis_manifest_sha256"]
             )
             results["after_serve_by_profile"][prof] = serve_res
             if not args.skip_ingest:

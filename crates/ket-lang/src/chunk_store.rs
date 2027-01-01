@@ -472,6 +472,16 @@ impl ChunkStore {
         self.chunks_dir.parent().unwrap_or(&self.chunks_dir)
     }
 
+    /// Return the workspace/store root when this chunk store lives under `<root>/.ket/objects/chunks`.
+    pub fn store_root(&self) -> Option<&Path> {
+        let ket_dir = self.staging_parent();
+        if ket_dir.file_name().is_some_and(|n| n == ".ket") {
+            ket_dir.parent()
+        } else {
+            None
+        }
+    }
+
     /// Durably flush all buffered chunks (first) and manifests (second) to disk.
     pub fn flush_batch(&self) -> Result<(), String> {
         let Some(ref batch_lock) = self.batch else {

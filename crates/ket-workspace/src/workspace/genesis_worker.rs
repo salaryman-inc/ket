@@ -261,6 +261,22 @@ pub fn scrubbed_genesis_env(unsafe_unsandboxed_witnesses: bool) -> Vec<(OsString
         ));
     }
     env_pairs.push((OsString::from(GENESIS_LIFELINE_ENV), OsString::from("1")));
+    #[cfg(target_os = "linux")]
+    {
+        let budget = ket_core::IngestBudgetConfig::from_env();
+        let (arena_max, threshold) = match budget.profile {
+            ket_core::IngestHostProfile::Budget8Gib => ("2", "131072"),
+            _ => ("4", "262144"),
+        };
+        for (key, default_val) in [
+            ("MALLOC_ARENA_MAX", arena_max),
+            ("MALLOC_MMAP_THRESHOLD_", threshold),
+            ("MALLOC_TRIM_THRESHOLD_", threshold),
+        ] {
+            let val = std::env::var_os(key).unwrap_or_else(|| OsString::from(default_val));
+            env_pairs.push((OsString::from(key), val));
+        }
+    }
     env_pairs
 }
 
@@ -599,6 +615,7 @@ pub(crate) fn publish_streaming_genesis_locked(
             return abort_cleanup("Genesis cancelled after kgraph build".into());
         }
 
+        let mut pack_stage = pack_stage;
         let t_search = Instant::now();
         let search_res = search_index.prewarm_from_kpack_streaming_strict(
             &pack_stage.pack_path,
@@ -611,6 +628,7 @@ pub(crate) fn publish_streaming_genesis_locked(
             cancel,
         );
         ket_core::startup_profile_span("workspace.genesis_search_index", t_search, "");
+        pack_stage.doc_order = Vec::new();
         if let Err(e) = search_res {
             if strict_companions || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 drop(staging);

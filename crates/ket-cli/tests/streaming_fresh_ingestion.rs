@@ -1153,3 +1153,94 @@ fn forced_streaming_and_default_compact_formats_match_v4_v5_v4_and_integrity() {
         "tampering with streaming-emitted .kpack block must fail closed under v4 integrity checks"
     );
 }
+
+#[test]
+fn chunk_offloaded_structured_json_schema_contract_matches_default_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let streaming_dir = tmp.path().join("streaming");
+    let default_dir = tmp.path().join("default");
+    fs::create_dir_all(&streaming_dir).unwrap();
+    fs::create_dir_all(&default_dir).unwrap();
+
+    let schema_json = br#"{
+  "type": "object",
+  "required": ["name", "items"],
+  "properties": {
+    "name": { "type": "string" },
+    "items": { "type": "array" }
+  }
+}
+"#;
+    let mut huge_doc = String::with_capacity(1_300_000);
+    huge_doc.push_str("{\n  \"$schema\": \"./settings.schema.json\",\n  \"name\": \"kibana_large_config\",\n  \"items\": [\n");
+    for i in 0..22_000usize {
+        if i > 0 {
+            huge_doc.push_str(",\n");
+        }
+        let _ = write!(
+            huge_doc,
+            "    \"entry_{i:05}_padding_payload_exceeding_one_mib_chunk_offload_threshold\""
+        );
+    }
+    huge_doc.push_str("\n  ]\n}\n");
+    assert!(
+        huge_doc.len() > 1024 * 1024,
+        "fixture must exceed 1 MiB chunk offload threshold"
+    );
+
+    let openapi_root_param = br"openapi: 3.0.0
+info:
+  title: Root Param Spec
+  version: 1.0.0
+paths:
+  /{id}:
+    get:
+      operationId: getById
+      responses:
+        '200':
+          description: ok
+";
+    let rs_src = b"pub fn getById(id: &str) -> String { format!(\"/{id}\") }\n";
+    let ts_multi = b"export function z_last_fn(): number { return 1; }\nexport function a_first_fn(): number { return 2; }\nexport function m_mid_fn(): number { return 3; }\n";
+    let md_link = b"# Multi Symbol Link\n\nSee [multi](../web/multi.ts) for details.\n";
+
+    for dir in [&streaming_dir, &default_dir] {
+        write_file(dir, "config/settings.schema.json", schema_json);
+        write_file(dir, "config/settings.json", huge_doc.as_bytes());
+        write_file(dir, "api/openapi.yaml", openapi_root_param);
+        write_file(dir, "src/lib.rs", rs_src);
+        write_file(dir, "web/multi.ts", ts_multi);
+        write_file(dir, "docs/README.md", md_link);
+    }
+
+    let mut streaming_client = StdioMcpClient::spawn(
+        &streaming_dir,
+        &[("KET_INGEST_SPOOL_THRESHOLD", "1")],
+    );
+    let streaming_status = streaming_client.call_tool(1, "ket_status", &json!({}));
+    streaming_client.close_and_wait();
+
+    let mut default_client = StdioMcpClient::spawn(
+        &default_dir,
+        &[("KET_INGEST_SPOOL_THRESHOLD", "999999")],
+    );
+    let default_status = default_client.call_tool(1, "ket_status", &json!({}));
+    default_client.close_and_wait();
+
+    assert_eq!(
+        streaming_status["nodeCount"], default_status["nodeCount"],
+        "chunk-offloaded structured JSON ($schema) must produce identical node count in streaming vs default"
+    );
+
+    let streaming_ws = KetWorkspaceServer::new(&streaming_dir, None, McpProfile::Full).unwrap();
+    let default_ws = KetWorkspaceServer::new(&default_dir, None, McpProfile::Full).unwrap();
+    assert_eq!(
+        streaming_ws.repo.graph.merkle_root_hex(),
+        default_ws.repo.graph.merkle_root_hex(),
+        "chunk-offloaded structured JSON ($schema) and root-param OpenAPI must produce identical Merkle root"
+    );
+    assert_eq!(
+        streaming_ws.repo.graph.nodes.len(),
+        default_ws.repo.graph.nodes.len()
+    );
+}

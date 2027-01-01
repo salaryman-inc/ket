@@ -3935,27 +3935,26 @@ impl SearchIndexCache {
         budget: &ket_core::IngestBudgetConfig,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), String> {
-        const NUM_PARTITIONS: usize = 16;
+        const NUM_PARTITIONS: usize = 63;
 
         const fn trigram_partition(tg: u32) -> usize {
-            let b0 = ((tg >> 16) & 0xff) as u8;
+            let b0 = ((tg >> 16) & 0xff) as usize;
+            let b1 = ((tg >> 8) & 0xff) as usize;
             match b0 {
-                0x00..=0x2f => 0,
-                0x30..=0x39 => 1,
-                0x3a..=0x5f => 2,
-                0x60..=0x61 => 3,
-                0x62..=0x63 => 4,
-                0x64..=0x65 => 5,
-                0x66..=0x67 => 6,
-                0x68..=0x69 => 7,
-                0x6a..=0x6c => 8,
-                0x6d..=0x6e => 9,
-                0x6f..=0x70 => 10,
-                0x71..=0x72 => 11,
-                0x73 => 12,
-                0x74..=0x75 => 13,
-                0x76..=0x7a => 14,
-                0x7b..=0xff => 15,
+                0x00..=0x1f => 0,
+                0x20 => match b1 {
+                    0x00..=0x2f => 1,
+                    0x30..=0x65 => 2,
+                    0x66..=0x72 => 3,
+                    _ => 4,
+                },
+                0x21..=0x2f => 5,
+                0x30..=0x39 => 6,
+                0x3a..=0x5e => 7,
+                0x5f => 8,
+                0x60 => 9,
+                0x61..=0x7a => 10 + (b0 - 0x61) * 2 + if b1 >= 0x6e { 1 } else { 0 },
+                _ => 62,
             }
         }
 
@@ -4484,7 +4483,7 @@ impl SearchIndexCache {
                 Ok(())
             },
         )?;
-        ket_core::startup_profile_span("search.save_v4_streaming", t_save, "");
+        ket_core::startup_profile_span("search.save_v5_streaming", t_save, "");
 
         if delta_path.exists() {
             let _ = fs::remove_file(&delta_path);

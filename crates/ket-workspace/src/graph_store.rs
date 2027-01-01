@@ -2348,7 +2348,6 @@ struct BatchNodeRecord {
     loc: NodeLocInfo,
     meta: SemanticNodeMeta,
     effective_file: Option<String>,
-    refs: Vec<String>,
     leaf: MerkleShardLeaf,
 }
 
@@ -2432,8 +2431,9 @@ pub(crate) fn build_graph_index_streaming_from_kpack_with_options(
 
     let mut node_metas: Vec<(NodeLocInfo, SemanticNodeMeta)> =
         Vec::with_capacity(layout.entries.len());
-    let mut raw_refs: Vec<(String, Option<String>, Vec<String>)> =
+    let mut node_eff_files: Vec<(NodeId, Option<SharedStr>)> =
         Vec::with_capacity(layout.entries.len());
+    let mut interner = ket_core::ScopedNodeInterner::new();
     let mut shard_leaves: Vec<Vec<MerkleShardLeaf>> = (0..256).map(|_| Vec::new()).collect();
     let mut aux_meta = GraphAuxMeta::default();
     let mut kpack_block_sha256: Vec<[u8; 32]> = vec![[0u8; 32]; layout.blocks.len()];
@@ -2487,13 +2487,6 @@ pub(crate) fn build_graph_index_streaming_from_kpack_with_options(
                 let node = hydrate_legacy_binary_asset(store_root, node)?;
                 let meta = SemanticNodeMeta::from_node(&node);
                 let effective_file = effective_file_path_for_node(&node);
-                let mut refs_set = BTreeSet::new();
-                for edge in &meta.edges {
-                    refs_set.insert(edge.to.as_str().to_owned());
-                }
-                for r_id in &meta.body_refs {
-                    refs_set.insert(r_id.as_str().to_owned());
-                }
                 let (_, value_digest, entry) =
                     prehash_semantic_node_with_digest(Arc::new(node), &mut scratch, fast_sha512);
                 local_aux.record_node(&entry.key, &entry.value);
@@ -2506,7 +2499,6 @@ pub(crate) fn build_graph_index_streaming_from_kpack_with_options(
                     },
                     meta,
                     effective_file,
-                    refs: refs_set.into_iter().collect(),
                     leaf: MerkleShardLeaf {
                         key_hash: entry.key_hash,
                         key: entry.key,
@@ -2550,10 +2542,17 @@ pub(crate) fn build_graph_index_streaming_from_kpack_with_options(
 
         for (recs, local_aux) in batch_outputs {
             aux_meta.merge(local_aux);
-            for rec in recs {
+            for mut rec in recs {
                 let byte_idx = rec.leaf.key_hash[0] as usize;
                 shard_leaves[byte_idx].push(rec.leaf);
-                raw_refs.push((rec.meta.id.clone(), rec.effective_file, rec.refs));
+                interner.intern_node_meta(&mut rec.meta);
+                let eff = rec
+                    .effective_file
+                    .as_deref()
+                    .map(|fp| interner.intern_file_path(fp));
+                if eff.is_some() {
+                    node_eff_files.push((rec.meta.id.clone(), eff));
+                }
                 node_metas.push((rec.loc, rec.meta));
             }
         }
@@ -2620,26 +2619,28 @@ pub(crate) fn build_graph_index_streaming_from_kpack_with_options(
             .entry(meta.name.clone())
             .or_default()
             .push((idx_u32, lang_idx));
+        for edge in &meta.edges {
+            let list = rev_edges.entry(edge.to.clone()).or_default();
+            if list.last().copied() != Some(idx_u32) {
+                list.push(idx_u32);
+            }
+        }
+        for r_id in &meta.body_refs {
+            let list = rev_edges.entry(r_id.clone()).or_default();
+            if list.last().copied() != Some(idx_u32) {
+                list.push(idx_u32);
+            }
+        }
     }
-    for (nid, eff_file, refs) in raw_refs {
+    for (nid, eff_file) in node_eff_files {
         let Some(&idx_u32) = id_to_idx.get(nid.as_str()) else {
             continue;
         };
         if let Some(fp) = eff_file {
-            by_file.entry(SharedStr::new(&fp)).or_default().push(idx_u32);
-        }
-        for target in refs {
-            rev_edges
-                .entry(SharedStr::new(&target))
-                .or_default()
-                .push(idx_u32);
+            by_file.entry(fp).or_default().push(idx_u32);
         }
     }
     for v in by_file.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
-    for v in rev_edges.values_mut() {
         v.sort_unstable();
         v.dedup();
     }
@@ -2655,6 +2656,9 @@ pub(crate) fn build_graph_index_streaming_from_kpack_with_options(
         }
         slot.sort_unstable_by_key(|(idx, _)| *idx);
     }
+    drop(id_to_idx);
+    drop(lang_map);
+    drop(interner);
 
     ket_core::startup_profile_span("kgraph.merkle_and_sort", t_merkle, "");
     let t_write = std::time::Instant::now();

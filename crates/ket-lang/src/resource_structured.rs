@@ -2689,6 +2689,12 @@ type WantedCandidate<'a> = (
     Option<(Option<Value>, Option<String>)>,
 );
 
+pub(crate) fn probe_schema_ref_for_streaming(text: &str) -> Option<String> {
+    serde_json::from_str::<SchemaRefProbe>(text)
+        .ok()
+        .and_then(|p| p.schema)
+}
+
 fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<StructuredDocSnapshot> {
     let mut entry_groups: HashMap<&str, Vec<&SemanticNode>> = HashMap::new();
     let mut candidates: BTreeMap<&str, (&SemanticNode, StructuredFormat, bool)> = BTreeMap::new();
@@ -3241,7 +3247,7 @@ fn normalize_static_value_type(raw: &str) -> &'static str {
     }
 }
 
-fn locale_group_dir(file_path: &str) -> Option<String> {
+pub(crate) fn locale_group_dir(file_path: &str) -> Option<String> {
     let p = Path::new(file_path);
     let parent = p.parent()?.to_str()?;
     if parent.is_empty() {

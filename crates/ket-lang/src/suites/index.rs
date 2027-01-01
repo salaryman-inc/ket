@@ -3527,29 +3527,31 @@ impl OwnedScopedModuleIndex {
         let mut by_module: HashMap<String, Vec<OwnedScopedSymbol>> =
             HashMap::with_capacity(needed_modules.len());
         let mut assets_by_name: HashMap<String, NodeId> = HashMap::new();
-        for module in needed_modules {
-            let metas = graph.get_node_metas_by_module(module);
-            if !metas.is_empty() {
-                let symbols = metas
-                    .into_iter()
-                    .map(|m| OwnedScopedSymbol {
+        if needed_modules.is_empty() && !need_assets {
+            return Self {
+                by_module,
+                assets_by_name,
+            };
+        }
+        graph.visit_all_node_metas(|m| {
+            if needed_modules.contains(m.module.as_str()) {
+                by_module
+                    .entry(m.module.as_str().to_owned())
+                    .or_default()
+                    .push(OwnedScopedSymbol {
                         id: m.id.clone(),
                         name: m.name.clone(),
                         language: m.language.clone(),
                         is_default_export: m.is_default_export,
                         exported: m.exported,
-                    })
-                    .collect();
-                by_module.insert(module.clone(), symbols);
+                    });
             }
-        }
-        if need_assets {
-            for m in graph.get_node_metas_by_module("__assets__") {
+            if need_assets && m.module.as_str() == "__assets__" {
                 assets_by_name
                     .entry(m.name.clone())
                     .or_insert_with(|| m.id.clone());
             }
-        }
+        });
         Self {
             by_module,
             assets_by_name,

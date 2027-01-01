@@ -6,11 +6,11 @@
 //! validation, canonical `.kpack` ordering, and exact streaming cross-file contract linking.
 
 use crate::chunk_store::ChunkStore;
-use crate::contracts::{link_graphql_contracts, link_openapi_contracts, link_sql_prisma_contracts};
+use crate::contracts::{GraphQlContractIndex, OpenApiContractIndex, SqlPrismaContractIndex};
 use crate::registry::{LanguageRegistry, PolyglotResourceLinkResult, StreamingPolyglotSummary};
-use crate::secrets::{is_env_asset, link_env_contracts};
+use crate::secrets::{is_env_asset, EnvContractIndex};
 use crate::storage_codec::StorageCodecRegistry;
-use crate::tauri_bridge::{is_rust_tauri_command_handler, link_tauri_commands};
+use crate::tauri_bridge::{is_rust_tauri_command_handler, TauriContractIndex};
 use crate::{zstd_compress_block, ZstdBlockDecompressor};
 use ket_core::{
     extract_contract_refs, Assumption, Edge, EdgeKind, IngestBudgetConfig, NodeId, NodeKind,
@@ -588,71 +588,15 @@ fn record_link_result_deltas(
     }
 }
 
-struct NeedlePrefilter {
-    single_bytes: [bool; 256],
-    has_single: bool,
-    by_prefix2: HashMap<[u8; 2], Vec<Vec<u8>>>,
-}
-
-impl NeedlePrefilter {
-    fn build(needles: &BTreeSet<String>) -> Option<Self> {
-        if needles.is_empty() {
-            return None;
-        }
-        let mut single_bytes = [false; 256];
-        let mut has_single = false;
-        let mut by_prefix2: HashMap<[u8; 2], Vec<Vec<u8>>> = HashMap::new();
-        for n in needles {
-            let lower: Vec<u8> = n.bytes().map(|b| b.to_ascii_lowercase()).collect();
-            if lower.is_empty() {
-                continue;
-            }
-            if lower.len() == 1 {
-                single_bytes[lower[0] as usize] = true;
-                has_single = true;
-            } else {
-                let key = [lower[0], lower[1]];
-                by_prefix2.entry(key).or_default().push(lower);
-            }
-        }
-        Some(Self {
-            single_bytes,
-            has_single,
-            by_prefix2,
-        })
-    }
-
-    fn matches_str(&self, text: &str, lower_buf: &mut Vec<u8>) -> bool {
-        lower_buf.clear();
-        lower_buf.extend(text.bytes().map(|b| b.to_ascii_lowercase()));
-        if self.has_single && lower_buf.iter().any(|&b| self.single_bytes[b as usize]) {
-            return true;
-        }
-        if lower_buf.len() < 2 || self.by_prefix2.is_empty() {
-            return false;
-        }
-        let limit = lower_buf.len() - 1;
-        for i in 0..limit {
-            let key = [lower_buf[i], lower_buf[i + 1]];
-            if let Some(cands) = self.by_prefix2.get(&key) {
-                let tail = &lower_buf[i..];
-                for cand in cands {
-                    if tail.starts_with(cand) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-}
-
 /// Resolve built-in resource contracts and polyglot linkers in bounded memory.
 ///
-/// Covers Markdown links, structured data contracts, the 5 built-in polyglot contract
-/// linkers (`tauri`, `openapi`, `sql/prisma`, `graphql`, `env`), and `.ket-derived` sidecars.
+/// Covers Markdown links, structured data contracts (including chunk-offloaded JSON/YAML
+/// assets via `chunk_store`), the 5 built-in polyglot contract linkers (`tauri`, `openapi`,
+/// `sql/prisma`, `graphql`, `env`), and `.ket-derived` sidecars.
 pub fn resolve_builtin_links_streaming(
     spool: &mut StagedNodeSpool,
+    chunk_store: Option<&ChunkStore>,
+    max_workers: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<StagedCrossFileLinks, String> {
     let mut out = StagedCrossFileLinks::default();
@@ -694,35 +638,135 @@ pub fn resolve_builtin_links_streaming(
         record_link_result_deltas(md_res, spool, &mut out, true, None);
     }
 
-    let structured_indices: Vec<usize> = spool
-        .records()
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            matches!(r.kind, NodeKind::ResourceDocument | NodeKind::ResourceEntry)
-                || (r.kind == NodeKind::Asset
-                    && crate::resource_structured::StructuredFormat::detect(
-                        r.file_path.as_deref().unwrap_or(&r.name),
-                        "",
-                    )
-                    .is_some())
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if !structured_indices.is_empty() {
-        let mut structured_nodes = Vec::with_capacity(structured_indices.len());
-        for idx in structured_indices {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err("Ingestion cancelled during structured contract resolution".into());
+    {
+        let mut needed_structured: BTreeSet<usize> = BTreeSet::new();
+        let mut locale_dirs: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut json_path_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut json_id_to_idx: HashMap<NodeId, (usize, String)> = HashMap::new();
+
+        for (idx, r) in spool.records().iter().enumerate() {
+            match r.kind {
+                NodeKind::ResourceDocument | NodeKind::ResourceEntry => {
+                    needed_structured.insert(idx);
+                }
+                NodeKind::Asset => {
+                    let fp = r.file_path.as_deref().unwrap_or(r.name.as_str());
+                    if let Some(fmt) = crate::resource_structured::StructuredFormat::detect(fp, "")
+                    {
+                        if matches!(
+                            fmt,
+                            crate::resource_structured::StructuredFormat::Json
+                                | crate::resource_structured::StructuredFormat::Yaml
+                        ) {
+                            if let Some(dir) = crate::resource_structured::locale_group_dir(fp) {
+                                locale_dirs.entry(dir).or_default().push(idx);
+                            }
+                        }
+                        if fmt == crate::resource_structured::StructuredFormat::Json {
+                            json_path_to_idx.entry(fp.to_owned()).or_insert(idx);
+                            json_id_to_idx.insert(r.id.clone(), (idx, fp.to_owned()));
+                        }
+                    }
+                }
+                _ => {}
             }
-            structured_nodes.push(spool.read_node(idx)?);
         }
-        let mini_structured = SemanticGraph::new(structured_nodes);
-        let structured_adapter =
-            crate::resource_structured::StructuredDataResourceAdapter::default();
-        let structured_res =
-            crate::resource::ResourceAdapter::extract_contracts(&structured_adapter, &mini_structured)?;
-        record_link_result_deltas(structured_res, spool, &mut out, true, None);
+
+        for indices in locale_dirs.values() {
+            if indices.len() >= 2 {
+                needed_structured.extend(indices.iter().copied());
+            }
+        }
+
+        let mut schema_probe_ids: HashMap<NodeId, (usize, String)> = HashMap::new();
+        for (id, (idx, fp)) in json_id_to_idx {
+            if fp.ends_with(".schema.json") {
+                continue;
+            }
+            let has_sibling = fp.strip_suffix(".json").is_some_and(|stem| {
+                let sibling = format!("{stem}.schema.json");
+                if let Some(&target_idx) = json_path_to_idx.get(sibling.as_str()) {
+                    needed_structured.insert(idx);
+                    needed_structured.insert(target_idx);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !has_sibling {
+                schema_probe_ids.insert(id, (idx, fp));
+            }
+        }
+
+        if !schema_probe_ids.is_empty() {
+            let codecs = StorageCodecRegistry::default();
+            let mut extra_schema_indices: Vec<usize> = Vec::new();
+            spool.for_each_block_nodes(cancel, |block_nodes| {
+                for node in block_nodes {
+                    let Some(&(idx, ref fp)) = schema_probe_ids.get(&node.id) else {
+                        continue;
+                    };
+                    let schema_ref = if node.blob_ref.is_some() {
+                        if let Some(store) = chunk_store {
+                            crate::asset_bytes_with_store(node, Some(store), &codecs)
+                                .ok()
+                                .and_then(|bytes| {
+                                    let text = std::str::from_utf8(&bytes).ok()?;
+                                    if text.contains("$schema") || text.contains("\\u0024schema") {
+                                        crate::resource_structured::probe_schema_ref_for_streaming(
+                                            text,
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                })
+                        } else {
+                            None
+                        }
+                    } else if node.body.contains("$schema") || node.body.contains("\\u0024schema") {
+                        crate::resource_structured::probe_schema_ref_for_streaming(&node.body)
+                    } else {
+                        None
+                    };
+                    if let Some(schema_rel) = schema_ref {
+                        if let Some(resolved) =
+                            crate::resource_structured::resolve_relative_resource_path(
+                                fp,
+                                &schema_rel,
+                            )
+                        {
+                            if let Some(&target_idx) = json_path_to_idx.get(resolved.as_str()) {
+                                extra_schema_indices.push(idx);
+                                extra_schema_indices.push(target_idx);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            needed_structured.extend(extra_schema_indices);
+        }
+
+        if !needed_structured.is_empty() {
+            let mut structured_nodes = Vec::with_capacity(needed_structured.len());
+            for idx in needed_structured {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err("Ingestion cancelled during structured contract resolution".into());
+                }
+                structured_nodes.push(spool.read_node(idx)?);
+            }
+            let mut mini_structured = SemanticGraph::new(structured_nodes);
+            if let Some(store_root) = chunk_store.and_then(ChunkStore::store_root) {
+                mini_structured = mini_structured.with_store_root(store_root);
+            }
+            let structured_adapter =
+                crate::resource_structured::StructuredDataResourceAdapter::default();
+            let structured_res = crate::resource::ResourceAdapter::extract_contracts(
+                &structured_adapter,
+                &mini_structured,
+            )?;
+            record_link_result_deltas(structured_res, spool, &mut out, true, None);
+        }
     }
 
     let any_flags = spool.any_seed_flags();
@@ -762,199 +806,177 @@ pub fn resolve_builtin_links_streaming(
         }
     }
 
-    let seed_graph = SemanticGraph::new(seed_nodes.iter().cloned());
+    let seed_graph = SemanticGraph::new(seed_nodes);
     let has_tauri = (any_flags & SEED_TAURI_HANDLER) != 0;
     let has_openapi = (any_flags & SEED_OPENAPI) != 0;
     let has_sql = (any_flags & SEED_SQL_PRISMA) != 0;
     let has_graphql = (any_flags & SEED_GRAPHQL) != 0;
     let has_env = (any_flags & SEED_ENV) != 0;
 
-    let mut active_tauri = false;
-    let mut active_openapi = false;
-    let mut active_sql = false;
-    let mut active_graphql = false;
-    let mut active_env = false;
+    let tauri_idx = if has_tauri {
+        let (idx, res) = TauriContractIndex::build(&seed_graph);
+        record_link_result_deltas(res, spool, &mut out, true, None);
+        (!idx.is_empty()).then_some(idx)
+    } else {
+        None
+    };
+    let openapi_idx = if has_openapi {
+        let (idx, res) = OpenApiContractIndex::build(&seed_graph);
+        record_link_result_deltas(res, spool, &mut out, true, None);
+        (!idx.is_empty()).then_some(idx)
+    } else {
+        None
+    };
+    let sql_idx = if has_sql {
+        let (idx, res) = SqlPrismaContractIndex::build(&seed_graph);
+        record_link_result_deltas(res, spool, &mut out, true, None);
+        (!idx.is_empty()).then_some(idx)
+    } else {
+        None
+    };
+    let graphql_idx = if has_graphql {
+        let (idx, res) = GraphQlContractIndex::build(&seed_graph);
+        record_link_result_deltas(res, spool, &mut out, true, None);
+        (!idx.is_empty()).then_some(idx)
+    } else {
+        None
+    };
+    let env_idx = if has_env {
+        let (idx, res) = EnvContractIndex::build(&seed_graph);
+        record_link_result_deltas(res, spool, &mut out, true, None);
+        (!idx.is_empty()).then_some(idx)
+    } else {
+        None
+    };
 
-    if has_tauri {
-        let res = link_tauri_commands(&seed_graph);
-        active_tauri = !res.added_nodes.is_empty()
-            || seed_nodes.iter().any(|n| n.kind == NodeKind::TauriCommand);
-        record_link_result_deltas(res, spool, &mut out, true, None);
-    }
-    if has_openapi {
-        let res = link_openapi_contracts(&seed_graph);
-        active_openapi = !res.added_nodes.is_empty();
-        record_link_result_deltas(res, spool, &mut out, true, None);
-    }
-    if has_sql {
-        let res = link_sql_prisma_contracts(&seed_graph);
-        active_sql = !res.added_nodes.is_empty();
-        record_link_result_deltas(res, spool, &mut out, true, None);
-    }
-    if has_graphql {
-        let res = link_graphql_contracts(&seed_graph);
-        active_graphql = !res.added_nodes.is_empty();
-        record_link_result_deltas(res, spool, &mut out, true, None);
-    }
-    if has_env {
-        let res = link_env_contracts(&seed_graph);
-        active_env = !res.added_nodes.is_empty()
-            || seed_nodes.iter().any(|n| n.kind.is_secret());
-        record_link_result_deltas(res, spool, &mut out, true, None);
-    }
-
-    if active_tauri || active_openapi || active_sql || active_graphql || active_env {
-        let mut needles: BTreeSet<String> = BTreeSet::new();
-        if active_tauri {
-            needles.insert("invoke".to_string());
-        }
-        for node in out.added_nodes.values().chain(seed_nodes.iter()) {
-            match node.kind {
-                NodeKind::TauriCommand if active_tauri && !node.name.is_empty() => {
-                    needles.insert(node.name.clone());
-                }
-                NodeKind::HttpRoute if active_openapi => {
-                    let path_part = node
-                        .name
-                        .split_once(' ')
-                        .map_or(node.name.as_str(), |(_, rest)| rest);
-                    let static_prefix = path_part
-                        .split(['{', ':'])
-                        .next()
-                        .unwrap_or(path_part)
-                        .trim_end_matches('/');
-                    if !static_prefix.is_empty() {
-                        needles.insert(static_prefix.to_owned());
-                    } else if !path_part.is_empty() {
-                        needles.insert("/".to_string());
-                    }
-                    for tag in &node.contract.behavior_tags {
-                        if let Some(op_id) = tag.strip_prefix("operation_id:") {
-                            if !op_id.is_empty() {
-                                needles.insert(op_id.to_owned());
-                            }
-                        }
-                    }
-                }
-                NodeKind::DbTable if active_sql && !node.name.is_empty() => {
-                    needles.insert(node.name.clone());
-                }
-                NodeKind::GraphQlType if active_graphql && !node.name.is_empty() => {
-                    needles.insert(node.name.clone());
-                }
-                NodeKind::GraphQlOperation if active_graphql => {
-                    let short = node
-                        .name
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or(node.name.as_str());
-                    if !short.is_empty() {
-                        needles.insert(short.to_owned());
-                    }
-                }
-                NodeKind::EnvVar | NodeKind::Secret if active_env && !node.name.is_empty() => {
-                    needles.insert(node.name.clone());
-                }
-                _ => {}
+    if tauri_idx.is_some()
+        || openapi_idx.is_some()
+        || sql_idx.is_some()
+        || graphql_idx.is_some()
+        || env_idx.is_some()
+    {
+        let mut seed_self_edges = Vec::new();
+        let mut seed_self_assumptions = Vec::new();
+        let mut matched_ops = Vec::new();
+        let mut matched_types = Vec::new();
+        for node in seed_graph.nodes.values() {
+            if let Some(ref idx) = tauri_idx {
+                idx.link_consumer_node(node, &mut seed_self_edges, &mut seed_self_assumptions);
+            }
+            if let Some(ref idx) = openapi_idx {
+                idx.link_consumer_node(node, &mut seed_self_edges, &mut seed_self_assumptions);
+            }
+            if let Some(ref idx) = sql_idx {
+                idx.link_consumer_node(node, &mut seed_self_edges, &mut seed_self_assumptions);
+            }
+            if let Some(ref idx) = graphql_idx {
+                idx.link_consumer_node(
+                    node,
+                    &mut matched_ops,
+                    &mut matched_types,
+                    &mut seed_self_edges,
+                    &mut seed_self_assumptions,
+                );
+            }
+            if let Some(ref idx) = env_idx {
+                idx.link_consumer_node(node, &mut seed_self_edges, &mut seed_self_assumptions);
             }
         }
-        let prefilter = NeedlePrefilter::build(&needles);
-        let mut lower_buf: Vec<u8> = Vec::with_capacity(4096);
+        drop(seed_graph);
+        if !seed_self_edges.is_empty() || !seed_self_assumptions.is_empty() {
+            record_link_result_deltas(
+                PolyglotResourceLinkResult {
+                    added_nodes: Vec::new(),
+                    added_edges: seed_self_edges,
+                    added_assumptions: seed_self_assumptions,
+                },
+                spool,
+                &mut out,
+                false,
+                None,
+            );
+        }
 
-        let seed_base_nodes = seed_nodes;
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(max_workers.clamp(1, 8));
         let mut block_deltas: Vec<PolyglotResourceLinkResult> = Vec::new();
-        let mut block_consumer_ids: Vec<BTreeSet<NodeId>> = Vec::new();
-        let mut pending_consumers: Vec<SemanticNode> = Vec::new();
-        let mut pending_ids: BTreeSet<NodeId> = BTreeSet::new();
 
-        let flush_consumers = |pending_consumers: &mut Vec<SemanticNode>,
-                               pending_ids: &mut BTreeSet<NodeId>,
-                               block_deltas: &mut Vec<PolyglotResourceLinkResult>,
-                               block_consumer_ids: &mut Vec<BTreeSet<NodeId>>| {
-            if pending_consumers.is_empty() {
-                return;
-            }
-            let mut mini_nodes: Vec<SemanticNode> =
-                Vec::with_capacity(seed_base_nodes.len() + pending_consumers.len());
-            for s in &seed_base_nodes {
-                mini_nodes.push(s.clone());
-            }
-            mini_nodes.append(pending_consumers);
-            let consumer_ids = std::mem::take(pending_ids);
-            let mini_graph = SemanticGraph::new(mini_nodes);
-            let mut combined = PolyglotResourceLinkResult::default();
-            if active_tauri {
-                let r = link_tauri_commands(&mini_graph);
-                combined.added_edges.extend(r.added_edges);
-                combined.added_assumptions.extend(r.added_assumptions);
-            }
-            if active_openapi {
-                let r = link_openapi_contracts(&mini_graph);
-                combined.added_edges.extend(r.added_edges);
-                combined.added_assumptions.extend(r.added_assumptions);
-            }
-            if active_sql {
-                let r = link_sql_prisma_contracts(&mini_graph);
-                combined.added_edges.extend(r.added_edges);
-                combined.added_assumptions.extend(r.added_assumptions);
-            }
-            if active_graphql {
-                let r = link_graphql_contracts(&mini_graph);
-                combined.added_edges.extend(r.added_edges);
-                combined.added_assumptions.extend(r.added_assumptions);
-            }
-            if active_env {
-                let r = link_env_contracts(&mini_graph);
-                combined.added_edges.extend(r.added_edges);
-                combined.added_assumptions.extend(r.added_assumptions);
-            }
-            if !combined.added_edges.is_empty() || !combined.added_assumptions.is_empty() {
-                block_deltas.push(combined);
-                block_consumer_ids.push(consumer_ids);
-            }
-        };
-
-        spool.for_each_block_nodes(cancel, |block_nodes| {
-            for n in block_nodes {
+        let link_slice = |slice: &[SemanticNode]| -> PolyglotResourceLinkResult {
+            let mut local_edges = Vec::new();
+            let mut local_assumptions = Vec::new();
+            let mut local_ops = Vec::new();
+            let mut local_types = Vec::new();
+            for n in slice {
                 if n.kind == NodeKind::Asset
                     || n.kind.is_polyglot_resource()
                     || n.kind.is_secret()
                     || n.kind.is_resource_semantic()
+                    || seed_id_set.contains(&n.id)
                 {
                     continue;
                 }
-                if seed_id_set.contains(&n.id) {
-                    continue;
+                if let Some(ref idx) = tauri_idx {
+                    idx.link_consumer_node(n, &mut local_edges, &mut local_assumptions);
                 }
-                if let Some(ref pf) = prefilter {
-                    if !pf.matches_str(&n.body, &mut lower_buf)
-                        && !pf.matches_str(&n.contract.signature, &mut lower_buf)
-                    {
-                        continue;
+                if let Some(ref idx) = openapi_idx {
+                    idx.link_consumer_node(n, &mut local_edges, &mut local_assumptions);
+                }
+                if let Some(ref idx) = sql_idx {
+                    idx.link_consumer_node(n, &mut local_edges, &mut local_assumptions);
+                }
+                if let Some(ref idx) = graphql_idx {
+                    idx.link_consumer_node(
+                        n,
+                        &mut local_ops,
+                        &mut local_types,
+                        &mut local_edges,
+                        &mut local_assumptions,
+                    );
+                }
+                if let Some(ref idx) = env_idx {
+                    idx.link_consumer_node(n, &mut local_edges, &mut local_assumptions);
+                }
+            }
+            PolyglotResourceLinkResult {
+                added_nodes: Vec::new(),
+                added_edges: local_edges,
+                added_assumptions: local_assumptions,
+            }
+        };
+
+        spool.for_each_block_nodes(cancel, |block_nodes| {
+            if workers > 1 && block_nodes.len() >= 128 {
+                let w = workers.min(block_nodes.len());
+                let chunk_size = block_nodes.len().div_ceil(w);
+                let parts: Vec<PolyglotResourceLinkResult> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in block_nodes.chunks(chunk_size) {
+                        handles.push(scope.spawn(|| link_slice(chunk)));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("streaming link worker panicked"))
+                        .collect()
+                });
+                for part in parts {
+                    if !part.added_edges.is_empty() || !part.added_assumptions.is_empty() {
+                        block_deltas.push(part);
                     }
                 }
-                pending_ids.insert(n.id.clone());
-                pending_consumers.push(n.clone());
-                if pending_consumers.len() >= 512 {
-                    flush_consumers(
-                        &mut pending_consumers,
-                        &mut pending_ids,
-                        &mut block_deltas,
-                        &mut block_consumer_ids,
-                    );
+            } else {
+                let part = link_slice(block_nodes);
+                if !part.added_edges.is_empty() || !part.added_assumptions.is_empty() {
+                    block_deltas.push(part);
                 }
             }
             Ok(())
         })?;
-        flush_consumers(
-            &mut pending_consumers,
-            &mut pending_ids,
-            &mut block_deltas,
-            &mut block_consumer_ids,
-        );
-        for (res, allowed) in block_deltas.into_iter().zip(block_consumer_ids.iter()) {
-            record_link_result_deltas(res, spool, &mut out, false, Some(allowed));
+        for res in block_deltas {
+            record_link_result_deltas(res, spool, &mut out, false, None);
         }
+    } else {
+        drop(seed_graph);
     }
 
     if (any_flags & SEED_DERIVED) != 0 {
@@ -1163,7 +1185,8 @@ impl LanguageRegistry {
         }
 
         let t_links = std::time::Instant::now();
-        let links = resolve_builtin_links_streaming(&mut spool, cancel)?;
+        let links =
+            resolve_builtin_links_streaming(&mut spool, chunk_store, budget.max_workers, cancel)?;
         ket_core::startup_profile_span(
             "ingest.streaming_links",
             t_links,
