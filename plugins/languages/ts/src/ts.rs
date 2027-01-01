@@ -565,7 +565,7 @@ pub fn parse_ts_with_oxc(file_name: &str, source: &str) -> ParsedTsFile {
     out
 }
 
-fn ts_signature_byte_end(kind: &NodeKind, body: &str) -> usize {
+pub(crate) fn ts_signature_byte_end(kind: &NodeKind, body: &str) -> usize {
     if matches!(kind, NodeKind::Type) {
         return body.len();
     }
@@ -650,10 +650,6 @@ pub fn extract_ts_contract(
         behavior_tags,
         signature_spans,
     }
-}
-
-fn normalize_ts_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub fn bind_ts_body<F>(
@@ -1799,9 +1795,32 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                     true,
                 )
                 .unwrap_or_else(|_| new_contract.signature.clone());
-                let sig_changed = normalize_ts_ws(&old_sig) != normalize_ts_ws(&new_sig)
-                    || (!input.behavior_tags.is_empty()
-                        && ex.contract.behavior_tags != input.behavior_tags);
+                let behavior_tags_changed = !input.behavior_tags.is_empty()
+                    && ex.contract.behavior_tags != input.behavior_tags;
+                let sig_semantically_same = !behavior_tags_changed
+                    && (old_sig == new_sig || {
+                        let old_sem = crate::semantic_key::derive_for_parts(
+                            &ex.kind,
+                            ex.file_path.as_deref(),
+                            &ex.body,
+                            ex.leading_trivia.as_deref(),
+                            &ex.symbol_spans,
+                            ex.is_span_indexed(),
+                        );
+                        let new_sem = crate::semantic_key::derive_for_parts(
+                            &d.kind,
+                            ex.file_path.as_deref(),
+                            &d.text,
+                            d.leading_trivia.as_deref(),
+                            &symbol_spans,
+                            true,
+                        );
+                        old_sem
+                            .key()
+                            .zip(new_sem.key())
+                            .is_some_and(|(a, b)| a.signature_matches(b))
+                    });
+                let sig_changed = !sig_semantically_same;
 
                 let old_body_norm = if ex.is_span_indexed() {
                     render_span_indexed(&ex.body, &ex.symbol_spans, graph, Some("__ket_self__"))
@@ -1815,9 +1834,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                 let new_body_norm =
                     render_span_indexed(&d.text, &symbol_spans, graph, Some("__ket_self__"))
                         .unwrap_or_else(|_| d.text.clone());
-                let body_changed = normalize_ts_ws(&old_body_norm)
-                    != normalize_ts_ws(&new_body_norm)
-                    || ex.edges != edges;
+                let body_changed = old_body_norm != new_body_norm || ex.edges != edges;
 
                 if sig_changed {
                     ops.push(GraphOp::ChangeContract {

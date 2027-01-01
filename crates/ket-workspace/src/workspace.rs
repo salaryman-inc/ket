@@ -2488,6 +2488,17 @@ impl Checks<'_> {
                 }
             }
         };
+        let patch_added_witness_ids: BTreeSet<String> = patches
+            .iter()
+            .flat_map(|p| p.witnesses.iter().map(|w| w.id.clone()))
+            .collect();
+        let effective_witnesses = ket_lang::filter_witnesses_for_semantic_diff(
+            registry,
+            &repo.graph,
+            graph,
+            witnesses,
+            &patch_added_witness_ids,
+        );
         let base_known_clean = portable.is_none() && self.is_clean(&repo.graph, &policy);
         let mut result = run_verifier(
             registry,
@@ -2500,7 +2511,7 @@ impl Checks<'_> {
             Some(&repo.graph),
             base_known_clean,
             graph,
-            witnesses,
+            &effective_witnesses,
             &policy,
         );
         if self.tests.red_to_green && result.ok {
@@ -3417,6 +3428,10 @@ impl KetWorkspaceServer {
         let mut timings = StartupTimings::default();
         let ket_dir = store_root.join(".ket");
         let mut registry = create_default_language_registry();
+        registry.set_semantic_key_cache(Arc::new(ket_lang::SemanticKeyCache::open(
+            ket_dir.join("cache/semantic-keys.json"),
+            read_only,
+        )));
         let object_store = if read_only {
             ContentObjectStore::open_readonly(&store_root)?
         } else {
@@ -5122,9 +5137,14 @@ impl KetWorkspaceServer {
             })));
         }
 
-        let targeted_witnesses = self
-            .repo
-            .select_witnesses_for_patches(&candidate_graph, &component_patches);
+        let targeted_witnesses = ket_lang::select_semantic_witnesses_for_patches(
+            &self.registry,
+            &self.repo.graph,
+            &candidate_graph,
+            &self.repo.registered_witnesses,
+            &self.repo.active_superpositions,
+            &component_patches,
+        );
         let candidate_fp = self.candidate_fingerprint(
             base_frontier.clone(),
             live_frontier.clone(),
@@ -5255,11 +5275,17 @@ impl KetWorkspaceServer {
                         opt.unwrap_or_else(|| self.repo.causal_heads_at(&effective_base_frontier))
                     })
                     .ok()?;
-                let compiled = ket_lang::surgical::compile_change_specs(
+                let preserve_source = args["preserveSource"].as_bool().unwrap_or_else(|| {
+                    args["projectionMode"]
+                        .as_str()
+                        .is_none_or(|mode| !mode.eq_ignore_ascii_case("personal"))
+                });
+                let compiled = ket_lang::surgical::compile_change_specs_with_mode(
                     &self.registry,
                     &bind_graph,
                     &specs,
                     Some(self.object_store.chunk_store()),
+                    preserve_source,
                 )
                 .ok()?;
                 if edit::postcheck_ops_policy(
@@ -5778,17 +5804,29 @@ impl KetWorkspaceServer {
             Some(self.object_store.chunk_store()),
             &codecs,
         )?;
-        let candidate = crate::git::align(&self.repo.graph, &project.graph, &BTreeSet::new())
-            .with_project_root(&self.source_dir)
-            .with_store_root(&self.store_root);
+        let candidate = crate::git::align_with_registry(
+            &self.repo.graph,
+            &project.graph,
+            &BTreeSet::new(),
+            Some(&self.registry),
+        )
+        .with_project_root(&self.source_dir)
+        .with_store_root(&self.store_root);
         let changed = self.repo.graph.diff_node_ids(&candidate);
-        let witnesses: Vec<_> = self
+        let raw_witnesses: Vec<_> = self
             .repo
             .select_affected_witnesses(&candidate, &changed)
             .witnesses
             .into_iter()
             .cloned()
             .collect();
+        let witnesses = ket_lang::filter_witnesses_for_semantic_diff(
+            &self.registry,
+            &self.repo.graph,
+            &candidate,
+            &raw_witnesses,
+            &BTreeSet::new(),
+        );
         if !witnesses.is_empty() {
             let audit = self.log.verify_integrity(Some(&self.keys));
             if !audit.ok {
@@ -5817,17 +5855,29 @@ impl KetWorkspaceServer {
         let project = self
             .registry
             .ingest_polyglot_repo_with_store(dir, Some(&chunks), &codecs)?;
-        let candidate = crate::git::align(&self.repo.graph, &project.graph, &BTreeSet::new())
-            .with_project_root(dir)
-            .with_store_root(scratch.path());
+        let candidate = crate::git::align_with_registry(
+            &self.repo.graph,
+            &project.graph,
+            &BTreeSet::new(),
+            Some(&self.registry),
+        )
+        .with_project_root(dir)
+        .with_store_root(scratch.path());
         let changed = self.repo.graph.diff_node_ids(&candidate);
-        let witnesses: Vec<_> = self
+        let raw_witnesses: Vec<_> = self
             .repo
             .select_affected_witnesses(&candidate, &changed)
             .witnesses
             .into_iter()
             .cloned()
             .collect();
+        let witnesses = ket_lang::filter_witnesses_for_semantic_diff(
+            &self.registry,
+            &self.repo.graph,
+            &candidate,
+            &raw_witnesses,
+            &BTreeSet::new(),
+        );
         if !witnesses.is_empty() {
             let audit = self.log.verify_integrity(Some(&self.keys));
             if !audit.ok {
@@ -8351,12 +8401,14 @@ impl KetWorkspaceServer {
         if let Some(contract) = crate::plugins::Contract::read(&self.repo.graph)? {
             let mut registry = contract.registry(false)?;
             registry.formatters.clone_from(&self.registry.formatters);
+            registry.set_semantic_key_cache(Arc::clone(self.registry.semantic_key_cache()));
             registry.extend_opaque_paths(&self.superposition_policy.opaque_paths);
             self.registry = Arc::new(registry);
             self.invalidate_discovered_witnesses_cache();
         } else if self.registry.has_portable_packages() {
             let mut registry = create_default_language_registry();
             registry.formatters.clone_from(&self.registry.formatters);
+            registry.set_semantic_key_cache(Arc::clone(self.registry.semantic_key_cache()));
             registry.set_opaque_paths(&self.superposition_policy.opaque_paths);
             self.registry = Arc::new(registry);
             self.invalidate_discovered_witnesses_cache();
@@ -8372,6 +8424,7 @@ impl KetWorkspaceServer {
     /// Resolve only locally authenticated pins without allowing downloads.
     pub fn offline_language_registry(&self) -> Result<LanguageRegistry, String> {
         let mut registry = create_default_language_registry();
+        registry.set_semantic_key_cache(Arc::clone(self.registry.semantic_key_cache()));
         crate::plugins::register(
             &mut registry,
             &self.store_root,
@@ -16232,6 +16285,7 @@ pub use lens::{
     verify_pre_reconciled_lens_change_set, LocalLensLandTrust,
     LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensDriftReport, LensDriftState,
     LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
+    LensProjectionMode,
     LensPatchOutcome, LensProjectionSnapshot, LensReadEntry, LensReadsLog, LensRecordReadReport,
     LensRegistry, LensRegistryEntry, LocalLensManifest, NodeChangeProvenance,
     ObservedUpstreamFrontier, PreparedLandBatch, PreparedLensDryCheck, PreservedBase,
