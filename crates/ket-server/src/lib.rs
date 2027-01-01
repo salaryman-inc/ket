@@ -7,10 +7,12 @@
 
 pub mod coordination;
 pub mod gc;
+pub mod host;
 pub mod http;
 pub mod oidc;
 pub mod otlp;
 pub mod outbox;
+pub mod plan;
 pub mod sql_backends;
 pub mod storage;
 pub mod tenant;
@@ -19,6 +21,13 @@ pub use gc::{
     AcquireUploadLeaseRequest, AcquireUploadLeaseResponse, RepoRetentionStatus, ServerGcReport,
     ServerGcRequest, ServerShredScopeReport, ServerShredScopeRequest,
 };
+pub use plan::{
+    compute_server_plan_digest, redact_server_error_text, sha256_canonical_json,
+    verify_server_plan, ConfirmationRequiredError, ServerActorRevokePreview,
+    ServerReleaseRootRevokePreview, ServerTokenRevokePreview, ServerTokenRevokeResult,
+    StalePlanError, SERVER_PLAN_DOMAIN,
+};
+pub use host::{HostedTenantOpenContext, HostedTenantRuntime, HostedWorkspaceRegistry};
 pub use http::{
     is_loopback_bind_addr, resolve_admin_token, KetServerConfig, KetServerHandle, McpSessionStore,
     ResolvedAdminToken, TlsConfig, DEFAULT_MAX_MCP_SESSIONS, DEFAULT_MCP_SESSION_TTL_SECS,

@@ -12,6 +12,7 @@ fn exec_out(exit_code: i32) -> WitnessExecOutput {
         success: exit_code == 0,
         exit_code: Some(exit_code),
         timed_out: false,
+        cancelled: false,
         status_desc: format!("exit code {exit_code}"),
         stdout: String::new(),
         stderr: String::new(),

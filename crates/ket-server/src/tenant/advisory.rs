@@ -2,7 +2,7 @@ use super::{
     map_storage_error, policy_is_unrestricted_for_reads, unix_now, TenantCaller, TenantError,
     TenantManager,
 };
-use ket_daemon::advisory::{Lease, Request};
+use ket_workspace::advisory::{Lease, Request};
 use std::collections::BTreeMap;
 fn update(
     items: &mut BTreeMap<String, Lease>,

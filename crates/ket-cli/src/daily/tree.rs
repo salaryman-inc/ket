@@ -1,7 +1,9 @@
 use super::{history, resolve};
 use ket_core::{GraphOp, SemanticGraph};
+use ket_daemon::server::DaemonClient;
 use ket_daemon::{
-    open_raw_lens, CausalConflictDetail, KetWorkspaceServer, LocalLensManifest, SuperpositionDetail,
+    compute_lens_drift, compute_remote_freshness, open_raw_lens, CausalConflictDetail,
+    KetWorkspaceServer, LocalLensManifest, RemoteFreshnessState, SuperpositionDetail,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
@@ -40,21 +42,66 @@ fn projected(ws: &KetWorkspaceServer) -> Result<LocalLensManifest, String> {
     )
 }
 
+fn hash_file_streaming(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut hasher = Sha512::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Generate node metadata in isolation. The source may differ from a projection
 /// in trivia, import order or line endings and must never be rewritten at init.
 pub(crate) fn initialize(ws: &KetWorkspaceServer) -> Result<(), String> {
     let dir = &ws.source_dir;
     let mut m = projected(ws)?;
-    for (rel, raw) in std::mem::take(&mut m.file_hashes) {
-        if dir.join(&rel).is_file() {
-            let bytes = fs::read(dir.join(&rel)).map_err(|e| e.to_string())?;
-            let disk = remember(dir, &bytes)?;
-            if disk != raw && m.base_node_names.contains_key(&rel) {
-                m.projection_hashes.insert(rel.clone(), raw);
+    let raw_hashes = std::mem::take(&mut m.file_hashes);
+    m.file_stats.clear();
+    m.stats_recorded_at = None;
+    for path in ket_lang::project_files(dir)? {
+        let relative = path.strip_prefix(dir).map_err(|e| e.to_string())?;
+        let rel = relative
+            .to_str()
+            .ok_or("Non-UTF-8 lens path")?
+            .replace('\\', "/");
+        ket_core::validate_relative_path(&rel)
+            .map_err(|e| format!("Unsafe lens path {rel}: {e}"))?;
+        let meta_before =
+            fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta_before.file_type().is_file() {
+            continue;
+        }
+        let disk = if meta_before.len() <= ket_lang::text_merge::MAX_BYTES as u64 {
+            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            remember(dir, &bytes)?
+        } else {
+            hash_file_streaming(&path)?
+        };
+        if let Some(raw) = raw_hashes.get(&rel) {
+            if disk != *raw && m.base_node_names.contains_key(&rel) {
+                m.projection_hashes.insert(rel.clone(), raw.clone());
             }
-            m.file_hashes.insert(rel, disk);
+        }
+        if let Ok(meta_after) = fs::symlink_metadata(&path) {
+            m.record_verified_file_stat(&rel, &meta_before, &meta_after, &disk);
+        }
+        m.file_hashes.insert(rel, disk);
+    }
+    for (rel, raw) in raw_hashes {
+        if !m.file_hashes.contains_key(&rel) && m.lazy_assets.contains_key(&rel) {
+            m.file_hashes.insert(rel, raw);
         }
     }
+    m.finalize_file_stats(dir);
     m.save(dir)
 }
 
@@ -254,15 +301,35 @@ pub(super) fn inspect(
             }
         }
     }
-    if !emit_json {
+    let local_frontier = ws.repo.frontier_id();
+    let drift = compute_lens_drift(&m, &local_frontier, excision_warning);
+    let remote_freshness = if diff {
+        None
+    } else {
+        let observed_upstream = DaemonClient::discover(&ws.store_root)
+            .ok()
+            .flatten()
+            .and_then(|c| c.observed_upstream());
+        Some(compute_remote_freshness(ws, observed_upstream.as_ref())?)
+    };
+    let quiet = crate::cli_contract::is_quiet();
+    if !emit_json && !quiet {
         if excision_warning {
             println!("Working base predates excision. Run 'ket sync' to refresh it.");
         }
         println!(
             "Frontier {}  working base {}",
-            ws.repo.frontier_id(),
+            local_frontier,
             m.base_frontier
         );
+        if !diff {
+            println!("{}", drift.format_human());
+            if let Some(ref rf) = remote_freshness {
+                for line in rf.format_human_lines() {
+                    println!("{line}");
+                }
+            }
+        }
     }
     let files = m.changed_paths(root)?;
     let mut ops = vec![];
@@ -506,9 +573,11 @@ pub(super) fn inspect(
             && superpositions.is_empty()
             && causal_conflicts.is_empty();
         let payload = json!({
-            "frontier": ws.repo.frontier_id(),
+            "frontier": local_frontier,
             "workingBase": m.base_frontier,
             "clean": clean,
+            "drift": drift,
+            "remoteFreshness": remote_freshness,
             "advisoryLeases": ket_daemon::advisory::cached(&ws.store_root),
             "excisionWarning": excision_warning,
             "files": json_files,
@@ -527,7 +596,7 @@ pub(super) fn inspect(
         );
         return Ok(());
     }
-    if !diff {
+    if !diff && !quiet {
         for lease in ket_daemon::advisory::cached(&ws.store_root) {
             println!(
                 "Advisory lease {} by {} until {} UTC (Unix)",
@@ -535,14 +604,18 @@ pub(super) fn inspect(
             );
         }
     }
-    for (line, _) in summary_entries {
-        println!("{line}");
+    if !quiet {
+        for (line, _) in summary_entries {
+            println!("{line}");
+        }
     }
-    if changed == 0 && target.is_none() {
+    if changed == 0 && target.is_none() && !quiet {
         println!("Working tree clean");
     }
     for p in &ws.repo.pending_patches {
-        println!("Pending {} by {}: {}", p.id, p.author, p.intent);
+        if !quiet {
+            println!("Pending {} by {}: {}", p.id, p.author, p.intent);
+        }
     }
     for conflict in &ws.repo.active_causal_conflicts {
         println!(
@@ -563,13 +636,15 @@ pub(super) fn inspect(
     for rec in ws.finality.records.values() {
         match rec.state {
             ket_core::FinalityState::Tentative => {
-                println!(
-                    "Finality {} [tentative]{}",
-                    rec.patch_id,
-                    rec.reason
-                        .as_deref()
-                        .map_or_default(|r| format!(": {r}"))
-                );
+                if !quiet {
+                    println!(
+                        "Finality {} [tentative]{}",
+                        rec.patch_id,
+                        rec.reason
+                            .as_deref()
+                            .map_or_default(|r| format!(": {r}"))
+                    );
+                }
             }
             ket_core::FinalityState::RolledBack => {
                 println!(
@@ -610,11 +685,56 @@ pub(super) fn inspect(
                 }
             }
             ket_core::FinalityState::Excised => {
-                if let Some(ref reason) = rec.reason {
-                    println!("Finality {} [excised]: {reason}", rec.patch_id);
+                if !quiet {
+                    if let Some(ref reason) = rec.reason {
+                        println!("Finality {} [excised]: {reason}", rec.patch_id);
+                    }
                 }
             }
             ket_core::FinalityState::Settled => {}
+        }
+    }
+    let blocked_landings = ws.load_blocked_landings();
+    if !blocked_landings.is_empty() {
+        for rec in &blocked_landings {
+            if rec.counterexamples.is_empty() {
+                continue;
+            }
+            println!(
+                "Blocked landing {} (not published): {}",
+                rec.patch_id, rec.reason
+            );
+            for ce in &rec.counterexamples {
+                println!(
+                    "  Counterexample ({}, shrunk={}):{}",
+                    ce.runner_kind,
+                    ce.shrunk,
+                    ce.property_name
+                        .as_deref()
+                        .map_or_default(|p| format!(" {p}"))
+                );
+                if let Some(ref inv) = ce.invariant_violated {
+                    println!("    invariant: {inv}");
+                }
+                if let Some(ref input) = ce.minimal_input {
+                    println!("    input: {input}");
+                }
+                for step in &ce.steps {
+                    match &step.action {
+                        Some(act) => {
+                            println!("    step {} [{}]: {}", step.step, act, step.state);
+                        }
+                        None => println!("    step {}: {}", step.step, step.state),
+                    }
+                }
+                if let Some(ref seed) = ce.seed {
+                    println!("    seed: {seed}");
+                }
+                println!(
+                    "  Pin as Layer-1 regression: ket witness pin-counterexample {}",
+                    rec.patch_id
+                );
+            }
         }
     }
     if let Ok(audit) = ws.audit_secrets() {
@@ -623,6 +743,32 @@ pub(super) fn inspect(
                 "Secret {} ({} / {}) [{}]: {}",
                 item.key_name, item.scope_id, item.env_name, item.status, item.reason
             );
+        }
+    }
+    if !diff && !quiet {
+        if !ws.repo.active_superpositions.is_empty() {
+            println!(
+                "Next: run `ket diff` to inspect variants, then `ket resolve <target> --from-lens` or `--take <N>`."
+            );
+        } else if changed > 0 && drift.drifted {
+            println!(
+                "Next: run `ket diff` to inspect changes, `ket check` to preview reconciliation against {local_frontier}, `ket sync` to update clean files while preserving local edits, or `ket land -m \"<summary>\"` to land."
+            );
+        } else if changed > 0 {
+            println!(
+                "Next: run `ket diff` to inspect changes, `ket check` to verify, or `ket land -m \"<summary>\"` to land."
+            );
+        } else if drift.incoming_changes_available {
+            println!(
+                "Next: run `ket sync` to update working files to {local_frontier}."
+            );
+        } else if remote_freshness.as_ref().is_some_and(|rf| {
+            matches!(
+                rf.state,
+                RemoteFreshnessState::Behind | RemoteFreshnessState::Diverged
+            )
+        }) {
+            println!("Next: run `ket sync` to reconcile known remote changes.");
         }
     }
     Ok(())

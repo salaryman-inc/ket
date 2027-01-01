@@ -305,7 +305,7 @@ impl ExternalPluginAdapter {
         }
     }
 
-    fn stage(&self) -> Result<(tempfile::TempDir, String, Vec<String>), String> {
+    fn stage(&self) -> Result<(tempfile::TempDir, PathBuf, String, Vec<String>), String> {
         let verified_bytes = self.verify_and_read_plugin_bytes()?;
         let scratch = tempfile::tempdir()
             .map_err(|e| format!("Failed to create plugin sandbox scratch dir: {e}"))?;
@@ -314,21 +314,11 @@ impl ExternalPluginAdapter {
             .and_then(|n| n.to_str())
             .unwrap_or("plugin_entry");
         let staged_entry = scratch.path().join(orig_name);
-        fs::write(&staged_entry, &verified_bytes)
+        crate::sandbox::write_staged_executable(&staged_entry, &verified_bytes, 0o700)
             .map_err(|e| format!("Failed to stage verified plugin entry: {e}"))?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&staged_entry)
-                .map_err(|e| e.to_string())?
-                .permissions();
-            perms.set_mode(0o700);
-            fs::set_permissions(&staged_entry, perms).map_err(|e| e.to_string())?;
-        }
-
         let (program, owned_args) = self.resolve_invocation(&staged_entry);
-        Ok((scratch, program, owned_args))
+        Ok((scratch, staged_entry, program, owned_args))
     }
 
     /// A migration worker may propose lineage only. The host validates both ends.
@@ -369,8 +359,9 @@ impl ExternalPluginAdapter {
         if self.capabilities.get().is_some_and(|c| c.protocol == V2) {
             return self.session.invoke(self, method, params, policy);
         }
-        let (scratch, program, owned_args) = self.stage()?;
+        let (scratch, staged_entry, program, owned_args) = self.stage()?;
         let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        let executes_staged_directly = Path::new(&program) == staged_entry.as_path();
 
         let request = json!({
             "jsonrpc": "2.0",
@@ -381,11 +372,16 @@ impl ExternalPluginAdapter {
         let mut payload = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         payload.push(b'\n');
 
-        let output =
-            run_sandboxed_stdio_with_policy(&program, &arg_refs, scratch.path(), &payload, policy)
-                .map_err(|e| {
-                    format!("Failed to launch external plugin \"{}\": {e}", self.pin.id)
-                })?;
+        let output = run_staged_stdio_with_etxtbsy_guard(
+            &program,
+            &arg_refs,
+            scratch.path(),
+            &staged_entry,
+            executes_staged_directly,
+            &payload,
+            policy,
+        )
+        .map_err(|e| format!("Failed to launch external plugin \"{}\": {e}", self.pin.id))?;
 
         if output.timed_out {
             return Err(format!(
@@ -522,7 +518,11 @@ impl ExternalPluginAdapter {
         let nodes = nodes.into_values().collect::<Vec<_>>();
         let (mut v, _) = self.invoke_rpc(
             "plugin/project_files",
-            &json!({"modules":modules,"nodes":nodes}),
+            &json!({
+                "modules": modules,
+                "nodes": nodes,
+                "maxOutputBytes": self.sandbox_policy.max_output_bytes,
+            }),
             None,
         )?;
         let out: Vec<ProjectedModule> =
@@ -567,8 +567,15 @@ impl ExternalPluginAdapter {
             32
         };
         for chunk in files.chunks(batch_size) {
-            let (value, _) =
-                self.invoke_rpc(&format!("{method}s"), &json!({"files":chunk}), None)?;
+            let params = if method == "plugin/project_file" {
+                json!({
+                    "files": chunk,
+                    "maxOutputBytes": self.sandbox_policy.max_output_bytes,
+                })
+            } else {
+                json!({"files": chunk})
+            };
+            let (value, _) = self.invoke_rpc(&format!("{method}s"), &params, None)?;
             let items = value["files"]
                 .as_array()
                 .filter(|a| a.len() == chunk.len())
@@ -576,6 +583,80 @@ impl ExternalPluginAdapter {
             results.extend_from_slice(items);
         }
         Ok(results)
+    }
+}
+
+fn run_staged_stdio_with_etxtbsy_guard(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] staged_entry: &Path,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] executes_staged_directly: bool,
+    payload: &[u8],
+    policy: &SandboxPolicy,
+) -> std::io::Result<crate::sandbox::WitnessExecOutput> {
+    #[cfg(target_os = "linux")]
+    {
+        if !executes_staged_directly {
+            return run_sandboxed_stdio_with_policy(program, args, cwd, payload, policy);
+        }
+        let start = Instant::now();
+        let mut retry_idx = 0usize;
+        loop {
+            let effective_policy;
+            let active_policy = if retry_idx == 0 {
+                policy
+            } else {
+                let remaining = policy.timeout.saturating_sub(start.elapsed());
+                effective_policy = SandboxPolicy {
+                    timeout: remaining,
+                    ..policy.clone()
+                };
+                &effective_policy
+            };
+            match run_sandboxed_stdio_with_policy(program, args, cwd, payload, active_policy) {
+                Ok(output)
+                    if !output.success
+                        && !output.timed_out
+                        && output.telemetry.violations.is_empty()
+                        && crate::sandbox::is_linux_launcher_etxtbsy(
+                            staged_entry,
+                            output.exit_code,
+                            &output.stdout,
+                            &output.stderr,
+                        ) =>
+                {
+                    let Some(&delay_ms) = crate::sandbox::LINUX_ETXTBSY_BACKOFFS_MS.get(retry_idx)
+                    else {
+                        return Ok(output);
+                    };
+                    retry_idx += 1;
+                    let remaining = policy.timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Ok(output);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms).min(remaining));
+                }
+                Ok(output) => return Ok(output),
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    let Some(&delay_ms) = crate::sandbox::LINUX_ETXTBSY_BACKOFFS_MS.get(retry_idx)
+                    else {
+                        return Err(err);
+                    };
+                    retry_idx += 1;
+                    let remaining = policy.timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        return Err(err);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms).min(remaining));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        run_sandboxed_stdio_with_policy(program, args, cwd, payload, policy)
     }
 }
 
@@ -615,25 +696,120 @@ pub(crate) fn file_to_plugin_module(root: &Path, abs: &Path, extensions: &[Strin
         .collect()
 }
 
-fn extract_code_identifiers(code: &str) -> BTreeSet<String> {
+fn extract_code_identifiers(code: &str, lang_id: &str) -> BTreeSet<String> {
+    let allow_dollar = matches!(lang_id, "ts" | "svelte");
+    let is_start = |c: char| c.is_alphabetic() || c == '_' || (allow_dollar && c == '$');
+    let is_cont = |c: char| c.is_alphanumeric() || c == '_' || (allow_dollar && c == '$');
     let mut idents = BTreeSet::new();
-    let bytes = code.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+    let mut chars = code.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if is_start(ch) {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(idx, next_ch)) = chars.peek() {
+                if is_cont(next_ch) {
+                    end = idx + next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
             }
-            if i - start <= 128 {
-                idents.insert(code[start..i].to_owned());
+            if end - start <= 128 {
+                let ident = &code[start..end];
+                idents.insert(ident.to_owned());
+                if lang_id == "rs" && ident == "r" {
+                    if let Some(&(hash_idx, '#')) = chars.peek() {
+                        let rest = &code[hash_idx + 1..];
+                        let mut raw_len = 0usize;
+                        let mut raw_chars = rest.chars();
+                        if let Some(first) = raw_chars.next().filter(|&c| is_start(c)) {
+                            raw_len += first.len_utf8();
+                            for next in raw_chars {
+                                if is_cont(next) {
+                                    raw_len += next.len_utf8();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if raw_len > 0 && raw_len + 2 <= 128 {
+                                idents.insert(format!("r#{}", &rest[..raw_len]));
+                            }
+                        }
+                    }
+                }
             }
-        } else {
-            i += 1;
         }
     }
     idents
+}
+
+fn deterministic_id_prefixes(lang_id: &str) -> &'static [&'static str] {
+    match lang_id {
+        "ts" => &["fn", "ty", "const", "cls"],
+        "svelte" => &["sv_fn", "sv_ty", "sv_const", "sv_cls"],
+        "py" => &["py_fn", "py_cls", "py_const", "py_stmt"],
+        "rs" => &["rs_fn", "rs_ty", "rs_const", "rs_impl"],
+        _ => &[],
+    }
+}
+
+fn is_visible_bind_node(node: &SemanticNode, lang_id: &str) -> bool {
+    (node.language == lang_id || node.kind.is_polyglot_resource())
+        && !node.kind.is_secret()
+        && !node.is_opaque_scope()
+}
+
+fn should_probe_deterministic_candidates(
+    graph: &SemanticGraph,
+    lang_id: &str,
+    input: &LanguageBindRequest,
+) -> bool {
+    !deterministic_id_prefixes(lang_id).is_empty()
+        && input.target_node_id.as_deref().is_none_or(|tid| {
+            !graph
+                .get_node(tid)
+                .is_some_and(|n| is_visible_bind_node(n, lang_id))
+        })
+}
+
+fn collect_occupied_deterministic_candidates_for_name(
+    graph: &SemanticGraph,
+    lang_id: &str,
+    module: &str,
+    name: &str,
+    prefixes: &[&str],
+    mut selected: Option<&mut BTreeMap<NodeId, SemanticNode>>,
+    reserved_hidden_ids: &mut BTreeSet<NodeId>,
+) -> bool {
+    let mut added_any = false;
+    for prefix in prefixes {
+        let mut attempt: u64 = 0;
+        loop {
+            let candidate =
+                SemanticGraph::deterministic_id_candidate(prefix, module, name, attempt);
+            if let Some(occupant) = graph.get_node(&candidate) {
+                if is_visible_bind_node(occupant, lang_id) {
+                    if let Some(selected_map) = selected.as_deref_mut() {
+                        if !selected_map.contains_key(&occupant.id) {
+                            selected_map.insert(occupant.id.clone(), occupant.clone());
+                            added_any = true;
+                        }
+                    }
+                } else if session::is_visible_tombstone_id(&occupant.id)
+                    && !graph.is_tombstoned(&occupant.id)
+                    && reserved_hidden_ids.insert(occupant.id.clone())
+                {
+                    added_any = true;
+                }
+            } else if !graph.is_tombstoned(&candidate) {
+                break;
+            }
+            let Some(next_attempt) = attempt.checked_add(1) else {
+                break;
+            };
+            attempt = next_attempt;
+        }
+    }
+    added_any
 }
 
 fn python_import_module_names(code: &str) -> Vec<String> {
@@ -718,7 +894,7 @@ fn build_minimal_bind_subgraph(
             .or_insert_with(|| sibling.clone());
     }
 
-    let idents = extract_code_identifiers(&input.code);
+    let idents = extract_code_identifiers(&input.code, lang_id);
     for ident in &idents {
         let candidates = graph.find_by_name(ident);
         if candidates.is_empty() {
@@ -777,6 +953,22 @@ fn build_minimal_bind_subgraph(
         }
     }
 
+    let mut reserved_hidden_ids = BTreeSet::new();
+    let prefixes = deterministic_id_prefixes(lang_id);
+    if should_probe_deterministic_candidates(graph, lang_id, input) {
+        for ident in &idents {
+            collect_occupied_deterministic_candidates_for_name(
+                graph,
+                lang_id,
+                &input.module,
+                ident,
+                prefixes,
+                Some(&mut selected),
+                &mut reserved_hidden_ids,
+            );
+        }
+    }
+
     for res in graph.polyglot_resource_nodes() {
         if !res.kind.is_secret() && !res.is_opaque_scope() {
             selected
@@ -785,7 +977,84 @@ fn build_minimal_bind_subgraph(
         }
     }
 
-    SemanticGraph::new(selected.into_values())
+    let mut subgraph = SemanticGraph::new(selected.into_values());
+    subgraph.copy_tombstones_from(graph);
+    for id in reserved_hidden_ids {
+        subgraph.mark_tombstone(&id);
+    }
+    subgraph
+}
+
+fn prepare_bind_graph<'a>(
+    graph: &'a SemanticGraph,
+    lang_id: &str,
+    input: &LanguageBindRequest,
+) -> (std::borrow::Cow<'a, SemanticGraph>, bool) {
+    if graph.nodes.len() > 256 && matches!(lang_id, "py" | "ts" | "rs" | "svelte") {
+        return (
+            std::borrow::Cow::Owned(build_minimal_bind_subgraph(graph, lang_id, input)),
+            true,
+        );
+    }
+
+    if !should_probe_deterministic_candidates(graph, lang_id, input)
+        || graph.nodes.values().all(|n| is_visible_bind_node(n, lang_id))
+    {
+        return (std::borrow::Cow::Borrowed(graph), false);
+    }
+
+    let idents = extract_code_identifiers(&input.code, lang_id);
+    let prefixes = deterministic_id_prefixes(lang_id);
+    let mut reserved_hidden_ids = BTreeSet::new();
+    for ident in &idents {
+        collect_occupied_deterministic_candidates_for_name(
+            graph,
+            lang_id,
+            &input.module,
+            ident,
+            prefixes,
+            None,
+            &mut reserved_hidden_ids,
+        );
+    }
+    if reserved_hidden_ids.is_empty() {
+        return (std::borrow::Cow::Borrowed(graph), false);
+    }
+    let mut effective = graph.clone();
+    for id in reserved_hidden_ids {
+        effective.mark_tombstone(&id);
+    }
+    (std::borrow::Cow::Owned(effective), false)
+}
+
+fn plan_staged_parse_chunks(
+    file_sizes: &[u64],
+    max_chunk_files: usize,
+    max_chunk_bytes: usize,
+) -> Vec<(usize, usize)> {
+    let mut chunk_ranges = Vec::new();
+    let mut total_source_bytes = 0u64;
+    let mut chunk_start = 0usize;
+    let mut chunk_bytes = 0usize;
+    for (idx, &sz) in file_sizes.iter().enumerate() {
+        total_source_bytes = total_source_bytes.saturating_add(sz);
+        let sz_usize = usize::try_from(sz).unwrap_or(usize::MAX);
+        if idx > chunk_start
+            && (idx - chunk_start >= max_chunk_files
+                || chunk_bytes.saturating_add(sz_usize) > max_chunk_bytes)
+        {
+            chunk_ranges.push((chunk_start, idx));
+            chunk_start = idx;
+            chunk_bytes = 0;
+        }
+        chunk_bytes = chunk_bytes.saturating_add(sz_usize);
+    }
+    if chunk_start < file_sizes.len()
+        && (file_sizes.len() > max_chunk_files || total_source_bytes > max_chunk_bytes as u64)
+    {
+        chunk_ranges.push((chunk_start, file_sizes.len()));
+    }
+    chunk_ranges
 }
 
 impl ExternalPluginAdapter {
@@ -935,82 +1204,52 @@ impl ExternalPluginAdapter {
             None
         };
 
-        let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
-        if model && caps.bounded_parse && files.len() > 1 {
-            if files.len() > MAX_PARSE_CHUNK_FILES {
-                let mut start = 0usize;
-                while start < files.len() {
-                    let end = (start + MAX_PARSE_CHUNK_FILES).min(files.len());
-                    chunk_ranges.push((start, end));
-                    start = end;
+        let chunk_ranges: Vec<(usize, usize)> = if model && caps.bounded_parse && files.len() > 1 {
+            let sizes: Vec<u64> = if files.len() >= 128 {
+                let workers = std::thread::available_parallelism()
+                    .map_or(1, std::num::NonZeroUsize::get)
+                    .min(16)
+                    .min(files.len());
+                let stride = files.len().div_ceil(workers);
+                let parts: Vec<Result<Vec<u64>, String>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for chunk in files.chunks(stride) {
+                        handles.push(scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(|abs| {
+                                    fs::metadata(abs)
+                                        .map(|m| m.len())
+                                        .map_err(|e| format!("{}: {e}", abs.display()))
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("metadata worker"))
+                        .collect()
+                });
+                let mut combined = Vec::with_capacity(files.len());
+                for part in parts {
+                    combined.extend(part?);
                 }
+                combined
             } else {
-                let sizes: Vec<u64> = if files.len() >= 128 {
-                    let workers = std::thread::available_parallelism()
-                        .map_or(1, std::num::NonZeroUsize::get)
-                        .min(16)
-                        .min(files.len());
-                    let stride = files.len().div_ceil(workers);
-                    let parts: Vec<Result<Vec<u64>, String>> = std::thread::scope(|scope| {
-                        let mut handles = Vec::new();
-                        for chunk in files.chunks(stride) {
-                            handles.push(scope.spawn(move || {
-                                chunk
-                                    .iter()
-                                    .map(|abs| {
-                                        fs::metadata(abs)
-                                            .map(|m| m.len())
-                                            .map_err(|e| format!("{}: {e}", abs.display()))
-                                    })
-                                    .collect::<Result<Vec<_>, _>>()
-                            }));
-                        }
-                        handles
-                            .into_iter()
-                            .map(|h| h.join().expect("metadata worker"))
-                            .collect()
-                    });
-                    let mut combined = Vec::with_capacity(files.len());
-                    for part in parts {
-                        combined.extend(part?);
-                    }
-                    combined
-                } else {
-                    files
-                        .iter()
-                        .map(|abs| {
-                            fs::metadata(abs)
-                                .map(|m| m.len())
-                                .map_err(|e| format!("{}: {e}", abs.display()))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?
-                };
+                files
+                    .iter()
+                    .map(|abs| {
+                        fs::metadata(abs)
+                            .map(|m| m.len())
+                            .map_err(|e| format!("{}: {e}", abs.display()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
 
-                let mut total_source_bytes = 0u64;
-                let mut chunk_start = 0usize;
-                let mut chunk_bytes = 0usize;
-                for (idx, sz) in sizes.into_iter().enumerate() {
-                    total_source_bytes = total_source_bytes.saturating_add(sz);
-                    let sz_usize = usize::try_from(sz).unwrap_or(usize::MAX);
-                    if idx > chunk_start
-                        && (idx - chunk_start >= MAX_PARSE_CHUNK_FILES
-                            || chunk_bytes.saturating_add(sz_usize) > MAX_PARSE_CHUNK_SOURCE_BYTES)
-                    {
-                        chunk_ranges.push((chunk_start, idx));
-                        chunk_start = idx;
-                        chunk_bytes = 0;
-                    }
-                    chunk_bytes = chunk_bytes.saturating_add(sz_usize);
-                }
-                if chunk_start < files.len() && total_source_bytes > MAX_PARSE_CHUNK_SOURCE_BYTES as u64 {
-                    chunk_ranges.push((chunk_start, files.len()));
-                } else if chunk_ranges.is_empty()
-                    && total_source_bytes > MAX_PARSE_CHUNK_SOURCE_BYTES as u64
-                {
-                    chunk_ranges.push((0, files.len()));
-                }
-            }
-        }
+            plan_staged_parse_chunks(&sizes, MAX_PARSE_CHUNK_FILES, MAX_PARSE_CHUNK_SOURCE_BYTES)
+        } else {
+            Vec::new()
+        };
 
         let use_staged = model && caps.bounded_parse && files.len() > 1 && !chunk_ranges.is_empty();
 
@@ -1197,6 +1436,57 @@ impl ExternalPluginAdapter {
             ingested_file_count,
         ))
     }
+    fn send_bind_edit(
+        &self,
+        caps: &ExternalPluginCapabilities,
+        request: &Value,
+        effective_graph: &SemanticGraph,
+        input: &LanguageBindRequest,
+    ) -> Result<BindEditResponse, String> {
+        let (res_val, _) =
+            if caps.protocol == V2 && caps.source_model.as_deref() == Some("ket.source/v1") {
+                self.session.exchange(
+                    self,
+                    "plugin/bind_edit",
+                    request,
+                    &self.sandbox_policy,
+                    Some(effective_graph),
+                )?
+            } else {
+                let mut req = request.clone();
+                let context_nodes: Vec<_> = effective_graph
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        !n.kind.is_secret()
+                            && !n.is_opaque_scope()
+                            && (((caps.protocol != V2 || caps.package_context)
+                                && n.language == self.pin.id)
+                                || n.module == input.module
+                                || input.target_node_id.as_deref() == Some(n.id.as_str())
+                                || n.kind.is_polyglot_resource())
+                    })
+                    .collect();
+                req["nodes"] = json!(context_nodes);
+                if effective_graph.has_tombstones() {
+                    let tombstones: Vec<String> = effective_graph
+                        .tombstone_ids()
+                        .into_iter()
+                        .filter(|id| session::is_visible_tombstone_id(id))
+                        .collect();
+                    if !tombstones.is_empty() {
+                        req["tombstones"] = json!(tombstones);
+                    }
+                }
+                self.invoke_rpc("plugin/bind_edit", &req, None)?
+            };
+        serde_json::from_value(res_val).map_err(|e| {
+            format!(
+                "Invalid plugin/bind_edit response from \"{}\": {e}",
+                self.pin.id
+            )
+        })
+    }
 }
 
 impl LanguageAdapter for ExternalPluginAdapter {
@@ -1233,7 +1523,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         let nodes = graph
             .nodes
             .values()
-            .filter(|n| n.language == self.pin.id)
+            .filter(|n| n.language == self.pin.id && !n.kind.is_secret() && !n.is_opaque_scope())
             .collect::<Vec<_>>();
         let (v, _) = self.invoke_rpc("plugin/discover_tests", &json!({"nodes":nodes}), None)?;
         let cases: Vec<TestCase> =
@@ -1349,42 +1639,82 @@ impl LanguageAdapter for ExternalPluginAdapter {
         input: &LanguageBindRequest,
     ) -> Result<LanguageBindResult, String> {
         let caps = self.capabilities()?;
-        let mut request = json!({
-                "module":input.module,"code":input.code,"targetNodeId":input.target_node_id,"behaviorTags":input.behavior_tags
+        let request = json!({
+            "module": input.module,
+            "code": input.code,
+            "targetNodeId": input.target_node_id,
+            "behaviorTags": input.behavior_tags
         });
-        let compact_subgraph = (graph.nodes.len() > 256
-            && matches!(self.pin.id.as_str(), "py" | "ts" | "rs" | "svelte"))
-        .then(|| build_minimal_bind_subgraph(graph, &self.pin.id, input));
-        let effective_graph = compact_subgraph.as_ref().unwrap_or(graph);
-        let (res_val, _) =
-            if caps.protocol == V2 && caps.source_model.as_deref() == Some("ket.source/v1") {
-                self.session.exchange(
-                    self,
-                    "plugin/bind_edit",
-                    &request,
-                    &self.sandbox_policy,
-                    Some(effective_graph),
-                )?
-            } else {
-                let context_nodes: Vec<_> = effective_graph
-                    .nodes
-                    .values()
-                    .filter(|n| {
-                        ((caps.protocol != V2 || caps.package_context) && n.language == self.pin.id)
-                            || n.module == input.module
-                            || input.target_node_id.as_deref() == Some(n.id.as_str())
-                            || n.kind.is_polyglot_resource()
-                    })
-                    .collect();
-                request["nodes"] = json!(context_nodes);
-                self.invoke_rpc("plugin/bind_edit", &request, None)?
-            };
-        let bound: BindEditResponse = serde_json::from_value(res_val).map_err(|e| {
-            format!(
-                "Invalid plugin/bind_edit response from \"{}\": {e}",
-                self.pin.id
-            )
-        })?;
+        let (mut effective_graph, is_minimal) = prepare_bind_graph(graph, &self.pin.id, input);
+
+        let mut bound = self.send_bind_edit(&caps, &request, &effective_graph, input)?;
+
+        for _ in 0..4 {
+            let mut added_nodes: BTreeMap<NodeId, SemanticNode> = BTreeMap::new();
+            let mut added_reserved_ids: BTreeSet<NodeId> = BTreeSet::new();
+            for op in &bound.ops {
+                let GraphOp::AddNode { node } = op else {
+                    continue;
+                };
+                if !graph.nodes.contains_key(&node.id) {
+                    continue;
+                }
+                if let Some(occupant) = graph.get_node(&node.id) {
+                    if is_visible_bind_node(occupant, &self.pin.id) {
+                        if is_minimal && !effective_graph.nodes.contains_key(&occupant.id) {
+                            added_nodes
+                                .entry(occupant.id.clone())
+                                .or_insert_with(|| occupant.clone());
+                        }
+                    } else if session::is_visible_tombstone_id(&occupant.id)
+                        && !effective_graph.is_tombstoned(&occupant.id)
+                    {
+                        added_reserved_ids.insert(occupant.id.clone());
+                    }
+                }
+                let prefix_owned = node
+                    .id
+                    .rsplit_once('_')
+                    .map(|(prefix, _)| prefix.to_owned());
+                let prefixes: Vec<&str> = match prefix_owned.as_deref() {
+                    Some(p) if !p.is_empty() => vec![p],
+                    _ => deterministic_id_prefixes(&self.pin.id).to_vec(),
+                };
+                let mut probed_nodes = BTreeMap::new();
+                let mut probed_reserved = BTreeSet::new();
+                collect_occupied_deterministic_candidates_for_name(
+                    graph,
+                    &self.pin.id,
+                    &input.module,
+                    &node.name,
+                    &prefixes,
+                    is_minimal.then_some(&mut probed_nodes),
+                    &mut probed_reserved,
+                );
+                for (id, occupant) in probed_nodes {
+                    if !effective_graph.nodes.contains_key(&id) {
+                        added_nodes.entry(id).or_insert(occupant);
+                    }
+                }
+                for id in probed_reserved {
+                    if !effective_graph.is_tombstoned(&id) {
+                        added_reserved_ids.insert(id);
+                    }
+                }
+            }
+            if added_nodes.is_empty() && added_reserved_ids.is_empty() {
+                break;
+            }
+            let effective = effective_graph.to_mut();
+            for (_, occupant) in added_nodes {
+                effective.upsert_node(occupant);
+            }
+            for id in added_reserved_ids {
+                effective.mark_tombstone(&id);
+            }
+            bound = self.send_bind_edit(&caps, &request, effective, input)?;
+        }
+
         Ok(LanguageBindResult {
             ops: bound.ops,
             assumes: bound.assumes,
@@ -1405,7 +1735,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         let caps = self.capabilities()?;
         if caps.source_model.as_deref() == Some("ket.source/v1") {
             let max_batch_bytes =
-                (self.sandbox_policy.max_output_bytes / 4).clamp(64 * 1024, 512 * 1024);
+                (self.sandbox_policy.max_output_bytes / 4).clamp(1024, 512 * 1024);
             let mut projected = Vec::new();
             let mut batch: Vec<&ModuleName> = Vec::new();
             let mut batch_bytes = 0usize;
@@ -1446,7 +1776,12 @@ impl LanguageAdapter for ExternalPluginAdapter {
             let mut mod_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
                 .into_iter()
-                .filter(|n| n.language == self.pin.id && !n.kind.is_polyglot_resource())
+                .filter(|n| {
+                    n.language == self.pin.id
+                        && !n.kind.is_polyglot_resource()
+                        && !n.kind.is_secret()
+                        && !n.is_opaque_scope()
+                })
                 .collect();
             if mod_nodes.is_empty() {
                 continue;
@@ -1616,7 +1951,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         let nodes: Vec<&SemanticNode> = graph
             .nodes
             .values()
-            .filter(|n| n.language == self.pin.id || n.kind.is_polyglot_resource())
+            .filter(|n| is_visible_bind_node(n, &self.pin.id))
             .collect();
         let (res_val, _) =
             self.invoke_rpc("plugin/extract_resources", &json!({ "nodes": nodes }), None)?;
@@ -1642,13 +1977,19 @@ impl LanguageAdapter for ExternalPluginAdapter {
     }
 
     fn verifier_fingerprint_identity(&self) -> Option<String> {
+        self.verifier_fingerprint_identity_checked().ok().flatten()
+    }
+
+    fn verifier_fingerprint_identity_checked(
+        &self,
+    ) -> Result<Option<String>, ket_core::EvidenceReason> {
         let (effective_rt, effective_args) = self.effective_runtime();
         let mut h = sha2::Sha256::new();
         let feed = |hasher: &mut sha2::Sha256, s: &str| {
             hasher.update((s.len() as u64).to_be_bytes());
             hasher.update(s.as_bytes());
         };
-        h.update(b"ket-ext-plugin-fp-v1:");
+        h.update(b"ket-ext-plugin-fp-v2:");
         feed(
             &mut h,
             self.capabilities
@@ -1661,12 +2002,9 @@ impl LanguageAdapter for ExternalPluginAdapter {
             .and_then(|c| c.verifier_executable.as_deref())
         {
             feed(&mut h, tool);
-            feed(
-                &mut h,
-                crate::cache::compiler_digest(tool)
-                    .as_deref()
-                    .unwrap_or("missing"),
-            );
+            let tool_digest = crate::cache::compiler_digest(tool)
+                .ok_or(ket_core::EvidenceReason::UnknownInput)?;
+            feed(&mut h, &tool_digest);
         }
         feed(&mut h, &self.pin.id);
         feed(&mut h, &self.pin.expected_sha512.to_ascii_lowercase());
@@ -1685,7 +2023,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         if let Some(ref rt) = effective_rt {
             h.update([1u8]);
             feed(&mut h, rt);
-            let tool_fp = crate::cache::probe_tool_fingerprint(rt, &["--version"], None);
+            let tool_fp = crate::cache::probe_tool_fingerprint_checked(rt, &["--version"], None)?;
             feed(&mut h, &tool_fp);
         } else {
             h.update([0u8]);
@@ -1694,7 +2032,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         for arg in &effective_args {
             feed(&mut h, arg);
         }
-        Some(hex::encode(h.finalize()))
+        Ok(Some(hex::encode(h.finalize())))
     }
 }
 
@@ -1775,4 +2113,489 @@ pub fn conformance(entry: &Path, fixture: Option<&Path>) -> Result<(), String> {
     }
     println!("{} {} passed", caps.id, caps.protocol);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_minimal_bind_subgraph, extract_code_identifiers, plan_staged_parse_chunks,
+        prepare_bind_graph, session,
+    };
+    use crate::registry::LanguageBindRequest;
+    use ket_core::{
+        ConfidentialityEnvelope, ConfidentialityMode, Contract, EncryptedEnvValue, NodeKind,
+        SemanticGraph, SemanticNode, SharedStr, OPAQUE_SCOPE_LANGUAGE, OPAQUE_SCOPE_MODULE,
+        SECRET_ENVELOPE_ALGORITHM,
+    };
+    use serde_json::json;
+    use std::borrow::Cow;
+
+    fn make_test_node(id: &str, module: &str, name: &str, lang: &str) -> SemanticNode {
+        SemanticNode {
+            id: id.to_owned(),
+            module: SharedStr::new(module),
+            kind: NodeKind::Function,
+            name: name.to_owned(),
+            language: SharedStr::new(lang),
+            file_path: Some(SharedStr::from(format!("{module}.{lang}"))),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: Vec::new(),
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: format!("fn {name}()"),
+                behavior_tags: Vec::new(),
+                signature_spans: Vec::new(),
+            },
+            body: format!("export function {name}() {{ return 1; }}"),
+            edges: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::default(),
+            symbol_spans: Vec::new(),
+            span_indexed: true,
+            assumptions: Vec::new(),
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: None,
+            source_layout: None,
+        }
+    }
+
+    fn make_opaque_test_node(id: &str, module: &str, name: &str, lang: &str) -> SemanticNode {
+        let envelope = EncryptedEnvValue {
+            version: 1,
+            algorithm: SECRET_ENVELOPE_ALGORITHM.to_owned(),
+            workspace_id: "ws-test".to_owned(),
+            node_id: id.to_owned(),
+            patch_id: "p_1_alice".to_owned(),
+            scope_id: "scope-vault-alpha".to_owned(),
+            dek_epoch: 1,
+            contract_hash: "TOP_SECRET_CONTRACT_HASH".to_owned(),
+            author: "alice".to_owned(),
+            nonce_b64: "AAAAAAAAAAAAAAAA".to_owned(),
+            ciphertext_b64: "TOP_SECRET_CIPHERTEXT".to_owned(),
+            envelope_sha512: "deadbeef".repeat(16),
+            signature: None,
+            updated_at_unix: 1,
+        };
+        let conf = ConfidentialityEnvelope {
+            mode: ConfidentialityMode::OpaqueScope,
+            scope_id: "scope-vault-alpha".to_owned(),
+            envelope,
+        };
+        SemanticNode {
+            id: id.to_owned(),
+            module: SharedStr::new(module),
+            kind: NodeKind::Statement,
+            name: name.to_owned(),
+            language: SharedStr::new(lang),
+            file_path: Some(SharedStr::new("TOP_SECRET_PATH.ts")),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: Vec::new(),
+            exported: false,
+            is_default_export: false,
+            contract: Contract {
+                signature: "TOP_SECRET_CONTRACT".to_owned(),
+                behavior_tags: vec!["opaque_scope".to_owned()],
+                signature_spans: Vec::new(),
+            },
+            body: "TOP_SECRET_BODY".to_owned(),
+            edges: Vec::new(),
+            external_imports: ket_core::SharedExternalImports::default(),
+            symbol_spans: Vec::new(),
+            span_indexed: true,
+            assumptions: Vec::new(),
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: Some(Box::new(conf)),
+            source_layout: None,
+        }
+    }
+
+    #[test]
+    fn opaque_scope_id_reservation_preserves_confidentiality_and_bounds_payloads() {
+        let id0 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 0);
+        let id1 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 1);
+        let id2 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 2);
+        let id3 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 3);
+        let id4 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 4);
+
+        let build_fixture = |visible_bulk: usize| -> SemanticGraph {
+            let mut nodes = Vec::new();
+            for i in 0..visible_bulk {
+                nodes.push(make_test_node(
+                    &format!("fn_000_bulk_{i:03}"),
+                    "m",
+                    &format!("bulk_{i:03}"),
+                    "ts",
+                ));
+            }
+            nodes.push(make_opaque_test_node(
+                &id0,
+                OPAQUE_SCOPE_MODULE,
+                "TOP_SECRET_NAME_0",
+                OPAQUE_SCOPE_LANGUAGE,
+            ));
+            nodes.push(make_test_node(&id1, "m", "renamed_visible_g", "ts"));
+            nodes.push(make_opaque_test_node(
+                &id2,
+                "TOP_SECRET_MODULE",
+                "TOP_SECRET_NAME_2",
+                "ts",
+            ));
+            nodes.push(make_test_node(&id3, "m", "deleted_g", "ts"));
+            for i in 0..30 {
+                let unrelated_det = SemanticGraph::deterministic_id_candidate(
+                    "fn",
+                    "m",
+                    &format!("unrelated_secret_{i}"),
+                    0,
+                );
+                nodes.push(make_opaque_test_node(
+                    &unrelated_det,
+                    OPAQUE_SCOPE_MODULE,
+                    &format!("TOP_SECRET_UNRELATED_DET_{i}"),
+                    OPAQUE_SCOPE_LANGUAGE,
+                ));
+                nodes.push(make_opaque_test_node(
+                    &format!("opaque_{i:024x}"),
+                    OPAQUE_SCOPE_MODULE,
+                    &format!("TOP_SECRET_UNRELATED_OPQ_{i}"),
+                    OPAQUE_SCOPE_LANGUAGE,
+                ));
+            }
+            let mut graph = SemanticGraph::new(nodes);
+            assert!(graph.remove_node(&id3));
+            graph
+        };
+
+        let canaries = [
+            "TOP_SECRET_NAME",
+            "TOP_SECRET_BODY",
+            "TOP_SECRET_CONTRACT",
+            "TOP_SECRET_MODULE",
+            "TOP_SECRET_PATH",
+            "TOP_SECRET_CIPHERTEXT",
+            "scope-vault-alpha",
+            "opaque_",
+            OPAQUE_SCOPE_MODULE,
+        ];
+
+        let assert_no_leaks = |payload: &serde_json::Value, ctx: &str| {
+            let wire = serde_json::to_string(payload).unwrap();
+            for canary in canaries {
+                assert!(
+                    !wire.contains(canary),
+                    "{ctx}: leaked confidential token '{canary}' in payload: {wire}"
+                );
+            }
+        };
+
+        let create_g = LanguageBindRequest {
+            module: "m".into(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: "export function g() { return 2; }".into(),
+        };
+        let create_k = LanguageBindRequest {
+            module: "m".into(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: "export function k() { return 3; }".into(),
+        };
+
+        for (label, visible_bulk, expect_minimal) in [("full", 5usize, false), ("minimal", 270usize, true)] {
+            let graph = build_fixture(visible_bulk);
+            assert_eq!(graph.nodes.len() > 256, expect_minimal);
+
+            let (eff_g, is_minimal) = prepare_bind_graph(&graph, "ts", &create_g);
+            assert_eq!(is_minimal, expect_minimal, "{label}: mode mismatch");
+
+            let mut init_params = json!({});
+            session::populate_bind_graph_params(&mut init_params, "ts", None, &eff_g);
+            assert_no_leaks(&init_params, &format!("{label} initial"));
+
+            let sent_nodes: Vec<SemanticNode> =
+                serde_json::from_value(init_params["nodes"].clone()).unwrap();
+            assert!(sent_nodes.iter().all(|n| !n.is_opaque_scope() && !n.kind.is_secret()));
+            if expect_minimal {
+                assert!(
+                    sent_nodes.len() <= 4,
+                    "{label}: expected bounded minimal nodes, got {}",
+                    sent_nodes.len()
+                );
+            } else {
+                assert_eq!(
+                    sent_nodes.len(),
+                    visible_bulk + 1,
+                    "{label}: full bind must send only visible nodes"
+                );
+            }
+
+            let sent_tombstones: Vec<String> =
+                serde_json::from_value(init_params["tombstones"].clone()).unwrap();
+            let mut expected_tombstones = vec![id0.clone(), id2.clone(), id3.clone()];
+            expected_tombstones.sort();
+            assert_eq!(
+                sent_tombstones, expected_tombstones,
+                "{label}: must reserve only colliding opaque IDs plus existing real tombstones"
+            );
+
+            let mut worker_mirror = SemanticGraph::new(sent_nodes);
+            for tid in &sent_tombstones {
+                worker_mirror.mark_tombstone(tid);
+            }
+            assert_eq!(
+                worker_mirror.allocate_deterministic_id("fn", "m", "g"),
+                id4,
+                "{label}: worker mirror must allocate attempt 4"
+            );
+            assert_eq!(
+                worker_mirror.allocate_deterministic_id("fn", "m", "g"),
+                graph.allocate_deterministic_id("fn", "m", "g")
+            );
+
+            let (eff_k, _) = prepare_bind_graph(&graph, "ts", &create_k);
+            if !expect_minimal {
+                assert!(
+                    matches!(eff_k, Cow::Borrowed(_)),
+                    "full bind without colliding hidden IDs should borrow graph without cloning"
+                );
+            }
+            let mut delta_params = json!({});
+            session::populate_bind_graph_params(
+                &mut delta_params,
+                "ts",
+                Some(&eff_g),
+                &eff_k,
+            );
+            assert_no_leaks(&delta_params, &format!("{label} warm delta"));
+            assert!(
+                delta_params.get("addTombstones").is_none(),
+                "{label}: unrelated bind must not add opaque tombstones"
+            );
+            let removed_tombstones: Vec<String> =
+                serde_json::from_value(delta_params["removeTombstones"].clone()).unwrap();
+            let mut expected_removed = vec![id0.clone(), id2.clone()];
+            expected_removed.sort();
+            assert_eq!(
+                removed_tombstones, expected_removed,
+                "{label}: warm delta must clear transient opaque reservations"
+            );
+
+            let target_opaque = LanguageBindRequest {
+                module: "m".into(),
+                target_node_id: Some(id0.clone()),
+                behavior_tags: Vec::new(),
+                code: "export function g() { return 9; }".into(),
+            };
+            let (eff_target_opaque, _) = prepare_bind_graph(&graph, "ts", &target_opaque);
+            let mut target_params = json!({});
+            session::populate_bind_graph_params(&mut target_params, "ts", None, &eff_target_opaque);
+            assert_no_leaks(&target_params, &format!("{label} target opaque"));
+            let target_tombstones: Vec<String> =
+                serde_json::from_value(target_params["tombstones"].clone()).unwrap();
+            assert_eq!(target_tombstones, expected_tombstones);
+        }
+    }
+
+    #[test]
+    fn build_minimal_bind_subgraph_includes_renamed_deterministic_occupants_and_stays_bounded() {
+        let mut nodes = Vec::new();
+        for i in 0..300 {
+            nodes.push(make_test_node(
+                &format!("fn_000_bulk_{i:03}"),
+                "m",
+                &format!("bulk_{i:03}"),
+                "ts",
+            ));
+        }
+
+        let id0 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 0);
+        let id1 = SemanticGraph::deterministic_id_candidate("fn", "m", "g", 1);
+        let id_dollar = SemanticGraph::deterministic_id_candidate("fn", "m", "$g", 0);
+        nodes.push(make_test_node(&id0, "m", "h1", "ts"));
+        nodes.push(make_test_node(&id1, "other_mod", "h2", "ts"));
+        nodes.push(make_test_node(&id_dollar, "m", "h_dollar", "ts"));
+
+        let graph = SemanticGraph::new(nodes);
+        assert!(graph.nodes.len() > 256);
+
+        let create_g = LanguageBindRequest {
+            module: "m".into(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: "export function g() { return 2; }".into(),
+        };
+        let sub_g = build_minimal_bind_subgraph(&graph, "ts", &create_g);
+        assert!(
+            sub_g.nodes.len() <= 4,
+            "minimal bind subgraph should remain bounded, got {} nodes",
+            sub_g.nodes.len()
+        );
+        assert!(sub_g.get_node(&id0).is_some());
+        assert!(sub_g.get_node(&id1).is_some());
+        assert_eq!(
+            sub_g.allocate_deterministic_id("fn", "m", "g"),
+            graph.allocate_deterministic_id("fn", "m", "g")
+        );
+
+        let create_dollar = LanguageBindRequest {
+            module: "m".into(),
+            target_node_id: None,
+            behavior_tags: Vec::new(),
+            code: "export function $g() { return 3; }".into(),
+        };
+        let sub_dollar = build_minimal_bind_subgraph(&graph, "ts", &create_dollar);
+        assert!(sub_dollar.get_node(&id_dollar).is_some());
+        assert_eq!(
+            sub_dollar.allocate_deterministic_id("fn", "m", "$g"),
+            graph.allocate_deterministic_id("fn", "m", "$g")
+        );
+
+        let edit_existing = LanguageBindRequest {
+            module: "m".into(),
+            target_node_id: Some("fn_000_bulk_000".into()),
+            behavior_tags: Vec::new(),
+            code: "export function bulk_000() { return g(); }".into(),
+        };
+        let sub_edit = build_minimal_bind_subgraph(&graph, "ts", &edit_existing);
+        assert!(sub_edit.nodes.len() <= 2);
+        assert!(sub_edit.get_node(&id0).is_none());
+        assert!(sub_edit.get_node(&id1).is_none());
+
+        let mut tombstoned_chain = graph;
+        assert!(tombstoned_chain.remove_node(&id0));
+        let sub_tomb = build_minimal_bind_subgraph(&tombstoned_chain, "ts", &create_g);
+        assert!(
+            sub_tomb.get_node(&id1).is_some(),
+            "probing must advance past tombstoned attempt 0 to include live occupant at attempt 1"
+        );
+        assert_eq!(
+            sub_tomb.allocate_deterministic_id("fn", "m", "g"),
+            tombstoned_chain.allocate_deterministic_id("fn", "m", "g")
+        );
+
+        let rs_idents = extract_code_identifiers("pub fn r#type() -> usize { 1 }", "rs");
+        assert!(rs_idents.contains("r#type"));
+    }
+
+    #[test]
+    fn plan_staged_parse_chunks_enforces_byte_budget_above_file_count_limit() {
+        let small = vec![1_024u64; 100];
+        assert!(plan_staged_parse_chunks(&small, 512, 4 * 1024 * 1024).is_empty());
+
+        let mut mixed = vec![1_024u64; 600];
+        for sz in &mut mixed[10..20] {
+            *sz = 1_500_000;
+        }
+        mixed[25] = 6 * 1024 * 1024;
+        let ranges = plan_staged_parse_chunks(&mixed, 512, 4 * 1024 * 1024);
+        assert!(!ranges.is_empty());
+        assert_eq!(ranges.first().unwrap().0, 0);
+        assert_eq!(ranges.last().unwrap().1, mixed.len());
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+        }
+        for &(start, end) in &ranges {
+            let count = end - start;
+            let bytes: u64 = mixed[start..end].iter().sum();
+            assert!((1..=512).contains(&count), "invalid chunk count {count}");
+            if count > 1 {
+                assert!(
+                    bytes <= 4 * 1024 * 1024,
+                    "multi-file chunk exceeded byte cap: {bytes}"
+                );
+            }
+        }
+        assert!(ranges.contains(&(25, 26)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_staged_stdio_etxtbsy_guard_recovers_and_never_retries_executed_plugin() {
+        use super::run_staged_stdio_with_etxtbsy_guard;
+        use crate::sandbox::{write_staged_executable, SandboxPolicy};
+        use std::fs::OpenOptions;
+        use std::time::{Duration, Instant};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let staged = scratch.path().join("ket-lang-probe");
+        write_staged_executable(&staged, b"#!/bin/sh\nexit 0\n", 0o700).unwrap();
+        let program = staged.to_string_lossy().into_owned();
+
+        let transient_writer = OpenOptions::new().write(true).open(&staged).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(transient_writer);
+        });
+        let output = run_staged_stdio_with_etxtbsy_guard(
+            &program,
+            &[],
+            scratch.path(),
+            &staged,
+            true,
+            b"",
+            &SandboxPolicy::for_timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+        releaser.join().unwrap();
+        assert!(
+            output.success,
+            "transient staged ETXTBSY should recover cleanly: {} ({})",
+            output.status_desc,
+            output.stderr
+        );
+
+        let persistent_writer = OpenOptions::new().write(true).open(&staged).unwrap();
+        let started = Instant::now();
+        let blocked = run_staged_stdio_with_etxtbsy_guard(
+            &program,
+            &[],
+            scratch.path(),
+            &staged,
+            true,
+            b"",
+            &SandboxPolicy::for_timeout(Duration::from_millis(45)),
+        )
+        .unwrap();
+        assert!(!blocked.success);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "persistent ETXTBSY must respect the policy timeout"
+        );
+        drop(persistent_writer);
+
+        let marker = scratch.path().join("runs.log");
+        let run_once = scratch.path().join("run-once-plugin");
+        let script = format!(
+            "#!/bin/sh\necho ran >> \"{}\"\necho \"Text file busy\" >&2\nexit 126\n",
+            marker.display()
+        );
+        write_staged_executable(&run_once, script.as_bytes(), 0o700).unwrap();
+        let run_once_prog = run_once.to_string_lossy().into_owned();
+        let failed = run_staged_stdio_with_etxtbsy_guard(
+            &run_once_prog,
+            &[],
+            scratch.path(),
+            &run_once,
+            true,
+            b"",
+            &SandboxPolicy::for_timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(!failed.success);
+        assert_eq!(failed.exit_code, Some(126));
+        let run_count = std::fs::read_to_string(&marker)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            run_count, 1,
+            "a plugin that already started executing must never be retried"
+        );
+    }
 }

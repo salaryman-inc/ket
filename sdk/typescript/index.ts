@@ -225,6 +225,158 @@ export type ReadContextResult =
       missing?: string[];
     };
 
+export interface FinalityRecord {
+  state: "settled" | "tentative" | "rolled_back" | string;
+  reason?: string | null;
+  updatedAt?: number;
+  [key: string]: unknown;
+}
+
+export interface TextReplacement {
+  old: string;
+  new: string;
+}
+
+export interface ChangeItem {
+  nodeId?: string;
+  symbol?: string;
+  file?: string;
+  module?: string;
+  language?: string;
+  code?: string;
+  edits?: TextReplacement[];
+  patch?: string;
+}
+
+export interface CheckOptions {
+  code?: string;
+  edits?: TextReplacement[];
+  patch?: string;
+  changes?: ChangeItem[];
+  nodeId?: string;
+  symbol?: string;
+  file?: string;
+  module?: string;
+  language?: string;
+  intent?: string;
+  goalId?: string;
+  sessionId?: string;
+  metadata?: Record<string, string>;
+  baseFrontier?: string;
+  parents?: string[];
+  solveMode?: "immediate" | "queue";
+  targetTrack?: string;
+  fresh?: boolean;
+  witnessId?: string;
+  witnessIds?: string[];
+  testsOnly?: boolean;
+  typecheckOnly?: boolean;
+  raw?: boolean;
+}
+
+export interface CheckResult {
+  ok: boolean;
+  dryRun?: boolean;
+  status?: string;
+  reason?: string;
+  summary?: string;
+  frontier?: string;
+  verification?: Record<string, unknown>;
+  activeSuperpositions?: Array<Record<string, unknown>>;
+  activeCausalConflicts?: Array<Record<string, unknown>>;
+  structuralConflicts?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface LandOptions {
+  code?: string;
+  edits?: TextReplacement[];
+  patch?: string;
+  changes?: ChangeItem[];
+  nodeId?: string;
+  symbol?: string;
+  file?: string;
+  module?: string;
+  language?: string;
+  intent?: string;
+  goalId?: string;
+  sessionId?: string;
+  metadata?: Record<string, string>;
+  baseFrontier?: string;
+  parents?: string[];
+  solveMode?: "immediate" | "queue";
+  targetTrack?: string;
+  fresh?: boolean;
+  operationId?: string;
+  witnesses?: Array<Record<string, unknown>>;
+  removedWitnesses?: string[];
+  raw?: boolean;
+}
+
+export interface LandResult {
+  ok: boolean;
+  protocolFormat?: "ket-change-set-v1" | string;
+  changeSetId?: string;
+  memberPatchIds?: string[];
+  patchId?: string;
+  goalId?: string | null;
+  sessionId?: string | null;
+  metadata?: Record<string, string>;
+  status?: "collapsed" | "queued" | "superposition" | "held" | "cancelled" | "contention" | "security_rejected" | string;
+  reason?: string;
+  errorCode?: string;
+  frontier?: string;
+  merkleRoot?: string;
+  finality?: FinalityRecord | null;
+  memberFinality?: Record<string, FinalityRecord>;
+  reconciled?: boolean;
+  resolutionOwner?: string;
+  canSelfResolve?: boolean;
+  verification?: Record<string, unknown> | null;
+  summary?: string;
+  activeSuperpositions?: Array<Record<string, unknown>>;
+  activeCausalConflicts?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+export interface ResolveOptions {
+  nodeId?: string;
+  symbol?: string;
+  code?: string;
+  take?: number;
+  baseVariant?: number;
+  edits?: TextReplacement[];
+  patch?: string;
+  rationale?: string;
+  goalId?: string;
+  sessionId?: string;
+  metadata?: Record<string, string>;
+  operationId?: string;
+  parents?: string[];
+  sourceMerge?: boolean;
+  raw?: boolean;
+}
+
+export interface ResolveResult {
+  ok: boolean;
+  protocolFormat?: "ket-change-set-v1" | string;
+  changeSetId?: string;
+  memberPatchIds?: string[];
+  resolutionPatchId?: string;
+  resolverActorId?: string;
+  goalId?: string | null;
+  status?: "resolved" | "security_rejected" | string;
+  supersedes?: string[];
+  frontier?: string;
+  merkleRoot?: string;
+  finality?: FinalityRecord | null;
+  memberFinality?: Record<string, FinalityRecord>;
+  remainingSuperpositions?: number;
+  reconciled?: boolean;
+  reason?: string;
+  [key: string]: unknown;
+}
+
 export interface ProposalEvent {
   eventId: string;
   seq: number;
@@ -374,6 +526,15 @@ export async function connectAgent(options: AgentOptions) {
     request,
     readContext(options: ReadContextOptions) {
       return call("ket_read", options) as Promise<ReadContextResult>;
+    },
+    check(options: CheckOptions = {}) {
+      return call("ket_check", options) as Promise<CheckResult>;
+    },
+    land(options: LandOptions) {
+      return call("ket_land", options) as Promise<LandResult>;
+    },
+    resolve(options: ResolveOptions) {
+      return call("ket_resolve", options) as Promise<ResolveResult>;
     },
     changes(options: ChangesOptions = {}) {
       return call("ket_changes", options) as Promise<ChangesResult>;
