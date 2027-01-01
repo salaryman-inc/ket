@@ -1,5 +1,6 @@
 use super::state::{EventHub, EventRecord, Snapshot};
 use crate::workspace::{
+    bound_tracks_response, build_goals_resource_response, build_superpositions_resource_response,
     classify_node_meta_read_access, format_superpositions_for_mcp, policy_fingerprint,
     render_safe_node_code, resolve_symbol_alias, valid_goal_id, NodeReadAccess,
 };
@@ -14,9 +15,10 @@ const RESOURCES: &[(&str, &str)] = &[
     ("ket://superpositions", "Active superpositions"),
     ("ket://releases", "Signed releases"),
     ("ket://tracks", "Tracks and proposals"),
+    ("ket://drafts", "Recoverable session drafts"),
 ];
 
-pub(super) type Subscriptions = BTreeSet<String>;
+pub(crate) type Subscriptions = BTreeSet<String>;
 
 /// Optional metadata carried alongside an MCP `notifications/resources/updated` push.
 #[derive(Debug, Clone, Default)]
@@ -94,6 +96,82 @@ fn resolve_optional_policy(
         .map_err(|(reason, _)| (-32003, format!("Unauthorized resource access: {reason}")))
 }
 
+fn parse_resource_read_args(
+    params: &Value,
+    query_str: Option<&str>,
+) -> Result<Value, (i32, String)> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "limit",
+        "cursor",
+        "includeDetails",
+        "section",
+        "status",
+        "goalStatus",
+        "query",
+        "goalQuery",
+        "raw",
+        "label",
+        "summaryOnly",
+        "includeNodes",
+    ];
+    let mut map = serde_json::Map::new();
+    if let Some(obj) = params.as_object() {
+        for &k in ALLOWED_KEYS {
+            if let Some(v) = obj.get(k) {
+                if !v.is_null() {
+                    map.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+    }
+    if let Some(qs) = query_str {
+        for pair in qs.split('&').filter(|p| !p.is_empty()) {
+            let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = decode_uri_component(raw_k);
+            let val = decode_uri_component(raw_v);
+            match key.as_str() {
+                "limit" => {
+                    let n = val.parse::<u64>().map_err(|_| {
+                        (
+                            -32602,
+                            format!("Invalid limit query parameter '{val}': expected positive integer"),
+                        )
+                    })?;
+                    map.insert(key, json!(n));
+                }
+                "includeDetails" | "raw" | "summaryOnly" | "includeNodes" => {
+                    let b = match val.as_str() {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => {
+                            return Err((
+                                -32602,
+                                format!("Invalid boolean query parameter '{key}={val}'"),
+                            ));
+                        }
+                    };
+                    map.insert(key, json!(b));
+                }
+                "cursor" | "section" | "status" | "goalStatus" | "query" | "goalQuery"
+                | "label" => {
+                    map.insert(key, json!(val));
+                }
+                _ => {
+                    return Err((
+                        -32602,
+                        format!("Unknown resource query parameter '{key}'"),
+                    ));
+                }
+            }
+        }
+    }
+    if map.is_empty() {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Object(map))
+    }
+}
+
 fn format_cursor(stream_epoch: &str, policy: Option<&CapabilityPolicy>, seq: u64) -> String {
     let pol_hash = policy_fingerprint(policy);
     format!("evt:v1:{stream_epoch}:{pol_hash}:{seq}")
@@ -166,6 +244,20 @@ fn read_goal_payload(
         .goals
         .as_array()
         .and_then(|arr| arr.iter().find(|g| g["goalId"].as_str() == Some(goal_id)))
+        .filter(|g| {
+            let Some(pol) = policy else {
+                return true;
+            };
+            if pol.allowed_read_modules.iter().any(|m| m == "*") {
+                return true;
+            }
+            g["affectedModules"].as_array().is_some_and(|mods| {
+                !mods.is_empty()
+                    && mods
+                        .iter()
+                        .all(|m| m.as_str().is_some_and(|s| pol.allows_read_module(s)))
+            })
+        })
         .cloned();
     let patch_ids: BTreeSet<String> = goal
         .as_ref()
@@ -179,7 +271,10 @@ fn read_goal_payload(
         .finality
         .records
         .iter()
-        .filter(|(pid, _)| patch_ids.contains(*pid))
+        .filter(|(pid, _)| {
+            patch_ids.contains(*pid)
+                && policy.is_none_or(|pol| view.patch_fully_visible_for_policy(pid, pol))
+        })
         .map(|(_, rec)| json!(rec))
         .collect();
     let proposals: Vec<Value> = view.tracks["proposals"]
@@ -190,7 +285,7 @@ fn read_goal_payload(
             prop["patchIds"].as_array().is_some_and(|ids| {
                 ids.iter()
                     .any(|id| id.as_str().is_some_and(|s| patch_ids.contains(s)))
-            })
+            }) && policy.is_none_or(|pol| view.proposal_fully_visible_for_policy(prop, pol))
         })
         .cloned()
         .collect();
@@ -250,7 +345,10 @@ fn read_track_payload(
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|p| p["baseTrack"].as_str() == Some(track_name))
+        .filter(|p| {
+            p["baseTrack"].as_str() == Some(track_name)
+                && policy.is_none_or(|pol| view.proposal_fully_visible_for_policy(p, pol))
+        })
         .cloned()
         .collect();
     let (epoch, earliest, latest) = cursor_window;
@@ -381,12 +479,32 @@ fn dispatch(
         );
     }
 
-    let node_id = uri.strip_prefix("ket://node/");
+    let (base_uri, query_str) = if method == "resources/read" {
+        match uri.split_once('?') {
+            Some((base, q))
+                if matches!(
+                    base,
+                    "ket://status"
+                        | "ket://goals"
+                        | "ket://tracks"
+                        | "ket://superpositions"
+                        | "ket://releases"
+                ) =>
+            {
+                (base, Some(q))
+            }
+            _ => (uri, None),
+        }
+    } else {
+        (uri, None)
+    };
+
+    let node_id = base_uri.strip_prefix("ket://node/");
     let node_meta = match node_id {
         Some(id) => view.graph.try_get_node_meta(id).map_err(|e| (-32000, e))?,
         None => None,
     };
-    if !RESOURCES.iter().any(|(u, _)| *u == uri) && node_meta.is_none() {
+    if !RESOURCES.iter().any(|(u, _)| *u == base_uri) && node_meta.is_none() {
         return Err((-32002, format!("Resource not found: {uri}")));
     }
     if let Some(target_meta) = node_meta {
@@ -405,21 +523,21 @@ fn dispatch(
         subscriptions.insert(uri.to_owned());
         return Ok(json!({}));
     }
-    let body = match uri {
-        "ket://status" => {
-            if let Some(ref pol) = policy {
-                let base_status = view.status_json_with_opaque();
-                crate::workspace::filter_status_payload_for_policy(&base_status, &view.graph, pol)
-            } else {
-                (*view.status_json()).clone()
-            }
-        }
+    let read_args = parse_resource_read_args(params, query_str)?;
+    let body = match base_uri {
+        "ket://status" => view
+            .status_json_for_args(policy.as_ref(), &read_args)
+            .map_err(|e| (-32602, e))?,
         "ket://releases" => {
-            crate::releases::discovery(&view.releases, &view.release_roots, &Value::Null)
-                .map_err(|e| (-32603, e))?
+            crate::releases::discovery(&view.releases, &view.release_roots, &read_args)
+                .map_err(|e| (-32602, e))?
         }
-        "ket://tracks" => view.tracks.clone(),
-        "ket://goals" => view.goals.clone(),
+        "ket://tracks" => {
+            bound_tracks_response(&view.tracks_for_policy(policy.as_ref()), &read_args)
+                .map_err(|e| (-32602, e))?
+        }
+        "ket://goals" => build_goals_resource_response(&view.goals, policy.as_ref(), &read_args)
+            .map_err(|e| (-32602, e))?,
         "ket://frontier" => json!({
             "frontier": view.frontier,
             "tips": view.tips,
@@ -430,10 +548,24 @@ fn dispatch(
             "earliestAvailableSeq": cursor_ref.1,
             "latestSeq": cursor_ref.2,
         }),
-        "ket://superpositions" => json!({
-            "activeSuperpositions": view.formatted_superpositions(),
-            "activeCausalConflicts": view.active_causal_conflicts
-        }),
+        "ket://superpositions" => build_superpositions_resource_response(
+            &view.frontier,
+            &view.graph,
+            &view.active_superpositions,
+            &view.active_causal_conflicts,
+            &view.finality,
+            policy.as_ref(),
+            &read_args,
+        )
+        .map_err(|e| (-32602, e))?,
+        "ket://drafts" => {
+            let caller_actor_id = params["actorId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            super::drafts::read_drafts_payload(view, caller_actor_id, policy.as_ref())
+                .map_err(|e| (-32603, e))?
+        }
         _ => {
             let nid = node_id.ok_or_else(|| (-32002, "Node no longer exists".to_owned()))?;
             read_node_payload(view, nid, policy.as_ref(), cursor_ref)?
@@ -442,7 +574,7 @@ fn dispatch(
     Ok(json!({"contents":[{"uri":uri,"mimeType":"application/json","text":body.to_string()}]}))
 }
 
-pub(super) fn rpc(
+pub(crate) fn rpc(
     view: &Snapshot,
     events: Option<&EventHub>,
     req: &Value,
@@ -465,7 +597,7 @@ fn is_global_reset_event(event: &str) -> bool {
         || event.starts_with("crl.")
 }
 
-pub(super) fn affected(uri: &str, event: &str) -> bool {
+pub(crate) fn affected(uri: &str, event: &str) -> bool {
     if is_global_reset_event(event) {
         return true;
     }
@@ -473,25 +605,41 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
         return event == "goal.updated"
             || event.starts_with("frontier.")
             || event == "frontier"
+            || event.starts_with("symbol.")
+            || event.starts_with("dependency.")
+            || event.starts_with("verification.")
             || event.starts_with("finality.")
             || event.starts_with("proposal.")
+            || event.starts_with("lens.")
             || event.starts_with("superposition.")
             || event == ket_core::event_types::SUPERPOSITION_ESCALATED;
     }
     if uri.starts_with("ket://track/") {
         return event == "tracks"
+            || event.starts_with("track.")
             || event.starts_with("proposal.")
             || event.starts_with("frontier.")
             || event == "frontier"
+            || event.starts_with("verification.")
             || event.starts_with("finality.");
     }
     if uri.starts_with("ket://symbol/") {
         return event == "frontier"
             || event.starts_with("frontier.")
+            || event.starts_with("symbol.")
+            || event.starts_with("dependency.")
+            || event.starts_with("verification.")
             || event.starts_with("finality.")
             || event.starts_with("superposition.")
             || event == ket_core::event_types::SUPERPOSITION_ESCALATED
             || event.starts_with("proposal.");
+    }
+    if uri == "ket://drafts" {
+        return event.starts_with("draft.")
+            || event == "frontier"
+            || event.starts_with("frontier.")
+            || event == "superposition"
+            || event.starts_with("superposition.");
     }
     match event {
         "frontier" => uri != "ket://superpositions",
@@ -501,7 +649,12 @@ pub(super) fn affected(uri: &str, event: &str) -> bool {
         "goal.updated" => uri == "ket://goals",
         e if e.starts_with("release.") => uri == "ket://releases",
         "tracks" => uri == "ket://tracks",
+        e if e.starts_with("track.") => uri == "ket://tracks",
         e if e.starts_with("frontier.") => uri != "ket://superpositions",
+        e if e.starts_with("symbol.") => matches!(uri, "ket://frontier" | "ket://status"),
+        e if e.starts_with("dependency.") => uri == "ket://status",
+        e if e.starts_with("verification.") => uri == "ket://status",
+        e if e.starts_with("lens.") => uri == "ket://status",
         e if e.starts_with("superposition.")
             || e == ket_core::event_types::SUPERPOSITION_ESCALATED =>
         {

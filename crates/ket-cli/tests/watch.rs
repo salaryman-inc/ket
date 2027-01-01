@@ -36,4 +36,15 @@ fn watch_reports_local_and_remote_changes_and_only_syncs_on_request() {
     assert!(report.contains("Synced F1"));
     assert_eq!(fs::read(incoming).unwrap(), [255, 0, 1]);
     assert_eq!(fs::read(dirty).unwrap(), b"{}");
+    for artifact in [
+        "daemon.json",
+        "daemon.lock",
+        "daemon.start.lock",
+        "daemon.log",
+    ] {
+        assert!(
+            !tmp.path().join("src/.ket").join(artifact).exists(),
+            "standalone one-shot watch must not create .ket/{artifact}"
+        );
+    }
 }

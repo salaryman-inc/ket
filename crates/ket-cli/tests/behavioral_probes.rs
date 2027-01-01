@@ -1,11 +1,11 @@
 use ket_core::{FinalityState, LandingAuthorization};
 use ket_crypto::{sign_landing_approval, sign_patch, ActorKeyPair, CapabilityPolicy};
-use ket_daemon::{workspace::finality_events, KetWorkspaceServer, McpProfile};
+use ket_daemon::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::{
     fs,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -63,16 +63,8 @@ fn project_dir() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, root)
 }
 
-fn wait_until(mut condition: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !condition() {
-        assert!(start.elapsed() < Duration::from_secs(30), "Loop-2 timeout");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 #[test]
-fn behavioral_probe_rollback_preserves_concurrent_patch_surfaces_counterexample_and_pins_layer1() {
+fn behavioral_probe_blocks_before_publication_preserves_concurrent_land_and_pins_layer1() {
     let (_dir, root) = project_dir();
     let root = root.as_path();
     let gate = root.join("node_modules");
@@ -101,11 +93,11 @@ from pathlib import Path
 assert "KET_TEST_SECRET" not in os.environ
 assert os.environ.get("KET_PROBE_ID") == "refund-fsm"
 assert os.environ.get("KET_PROBE_SEED") == "42"
-while not Path("node_modules/continue").exists():
-    time.sleep(0.02)
 from refund import compute_refund
 out = compute_refund(100, 150)
 if out > 100:
+    while not Path("node_modules/continue").exists():
+        time.sleep(0.02)
     print(json.dumps({
         "passed": False,
         "counterexample": {
@@ -149,59 +141,69 @@ print(json.dumps({"passed": True}))
         "def compute_refund(captured, requested):\n    return requested\n",
     )
     .unwrap();
-    ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
+    let home = root.parent().unwrap().join("ket-home");
+    let mut buggy_land = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .args(["land", "--unsafe-unsandboxed-witnesses"])
+        .current_dir(root)
+        .env("KET_HOME", &home)
+        .env_remove("KET_SIGNING_KEY")
+        .env("KET_TRUST_PROJECT_RUNNERS", "1")
+        .env("KET_TEST_SECRET", "must-never-leak-to-probes")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
 
-    wait_until(|| {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(root.join(".ket/probes.lock"))
-            .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
-    });
-    let mut observer = open(root);
-    let before_finality = observer.finality.clone();
-    assert_eq!(
-        before_finality.records["p_1_alice"].state,
-        FinalityState::Tentative
+    std::thread::sleep(Duration::from_millis(450));
+    assert!(
+        buggy_land.try_wait().unwrap().is_none(),
+        "landing must still be paused on behavioral probe gate"
     );
 
-    fs::write(
-        root.join("shipping.py"),
-        "def shipping_fee():\n    return 9\n",
-    )
-    .unwrap();
-    ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
+    let mut observer = open(root);
+    let during_status = observer.call_tool("ket_status", &json!({})).unwrap();
+    assert_eq!(during_status["frontier"], "F0", "{during_status}");
+    assert!(
+        observer.finality.records.is_empty(),
+        "unverified landing must never publish tentative state: {:?}",
+        observer.finality.records
+    );
+    assert!(observer.repo.graph.find_by_name("compute_refund")[0]
+        .body
+        .contains("min(captured, requested)"));
 
     fs::write(gate.join("continue"), "").unwrap();
+    let blocked_out = buggy_land.wait_with_output().unwrap();
+    assert!(
+        !blocked_out.status.success(),
+        "failing behavioral probe must block publication before advancing frontier: {blocked_out:?}"
+    );
+    let blocked_stderr = String::from_utf8_lossy(&blocked_out.stderr);
+    assert!(
+        blocked_stderr.contains("refund-fsm")
+            && blocked_stderr.contains("captured = 100, requested = 150"),
+        "{blocked_stderr}"
+    );
+    assert!(
+        fs::read_to_string(root.join("refund.py"))
+            .unwrap()
+            .contains("return requested"),
+        "blocked landing must preserve local edits on disk"
+    );
 
-    wait_until(|| {
-        let status = observer.call_tool("ket_status", &json!({})).unwrap();
-        status["finality"]["p_2_alice"]["state"] == "settled"
-    });
-
-    let status = observer.call_tool("ket_status", &json!({})).unwrap();
-    assert_eq!(status["finality"]["p_1_alice"]["state"], "rolled_back");
-    assert_eq!(status["finality"]["p_2_alice"]["state"], "settled");
-    let ce = &status["finality"]["p_1_alice"]["counterexample"];
-    assert_eq!(ce["runnerKind"], "quint");
+    let status_blocked = observer.call_tool("ket_status", &json!({})).unwrap();
+    assert_eq!(status_blocked["frontier"], "F0", "{status_blocked}");
+    assert!(status_blocked["finality"].as_object().unwrap().is_empty());
+    let ce = &status_blocked["counterexamples"]["p_1_alice"];
+    assert_eq!(ce["runnerKind"], "quint", "{status_blocked}");
     assert_eq!(ce["propertyName"], "refund_never_exceeds_captured");
     assert_eq!(ce["seed"], "42");
     assert_eq!(ce["shrunk"], true);
     assert_eq!(ce["minimalInput"], "captured = 100, requested = 150");
     assert_eq!(ce["steps"].as_array().unwrap().len(), 2);
-    assert_eq!(status["counterexamples"]["p_1_alice"]["seed"], "42");
-
-    let events = finality_events(&before_finality, &observer.finality);
-    let rolled_ev = events
-        .iter()
-        .map(|(_, payload)| serde_json::from_str::<Value>(payload).unwrap())
-        .find(|v| v["patchId"] == "p_1_alice")
-        .expect("expected finality event for p_1_alice");
-    assert_eq!(rolled_ev["state"], "rolled_back");
-    assert_eq!(rolled_ev["counterexample"]["shrunk"], true);
 
     let cli_status = ket(root, &["status"]);
-    assert!(cli_status.contains("rolled_back"), "{cli_status}");
+    assert!(cli_status.contains("Blocked landing"), "{cli_status}");
     assert!(
         cli_status.contains("refund_never_exceeds_captured"),
         "{cli_status}"
@@ -211,8 +213,25 @@ print(json.dumps({"passed": True}))
         "{cli_status}"
     );
 
+    fs::write(
+        root.join("refund.py"),
+        "def compute_refund(captured, requested):\n    return min(captured, requested)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("shipping.py"),
+        "def shipping_fee():\n    return 9\n",
+    )
+    .unwrap();
+    ket(root, &["land", "--unsafe-unsandboxed-witnesses"]);
+
     let ws_after = open(root);
     assert!(ws_after.log.verify_integrity(Some(&ws_after.keys)).ok);
+    assert_eq!(ws_after.repo.frontier_id(), "F1");
+    assert_eq!(
+        ws_after.finality.records["p_2_alice"].state,
+        FinalityState::Settled
+    );
     assert!(ws_after.repo.graph.find_by_name("compute_refund")[0]
         .body
         .contains("min(captured, requested)"));
@@ -259,7 +278,7 @@ print(json.dumps({"passed": True}))
     );
     assert!(
         !non_reproducing_pin.status.success(),
-        "CLI must reject witness that fails red-to-green detection on rolled-back patch"
+        "CLI must reject witness that fails red-to-green detection on blocked failing candidate"
     );
 
     let pin_out = ket(
@@ -748,7 +767,7 @@ fn cli_policy_set_supports_protected_witnesses_glob_patterns() {
 
 #[test]
 #[ignore = "requires Blood 0.0.26"]
-fn blood_property_rolls_back_with_replay_tape() {
+fn blood_property_blocks_before_publication_with_replay_tape() {
     let (_dir, root) = project_dir();
     let root = root.as_path();
     fs::write(
@@ -775,7 +794,8 @@ test "limit" (seed: u64, mut random: std.Tape) { assert random.pick(1000) * valu
         "namespace demo\nfn value() -> u64 { 1 }\n",
     )
     .unwrap();
-    ket(root, &["land"]);
+    let blocked = invoke(root, &["land"], true);
+    assert!(!blocked.status.success(), "{blocked:?}");
     let mut observer = KetWorkspaceServer::new_with_key_home(
         root,
         None,
@@ -783,12 +803,9 @@ test "limit" (seed: u64, mut random: std.Tape) { assert random.pick(1000) * valu
         Some(root.parent().unwrap().join("ket-home")),
     )
     .unwrap();
-    wait_until(|| {
-        let status = observer.call_tool("ket_status", &json!({})).unwrap();
-        status["finality"]["p_1_alice"]["state"] == "rolled_back"
-    });
     let status = observer.call_tool("ket_status", &json!({})).unwrap();
-    let trace = &status["finality"]["p_1_alice"]["counterexample"];
+    assert_eq!(status["frontier"], "F0");
+    let trace = &status["counterexamples"]["p_1_alice"];
     assert_eq!(trace["runnerKind"], "blood-property", "{status}");
     assert_eq!(trace["seed"], "123");
     assert_eq!(trace["shrunk"], true);

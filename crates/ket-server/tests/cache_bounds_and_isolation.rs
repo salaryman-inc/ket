@@ -240,6 +240,7 @@ impl TenantPushState {
             track_heads: BTreeMap::new(),
             required_plugins: BTreeMap::new(),
             opaque_path_hashes: BTreeSet::new(),
+            format_activation: None,
         };
         let manifest = sha384_hex(&serde_json::to_vec(&inventory).unwrap());
         let signature = self
