@@ -1,23 +1,31 @@
-//! File-backed sectioned v3 search index (`seg-<hash>.v3.bin` + atomic pointer manifest
-//! `index.v1.bin`) with bounded positional block reads, per-block SHA-256 integrity checks,
-//! lazy module/file bucket loading, and byte-budget LRU caching.
+//! File-backed sectioned search index (`seg-<hash>.v4.bin` + legacy `seg-<hash>.v3.bin`
+//! via atomic pointer manifest `index.v1.bin`) with compact file/module directories,
+//! independently verifiable SHA-256 blocks, dedicated overflow posting sections, bounded
+//! positional block reads, byte-budget LRU caching, and structural read telemetry.
 
+use super::discovery::{matches_file_filter, matches_module_filter, normalize_rel_path};
 use super::search_index::{
-    BaseDocMeta, FileBucket, ModuleBucket, TrigramEntry, BASE_FORMAT_VERSION_V3, INDEX_MAGIC,
-    NONE_IDX, SEARCH_FLAG_EXTERNAL_SEG, SEARCH_FLAG_ZSTD, SEARCH_ZSTD_LEVEL,
+    BaseDocMeta, FileBucket, ModuleBucket, TrigramEntry, BASE_FORMAT_VERSION_V3,
+    BASE_FORMAT_VERSION_V4, INDEX_MAGIC, NONE_IDX, SEARCH_FLAG_EXTERNAL_SEG, SEARCH_FLAG_ZSTD,
+    SEARCH_ZSTD_LEVEL,
 };
 use crate::graph_store::PositionalFile;
-use ket_core::{BoundedArcLru, CacheMetricsSnapshot, NodeId, ArenaSpan, CompactStrArena, CompactStrArenaBuilder, WorkspaceCacheBudgets};
-use ket_crypto::fast_sha256;
+use ket_core::{
+    ArenaSpan, BoundedArcLru, CacheMetricsSnapshot, CompactStrArena, CompactStrArenaBuilder,
+    NodeId, SearchReadTelemetry, WorkspaceCacheBudgets,
+};
 use ket_crypto::persistence::{ensure_directory, sync_directory};
+use ket_crypto::{fast_sha256, CapabilityPolicy};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-const SEG_MAGIC: &[u8; 8] = b"KETSSEG3";
+const SEG_MAGIC_V3: &[u8; 8] = b"KETSSEG3";
+const SEG_MAGIC_V4: &[u8; 8] = b"KETSSEG4";
 const SEG_PREAMBLE_LEN: usize = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 8 + 32;
 const MAX_SEG_HEADER_COMP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEG_HEADER_UNCOMP_BYTES: usize = 64 * 1024 * 1024;
@@ -26,19 +34,45 @@ const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const DOC_BLOCK_SIZE: usize = 2048;
 const TRIGRAM_BLOCK_TARGET_BYTES: usize = 96 * 1024;
 
+/// Target uncompressed byte budget per partitioned file or module bucket block.
+pub(super) const BUCKET_BLOCK_TARGET_BYTES: usize = 32 * 1024;
+/// Maximum file or module entries per partitioned bucket block.
+pub(super) const BUCKET_BLOCK_MAX_ENTRIES: usize = 512;
+/// Encoded delta-varint posting size above which an individual file/module posting list
+/// is emitted as its own independently verifiable overflow section.
+pub(super) const OVERFLOW_POSTING_THRESHOLD_BYTES: usize = 4 * 1024;
+
+const POSTING_INLINE_RANGE: u8 = 0;
+const POSTING_INLINE_VARINT: u8 = 1;
+const POSTING_EXTERNAL_VARINT: u8 = 2;
+
+const MOD_RAW_EXPLICIT: u8 = 0;
+const MOD_RAW_SAME_AS_SLASH: u8 = 1;
+const MOD_RAW_DUNDER_FROM_SLASH: u8 = 2;
+
+const BUCKET_HEADER_FLAG_NON_CANONICAL_MOD_SLASH: u8 = 1 << 0;
+const BUCKET_HEADER_FLAG_NON_CANONICAL_FILE_SLASH: u8 = 1 << 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum SearchBucketKey {
-    Modules,
-    Files,
+    LegacyModules,
+    LegacyFiles,
+    ModuleBlock(usize),
+    FileBlock(usize),
+    ModuleOverflow(u32),
+    FileOverflow(u32),
 }
 
 #[derive(Debug)]
 enum SearchBucketEntry {
-    Modules(LoadedModules),
-    Files(LoadedFiles),
+    LegacyModules(LoadedModules),
+    LegacyFiles(LoadedFiles),
+    ModuleBlock(DecodedModuleBlock),
+    FileBlock(DecodedFileBlock),
+    OverflowPosting(DecodedOverflowPosting),
 }
 
-/// Pinned handle to cached module buckets keeping `BoundedArcLru` reader accounting exact.
+/// Pinned handle to legacy v3 cached module buckets keeping `BoundedArcLru` accounting exact.
 #[derive(Debug, Clone)]
 pub(super) struct LoadedModulesHandle(Arc<SearchBucketEntry>);
 
@@ -47,13 +81,13 @@ impl std::ops::Deref for LoadedModulesHandle {
 
     fn deref(&self) -> &Self::Target {
         match *self.0 {
-            SearchBucketEntry::Modules(ref m) => m,
-            SearchBucketEntry::Files(_) => unreachable!("LoadedModulesHandle holds Modules"),
+            SearchBucketEntry::LegacyModules(ref m) => m,
+            _ => unreachable!("LoadedModulesHandle holds LegacyModules"),
         }
     }
 }
 
-/// Pinned handle to cached file buckets keeping `BoundedArcLru` reader accounting exact.
+/// Pinned handle to legacy v3 cached file buckets keeping `BoundedArcLru` accounting exact.
 #[derive(Debug, Clone)]
 pub(super) struct LoadedFilesHandle(Arc<SearchBucketEntry>);
 
@@ -62,13 +96,58 @@ impl std::ops::Deref for LoadedFilesHandle {
 
     fn deref(&self) -> &Self::Target {
         match *self.0 {
-            SearchBucketEntry::Files(ref f) => f,
-            SearchBucketEntry::Modules(_) => unreachable!("LoadedFilesHandle holds Files"),
+            SearchBucketEntry::LegacyFiles(ref f) => f,
+            _ => unreachable!("LoadedFilesHandle holds LegacyFiles"),
         }
     }
 }
 
-/// Decoded module bucket section loaded lazily on first module filter or ACL check.
+/// Pinned handle to a cached v4 partitioned file block.
+#[derive(Debug, Clone)]
+pub(super) struct FileBlockHandle(Arc<SearchBucketEntry>);
+
+impl std::ops::Deref for FileBlockHandle {
+    type Target = DecodedFileBlock;
+
+    fn deref(&self) -> &Self::Target {
+        match *self.0 {
+            SearchBucketEntry::FileBlock(ref f) => f,
+            _ => unreachable!("FileBlockHandle holds FileBlock"),
+        }
+    }
+}
+
+/// Pinned handle to a cached v4 partitioned module block.
+#[derive(Debug, Clone)]
+pub(super) struct ModuleBlockHandle(Arc<SearchBucketEntry>);
+
+impl std::ops::Deref for ModuleBlockHandle {
+    type Target = DecodedModuleBlock;
+
+    fn deref(&self) -> &Self::Target {
+        match *self.0 {
+            SearchBucketEntry::ModuleBlock(ref m) => m,
+            _ => unreachable!("ModuleBlockHandle holds ModuleBlock"),
+        }
+    }
+}
+
+/// Pinned handle to a cached dedicated overflow posting list.
+#[derive(Debug, Clone)]
+pub(super) struct OverflowPostingHandle(Arc<SearchBucketEntry>);
+
+impl std::ops::Deref for OverflowPostingHandle {
+    type Target = DecodedOverflowPosting;
+
+    fn deref(&self) -> &Self::Target {
+        match *self.0 {
+            SearchBucketEntry::OverflowPosting(ref p) => p,
+            _ => unreachable!("OverflowPostingHandle holds OverflowPosting"),
+        }
+    }
+}
+
+/// Decoded legacy v3 module bucket section loaded lazily on first module filter or ACL check.
 #[derive(Debug)]
 pub(super) struct LoadedModules {
     pub(super) string_arena: Vec<u8>,
@@ -104,7 +183,7 @@ impl LoadedModules {
     }
 }
 
-/// Decoded file bucket section loaded lazily on first file filter.
+/// Decoded legacy v3 file bucket section loaded lazily on first file filter.
 #[derive(Debug)]
 pub(super) struct LoadedFiles {
     pub(super) string_arena: Vec<u8>,
@@ -132,6 +211,141 @@ impl LoadedFiles {
         let start = f.doc_ids_off as usize;
         &self.file_doc_ids[start..start + f.doc_ids_len as usize]
     }
+}
+
+/// Compact representation of a single file or module bucket's sorted `doc_id` posting list.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CompactPosting {
+    /// Contiguous range `[first_doc_id .. first_doc_id + doc_count)`.
+    InlineRange { first_doc_id: u32 },
+    /// Small non-contiguous delta-varint posting slice inside the block's `inline_posting_bytes`.
+    InlineVarint { byte_off: u32, byte_len: u32 },
+    /// Oversized non-contiguous posting list stored in its own independently verifiable section.
+    ExternalOverflow { overflow_idx: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FileBlockEntry {
+    pub(super) path_off: u32,
+    pub(super) path_len: u32,
+    pub(super) doc_count: u32,
+    pub(super) posting: CompactPosting,
+}
+
+/// Decoded v4 partitioned file block with self-contained string arena and compact inline postings.
+#[derive(Debug)]
+pub(super) struct DecodedFileBlock {
+    pub(super) first_file_idx: u32,
+    pub(super) string_arena: Vec<u8>,
+    pub(super) entries: Vec<FileBlockEntry>,
+    pub(super) inline_posting_bytes: Vec<u8>,
+}
+
+impl DecodedFileBlock {
+    #[inline]
+    pub(super) fn path(&self, entry: &FileBlockEntry) -> &str {
+        let start = entry.path_off as usize;
+        let end = start + entry.path_len as usize;
+        std::str::from_utf8(&self.string_arena[start..end]).unwrap_or("")
+    }
+
+    const fn approx_bytes(&self) -> usize {
+        self.string_arena.capacity()
+            + self.entries.capacity() * std::mem::size_of::<FileBlockEntry>()
+            + self.inline_posting_bytes.capacity()
+            + 128
+    }
+
+    fn append_inline_varint(&self, byte_off: u32, byte_len: u32, count: u32, out: &mut Vec<u32>) {
+        let start = byte_off as usize;
+        let bytes = &self.inline_posting_bytes[start..start + byte_len as usize];
+        decode_delta_varint_into(bytes, count, out);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ModuleBlockEntry {
+    pub(super) slash_off: u32,
+    pub(super) slash_len: u32,
+    pub(super) raw_off: u32,
+    pub(super) raw_len: u32,
+    pub(super) doc_count: u32,
+    pub(super) has_module_acl_nodes: bool,
+    pub(super) posting: CompactPosting,
+}
+
+/// Decoded v4 partitioned module block with self-contained string arena and compact inline postings.
+#[derive(Debug)]
+pub(super) struct DecodedModuleBlock {
+    pub(super) first_module_idx: u32,
+    pub(super) string_arena: Vec<u8>,
+    pub(super) entries: Vec<ModuleBlockEntry>,
+    pub(super) inline_posting_bytes: Vec<u8>,
+}
+
+impl DecodedModuleBlock {
+    #[inline]
+    pub(super) fn slash(&self, entry: &ModuleBlockEntry) -> &str {
+        let start = entry.slash_off as usize;
+        let end = start + entry.slash_len as usize;
+        std::str::from_utf8(&self.string_arena[start..end]).unwrap_or("")
+    }
+
+    #[inline]
+    pub(super) fn raw(&self, entry: &ModuleBlockEntry) -> &str {
+        let start = entry.raw_off as usize;
+        let end = start + entry.raw_len as usize;
+        std::str::from_utf8(&self.string_arena[start..end]).unwrap_or("")
+    }
+
+    const fn approx_bytes(&self) -> usize {
+        self.string_arena.capacity()
+            + self.entries.capacity() * std::mem::size_of::<ModuleBlockEntry>()
+            + self.inline_posting_bytes.capacity()
+            + 128
+    }
+
+    fn append_inline_varint(&self, byte_off: u32, byte_len: u32, count: u32, out: &mut Vec<u32>) {
+        let start = byte_off as usize;
+        let bytes = &self.inline_posting_bytes[start..start + byte_len as usize];
+        decode_delta_varint_into(bytes, count, out);
+    }
+}
+
+/// Decoded dedicated overflow posting section for a single oversized file or module entry.
+#[derive(Debug)]
+pub(super) struct DecodedOverflowPosting {
+    pub(super) doc_ids: Vec<u32>,
+}
+
+impl DecodedOverflowPosting {
+    const fn approx_bytes(&self) -> usize {
+        self.doc_ids.capacity() * 4 + 64
+    }
+}
+
+/// Matched entry reference produced by partitioned file/module filter planning.
+#[derive(Debug, Clone)]
+pub(super) enum PartitionedFilterPlan {
+    All,
+    AnyPresent,
+    Empty,
+    SingleFile {
+        idx: u32,
+        doc_count: u32,
+        posting: CompactPosting,
+        block: FileBlockHandle,
+    },
+    SingleModule {
+        idx: u32,
+        doc_count: u32,
+        posting: CompactPosting,
+        block: ModuleBlockHandle,
+    },
+    Many {
+        indices: Vec<u32>,
+        doc_count: usize,
+    },
 }
 
 /// Decoded block of up to `DOC_BLOCK_SIZE` consecutive base documents with a self-contained string arena.
@@ -229,6 +443,25 @@ struct SectionDesc {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct ModuleBlockDesc {
+    first_module_idx: u32,
+    module_count: u32,
+    first_slash: ArenaSpan,
+    last_slash: ArenaSpan,
+    has_any_acl_nodes: bool,
+    desc: SectionDesc,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FileBlockDesc {
+    first_file_idx: u32,
+    file_count: u32,
+    first_path: ArenaSpan,
+    last_path: ArenaSpan,
+    desc: SectionDesc,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct DocBlockDesc {
     first_doc_id: u32,
     doc_count: u32,
@@ -245,9 +478,47 @@ struct TrigramBlockDesc {
     desc: SectionDesc,
 }
 
-/// Header metadata unpacked from a verified v3 search index segment.
 #[derive(Debug)]
-pub(super) struct OpenedV3Segment {
+enum BucketStorage {
+    LegacyMonolithic {
+        modules_section: Option<SectionDesc>,
+        files_section: Option<SectionDesc>,
+    },
+    Partitioned {
+        has_non_canonical_module_slash: bool,
+        has_non_canonical_file_slash: bool,
+        module_dir_arena: CompactStrArena,
+        module_blocks: Vec<ModuleBlockDesc>,
+        module_overflow_sections: Vec<SectionDesc>,
+        file_dir_arena: CompactStrArena,
+        file_blocks: Vec<FileBlockDesc>,
+        file_overflow_sections: Vec<SectionDesc>,
+    },
+}
+
+#[derive(Debug, Default)]
+struct SearchReadCounters {
+    file_block_hits: AtomicU64,
+    file_blocks_read: AtomicU64,
+    file_disk_bytes_read: AtomicU64,
+    file_decoded_bytes_read: AtomicU64,
+    module_block_hits: AtomicU64,
+    module_blocks_read: AtomicU64,
+    module_disk_bytes_read: AtomicU64,
+    module_decoded_bytes_read: AtomicU64,
+    overflow_posting_hits: AtomicU64,
+    overflow_postings_read: AtomicU64,
+    overflow_disk_bytes_read: AtomicU64,
+    overflow_decoded_bytes_read: AtomicU64,
+    doc_blocks_read: AtomicU64,
+    doc_disk_bytes_read: AtomicU64,
+    trigram_blocks_read: AtomicU64,
+    trigram_disk_bytes_read: AtomicU64,
+}
+
+/// Header metadata unpacked from a verified v3 or v4 search index segment.
+#[derive(Debug)]
+pub(super) struct OpenedBackedSegment {
     pub(super) base_merkle_root: String,
     pub(super) doc_count: usize,
     pub(super) bitset_word_len: usize,
@@ -270,22 +541,125 @@ pub(super) struct BackedBaseSegment {
     scope_count: usize,
     module_count: usize,
     file_count: usize,
-    modules_section: Option<SectionDesc>,
-    files_section: Option<SectionDesc>,
+    buckets: BucketStorage,
     doc_dir_arena: CompactStrArena,
     doc_blocks: Vec<DocBlockDesc>,
     trigram_blocks: Vec<TrigramBlockDesc>,
     bucket_cache: Mutex<BoundedArcLru<SearchBucketKey, SearchBucketEntry>>,
     doc_cache: Mutex<BoundedArcLru<usize, DecodedDocBlock>>,
     trigram_cache: Mutex<BoundedArcLru<usize, DecodedTrigramBlock>>,
+    counters: SearchReadCounters,
 }
 
 impl BackedBaseSegment {
+    pub(super) const fn is_partitioned(&self) -> bool {
+        matches!(self.buckets, BucketStorage::Partitioned { .. })
+    }
+
+    #[cfg(test)]
+    pub(super) const fn file_block_count(&self) -> usize {
+        match &self.buckets {
+            BucketStorage::LegacyMonolithic { files_section, .. } => match files_section {
+                Some(_) => 1,
+                None => 0,
+            },
+            BucketStorage::Partitioned { file_blocks, .. } => file_blocks.len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn module_block_count(&self) -> usize {
+        match &self.buckets {
+            BucketStorage::LegacyMonolithic {
+                modules_section, ..
+            } => match modules_section {
+                Some(_) => 1,
+                None => 0,
+            },
+            BucketStorage::Partitioned { module_blocks, .. } => module_blocks.len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn file_overflow_count(&self) -> usize {
+        match &self.buckets {
+            BucketStorage::LegacyMonolithic { .. } => 0,
+            BucketStorage::Partitioned {
+                file_overflow_sections,
+                ..
+            } => file_overflow_sections.len(),
+        }
+    }
+
     pub(super) const fn directory_bytes(&self) -> u64 {
         let doc_dir = self.doc_dir_arena.byte_len()
-            + self.doc_blocks.len() * std::mem::size_of::<DocBlockDesc>();
+            + self.doc_blocks.capacity() * std::mem::size_of::<DocBlockDesc>();
         let tg_dir = self.trigram_blocks.capacity() * std::mem::size_of::<TrigramBlockDesc>();
-        (std::mem::size_of::<Self>() + doc_dir + tg_dir) as u64
+        let bucket_dir = match &self.buckets {
+            BucketStorage::LegacyMonolithic { .. } => 0,
+            BucketStorage::Partitioned {
+                module_dir_arena,
+                module_blocks,
+                module_overflow_sections,
+                file_dir_arena,
+                file_blocks,
+                file_overflow_sections,
+                ..
+            } => {
+                module_dir_arena.byte_len()
+                    + module_blocks.capacity() * std::mem::size_of::<ModuleBlockDesc>()
+                    + module_overflow_sections.capacity() * std::mem::size_of::<SectionDesc>()
+                    + file_dir_arena.byte_len()
+                    + file_blocks.capacity() * std::mem::size_of::<FileBlockDesc>()
+                    + file_overflow_sections.capacity() * std::mem::size_of::<SectionDesc>()
+            }
+        };
+        (std::mem::size_of::<Self>() + doc_dir + tg_dir + bucket_dir) as u64
+    }
+
+    pub(super) fn read_telemetry(&self) -> SearchReadTelemetry {
+        let (bucket_reloads, bucket_oversized_bypasses) = {
+            let cache = self
+                .bucket_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (cache.reloads(), cache.oversized_bypasses())
+        };
+        SearchReadTelemetry {
+            file_block_hits: self.counters.file_block_hits.load(Ordering::Relaxed),
+            file_blocks_read: self.counters.file_blocks_read.load(Ordering::Relaxed),
+            file_disk_bytes_read: self.counters.file_disk_bytes_read.load(Ordering::Relaxed),
+            file_decoded_bytes_read: self
+                .counters
+                .file_decoded_bytes_read
+                .load(Ordering::Relaxed),
+            module_block_hits: self.counters.module_block_hits.load(Ordering::Relaxed),
+            module_blocks_read: self.counters.module_blocks_read.load(Ordering::Relaxed),
+            module_disk_bytes_read: self.counters.module_disk_bytes_read.load(Ordering::Relaxed),
+            module_decoded_bytes_read: self
+                .counters
+                .module_decoded_bytes_read
+                .load(Ordering::Relaxed),
+            overflow_posting_hits: self.counters.overflow_posting_hits.load(Ordering::Relaxed),
+            overflow_postings_read: self.counters.overflow_postings_read.load(Ordering::Relaxed),
+            overflow_disk_bytes_read: self
+                .counters
+                .overflow_disk_bytes_read
+                .load(Ordering::Relaxed),
+            overflow_decoded_bytes_read: self
+                .counters
+                .overflow_decoded_bytes_read
+                .load(Ordering::Relaxed),
+            doc_blocks_read: self.counters.doc_blocks_read.load(Ordering::Relaxed),
+            doc_disk_bytes_read: self.counters.doc_disk_bytes_read.load(Ordering::Relaxed),
+            trigram_blocks_read: self.counters.trigram_blocks_read.load(Ordering::Relaxed),
+            trigram_disk_bytes_read: self
+                .counters
+                .trigram_disk_bytes_read
+                .load(Ordering::Relaxed),
+            bucket_reloads,
+            bucket_oversized_bypasses,
+        }
     }
 
     pub(super) fn apply_cache_budgets(&self, budgets: &WorkspaceCacheBudgets) {
@@ -364,20 +738,38 @@ impl BackedBaseSegment {
         decompress_search_block(self.flags, &comp, desc.uncomp_len as usize)
     }
 
-    pub(super) fn load_modules(&self) -> Result<LoadedModulesHandle, String> {
+    pub(super) fn load_legacy_modules(&self) -> Result<LoadedModulesHandle, String> {
+        let BucketStorage::LegacyMonolithic {
+            modules_section, ..
+        } = &self.buckets
+        else {
+            return Err("load_legacy_modules called on partitioned v4 segment".into());
+        };
         {
             let mut cache = self
                 .bucket_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.get(&SearchBucketKey::Modules) {
+            if let Some(hit) = cache.get(&SearchBucketKey::LegacyModules) {
+                self.counters
+                    .module_block_hits
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(LoadedModulesHandle(hit));
             }
         }
         let t0 = Instant::now();
-        let (loaded, raw_len) = if let Some(desc) = self.modules_section {
+        let (loaded, raw_len) = if let Some(desc) = *modules_section {
             let raw = self.read_verified_section(desc)?;
             let raw_len = raw.len() as u64;
+            self.counters
+                .module_blocks_read
+                .fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .module_disk_bytes_read
+                .fetch_add(u64::from(desc.comp_len), Ordering::Relaxed);
+            self.counters
+                .module_decoded_bytes_read
+                .fetch_add(raw_len, Ordering::Relaxed);
             (parse_modules_section(&raw, self.doc_count)?, raw_len)
         } else {
             (
@@ -394,30 +786,49 @@ impl BackedBaseSegment {
             + loaded.modules.capacity() * std::mem::size_of::<ModuleBucket>()
             + loaded.module_doc_ids.capacity() * 4
             + 128;
-        let entry_arc = Arc::new(SearchBucketEntry::Modules(loaded));
+        let entry_arc = Arc::new(SearchBucketEntry::LegacyModules(loaded));
         let mut cache = self
             .bucket_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&SearchBucketKey::Modules, raw_len, elapsed_us);
-        cache.insert(SearchBucketKey::Modules, Arc::clone(&entry_arc), approx_bytes);
+        cache.record_miss(&SearchBucketKey::LegacyModules, raw_len, elapsed_us);
+        cache.insert(
+            SearchBucketKey::LegacyModules,
+            Arc::clone(&entry_arc),
+            approx_bytes,
+        );
         Ok(LoadedModulesHandle(entry_arc))
     }
 
-    pub(super) fn load_files(&self) -> Result<LoadedFilesHandle, String> {
+    pub(super) fn load_legacy_files(&self) -> Result<LoadedFilesHandle, String> {
+        let BucketStorage::LegacyMonolithic { files_section, .. } = &self.buckets else {
+            return Err("load_legacy_files called on partitioned v4 segment".into());
+        };
         {
             let mut cache = self
                 .bucket_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.get(&SearchBucketKey::Files) {
+            if let Some(hit) = cache.get(&SearchBucketKey::LegacyFiles) {
+                self.counters
+                    .file_block_hits
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(LoadedFilesHandle(hit));
             }
         }
         let t0 = Instant::now();
-        let (loaded, raw_len) = if let Some(desc) = self.files_section {
+        let (loaded, raw_len) = if let Some(desc) = *files_section {
             let raw = self.read_verified_section(desc)?;
             let raw_len = raw.len() as u64;
+            self.counters
+                .file_blocks_read
+                .fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .file_disk_bytes_read
+                .fetch_add(u64::from(desc.comp_len), Ordering::Relaxed);
+            self.counters
+                .file_decoded_bytes_read
+                .fetch_add(raw_len, Ordering::Relaxed);
             (parse_files_section(&raw, self.doc_count)?, raw_len)
         } else {
             (
@@ -434,14 +845,753 @@ impl BackedBaseSegment {
             + loaded.files.capacity() * std::mem::size_of::<FileBucket>()
             + loaded.file_doc_ids.capacity() * 4
             + 128;
-        let entry_arc = Arc::new(SearchBucketEntry::Files(loaded));
+        let entry_arc = Arc::new(SearchBucketEntry::LegacyFiles(loaded));
         let mut cache = self
             .bucket_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&SearchBucketKey::Files, raw_len, elapsed_us);
-        cache.insert(SearchBucketKey::Files, Arc::clone(&entry_arc), approx_bytes);
+        cache.record_miss(&SearchBucketKey::LegacyFiles, raw_len, elapsed_us);
+        cache.insert(
+            SearchBucketKey::LegacyFiles,
+            Arc::clone(&entry_arc),
+            approx_bytes,
+        );
         Ok(LoadedFilesHandle(entry_arc))
+    }
+
+    pub(super) fn load_file_block(&self, block_idx: usize) -> Result<FileBlockHandle, String> {
+        let BucketStorage::Partitioned {
+            file_dir_arena,
+            file_blocks,
+            file_overflow_sections,
+            ..
+        } = &self.buckets
+        else {
+            return Err("load_file_block called on non-partitioned segment".into());
+        };
+        let key = SearchBucketKey::FileBlock(block_idx);
+        {
+            let mut cache = self
+                .bucket_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(&key) {
+                self.counters
+                    .file_block_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(FileBlockHandle(hit));
+            }
+        }
+        let bdesc = file_blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("File block {block_idx} out of range"))?;
+        let t0 = Instant::now();
+        let raw = self.read_verified_section(bdesc.desc)?;
+        let raw_len = raw.len() as u64;
+        self.counters
+            .file_blocks_read
+            .fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .file_disk_bytes_read
+            .fetch_add(u64::from(bdesc.desc.comp_len), Ordering::Relaxed);
+        self.counters
+            .file_decoded_bytes_read
+            .fetch_add(raw_len, Ordering::Relaxed);
+        let decoded = parse_file_block(
+            &raw,
+            bdesc.first_file_idx,
+            bdesc.file_count as usize,
+            file_dir_arena.get(bdesc.first_path),
+            file_dir_arena.get(bdesc.last_path),
+            self.doc_count,
+            file_overflow_sections.len(),
+        )?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let approx_bytes = decoded.approx_bytes();
+        let entry_arc = Arc::new(SearchBucketEntry::FileBlock(decoded));
+        let mut cache = self
+            .bucket_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.record_miss(&key, raw_len, elapsed_us);
+        cache.insert(key, Arc::clone(&entry_arc), approx_bytes);
+        Ok(FileBlockHandle(entry_arc))
+    }
+
+    pub(super) fn load_module_block(&self, block_idx: usize) -> Result<ModuleBlockHandle, String> {
+        let BucketStorage::Partitioned {
+            module_dir_arena,
+            module_blocks,
+            module_overflow_sections,
+            ..
+        } = &self.buckets
+        else {
+            return Err("load_module_block called on non-partitioned segment".into());
+        };
+        let key = SearchBucketKey::ModuleBlock(block_idx);
+        {
+            let mut cache = self
+                .bucket_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(&key) {
+                self.counters
+                    .module_block_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(ModuleBlockHandle(hit));
+            }
+        }
+        let bdesc = module_blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("Module block {block_idx} out of range"))?;
+        let t0 = Instant::now();
+        let raw = self.read_verified_section(bdesc.desc)?;
+        let raw_len = raw.len() as u64;
+        self.counters
+            .module_blocks_read
+            .fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .module_disk_bytes_read
+            .fetch_add(u64::from(bdesc.desc.comp_len), Ordering::Relaxed);
+        self.counters
+            .module_decoded_bytes_read
+            .fetch_add(raw_len, Ordering::Relaxed);
+        let decoded = parse_module_block(
+            &raw,
+            bdesc.first_module_idx,
+            bdesc.module_count as usize,
+            module_dir_arena.get(bdesc.first_slash),
+            module_dir_arena.get(bdesc.last_slash),
+            self.doc_count,
+            module_overflow_sections.len(),
+        )?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let approx_bytes = decoded.approx_bytes();
+        let entry_arc = Arc::new(SearchBucketEntry::ModuleBlock(decoded));
+        let mut cache = self
+            .bucket_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.record_miss(&key, raw_len, elapsed_us);
+        cache.insert(key, Arc::clone(&entry_arc), approx_bytes);
+        Ok(ModuleBlockHandle(entry_arc))
+    }
+
+    pub(super) fn load_file_overflow(
+        &self,
+        overflow_idx: u32,
+    ) -> Result<OverflowPostingHandle, String> {
+        let BucketStorage::Partitioned {
+            file_overflow_sections,
+            ..
+        } = &self.buckets
+        else {
+            return Err("load_file_overflow called on non-partitioned segment".into());
+        };
+        let desc = *file_overflow_sections
+            .get(overflow_idx as usize)
+            .ok_or_else(|| format!("File overflow section {overflow_idx} out of range"))?;
+        self.load_overflow_section(SearchBucketKey::FileOverflow(overflow_idx), desc)
+    }
+
+    pub(super) fn load_module_overflow(
+        &self,
+        overflow_idx: u32,
+    ) -> Result<OverflowPostingHandle, String> {
+        let BucketStorage::Partitioned {
+            module_overflow_sections,
+            ..
+        } = &self.buckets
+        else {
+            return Err("load_module_overflow called on non-partitioned segment".into());
+        };
+        let desc = *module_overflow_sections
+            .get(overflow_idx as usize)
+            .ok_or_else(|| format!("Module overflow section {overflow_idx} out of range"))?;
+        self.load_overflow_section(SearchBucketKey::ModuleOverflow(overflow_idx), desc)
+    }
+
+    fn load_overflow_section(
+        &self,
+        key: SearchBucketKey,
+        desc: SectionDesc,
+    ) -> Result<OverflowPostingHandle, String> {
+        {
+            let mut cache = self
+                .bucket_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get(&key) {
+                self.counters
+                    .overflow_posting_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(OverflowPostingHandle(hit));
+            }
+        }
+        let t0 = Instant::now();
+        let raw = self.read_verified_section(desc)?;
+        let raw_len = raw.len() as u64;
+        self.counters
+            .overflow_postings_read
+            .fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .overflow_disk_bytes_read
+            .fetch_add(u64::from(desc.comp_len), Ordering::Relaxed);
+        self.counters
+            .overflow_decoded_bytes_read
+            .fetch_add(raw_len, Ordering::Relaxed);
+        let decoded = parse_overflow_posting_section(&raw, self.doc_count)?;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        let approx_bytes = decoded.approx_bytes();
+        let entry_arc = Arc::new(SearchBucketEntry::OverflowPosting(decoded));
+        let mut cache = self
+            .bucket_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.record_miss(&key, raw_len, elapsed_us);
+        cache.insert(key, Arc::clone(&entry_arc), approx_bytes);
+        Ok(OverflowPostingHandle(entry_arc))
+    }
+
+    /// Plan a file filter directly against the compact v4 file directory, reading only blocks
+    /// that can contain matching paths. Returns `Ok(None)` for legacy v3 segments.
+    pub(super) fn plan_file_filter_partitioned(
+        &self,
+        pattern: Option<&str>,
+    ) -> Result<Option<PartitionedFilterPlan>, String> {
+        let BucketStorage::Partitioned {
+            has_non_canonical_file_slash,
+            file_dir_arena,
+            file_blocks,
+            ..
+        } = &self.buckets
+        else {
+            return Ok(None);
+        };
+        let Some(pat_in) = pattern else {
+            return Ok(Some(PartitionedFilterPlan::All));
+        };
+        let pat_raw = normalize_rel_path(pat_in);
+        if pat_raw.is_empty() || pat_raw == "*" || pat_raw == "**" {
+            return Ok(Some(PartitionedFilterPlan::All));
+        }
+
+        if pat_raw.contains('*') || pat_raw.contains('?') {
+            if file_blocks.is_empty() {
+                return Ok(Some(PartitionedFilterPlan::Empty));
+            }
+            let can_narrow = pat_raw.contains('/')
+                && !pat_raw.starts_with('/')
+                && !pat_raw.contains("//")
+                && !*has_non_canonical_file_slash;
+            let stop_prefix: Option<&str> = if can_narrow {
+                let first_wild = pat_raw.find(['*', '?']).unwrap_or(0);
+                let lit = pat_raw[..first_wild].trim_end_matches('/');
+                (!lit.is_empty()).then_some(lit)
+            } else {
+                None
+            };
+            let start_block = stop_prefix.map_or(0, |lit| {
+                file_blocks.partition_point(|b| file_dir_arena.get(b.last_path) < lit)
+            });
+
+            let mut single: Option<(u32, u32, CompactPosting, FileBlockHandle)> = None;
+            let mut indices: Vec<u32> = Vec::new();
+            let mut doc_count = 0usize;
+
+            for (b_idx, bdesc) in file_blocks.iter().enumerate().skip(start_block) {
+                if let Some(pref) = stop_prefix {
+                    let first = file_dir_arena.get(bdesc.first_path);
+                    if first >= pref && !first.starts_with(pref) {
+                        break;
+                    }
+                }
+                let block = self.load_file_block(b_idx)?;
+                let scan_start = stop_prefix.map_or(0, |lit| {
+                    block.entries.partition_point(|e| block.path(e) < lit)
+                });
+                for (local_idx, entry) in block.entries.iter().enumerate().skip(scan_start) {
+                    let p = block.path(entry);
+                    if let Some(pref) = stop_prefix {
+                        if !p.starts_with(pref) {
+                            break;
+                        }
+                    }
+                    if matches_file_filter(&pat_raw, Some(p)) {
+                        let global_idx = bdesc.first_file_idx + local_idx as u32;
+                        record_file_match(
+                            &mut single,
+                            &mut indices,
+                            &mut doc_count,
+                            global_idx,
+                            entry,
+                            &block,
+                        );
+                    }
+                }
+                if let Some(pref) = stop_prefix {
+                    let last = file_dir_arena.get(bdesc.last_path);
+                    if last >= pref && !last.starts_with(pref) {
+                        break;
+                    }
+                }
+            }
+            return Ok(Some(finalize_file_plan(single, indices, doc_count)));
+        }
+
+        let trimmed = pat_raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Ok(Some(PartitionedFilterPlan::AnyPresent));
+        }
+        if file_blocks.is_empty() {
+            return Ok(Some(PartitionedFilterPlan::Empty));
+        }
+
+        let mut single: Option<(u32, u32, CompactPosting, FileBlockHandle)> = None;
+        let mut indices: Vec<u32> = Vec::new();
+        let mut doc_count = 0usize;
+        let mut cached_block: Option<(usize, FileBlockHandle)> = None;
+
+        if !pat_raw.ends_with('/') {
+            let b_idx = file_blocks.partition_point(|b| file_dir_arena.get(b.last_path) < trimmed);
+            if b_idx < file_blocks.len() && file_dir_arena.get(file_blocks[b_idx].first_path) <= trimmed
+            {
+                let block = self.load_file_block(b_idx)?;
+                if let Ok(local_idx) = block.entries.binary_search_by(|e| block.path(e).cmp(trimmed)) {
+                    let entry = &block.entries[local_idx];
+                    let global_idx = file_blocks[b_idx].first_file_idx + local_idx as u32;
+                    record_file_match(
+                        &mut single,
+                        &mut indices,
+                        &mut doc_count,
+                        global_idx,
+                        entry,
+                        &block,
+                    );
+                }
+                cached_block = Some((b_idx, block));
+            }
+        }
+
+        let prefix = format!("{trimmed}/");
+        let start_block =
+            file_blocks.partition_point(|b| file_dir_arena.get(b.last_path) < prefix.as_str());
+        for (b_idx, bdesc) in file_blocks.iter().enumerate().skip(start_block) {
+            let first = file_dir_arena.get(bdesc.first_path);
+            if first >= prefix.as_str() && !first.starts_with(&prefix) {
+                break;
+            }
+            let block = match &cached_block {
+                Some((cid, handle)) if *cid == b_idx => handle.clone(),
+                _ => self.load_file_block(b_idx)?,
+            };
+            let mut local_idx = block
+                .entries
+                .partition_point(|e| block.path(e) < prefix.as_str());
+            while local_idx < block.entries.len()
+                && block.path(&block.entries[local_idx]).starts_with(&prefix)
+            {
+                let entry = &block.entries[local_idx];
+                let global_idx = bdesc.first_file_idx + local_idx as u32;
+                record_file_match(
+                    &mut single,
+                    &mut indices,
+                    &mut doc_count,
+                    global_idx,
+                    entry,
+                    &block,
+                );
+                local_idx += 1;
+            }
+            let last = file_dir_arena.get(bdesc.last_path);
+            if last >= prefix.as_str() && !last.starts_with(&prefix) {
+                break;
+            }
+        }
+
+        Ok(Some(finalize_file_plan(single, indices, doc_count)))
+    }
+
+    /// Plan a module filter directly against the compact v4 module directory, reading only blocks
+    /// that can contain matching modules. Returns `Ok(None)` for legacy v3 segments.
+    pub(super) fn plan_module_filter_partitioned(
+        &self,
+        pattern: Option<&str>,
+    ) -> Result<Option<PartitionedFilterPlan>, String> {
+        let BucketStorage::Partitioned {
+            has_non_canonical_module_slash,
+            module_dir_arena,
+            module_blocks,
+            ..
+        } = &self.buckets
+        else {
+            return Ok(None);
+        };
+        let Some(pat_raw_in) = pattern else {
+            return Ok(Some(PartitionedFilterPlan::All));
+        };
+        let pat_raw = pat_raw_in.trim();
+        if pat_raw.is_empty() || pat_raw == "*" || pat_raw == "**" {
+            return Ok(Some(PartitionedFilterPlan::All));
+        }
+        let pat_slash = pat_raw.replace("::", "/").replace("__", "/");
+
+        if pat_raw.contains('*') || pat_raw.contains('?') {
+            if module_blocks.is_empty() {
+                return Ok(Some(PartitionedFilterPlan::Empty));
+            }
+            let can_narrow = !pat_raw.contains("::")
+                && !pat_slash.starts_with('/')
+                && !pat_slash.contains("//")
+                && !*has_non_canonical_module_slash;
+            let stop_prefix: Option<String> = if can_narrow {
+                let first_wild = pat_raw.find(['*', '?']).unwrap_or(0);
+                let raw_prefix = &pat_raw[..first_wild];
+                if raw_prefix.ends_with('_') {
+                    None
+                } else {
+                    let slash_prefix = raw_prefix.replace("__", "/");
+                    let lit = slash_prefix.trim_end_matches('/');
+                    (!lit.is_empty()).then(|| lit.to_owned())
+                }
+            } else {
+                None
+            };
+            let start_block = stop_prefix.as_deref().map_or(0, |lit| {
+                module_blocks.partition_point(|b| module_dir_arena.get(b.last_slash) < lit)
+            });
+
+            let mut single: Option<(u32, u32, CompactPosting, ModuleBlockHandle)> = None;
+            let mut indices: Vec<u32> = Vec::new();
+            let mut doc_count = 0usize;
+
+            for (b_idx, bdesc) in module_blocks.iter().enumerate().skip(start_block) {
+                if let Some(pref) = stop_prefix.as_deref() {
+                    let first = module_dir_arena.get(bdesc.first_slash);
+                    if first >= pref && !first.starts_with(pref) {
+                        break;
+                    }
+                }
+                let block = self.load_module_block(b_idx)?;
+                let scan_start = stop_prefix.as_deref().map_or(0, |lit| {
+                    block.entries.partition_point(|e| block.slash(e) < lit)
+                });
+                for (local_idx, entry) in block.entries.iter().enumerate().skip(scan_start) {
+                    if let Some(pref) = stop_prefix.as_deref() {
+                        if !block.slash(entry).starts_with(pref) {
+                            break;
+                        }
+                    }
+                    if matches_module_filter(pat_raw, block.raw(entry)) {
+                        let global_idx = bdesc.first_module_idx + local_idx as u32;
+                        record_module_match(
+                            &mut single,
+                            &mut indices,
+                            &mut doc_count,
+                            global_idx,
+                            entry,
+                            &block,
+                        );
+                    }
+                }
+                if let Some(pref) = stop_prefix.as_deref() {
+                    let last = module_dir_arena.get(bdesc.last_slash);
+                    if last >= pref && !last.starts_with(pref) {
+                        break;
+                    }
+                }
+            }
+            return Ok(Some(finalize_module_plan(single, indices, doc_count)));
+        }
+
+        let trimmed = pat_slash.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Ok(Some(PartitionedFilterPlan::All));
+        }
+        if module_blocks.is_empty() {
+            return Ok(Some(PartitionedFilterPlan::Empty));
+        }
+
+        let mut single: Option<(u32, u32, CompactPosting, ModuleBlockHandle)> = None;
+        let mut indices: Vec<u32> = Vec::new();
+        let mut doc_count = 0usize;
+        let mut cached_block: Option<(usize, ModuleBlockHandle)> = None;
+
+        let mut eq_b_idx =
+            module_blocks.partition_point(|b| module_dir_arena.get(b.last_slash) < trimmed);
+        while eq_b_idx < module_blocks.len()
+            && module_dir_arena.get(module_blocks[eq_b_idx].first_slash) <= trimmed
+        {
+            let block = self.load_module_block(eq_b_idx)?;
+            let mut local_idx = block.entries.partition_point(|e| block.slash(e) < trimmed);
+            while local_idx < block.entries.len()
+                && block.slash(&block.entries[local_idx]) == trimmed
+            {
+                let entry = &block.entries[local_idx];
+                let global_idx = module_blocks[eq_b_idx].first_module_idx + local_idx as u32;
+                record_module_match(
+                    &mut single,
+                    &mut indices,
+                    &mut doc_count,
+                    global_idx,
+                    entry,
+                    &block,
+                );
+                local_idx += 1;
+            }
+            cached_block = Some((eq_b_idx, block));
+            eq_b_idx += 1;
+        }
+
+        let prefix = format!("{trimmed}/");
+        let start_block =
+            module_blocks.partition_point(|b| module_dir_arena.get(b.last_slash) < prefix.as_str());
+        for (b_idx, bdesc) in module_blocks.iter().enumerate().skip(start_block) {
+            let first = module_dir_arena.get(bdesc.first_slash);
+            if first >= prefix.as_str() && !first.starts_with(&prefix) {
+                break;
+            }
+            let block = match &cached_block {
+                Some((cid, handle)) if *cid == b_idx => handle.clone(),
+                _ => self.load_module_block(b_idx)?,
+            };
+            let mut local_idx = block
+                .entries
+                .partition_point(|e| block.slash(e) < prefix.as_str());
+            while local_idx < block.entries.len()
+                && block.slash(&block.entries[local_idx]).starts_with(&prefix)
+            {
+                let entry = &block.entries[local_idx];
+                let global_idx = bdesc.first_module_idx + local_idx as u32;
+                record_module_match(
+                    &mut single,
+                    &mut indices,
+                    &mut doc_count,
+                    global_idx,
+                    entry,
+                    &block,
+                );
+                local_idx += 1;
+            }
+            let last = module_dir_arena.get(bdesc.last_slash);
+            if last >= prefix.as_str() && !last.starts_with(&prefix) {
+                break;
+            }
+        }
+
+        Ok(Some(finalize_module_plan(single, indices, doc_count)))
+    }
+
+    pub(super) fn materialize_file_docs_partitioned(
+        &self,
+        plan: &PartitionedFilterPlan,
+    ) -> Result<Vec<u32>, String> {
+        let BucketStorage::Partitioned { file_blocks, .. } = &self.buckets else {
+            return Err("materialize_file_docs_partitioned called on non-partitioned segment".into());
+        };
+        match plan {
+            PartitionedFilterPlan::SingleFile {
+                doc_count,
+                posting,
+                block,
+                ..
+            } => {
+                let mut out = Vec::with_capacity(*doc_count as usize);
+                match *posting {
+                    CompactPosting::InlineRange { first_doc_id } => {
+                        out.extend(first_doc_id..first_doc_id + *doc_count);
+                    }
+                    CompactPosting::InlineVarint { byte_off, byte_len } => {
+                        block.append_inline_varint(byte_off, byte_len, *doc_count, &mut out);
+                    }
+                    CompactPosting::ExternalOverflow { overflow_idx } => {
+                        let ov = self.load_file_overflow(overflow_idx)?;
+                        out.extend_from_slice(&ov.doc_ids);
+                    }
+                }
+                Ok(out)
+            }
+            PartitionedFilterPlan::Many { indices, doc_count } => {
+                let mut out = Vec::with_capacity(*doc_count);
+                let mut cur_block: Option<(usize, FileBlockHandle)> = None;
+                for &file_idx in indices {
+                    let b_idx = file_blocks
+                        .partition_point(|b| b.first_file_idx + b.file_count <= file_idx);
+                    let block = match &cur_block {
+                        Some((cid, handle)) if *cid == b_idx => handle.clone(),
+                        _ => {
+                            let h = self.load_file_block(b_idx)?;
+                            cur_block = Some((b_idx, h.clone()));
+                            h
+                        }
+                    };
+                    let local_idx = (file_idx - block.first_file_idx) as usize;
+                    let entry = &block.entries[local_idx];
+                    match entry.posting {
+                        CompactPosting::InlineRange { first_doc_id } => {
+                            out.extend(first_doc_id..first_doc_id + entry.doc_count);
+                        }
+                        CompactPosting::InlineVarint { byte_off, byte_len } => {
+                            block.append_inline_varint(
+                                byte_off,
+                                byte_len,
+                                entry.doc_count,
+                                &mut out,
+                            );
+                        }
+                        CompactPosting::ExternalOverflow { overflow_idx } => {
+                            let ov = self.load_file_overflow(overflow_idx)?;
+                            out.extend_from_slice(&ov.doc_ids);
+                        }
+                    }
+                }
+                if indices.len() > 1 {
+                    out.sort_unstable();
+                }
+                Ok(out)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub(super) fn materialize_module_docs_partitioned(
+        &self,
+        plan: &PartitionedFilterPlan,
+    ) -> Result<Vec<u32>, String> {
+        let BucketStorage::Partitioned { module_blocks, .. } = &self.buckets else {
+            return Err(
+                "materialize_module_docs_partitioned called on non-partitioned segment".into(),
+            );
+        };
+        match plan {
+            PartitionedFilterPlan::SingleModule {
+                doc_count,
+                posting,
+                block,
+                ..
+            } => {
+                let mut out = Vec::with_capacity(*doc_count as usize);
+                match *posting {
+                    CompactPosting::InlineRange { first_doc_id } => {
+                        out.extend(first_doc_id..first_doc_id + *doc_count);
+                    }
+                    CompactPosting::InlineVarint { byte_off, byte_len } => {
+                        block.append_inline_varint(byte_off, byte_len, *doc_count, &mut out);
+                    }
+                    CompactPosting::ExternalOverflow { overflow_idx } => {
+                        let ov = self.load_module_overflow(overflow_idx)?;
+                        out.extend_from_slice(&ov.doc_ids);
+                    }
+                }
+                Ok(out)
+            }
+            PartitionedFilterPlan::Many { indices, doc_count } => {
+                let mut out = Vec::with_capacity(*doc_count);
+                let mut cur_block: Option<(usize, ModuleBlockHandle)> = None;
+                for &mod_idx in indices {
+                    let b_idx = module_blocks
+                        .partition_point(|b| b.first_module_idx + b.module_count <= mod_idx);
+                    let block = match &cur_block {
+                        Some((cid, handle)) if *cid == b_idx => handle.clone(),
+                        _ => {
+                            let h = self.load_module_block(b_idx)?;
+                            cur_block = Some((b_idx, h.clone()));
+                            h
+                        }
+                    };
+                    let local_idx = (mod_idx - block.first_module_idx) as usize;
+                    let entry = &block.entries[local_idx];
+                    match entry.posting {
+                        CompactPosting::InlineRange { first_doc_id } => {
+                            out.extend(first_doc_id..first_doc_id + entry.doc_count);
+                        }
+                        CompactPosting::InlineVarint { byte_off, byte_len } => {
+                            block.append_inline_varint(
+                                byte_off,
+                                byte_len,
+                                entry.doc_count,
+                                &mut out,
+                            );
+                        }
+                        CompactPosting::ExternalOverflow { overflow_idx } => {
+                            let ov = self.load_module_overflow(overflow_idx)?;
+                            out.extend_from_slice(&ov.doc_ids);
+                        }
+                    }
+                }
+                if indices.len() > 1 {
+                    out.sort_unstable();
+                }
+                Ok(out)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Check whether any live base document in a module denied by `policy` exists.
+    /// Returns `Ok(None)` for legacy v3 segments.
+    pub(super) fn any_denied_live_module_doc_partitioned<F>(
+        &self,
+        has_tombstones: bool,
+        policy: &CapabilityPolicy,
+        mut check_live_acl_doc: F,
+    ) -> Result<Option<bool>, String>
+    where
+        F: FnMut(u32) -> Result<bool, String>,
+    {
+        let BucketStorage::Partitioned { module_blocks, .. } = &self.buckets else {
+            return Ok(None);
+        };
+        let mut scratch: Vec<u32> = Vec::new();
+        for (b_idx, bdesc) in module_blocks.iter().enumerate() {
+            if !bdesc.has_any_acl_nodes {
+                continue;
+            }
+            let block = self.load_module_block(b_idx)?;
+            for entry in &block.entries {
+                if !entry.has_module_acl_nodes {
+                    continue;
+                }
+                if policy.allows_read_module(block.raw(entry)) {
+                    continue;
+                }
+                if !has_tombstones {
+                    return Ok(Some(true));
+                }
+                match entry.posting {
+                    CompactPosting::InlineRange { first_doc_id } => {
+                        for did in first_doc_id..first_doc_id + entry.doc_count {
+                            if check_live_acl_doc(did)? {
+                                return Ok(Some(true));
+                            }
+                        }
+                    }
+                    CompactPosting::InlineVarint { byte_off, byte_len } => {
+                        scratch.clear();
+                        block.append_inline_varint(
+                            byte_off,
+                            byte_len,
+                            entry.doc_count,
+                            &mut scratch,
+                        );
+                        for &did in &scratch {
+                            if check_live_acl_doc(did)? {
+                                return Ok(Some(true));
+                            }
+                        }
+                    }
+                    CompactPosting::ExternalOverflow { overflow_idx } => {
+                        let ov = self.load_module_overflow(overflow_idx)?;
+                        for &did in &ov.doc_ids {
+                            if check_live_acl_doc(did)? {
+                                return Ok(Some(true));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(false))
     }
 
     pub(super) fn load_doc_block(&self, block_idx: usize) -> Result<Arc<DecodedDocBlock>, String> {
@@ -461,6 +1611,10 @@ impl BackedBaseSegment {
             .ok_or_else(|| format!("Doc block {block_idx} out of range"))?;
         let raw = self.read_verified_section(block_desc.desc)?;
         let raw_len = raw.len() as u64;
+        self.counters.doc_blocks_read.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .doc_disk_bytes_read
+            .fetch_add(u64::from(block_desc.desc.comp_len), Ordering::Relaxed);
         let decoded = parse_doc_block(
             &raw,
             block_desc.first_doc_id,
@@ -513,6 +1667,12 @@ impl BackedBaseSegment {
                 let t0 = Instant::now();
                 let raw = self.read_verified_section(bdesc.desc)?;
                 let raw_len = raw.len() as u64;
+                self.counters
+                    .trigram_blocks_read
+                    .fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .trigram_disk_bytes_read
+                    .fetch_add(u64::from(bdesc.desc.comp_len), Ordering::Relaxed);
                 let parsed = parse_trigram_block(&raw, self.bitset_word_len)?;
                 let elapsed_us = t0.elapsed().as_micros() as u64;
                 let approx_bytes = parsed.entries.capacity() * std::mem::size_of::<TrigramEntry>()
@@ -555,17 +1715,20 @@ impl BackedBaseSegment {
             return Ok(None);
         }
         let block = self.load_doc_block(pos - 1)?;
-        let found = (0..block.docs.len())
-            .collect::<Vec<_>>()
-            .binary_search_by(|&local_idx| {
-                let dm = block.doc_module_raw(local_idx);
-                let dn = block.doc_name(local_idx);
-                let did = block.doc_node_id(local_idx);
-                (dm, dn, did).cmp(&(module, name, node_id))
-            })
-            .ok()
-            .map(|local_idx| block.first_doc_id + local_idx as u32);
-        Ok(found)
+        let mut lo = 0usize;
+        let mut hi = block.docs.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let dm = block.doc_module_raw(mid);
+            let dn = block.doc_name(mid);
+            let did = block.doc_node_id(mid);
+            match (dm, dn, did).cmp(&(module, name, node_id)) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(Some(block.first_doc_id + mid as u32)),
+            }
+        }
+        Ok(None)
     }
 
     pub(super) fn canonical_insert_position(
@@ -605,8 +1768,88 @@ impl BackedBaseSegment {
     }
 }
 
-/// Open and strictly verify a v3 search index from its pointer manifest `index.v1.bin`.
-pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segment> {
+fn record_file_match(
+    single: &mut Option<(u32, u32, CompactPosting, FileBlockHandle)>,
+    indices: &mut Vec<u32>,
+    doc_count: &mut usize,
+    global_idx: u32,
+    entry: &FileBlockEntry,
+    block: &FileBlockHandle,
+) {
+    *doc_count += entry.doc_count as usize;
+    if indices.is_empty() {
+        if let Some((prev_idx, _, _, _)) = single.take() {
+            indices.push(prev_idx);
+            indices.push(global_idx);
+        } else {
+            *single = Some((global_idx, entry.doc_count, entry.posting, block.clone()));
+        }
+    } else {
+        indices.push(global_idx);
+    }
+}
+
+fn finalize_file_plan(
+    single: Option<(u32, u32, CompactPosting, FileBlockHandle)>,
+    indices: Vec<u32>,
+    doc_count: usize,
+) -> PartitionedFilterPlan {
+    if let Some((idx, cnt, posting, block)) = single {
+        PartitionedFilterPlan::SingleFile {
+            idx,
+            doc_count: cnt,
+            posting,
+            block,
+        }
+    } else if indices.is_empty() {
+        PartitionedFilterPlan::Empty
+    } else {
+        PartitionedFilterPlan::Many { indices, doc_count }
+    }
+}
+
+fn record_module_match(
+    single: &mut Option<(u32, u32, CompactPosting, ModuleBlockHandle)>,
+    indices: &mut Vec<u32>,
+    doc_count: &mut usize,
+    global_idx: u32,
+    entry: &ModuleBlockEntry,
+    block: &ModuleBlockHandle,
+) {
+    *doc_count += entry.doc_count as usize;
+    if indices.is_empty() {
+        if let Some((prev_idx, _, _, _)) = single.take() {
+            indices.push(prev_idx);
+            indices.push(global_idx);
+        } else {
+            *single = Some((global_idx, entry.doc_count, entry.posting, block.clone()));
+        }
+    } else {
+        indices.push(global_idx);
+    }
+}
+
+fn finalize_module_plan(
+    single: Option<(u32, u32, CompactPosting, ModuleBlockHandle)>,
+    indices: Vec<u32>,
+    doc_count: usize,
+) -> PartitionedFilterPlan {
+    if let Some((idx, cnt, posting, block)) = single {
+        PartitionedFilterPlan::SingleModule {
+            idx,
+            doc_count: cnt,
+            posting,
+            block,
+        }
+    } else if indices.is_empty() {
+        PartitionedFilterPlan::Empty
+    } else {
+        PartitionedFilterPlan::Many { indices, doc_count }
+    }
+}
+
+/// Open and strictly verify a v3 or v4 search index from its pointer manifest `index.v1.bin`.
+pub(super) fn open_backed_from_manifest(manifest_path: &Path) -> Option<OpenedBackedSegment> {
     let meta = fs::symlink_metadata(manifest_path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES as u64 {
         return None;
@@ -624,7 +1867,7 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
     }
     let mut mr = ByteReader::new(&raw[8..payload_end]);
     let version = mr.read_u32().ok()?;
-    if version != BASE_FORMAT_VERSION_V3 {
+    if version != BASE_FORMAT_VERSION_V3 && version != BASE_FORMAT_VERSION_V4 {
         return None;
     }
     let flags = mr.read_u32().ok()?;
@@ -635,7 +1878,7 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
     }
     let _uncompressed_len = mr.read_u64().ok()?;
     let seg_filename = mr.read_string().ok()?;
-    if !is_safe_segment_filename(&seg_filename) {
+    if !is_safe_segment_filename(&seg_filename, version) {
         return None;
     }
     let expected_seg_len = mr.read_u64().ok()?;
@@ -653,11 +1896,16 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
     }
     let mut preamble = [0u8; SEG_PREAMBLE_LEN];
     file.read_exact_at(0, &mut preamble).ok()?;
-    if &preamble[..8] != SEG_MAGIC {
+    let expected_magic = if version == BASE_FORMAT_VERSION_V4 {
+        SEG_MAGIC_V4
+    } else {
+        SEG_MAGIC_V3
+    };
+    if &preamble[..8] != expected_magic {
         return None;
     }
     let seg_ver = u32::from_le_bytes(preamble[8..12].try_into().unwrap());
-    if seg_ver != BASE_FORMAT_VERSION_V3 {
+    if seg_ver != version {
         return None;
     }
     let seg_flags = u32::from_le_bytes(preamble[12..16].try_into().unwrap());
@@ -728,8 +1976,137 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
 
     let data_start = (SEG_PREAMBLE_LEN + hdr_comp_len) as u64;
     let file_len = file.len();
-    let modules_section = read_opt_section_desc(&mut r, data_start, file_len).ok()?;
-    let files_section = read_opt_section_desc(&mut r, data_start, file_len).ok()?;
+
+    let buckets = if version == BASE_FORMAT_VERSION_V3 {
+        let modules_section = read_opt_section_desc(&mut r, data_start, file_len).ok()?;
+        let files_section = read_opt_section_desc(&mut r, data_start, file_len).ok()?;
+        BucketStorage::LegacyMonolithic {
+            modules_section,
+            files_section,
+        }
+    } else {
+        let bucket_flags = r.read_u8().ok()?;
+        if (bucket_flags
+            & !(BUCKET_HEADER_FLAG_NON_CANONICAL_MOD_SLASH
+                | BUCKET_HEADER_FLAG_NON_CANONICAL_FILE_SLASH))
+            != 0
+        {
+            return None;
+        }
+        let has_non_canonical_module_slash =
+            (bucket_flags & BUCKET_HEADER_FLAG_NON_CANONICAL_MOD_SLASH) != 0;
+        let has_non_canonical_file_slash =
+            (bucket_flags & BUCKET_HEADER_FLAG_NON_CANONICAL_FILE_SLASH) != 0;
+
+        let mod_block_count = r.read_u32().ok()? as usize;
+        let mut module_blocks = Vec::with_capacity(mod_block_count.min(65_536));
+        let mut mod_dir_builder =
+            CompactStrArenaBuilder::with_capacity(mod_block_count.min(65_536) * 96);
+        let mut expected_mod_idx = 0u32;
+        for _ in 0..mod_block_count {
+            let first_module_idx = r.read_u32().ok()?;
+            let block_mod_count = r.read_u32().ok()?;
+            if first_module_idx != expected_mod_idx || block_mod_count == 0 {
+                return None;
+            }
+            expected_mod_idx = expected_mod_idx.checked_add(block_mod_count)?;
+            let first_s = r.read_string().ok()?;
+            let last_s = r.read_string().ok()?;
+            if first_s > last_s {
+                return None;
+            }
+            let has_any_acl_nodes = match r.read_u8().ok()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            let first_slash = mod_dir_builder.push(&first_s).ok()?;
+            let last_slash = mod_dir_builder.push(&last_s).ok()?;
+            let desc = read_section_desc(&mut r, data_start, file_len).ok()?;
+            module_blocks.push(ModuleBlockDesc {
+                first_module_idx,
+                module_count: block_mod_count,
+                first_slash,
+                last_slash,
+                has_any_acl_nodes,
+                desc,
+            });
+        }
+        let module_dir_arena = mod_dir_builder.finish();
+        if expected_mod_idx as usize != module_count {
+            return None;
+        }
+        for w in module_blocks.windows(2) {
+            if module_dir_arena.get(w[0].last_slash) > module_dir_arena.get(w[1].first_slash) {
+                return None;
+            }
+        }
+        module_blocks.shrink_to_fit();
+
+        let mod_ov_count = r.read_u32().ok()? as usize;
+        let mut module_overflow_sections = Vec::with_capacity(mod_ov_count.min(65_536));
+        for _ in 0..mod_ov_count {
+            module_overflow_sections.push(read_section_desc(&mut r, data_start, file_len).ok()?);
+        }
+        module_overflow_sections.shrink_to_fit();
+
+        let file_block_count = r.read_u32().ok()? as usize;
+        let mut file_blocks = Vec::with_capacity(file_block_count.min(65_536));
+        let mut file_dir_builder =
+            CompactStrArenaBuilder::with_capacity(file_block_count.min(65_536) * 128);
+        let mut expected_file_idx = 0u32;
+        for _ in 0..file_block_count {
+            let first_file_idx = r.read_u32().ok()?;
+            let block_file_count = r.read_u32().ok()?;
+            if first_file_idx != expected_file_idx || block_file_count == 0 {
+                return None;
+            }
+            expected_file_idx = expected_file_idx.checked_add(block_file_count)?;
+            let first_p = r.read_string().ok()?;
+            let last_p = r.read_string().ok()?;
+            if first_p > last_p {
+                return None;
+            }
+            let first_path = file_dir_builder.push(&first_p).ok()?;
+            let last_path = file_dir_builder.push(&last_p).ok()?;
+            let desc = read_section_desc(&mut r, data_start, file_len).ok()?;
+            file_blocks.push(FileBlockDesc {
+                first_file_idx,
+                file_count: block_file_count,
+                first_path,
+                last_path,
+                desc,
+            });
+        }
+        let file_dir_arena = file_dir_builder.finish();
+        if expected_file_idx as usize != file_count {
+            return None;
+        }
+        for w in file_blocks.windows(2) {
+            if file_dir_arena.get(w[0].last_path) >= file_dir_arena.get(w[1].first_path) {
+                return None;
+            }
+        }
+        file_blocks.shrink_to_fit();
+
+        let file_ov_count = r.read_u32().ok()? as usize;
+        let mut file_overflow_sections = Vec::with_capacity(file_ov_count.min(65_536));
+        for _ in 0..file_ov_count {
+            file_overflow_sections.push(read_section_desc(&mut r, data_start, file_len).ok()?);
+        }
+        file_overflow_sections.shrink_to_fit();
+
+        BucketStorage::Partitioned {
+            has_non_canonical_module_slash,
+            has_non_canonical_file_slash,
+            module_dir_arena,
+            module_blocks,
+            module_overflow_sections,
+            file_dir_arena,
+            file_blocks,
+            file_overflow_sections,
+        }
+    };
 
     let doc_block_count = r.read_u32().ok()? as usize;
     let mut doc_blocks = Vec::with_capacity(doc_block_count.min(65_536));
@@ -759,6 +2136,7 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
     if expected_doc_id as usize != doc_count {
         return None;
     }
+    doc_blocks.shrink_to_fit();
 
     let tg_block_count = r.read_u32().ok()? as usize;
     let mut trigram_blocks = Vec::with_capacity(tg_block_count.min(131_072));
@@ -785,6 +2163,7 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
     if r.remaining() != 0 {
         return None;
     }
+    trigram_blocks.shrink_to_fit();
 
     let budgets = WorkspaceCacheBudgets::from_env();
     let bitset_word_len = doc_count.div_ceil(64);
@@ -796,17 +2175,17 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
         scope_count,
         module_count,
         file_count,
-        modules_section,
-        files_section,
+        buckets,
         doc_dir_arena,
         doc_blocks,
         trigram_blocks,
         bucket_cache: Mutex::new(BoundedArcLru::new(budgets.search_bucket_bytes)),
         doc_cache: Mutex::new(BoundedArcLru::new(budgets.search_doc_block_bytes)),
         trigram_cache: Mutex::new(BoundedArcLru::new(budgets.search_trigram_block_bytes)),
+        counters: SearchReadCounters::default(),
     });
 
-    Some(OpenedV3Segment {
+    Some(OpenedBackedSegment {
         base_merkle_root,
         doc_count,
         bitset_word_len,
@@ -818,6 +2197,23 @@ pub(super) fn open_v3_from_manifest(manifest_path: &Path) -> Option<OpenedV3Segm
         body_only_sig_dependents,
         backed,
     })
+}
+
+struct PendingModuleBlock {
+    first_module_idx: u32,
+    module_count: u32,
+    first_slash: String,
+    last_slash: String,
+    has_any_acl_nodes: bool,
+    section_idx: usize,
+}
+
+struct PendingFileBlock {
+    first_file_idx: u32,
+    file_count: u32,
+    first_path: String,
+    last_path: String,
+    section_idx: usize,
 }
 
 struct PendingDocBlock {
@@ -835,10 +2231,458 @@ struct PendingTrigramBlock {
     section_idx: usize,
 }
 
-/// Persist an in-memory search base segment into an immutable v3 generation file
-/// (`seg-<hash>.v3.bin`) and atomically swap the pointer manifest (`index.v1.bin`).
+/// Partitioning thresholds for v4 bucket encoding.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PartitionConfig {
+    pub(super) block_target_bytes: usize,
+    pub(super) block_max_entries: usize,
+    pub(super) overflow_posting_threshold_bytes: usize,
+}
+
+impl Default for PartitionConfig {
+    fn default() -> Self {
+        Self {
+            block_target_bytes: BUCKET_BLOCK_TARGET_BYTES,
+            block_max_entries: BUCKET_BLOCK_MAX_ENTRIES,
+            overflow_posting_threshold_bytes: OVERFLOW_POSTING_THRESHOLD_BYTES,
+        }
+    }
+}
+
+/// Persist an in-memory search base segment into an immutable v4 partitioned generation file
+/// (`seg-<hash>.v4.bin`) and atomically swap the pointer manifest (`index.v1.bin`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn save_v3_segment(
+pub(super) fn save_v4_segment(
+    manifest_path: &Path,
+    base_merkle_root: &str,
+    string_arena: &[u8],
+    docs: &[BaseDocMeta],
+    modules: &[ModuleBucket],
+    module_doc_ids: &[u32],
+    files: &[FileBucket],
+    file_doc_ids: &[u32],
+    scopes: &[String],
+    opaque_scope_indices: &[u32],
+    secret_scope_indices: &[u32],
+    opaque_doc_count: u32,
+    render_error_docs: &[u32],
+    body_only_sig_dependents: &BTreeMap<NodeId, Vec<NodeId>>,
+    trigram_entries: &[TrigramEntry],
+    posting_bytes: &[u8],
+    bitset_words: &[u64],
+    bitset_word_len: usize,
+) -> Result<PathBuf, String> {
+    save_v4_segment_with_config(
+        manifest_path,
+        base_merkle_root,
+        string_arena,
+        docs,
+        modules,
+        module_doc_ids,
+        files,
+        file_doc_ids,
+        scopes,
+        opaque_scope_indices,
+        secret_scope_indices,
+        opaque_doc_count,
+        render_error_docs,
+        body_only_sig_dependents,
+        trigram_entries,
+        posting_bytes,
+        bitset_words,
+        bitset_word_len,
+        PartitionConfig::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn save_v4_segment_with_config(
+    manifest_path: &Path,
+    base_merkle_root: &str,
+    string_arena: &[u8],
+    docs: &[BaseDocMeta],
+    modules: &[ModuleBucket],
+    module_doc_ids: &[u32],
+    files: &[FileBucket],
+    file_doc_ids: &[u32],
+    scopes: &[String],
+    opaque_scope_indices: &[u32],
+    secret_scope_indices: &[u32],
+    opaque_doc_count: u32,
+    render_error_docs: &[u32],
+    body_only_sig_dependents: &BTreeMap<NodeId, Vec<NodeId>>,
+    trigram_entries: &[TrigramEntry],
+    posting_bytes: &[u8],
+    bitset_words: &[u64],
+    bitset_word_len: usize,
+    cfg: PartitionConfig,
+) -> Result<PathBuf, String> {
+    let dir = manifest_path
+        .parent()
+        .ok_or_else(|| format!("Invalid search index path {}", manifest_path.display()))?;
+    ensure_directory(dir)?;
+
+    let arena_str = |off: u32, len: u32| -> &str {
+        let s = off as usize;
+        let e = s + len as usize;
+        std::str::from_utf8(&string_arena[s..e]).unwrap_or("")
+    };
+
+    let mut raw_sections: Vec<Vec<u8>> = Vec::new();
+    let mut total_uncompressed: u64 = 0;
+
+    let mut has_non_canonical_module_slash = false;
+    let mut pending_mod_blocks: Vec<PendingModuleBlock> = Vec::new();
+    let mut mod_overflow_section_indices: Vec<usize> = Vec::new();
+    {
+        let mut cur_start = 0usize;
+        let mut cur_est_bytes = 0usize;
+        let mut scratch_varint = Vec::new();
+
+        let mut flush_mod_range = |start: usize, end: usize| {
+            if start >= end {
+                return;
+            }
+            let slice = &modules[start..end];
+            let mut total_str_bytes = 0usize;
+            let mut has_any_acl = false;
+            let mut encoded_postings: Vec<CompactPosting> = Vec::with_capacity(slice.len());
+            let mut inline_postings: Vec<u8> = Vec::new();
+
+            for m in slice {
+                let slash_s = arena_str(m.slash_off, m.slash_len);
+                let raw_s = arena_str(m.raw_off, m.raw_len);
+                if slash_s.starts_with('/') || slash_s.contains("//") {
+                    has_non_canonical_module_slash = true;
+                }
+                total_str_bytes += slash_s.len();
+                if raw_s != slash_s {
+                    total_str_bytes += raw_s.len();
+                }
+                has_any_acl |= m.has_module_acl_nodes;
+                let dids = &module_doc_ids
+                    [m.doc_ids_off as usize..m.doc_ids_off as usize + m.doc_ids_len as usize];
+                let posting = encode_bucket_posting(
+                    dids,
+                    cfg.overflow_posting_threshold_bytes,
+                    &mut scratch_varint,
+                    &mut inline_postings,
+                    &mut raw_sections,
+                    &mut mod_overflow_section_indices,
+                    &mut total_uncompressed,
+                );
+                encoded_postings.push(posting);
+            }
+
+            let mut buf = Vec::with_capacity(
+                16 + slice.len() * 24 + total_str_bytes / 2 + inline_postings.len(),
+            );
+            write_u32_le(&mut buf, slice.len() as u32);
+            write_u32_le(&mut buf, total_str_bytes as u32);
+            write_u32_le(&mut buf, inline_postings.len() as u32);
+
+            let mut prev_slash = "";
+            let mut prev_raw = "";
+            for (m, posting) in slice.iter().zip(&encoded_postings) {
+                let slash_s = arena_str(m.slash_off, m.slash_len);
+                let raw_s = arena_str(m.raw_off, m.raw_len);
+                let shared_s = shared_prefix_utf8_bytes(prev_slash, slash_s);
+                let suffix_s = &slash_s.as_bytes()[shared_s..];
+                write_varint_u32(shared_s as u32, &mut buf);
+                write_varint_u32(suffix_s.len() as u32, &mut buf);
+                buf.extend_from_slice(suffix_s);
+
+                if raw_s == slash_s {
+                    buf.push(MOD_RAW_SAME_AS_SLASH);
+                } else if !raw_s.contains('/') && slash_s.replace('/', "__") == raw_s {
+                    buf.push(MOD_RAW_DUNDER_FROM_SLASH);
+                } else {
+                    buf.push(MOD_RAW_EXPLICIT);
+                    let shared_r = shared_prefix_utf8_bytes(prev_raw, raw_s);
+                    let suffix_r = &raw_s.as_bytes()[shared_r..];
+                    write_varint_u32(shared_r as u32, &mut buf);
+                    write_varint_u32(suffix_r.len() as u32, &mut buf);
+                    buf.extend_from_slice(suffix_r);
+                }
+                prev_slash = slash_s;
+                prev_raw = raw_s;
+
+                let acl_bit = if m.has_module_acl_nodes { 0x04 } else { 0 };
+                match *posting {
+                    CompactPosting::InlineRange { first_doc_id } => {
+                        buf.push(POSTING_INLINE_RANGE | acl_bit);
+                        write_varint_u32(m.doc_ids_len, &mut buf);
+                        write_varint_u32(first_doc_id, &mut buf);
+                    }
+                    CompactPosting::InlineVarint { byte_off, byte_len } => {
+                        buf.push(POSTING_INLINE_VARINT | acl_bit);
+                        write_varint_u32(m.doc_ids_len, &mut buf);
+                        write_varint_u32(byte_off, &mut buf);
+                        write_varint_u32(byte_len, &mut buf);
+                    }
+                    CompactPosting::ExternalOverflow { overflow_idx } => {
+                        buf.push(POSTING_EXTERNAL_VARINT | acl_bit);
+                        write_varint_u32(m.doc_ids_len, &mut buf);
+                        write_varint_u32(overflow_idx, &mut buf);
+                    }
+                }
+            }
+            buf.extend_from_slice(&inline_postings);
+
+            let first_slash = arena_str(slice[0].slash_off, slice[0].slash_len).to_owned();
+            let last_slash =
+                arena_str(slice[slice.len() - 1].slash_off, slice[slice.len() - 1].slash_len)
+                    .to_owned();
+            total_uncompressed += buf.len() as u64;
+            let section_idx = raw_sections.len();
+            raw_sections.push(buf);
+            pending_mod_blocks.push(PendingModuleBlock {
+                first_module_idx: start as u32,
+                module_count: slice.len() as u32,
+                first_slash,
+                last_slash,
+                has_any_acl_nodes: has_any_acl,
+                section_idx,
+            });
+        };
+
+        for (idx, m) in modules.iter().enumerate() {
+            let dids = &module_doc_ids
+                [m.doc_ids_off as usize..m.doc_ids_off as usize + m.doc_ids_len as usize];
+            let est_post = if is_contiguous_range(dids) {
+                0
+            } else {
+                (dids.len() * 2).min(cfg.overflow_posting_threshold_bytes)
+            };
+            let est = 32 + m.slash_len as usize + m.raw_len as usize + est_post;
+            if idx > cur_start
+                && (idx - cur_start >= cfg.block_max_entries
+                    || cur_est_bytes + est > cfg.block_target_bytes)
+            {
+                flush_mod_range(cur_start, idx);
+                cur_start = idx;
+                cur_est_bytes = 0;
+            }
+            cur_est_bytes += est;
+        }
+        flush_mod_range(cur_start, modules.len());
+    }
+
+    let mut has_non_canonical_file_slash = false;
+    let mut pending_file_blocks: Vec<PendingFileBlock> = Vec::new();
+    let mut file_overflow_section_indices: Vec<usize> = Vec::new();
+    {
+        let mut cur_start = 0usize;
+        let mut cur_est_bytes = 0usize;
+        let mut scratch_varint = Vec::new();
+
+        let mut flush_file_range = |start: usize, end: usize| {
+            if start >= end {
+                return;
+            }
+            let slice = &files[start..end];
+            let mut total_path_bytes = 0usize;
+            let mut encoded_postings: Vec<CompactPosting> = Vec::with_capacity(slice.len());
+            let mut inline_postings: Vec<u8> = Vec::new();
+
+            for f in slice {
+                let path_s = arena_str(f.path_off, f.path_len);
+                if path_s.starts_with('/') || path_s.contains("//") {
+                    has_non_canonical_file_slash = true;
+                }
+                total_path_bytes += path_s.len();
+                let dids = &file_doc_ids
+                    [f.doc_ids_off as usize..f.doc_ids_off as usize + f.doc_ids_len as usize];
+                let posting = encode_bucket_posting(
+                    dids,
+                    cfg.overflow_posting_threshold_bytes,
+                    &mut scratch_varint,
+                    &mut inline_postings,
+                    &mut raw_sections,
+                    &mut file_overflow_section_indices,
+                    &mut total_uncompressed,
+                );
+                encoded_postings.push(posting);
+            }
+
+            let mut buf = Vec::with_capacity(
+                16 + slice.len() * 20 + total_path_bytes / 2 + inline_postings.len(),
+            );
+            write_u32_le(&mut buf, slice.len() as u32);
+            write_u32_le(&mut buf, total_path_bytes as u32);
+            write_u32_le(&mut buf, inline_postings.len() as u32);
+
+            let mut prev_path = "";
+            for (f, posting) in slice.iter().zip(&encoded_postings) {
+                let path_s = arena_str(f.path_off, f.path_len);
+                let shared = shared_prefix_utf8_bytes(prev_path, path_s);
+                let suffix = &path_s.as_bytes()[shared..];
+                write_varint_u32(shared as u32, &mut buf);
+                write_varint_u32(suffix.len() as u32, &mut buf);
+                buf.extend_from_slice(suffix);
+                prev_path = path_s;
+
+                write_varint_u32(f.doc_ids_len, &mut buf);
+                match *posting {
+                    CompactPosting::InlineRange { first_doc_id } => {
+                        buf.push(POSTING_INLINE_RANGE);
+                        write_varint_u32(first_doc_id, &mut buf);
+                    }
+                    CompactPosting::InlineVarint { byte_off, byte_len } => {
+                        buf.push(POSTING_INLINE_VARINT);
+                        write_varint_u32(byte_off, &mut buf);
+                        write_varint_u32(byte_len, &mut buf);
+                    }
+                    CompactPosting::ExternalOverflow { overflow_idx } => {
+                        buf.push(POSTING_EXTERNAL_VARINT);
+                        write_varint_u32(overflow_idx, &mut buf);
+                    }
+                }
+            }
+            buf.extend_from_slice(&inline_postings);
+
+            let first_path = arena_str(slice[0].path_off, slice[0].path_len).to_owned();
+            let last_path =
+                arena_str(slice[slice.len() - 1].path_off, slice[slice.len() - 1].path_len)
+                    .to_owned();
+            total_uncompressed += buf.len() as u64;
+            let section_idx = raw_sections.len();
+            raw_sections.push(buf);
+            pending_file_blocks.push(PendingFileBlock {
+                first_file_idx: start as u32,
+                file_count: slice.len() as u32,
+                first_path,
+                last_path,
+                section_idx,
+            });
+        };
+
+        for (idx, f) in files.iter().enumerate() {
+            let dids = &file_doc_ids
+                [f.doc_ids_off as usize..f.doc_ids_off as usize + f.doc_ids_len as usize];
+            let est_post = if is_contiguous_range(dids) {
+                0
+            } else {
+                (dids.len() * 2).min(cfg.overflow_posting_threshold_bytes)
+            };
+            let est = 24 + f.path_len as usize + est_post;
+            if idx > cur_start
+                && (idx - cur_start >= cfg.block_max_entries
+                    || cur_est_bytes + est > cfg.block_target_bytes)
+            {
+                flush_file_range(cur_start, idx);
+                cur_start = idx;
+                cur_est_bytes = 0;
+            }
+            cur_est_bytes += est;
+        }
+        flush_file_range(cur_start, files.len());
+    }
+
+    let pending_doc_blocks = build_doc_block_sections(
+        string_arena,
+        docs,
+        modules,
+        &mut raw_sections,
+        &mut total_uncompressed,
+    );
+
+    let pending_tg_blocks = build_trigram_block_sections(
+        trigram_entries,
+        posting_bytes,
+        bitset_words,
+        bitset_word_len,
+        &mut raw_sections,
+        &mut total_uncompressed,
+    );
+
+    let comp_sections = compress_sections_parallel(&raw_sections)?;
+    drop(raw_sections);
+
+    let mut hdr_raw = Vec::with_capacity(64 * 1024);
+    let mut rel_offsets = Vec::with_capacity(comp_sections.len());
+    let mut rel_cur = 0u64;
+    for (comp, _, _) in &comp_sections {
+        rel_offsets.push(rel_cur);
+        rel_cur += comp.len() as u64;
+    }
+
+    write_common_header_prefix(
+        &mut hdr_raw,
+        base_merkle_root,
+        opaque_doc_count,
+        modules.len() as u32,
+        files.len() as u32,
+        scopes,
+        opaque_scope_indices,
+        secret_scope_indices,
+        render_error_docs,
+        body_only_sig_dependents,
+    );
+
+    let mut bucket_flags = 0u8;
+    if has_non_canonical_module_slash {
+        bucket_flags |= BUCKET_HEADER_FLAG_NON_CANONICAL_MOD_SLASH;
+    }
+    if has_non_canonical_file_slash {
+        bucket_flags |= BUCKET_HEADER_FLAG_NON_CANONICAL_FILE_SLASH;
+    }
+    hdr_raw.push(bucket_flags);
+
+    write_u32_le(&mut hdr_raw, pending_mod_blocks.len() as u32);
+    for pm in &pending_mod_blocks {
+        write_u32_le(&mut hdr_raw, pm.first_module_idx);
+        write_u32_le(&mut hdr_raw, pm.module_count);
+        write_str_le(&mut hdr_raw, &pm.first_slash);
+        write_str_le(&mut hdr_raw, &pm.last_slash);
+        hdr_raw.push(u8::from(pm.has_any_acl_nodes));
+        write_section_desc(&mut hdr_raw, pm.section_idx, &rel_offsets, &comp_sections);
+    }
+    write_u32_le(&mut hdr_raw, mod_overflow_section_indices.len() as u32);
+    for &sec_idx in &mod_overflow_section_indices {
+        write_section_desc(&mut hdr_raw, sec_idx, &rel_offsets, &comp_sections);
+    }
+
+    write_u32_le(&mut hdr_raw, pending_file_blocks.len() as u32);
+    for pf in &pending_file_blocks {
+        write_u32_le(&mut hdr_raw, pf.first_file_idx);
+        write_u32_le(&mut hdr_raw, pf.file_count);
+        write_str_le(&mut hdr_raw, &pf.first_path);
+        write_str_le(&mut hdr_raw, &pf.last_path);
+        write_section_desc(&mut hdr_raw, pf.section_idx, &rel_offsets, &comp_sections);
+    }
+    write_u32_le(&mut hdr_raw, file_overflow_section_indices.len() as u32);
+    for &sec_idx in &file_overflow_section_indices {
+        write_section_desc(&mut hdr_raw, sec_idx, &rel_offsets, &comp_sections);
+    }
+
+    write_doc_and_trigram_header(
+        &mut hdr_raw,
+        &pending_doc_blocks,
+        &pending_tg_blocks,
+        &rel_offsets,
+        &comp_sections,
+    );
+
+    persist_segment_and_manifest(
+        dir,
+        manifest_path,
+        base_merkle_root,
+        docs.len() as u32,
+        BASE_FORMAT_VERSION_V4,
+        *SEG_MAGIC_V4,
+        "v4",
+        &hdr_raw,
+        &comp_sections,
+        rel_cur,
+        total_uncompressed,
+    )
+}
+
+/// Legacy v3 segment writer retained for backward-compatibility regression tests.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn save_v3_segment_for_test(
     manifest_path: &Path,
     base_merkle_root: &str,
     string_arena: &[u8],
@@ -899,7 +2743,9 @@ pub(super) fn save_v3_segment(
                 has_module_acl_nodes: m.has_module_acl_nodes,
             });
         }
-        let mut buf = Vec::with_capacity(local_arena.len() + local_mods.len() * 25 + module_doc_ids.len() * 4 + 32);
+        let mut buf = Vec::with_capacity(
+            local_arena.len() + local_mods.len() * 25 + module_doc_ids.len() * 4 + 32,
+        );
         write_u32_le(&mut buf, local_arena.len() as u32);
         buf.extend_from_slice(&local_arena);
         write_u32_le(&mut buf, local_mods.len() as u32);
@@ -935,7 +2781,9 @@ pub(super) fn save_v3_segment(
                 doc_ids_len: f.doc_ids_len,
             });
         }
-        let mut buf = Vec::with_capacity(local_arena.len() + local_files.len() * 16 + file_doc_ids.len() * 4 + 32);
+        let mut buf = Vec::with_capacity(
+            local_arena.len() + local_files.len() * 16 + file_doc_ids.len() * 4 + 32,
+        );
         write_u32_le(&mut buf, local_arena.len() as u32);
         buf.extend_from_slice(&local_arena);
         write_u32_le(&mut buf, local_files.len() as u32);
@@ -952,13 +2800,127 @@ pub(super) fn save_v3_segment(
         Some(idx)
     };
 
+    let pending_doc_blocks = build_doc_block_sections(
+        string_arena,
+        docs,
+        modules,
+        &mut raw_sections,
+        &mut total_uncompressed,
+    );
+    let pending_tg_blocks = build_trigram_block_sections(
+        trigram_entries,
+        posting_bytes,
+        bitset_words,
+        bitset_word_len,
+        &mut raw_sections,
+        &mut total_uncompressed,
+    );
+
+    let comp_sections = compress_sections_parallel(&raw_sections)?;
+    drop(raw_sections);
+
+    let mut hdr_raw = Vec::with_capacity(64 * 1024);
+    let mut rel_offsets = Vec::with_capacity(comp_sections.len());
+    let mut rel_cur = 0u64;
+    for (comp, _, _) in &comp_sections {
+        rel_offsets.push(rel_cur);
+        rel_cur += comp.len() as u64;
+    }
+
+    write_common_header_prefix(
+        &mut hdr_raw,
+        base_merkle_root,
+        opaque_doc_count,
+        modules.len() as u32,
+        files.len() as u32,
+        scopes,
+        opaque_scope_indices,
+        secret_scope_indices,
+        render_error_docs,
+        body_only_sig_dependents,
+    );
+    write_opt_section_desc(&mut hdr_raw, modules_idx, &rel_offsets, &comp_sections);
+    write_opt_section_desc(&mut hdr_raw, files_idx, &rel_offsets, &comp_sections);
+    write_doc_and_trigram_header(
+        &mut hdr_raw,
+        &pending_doc_blocks,
+        &pending_tg_blocks,
+        &rel_offsets,
+        &comp_sections,
+    );
+
+    persist_segment_and_manifest(
+        dir,
+        manifest_path,
+        base_merkle_root,
+        docs.len() as u32,
+        BASE_FORMAT_VERSION_V3,
+        *SEG_MAGIC_V3,
+        "v3",
+        &hdr_raw,
+        &comp_sections,
+        rel_cur,
+        total_uncompressed,
+    )
+}
+
+fn encode_bucket_posting(
+    dids: &[u32],
+    overflow_threshold: usize,
+    scratch_varint: &mut Vec<u8>,
+    inline_postings: &mut Vec<u8>,
+    raw_sections: &mut Vec<Vec<u8>>,
+    overflow_section_indices: &mut Vec<usize>,
+    total_uncompressed: &mut u64,
+) -> CompactPosting {
+    if dids.is_empty() {
+        return CompactPosting::InlineRange { first_doc_id: 0 };
+    }
+    if is_contiguous_range(dids) {
+        return CompactPosting::InlineRange {
+            first_doc_id: dids[0],
+        };
+    }
+    scratch_varint.clear();
+    encode_delta_varint(dids, scratch_varint);
+    if scratch_varint.len() > overflow_threshold {
+        let mut ov_buf = Vec::with_capacity(4 + scratch_varint.len());
+        write_u32_le(&mut ov_buf, dids.len() as u32);
+        ov_buf.extend_from_slice(scratch_varint);
+        *total_uncompressed += ov_buf.len() as u64;
+        let sec_idx = raw_sections.len();
+        raw_sections.push(ov_buf);
+        let overflow_idx = overflow_section_indices.len() as u32;
+        overflow_section_indices.push(sec_idx);
+        CompactPosting::ExternalOverflow { overflow_idx }
+    } else {
+        let byte_off = inline_postings.len() as u32;
+        let byte_len = scratch_varint.len() as u32;
+        inline_postings.extend_from_slice(scratch_varint);
+        CompactPosting::InlineVarint { byte_off, byte_len }
+    }
+}
+
+fn build_doc_block_sections(
+    string_arena: &[u8],
+    docs: &[BaseDocMeta],
+    modules: &[ModuleBucket],
+    raw_sections: &mut Vec<Vec<u8>>,
+    total_uncompressed: &mut u64,
+) -> Vec<PendingDocBlock> {
+    let arena_str = |off: u32, len: u32| -> &str {
+        let s = off as usize;
+        let e = s + len as usize;
+        std::str::from_utf8(&string_arena[s..e]).unwrap_or("")
+    };
     let mut pending_doc_blocks = Vec::with_capacity(docs.len().div_ceil(DOC_BLOCK_SIZE));
     for (chunk_idx, chunk) in docs.chunks(DOC_BLOCK_SIZE).enumerate() {
         let first_doc_id = (chunk_idx * DOC_BLOCK_SIZE) as u32;
         let mut local_arena = Vec::with_capacity(chunk.len() * 64);
         let mut local_docs = Vec::with_capacity(chunk.len());
         let mut mod_spans: Vec<(u32, u32)> = Vec::with_capacity(chunk.len());
-        let mut mod_intern: std::collections::HashMap<u32, (u32, u32)> = std::collections::HashMap::new();
+        let mut mod_intern: std::collections::HashMap<u32, (u32, u32)> =
+            std::collections::HashMap::new();
         for d in chunk {
             let nid = arena_str(d.node_id_off, d.node_id_len);
             let nid_off = local_arena.len() as u32;
@@ -1008,7 +2970,7 @@ pub(super) fn save_v3_segment(
             write_u32_le(&mut buf, moff);
             write_u32_le(&mut buf, mlen);
         }
-        total_uncompressed += buf.len() as u64;
+        *total_uncompressed += buf.len() as u64;
         let section_idx = raw_sections.len();
         raw_sections.push(buf);
         pending_doc_blocks.push(PendingDocBlock {
@@ -1020,7 +2982,17 @@ pub(super) fn save_v3_segment(
             section_idx,
         });
     }
+    pending_doc_blocks
+}
 
+fn build_trigram_block_sections(
+    trigram_entries: &[TrigramEntry],
+    posting_bytes: &[u8],
+    bitset_words: &[u64],
+    bitset_word_len: usize,
+    raw_sections: &mut Vec<Vec<u8>>,
+    total_uncompressed: &mut u64,
+) -> Vec<PendingTrigramBlock> {
     let mut pending_tg_blocks = Vec::new();
     let mut cur_start = 0usize;
     let mut cur_bytes = 0usize;
@@ -1036,7 +3008,8 @@ pub(super) fn save_v3_segment(
             if te.is_bitset != 0 {
                 let off = local_bitsets.len() as u64;
                 let src_start = te.offset as usize;
-                local_bitsets.extend_from_slice(&bitset_words[src_start..src_start + bitset_word_len]);
+                local_bitsets
+                    .extend_from_slice(&bitset_words[src_start..src_start + bitset_word_len]);
                 local_entries.push(TrigramEntry {
                     trigram: te.trigram,
                     count: te.count,
@@ -1075,7 +3048,7 @@ pub(super) fn save_v3_segment(
         for &w in &local_bitsets {
             write_u64_le(&mut buf, w);
         }
-        total_uncompressed += buf.len() as u64;
+        *total_uncompressed += buf.len() as u64;
         let section_idx = raw_sections.len();
         raw_sections.push(buf);
         pending_tg_blocks.push(PendingTrigramBlock {
@@ -1100,24 +3073,28 @@ pub(super) fn save_v3_segment(
         cur_bytes += est;
     }
     flush_tg_range(cur_start, trigram_entries.len());
+    pending_tg_blocks
+}
 
+type CompressedSection = (Vec<u8>, u32, [u8; 32]);
+
+fn compress_sections_parallel(
+    raw_sections: &[Vec<u8>],
+) -> Result<Vec<CompressedSection>, String> {
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(16)
         .min(raw_sections.len().max(1));
-    let compress_one = |raw: &Vec<u8>| -> Result<(Vec<u8>, u32, [u8; 32]), String> {
+    let compress_one = |raw: &Vec<u8>| -> Result<CompressedSection, String> {
         let comp = ket_lang::zstd_compress_block(raw, SEARCH_ZSTD_LEVEL)
-            .map_err(|e| format!("Compress search v3 block: {e}"))?;
+            .map_err(|e| format!("Compress search segment block: {e}"))?;
         let sha = fast_sha256(&comp);
         let uncomp_len = u32::try_from(raw.len())
-            .map_err(|_| "Search v3 block exceeds u32 length".to_string())?;
+            .map_err(|_| "Search segment block exceeds u32 length".to_string())?;
         Ok((comp, uncomp_len, sha))
     };
-    let comp_sections: Vec<(Vec<u8>, u32, [u8; 32])> = if workers <= 1 {
-        raw_sections
-            .iter()
-            .map(compress_one)
-            .collect::<Result<Vec<_>, _>>()?
+    if workers <= 1 {
+        raw_sections.iter().map(compress_one).collect()
     } else {
         let chunk_size = raw_sections.len().div_ceil(workers);
         std::thread::scope(|scope| {
@@ -1136,68 +3113,96 @@ pub(super) fn save_v3_segment(
             for h in handles {
                 let part = h
                     .join()
-                    .map_err(|_| "Search v3 compress worker panicked".to_string())??;
+                    .map_err(|_| "Search segment compress worker panicked".to_string())??;
                 all.extend(part);
             }
             Ok::<_, String>(all)
-        })?
-    };
-    drop(raw_sections);
+        })
+    }
+}
 
-    let mut hdr_raw = Vec::with_capacity(64 * 1024);
-    let mut rel_offsets = Vec::with_capacity(comp_sections.len());
-    let mut rel_cur = 0u64;
-    for (comp, _, _) in &comp_sections {
-        rel_offsets.push(rel_cur);
-        rel_cur += comp.len() as u64;
-    }
-    write_str_le(&mut hdr_raw, base_merkle_root);
-    write_u32_le(&mut hdr_raw, opaque_doc_count);
-    write_u32_le(&mut hdr_raw, modules.len() as u32);
-    write_u32_le(&mut hdr_raw, files.len() as u32);
-    write_u32_le(&mut hdr_raw, scopes.len() as u32);
+#[allow(clippy::too_many_arguments)]
+fn write_common_header_prefix(
+    hdr_raw: &mut Vec<u8>,
+    base_merkle_root: &str,
+    opaque_doc_count: u32,
+    module_count: u32,
+    file_count: u32,
+    scopes: &[String],
+    opaque_scope_indices: &[u32],
+    secret_scope_indices: &[u32],
+    render_error_docs: &[u32],
+    body_only_sig_dependents: &BTreeMap<NodeId, Vec<NodeId>>,
+) {
+    write_str_le(hdr_raw, base_merkle_root);
+    write_u32_le(hdr_raw, opaque_doc_count);
+    write_u32_le(hdr_raw, module_count);
+    write_u32_le(hdr_raw, file_count);
+    write_u32_le(hdr_raw, scopes.len() as u32);
     for s in scopes {
-        write_str_le(&mut hdr_raw, s);
+        write_str_le(hdr_raw, s);
     }
-    write_u32_vec_le(&mut hdr_raw, opaque_scope_indices);
-    write_u32_vec_le(&mut hdr_raw, secret_scope_indices);
-    write_u32_vec_le(&mut hdr_raw, render_error_docs);
-    write_u32_le(&mut hdr_raw, body_only_sig_dependents.len() as u32);
+    write_u32_vec_le(hdr_raw, opaque_scope_indices);
+    write_u32_vec_le(hdr_raw, secret_scope_indices);
+    write_u32_vec_le(hdr_raw, render_error_docs);
+    write_u32_le(hdr_raw, body_only_sig_dependents.len() as u32);
     for (target, deps) in body_only_sig_dependents {
-        write_str_le(&mut hdr_raw, target);
-        write_u32_le(&mut hdr_raw, deps.len() as u32);
+        write_str_le(hdr_raw, target);
+        write_u32_le(hdr_raw, deps.len() as u32);
         for dep in deps {
-            write_str_le(&mut hdr_raw, dep);
+            write_str_le(hdr_raw, dep);
         }
     }
-    write_opt_section_desc(&mut hdr_raw, modules_idx, &rel_offsets, &comp_sections);
-    write_opt_section_desc(&mut hdr_raw, files_idx, &rel_offsets, &comp_sections);
-    write_u32_le(&mut hdr_raw, pending_doc_blocks.len() as u32);
-    for pb in &pending_doc_blocks {
-        write_u32_le(&mut hdr_raw, pb.first_doc_id);
-        write_u32_le(&mut hdr_raw, pb.doc_count);
-        write_str_le(&mut hdr_raw, &pb.first_module_raw);
-        write_str_le(&mut hdr_raw, &pb.first_name);
-        write_str_le(&mut hdr_raw, &pb.first_node_id);
-        write_section_desc(&mut hdr_raw, pb.section_idx, &rel_offsets, &comp_sections);
-    }
-    write_u32_le(&mut hdr_raw, pending_tg_blocks.len() as u32);
-    for pt in &pending_tg_blocks {
-        write_u32_le(&mut hdr_raw, pt.first_trigram);
-        write_u32_le(&mut hdr_raw, pt.last_trigram);
-        write_section_desc(&mut hdr_raw, pt.section_idx, &rel_offsets, &comp_sections);
-    }
+}
 
-    let hdr_comp = ket_lang::zstd_compress_block(&hdr_raw, SEARCH_ZSTD_LEVEL)
-        .map_err(|e| format!("Compress search v3 header: {e}"))?;
+fn write_doc_and_trigram_header(
+    hdr_raw: &mut Vec<u8>,
+    pending_doc_blocks: &[PendingDocBlock],
+    pending_tg_blocks: &[PendingTrigramBlock],
+    rel_offsets: &[u64],
+    comp_sections: &[CompressedSection],
+) {
+    write_u32_le(hdr_raw, pending_doc_blocks.len() as u32);
+    for pb in pending_doc_blocks {
+        write_u32_le(hdr_raw, pb.first_doc_id);
+        write_u32_le(hdr_raw, pb.doc_count);
+        write_str_le(hdr_raw, &pb.first_module_raw);
+        write_str_le(hdr_raw, &pb.first_name);
+        write_str_le(hdr_raw, &pb.first_node_id);
+        write_section_desc(hdr_raw, pb.section_idx, rel_offsets, comp_sections);
+    }
+    write_u32_le(hdr_raw, pending_tg_blocks.len() as u32);
+    for pt in pending_tg_blocks {
+        write_u32_le(hdr_raw, pt.first_trigram);
+        write_u32_le(hdr_raw, pt.last_trigram);
+        write_section_desc(hdr_raw, pt.section_idx, rel_offsets, comp_sections);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_segment_and_manifest(
+    dir: &Path,
+    manifest_path: &Path,
+    base_merkle_root: &str,
+    doc_count: u32,
+    format_version: u32,
+    seg_magic: [u8; 8],
+    ext_tag: &str,
+    hdr_raw: &[u8],
+    comp_sections: &[CompressedSection],
+    rel_cur: u64,
+    mut total_uncompressed: u64,
+) -> Result<PathBuf, String> {
+    let hdr_comp = ket_lang::zstd_compress_block(hdr_raw, SEARCH_ZSTD_LEVEL)
+        .map_err(|e| format!("Compress search {ext_tag} header: {e}"))?;
     let seg_file_len = (SEG_PREAMBLE_LEN + hdr_comp.len()) as u64 + rel_cur;
     total_uncompressed += hdr_raw.len() as u64;
 
     let mut preamble_prefix = [0u8; 40];
-    preamble_prefix[0..8].copy_from_slice(SEG_MAGIC);
-    preamble_prefix[8..12].copy_from_slice(&BASE_FORMAT_VERSION_V3.to_le_bytes());
+    preamble_prefix[0..8].copy_from_slice(&seg_magic);
+    preamble_prefix[8..12].copy_from_slice(&format_version.to_le_bytes());
     preamble_prefix[12..16].copy_from_slice(&SEARCH_FLAG_ZSTD.to_le_bytes());
-    preamble_prefix[16..20].copy_from_slice(&(docs.len() as u32).to_le_bytes());
+    preamble_prefix[16..20].copy_from_slice(&doc_count.to_le_bytes());
     preamble_prefix[20..24].copy_from_slice(&(hdr_comp.len() as u32).to_le_bytes());
     preamble_prefix[24..28].copy_from_slice(&(hdr_raw.len() as u32).to_le_bytes());
     preamble_prefix[28..32].copy_from_slice(&0u32.to_le_bytes());
@@ -1208,7 +3213,7 @@ pub(super) fn save_v3_segment(
     h.update(&hdr_comp);
     let hdr_sha256 = h.finalize();
 
-    let seg_filename = format!("seg-{}.v3.bin", &hex::encode(hdr_sha256)[..16]);
+    let seg_filename = format!("seg-{}.{ext_tag}.bin", &hex::encode(hdr_sha256)[..16]);
     let seg_path = dir.join(&seg_filename);
     {
         let err = |e: io::Error| format!("Write search segment {}: {e}", seg_path.display());
@@ -1219,14 +3224,16 @@ pub(super) fn save_v3_segment(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = tmp.as_file().set_permissions(fs::Permissions::from_mode(0o600));
+            let _ = tmp
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600));
         }
         {
             let mut w = BufWriter::with_capacity(256 * 1024, tmp.as_file());
             w.write_all(&preamble_prefix).map_err(err)?;
             w.write_all(&hdr_sha256).map_err(err)?;
             w.write_all(&hdr_comp).map_err(err)?;
-            for (comp, _, _) in &comp_sections {
+            for (comp, _, _) in comp_sections {
                 w.write_all(comp).map_err(err)?;
             }
             w.flush().map_err(err)?;
@@ -1238,7 +3245,7 @@ pub(super) fn save_v3_segment(
 
     let mut manifest = Vec::with_capacity(256);
     manifest.extend_from_slice(INDEX_MAGIC);
-    write_u32_le(&mut manifest, BASE_FORMAT_VERSION_V3);
+    write_u32_le(&mut manifest, format_version);
     write_u32_le(&mut manifest, SEARCH_FLAG_ZSTD | SEARCH_FLAG_EXTERNAL_SEG);
     write_u64_le(&mut manifest, total_uncompressed);
     write_str_le(&mut manifest, &seg_filename);
@@ -1255,6 +3262,10 @@ pub(super) fn save_v3_segment(
     Ok(seg_path)
 }
 
+pub(super) fn is_search_segment_filename(name: &str) -> bool {
+    name.starts_with("seg-") && (name.ends_with(".v3.bin") || name.ends_with(".v4.bin"))
+}
+
 fn prune_stale_search_segments(dir: &Path, active_name: &str) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
@@ -1262,18 +3273,20 @@ fn prune_stale_search_segments(dir: &Path, active_name: &str) {
     for entry in rd.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with("seg-")
-            && name_str.ends_with(".v3.bin")
-            && name_str != active_name
-        {
+        if is_search_segment_filename(&name_str) && name_str != active_name {
             let _ = fs::remove_file(entry.path());
         }
     }
 }
 
-fn is_safe_segment_filename(name: &str) -> bool {
+fn is_safe_segment_filename(name: &str, version: u32) -> bool {
+    let expected_suffix = if version == BASE_FORMAT_VERSION_V4 {
+        ".v4.bin"
+    } else {
+        ".v3.bin"
+    };
     name.starts_with("seg-")
-        && name.ends_with(".v3.bin")
+        && name.ends_with(expected_suffix)
         && name.len() <= 64
         && !name.contains('/')
         && !name.contains('\\')
@@ -1300,6 +3313,436 @@ fn decompress_search_block(flags: u32, comp: &[u8], expected_len: usize) -> Resu
         }
         Ok(comp.to_vec())
     }
+}
+
+fn is_contiguous_range(dids: &[u32]) -> bool {
+    if dids.len() <= 1 {
+        return true;
+    }
+    let first = dids[0];
+    let Some(expected_last) = first.checked_add((dids.len() - 1) as u32) else {
+        return false;
+    };
+    if *dids.last().unwrap() != expected_last {
+        return false;
+    }
+    dids.windows(2).all(|w| w[1] == w[0] + 1)
+}
+
+fn shared_prefix_utf8_bytes(a: &str, b: &str) -> usize {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().min(bb.len());
+    let mut n = 0usize;
+    while n < max_len && ab[n] == bb[n] {
+        n += 1;
+    }
+    while n > 0 && !a.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
+}
+
+fn write_varint_u32(mut v: u32, dst: &mut Vec<u8>) {
+    while v >= 0x80 {
+        dst.push(((v as u8) & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    dst.push(v as u8);
+}
+
+fn encode_delta_varint(dids: &[u32], dst: &mut Vec<u8>) {
+    if dids.is_empty() {
+        return;
+    }
+    write_varint_u32(dids[0], dst);
+    let mut prev = dids[0];
+    for &d in &dids[1..] {
+        write_varint_u32(d - prev, dst);
+        prev = d;
+    }
+}
+
+fn decode_delta_varint_into(bytes: &[u8], count: u32, out: &mut Vec<u32>) {
+    if count == 0 {
+        return;
+    }
+    let mut r = ByteReader::new(bytes);
+    let Ok(mut doc) = r.read_varint_u32() else {
+        return;
+    };
+    out.push(doc);
+    for _ in 1..count {
+        let Ok(delta) = r.read_varint_u32() else {
+            break;
+        };
+        doc = doc.saturating_add(delta);
+        out.push(doc);
+    }
+}
+
+fn validate_delta_varint_postings(
+    bytes: &[u8],
+    count: u32,
+    doc_count: usize,
+) -> Result<(), String> {
+    if count == 0 {
+        return if bytes.is_empty() {
+            Ok(())
+        } else {
+            Err("Non-empty inline varint posting for zero count".into())
+        };
+    }
+    let mut r = ByteReader::new(bytes);
+    let mut doc = r.read_varint_u32()?;
+    if (doc as usize) >= doc_count {
+        return Err("Inline varint doc_id out of bounds".into());
+    }
+    for _ in 1..count {
+        let delta = r.read_varint_u32()?;
+        if delta == 0 {
+            return Err("Non-ascending inline varint doc_id".into());
+        }
+        doc = doc
+            .checked_add(delta)
+            .ok_or_else(|| "Inline varint doc_id overflow".to_string())?;
+        if (doc as usize) >= doc_count {
+            return Err("Inline varint doc_id out of bounds".into());
+        }
+    }
+    if r.remaining() != 0 {
+        return Err("Trailing bytes in inline varint posting".into());
+    }
+    Ok(())
+}
+
+fn parse_file_block(
+    raw: &[u8],
+    first_file_idx: u32,
+    expected_count: usize,
+    expected_first_path: &str,
+    expected_last_path: &str,
+    doc_count: usize,
+    file_overflow_count: usize,
+) -> Result<DecodedFileBlock, String> {
+    let mut r = ByteReader::new(raw);
+    let entry_count = r.read_u32()? as usize;
+    if entry_count != expected_count || entry_count == 0 {
+        return Err("Search file block entry count mismatch".into());
+    }
+    let total_path_bytes = r.read_u32()? as usize;
+    let inline_posting_len = r.read_u32()? as usize;
+    if total_path_bytes > MAX_SEG_BLOCK_UNCOMP_BYTES || inline_posting_len > raw.len() {
+        return Err("Search file block arena size out of bounds".into());
+    }
+
+    let mut string_arena: Vec<u8> = Vec::with_capacity(total_path_bytes);
+    let mut entries: Vec<FileBlockEntry> = Vec::with_capacity(entry_count);
+    let mut prev_span: Option<(usize, usize)> = None;
+
+    for _ in 0..entry_count {
+        let shared_len = r.read_varint_u32()? as usize;
+        let suffix_len = r.read_varint_u32()? as usize;
+        let suffix = r.read_slice(suffix_len)?;
+        let path_start = string_arena.len();
+        if let Some((ps, pe)) = prev_span {
+            let prev_len = pe - ps;
+            if shared_len > prev_len {
+                return Err("File block front-coding shared prefix out of bounds".into());
+            }
+            string_arena.reserve(shared_len + suffix_len);
+            let prefix_end = ps + shared_len;
+            string_arena.extend_from_within(ps..prefix_end);
+        } else if shared_len != 0 {
+            return Err("File block first entry has non-zero shared prefix".into());
+        }
+        string_arena.extend_from_slice(suffix);
+        let path_end = string_arena.len();
+        let cur_str = std::str::from_utf8(&string_arena[path_start..path_end])
+            .map_err(|_| "Invalid UTF-8 in search file block".to_string())?;
+        if let Some((ps, pe)) = prev_span {
+            let prev_str = std::str::from_utf8(&string_arena[ps..pe])
+                .map_err(|_| "Invalid UTF-8 in search file block".to_string())?;
+            if prev_str >= cur_str {
+                return Err("File block paths not strictly sorted".into());
+            }
+        }
+        prev_span = Some((path_start, path_end));
+
+        let entry_doc_count = r.read_varint_u32()?;
+        let kind = r.read_u8()?;
+        let posting = match kind {
+            POSTING_INLINE_RANGE => {
+                let first_doc_id = r.read_varint_u32()?;
+                let end_doc = (first_doc_id as usize)
+                    .checked_add(entry_doc_count as usize)
+                    .ok_or_else(|| "File range posting overflow".to_string())?;
+                if end_doc > doc_count {
+                    return Err("File range posting out of bounds".into());
+                }
+                CompactPosting::InlineRange { first_doc_id }
+            }
+            POSTING_INLINE_VARINT => {
+                let byte_off = r.read_varint_u32()?;
+                let byte_len = r.read_varint_u32()?;
+                let end = (byte_off as usize)
+                    .checked_add(byte_len as usize)
+                    .ok_or_else(|| "File inline posting offset overflow".to_string())?;
+                if end > inline_posting_len {
+                    return Err("File inline posting out of bounds".into());
+                }
+                CompactPosting::InlineVarint { byte_off, byte_len }
+            }
+            POSTING_EXTERNAL_VARINT => {
+                let overflow_idx = r.read_varint_u32()?;
+                if entry_doc_count == 0 || (overflow_idx as usize) >= file_overflow_count {
+                    return Err("File overflow posting index out of bounds".into());
+                }
+                CompactPosting::ExternalOverflow { overflow_idx }
+            }
+            other => return Err(format!("Unknown file posting kind {other}")),
+        };
+
+        entries.push(FileBlockEntry {
+            path_off: path_start as u32,
+            path_len: (path_end - path_start) as u32,
+            doc_count: entry_doc_count,
+            posting,
+        });
+    }
+
+    let inline_posting_bytes = r.read_slice(inline_posting_len)?.to_vec();
+    if r.remaining() != 0 {
+        return Err("Trailing bytes in search file block".into());
+    }
+
+    for entry in &entries {
+        if let CompactPosting::InlineVarint { byte_off, byte_len } = entry.posting {
+            let start = byte_off as usize;
+            validate_delta_varint_postings(
+                &inline_posting_bytes[start..start + byte_len as usize],
+                entry.doc_count,
+                doc_count,
+            )?;
+        }
+    }
+
+    let block = DecodedFileBlock {
+        first_file_idx,
+        string_arena,
+        entries,
+        inline_posting_bytes,
+    };
+    if block.path(&block.entries[0]) != expected_first_path
+        || block.path(&block.entries[block.entries.len() - 1]) != expected_last_path
+    {
+        return Err("Search file block boundary mismatch with directory".into());
+    }
+    Ok(block)
+}
+
+fn parse_module_block(
+    raw: &[u8],
+    first_module_idx: u32,
+    expected_count: usize,
+    expected_first_slash: &str,
+    expected_last_slash: &str,
+    doc_count: usize,
+    module_overflow_count: usize,
+) -> Result<DecodedModuleBlock, String> {
+    let mut r = ByteReader::new(raw);
+    let entry_count = r.read_u32()? as usize;
+    if entry_count != expected_count || entry_count == 0 {
+        return Err("Search module block entry count mismatch".into());
+    }
+    let total_str_bytes = r.read_u32()? as usize;
+    let inline_posting_len = r.read_u32()? as usize;
+    if total_str_bytes > MAX_SEG_BLOCK_UNCOMP_BYTES || inline_posting_len > raw.len() {
+        return Err("Search module block arena size out of bounds".into());
+    }
+
+    let mut string_arena: Vec<u8> = Vec::with_capacity(total_str_bytes);
+    let mut entries: Vec<ModuleBlockEntry> = Vec::with_capacity(entry_count);
+    let mut prev_slash_span: Option<(usize, usize)> = None;
+    let mut prev_raw_span: Option<(usize, usize)> = None;
+
+    for _ in 0..entry_count {
+        let shared_s = r.read_varint_u32()? as usize;
+        let suffix_s_len = r.read_varint_u32()? as usize;
+        let suffix_s = r.read_slice(suffix_s_len)?;
+        let slash_start = string_arena.len();
+        if let Some((ps, pe)) = prev_slash_span {
+            if shared_s > pe - ps {
+                return Err("Module block slash prefix out of bounds".into());
+            }
+            string_arena.reserve(shared_s + suffix_s_len);
+            string_arena.extend_from_within(ps..ps + shared_s);
+        } else if shared_s != 0 {
+            return Err("Module block first entry has non-zero slash prefix".into());
+        }
+        string_arena.extend_from_slice(suffix_s);
+        let slash_end = string_arena.len();
+        let _ = std::str::from_utf8(&string_arena[slash_start..slash_end])
+            .map_err(|_| "Invalid UTF-8 in search module slash".to_string())?;
+
+        let raw_tag = r.read_u8()?;
+        let (raw_start, raw_end) = match raw_tag {
+            MOD_RAW_SAME_AS_SLASH => (slash_start, slash_end),
+            MOD_RAW_DUNDER_FROM_SLASH => {
+                let raw_start = string_arena.len();
+                let slash_copy = std::str::from_utf8(&string_arena[slash_start..slash_end])
+                    .map_err(|_| "Invalid UTF-8 in module slash".to_string())?
+                    .replace('/', "__");
+                string_arena.extend_from_slice(slash_copy.as_bytes());
+                (raw_start, string_arena.len())
+            }
+            MOD_RAW_EXPLICIT => {
+                let raw_shared = r.read_varint_u32()? as usize;
+                let raw_suffix_len = r.read_varint_u32()? as usize;
+                let raw_suffix = r.read_slice(raw_suffix_len)?;
+                let raw_start = string_arena.len();
+                if let Some((ps, pe)) = prev_raw_span {
+                    if raw_shared > pe - ps {
+                        return Err("Module block raw prefix out of bounds".into());
+                    }
+                    string_arena.reserve(raw_shared + raw_suffix_len);
+                    string_arena.extend_from_within(ps..ps + raw_shared);
+                } else if raw_shared != 0 {
+                    return Err("Module block first entry has non-zero raw prefix".into());
+                }
+                string_arena.extend_from_slice(raw_suffix);
+                let raw_end = string_arena.len();
+                let _ = std::str::from_utf8(&string_arena[raw_start..raw_end])
+                    .map_err(|_| "Invalid UTF-8 in search module raw".to_string())?;
+                (raw_start, raw_end)
+            }
+            other => return Err(format!("Unknown module raw encoding tag {other}")),
+        };
+
+        if let (Some((ps, pe)), Some((prs, pre))) = (prev_slash_span, prev_raw_span) {
+            let prev_s = std::str::from_utf8(&string_arena[ps..pe]).unwrap();
+            let prev_r = std::str::from_utf8(&string_arena[prs..pre]).unwrap();
+            let cur_s = std::str::from_utf8(&string_arena[slash_start..slash_end]).unwrap();
+            let cur_r = std::str::from_utf8(&string_arena[raw_start..raw_end]).unwrap();
+            if (prev_s, prev_r) >= (cur_s, cur_r) {
+                return Err("Module block entries not strictly sorted".into());
+            }
+        }
+        prev_slash_span = Some((slash_start, slash_end));
+        prev_raw_span = Some((raw_start, raw_end));
+
+        let flags_and_kind = r.read_u8()?;
+        if (flags_and_kind & !0x07) != 0 {
+            return Err("Invalid module block flags".into());
+        }
+        let kind = flags_and_kind & 0x03;
+        let has_module_acl_nodes = (flags_and_kind & 0x04) != 0;
+        let entry_doc_count = r.read_varint_u32()?;
+        let posting = match kind {
+            POSTING_INLINE_RANGE => {
+                let first_doc_id = r.read_varint_u32()?;
+                let end_doc = (first_doc_id as usize)
+                    .checked_add(entry_doc_count as usize)
+                    .ok_or_else(|| "Module range posting overflow".to_string())?;
+                if end_doc > doc_count {
+                    return Err("Module range posting out of bounds".into());
+                }
+                CompactPosting::InlineRange { first_doc_id }
+            }
+            POSTING_INLINE_VARINT => {
+                let byte_off = r.read_varint_u32()?;
+                let byte_len = r.read_varint_u32()?;
+                let end = (byte_off as usize)
+                    .checked_add(byte_len as usize)
+                    .ok_or_else(|| "Module inline posting offset overflow".to_string())?;
+                if end > inline_posting_len {
+                    return Err("Module inline posting out of bounds".into());
+                }
+                CompactPosting::InlineVarint { byte_off, byte_len }
+            }
+            POSTING_EXTERNAL_VARINT => {
+                let overflow_idx = r.read_varint_u32()?;
+                if entry_doc_count == 0 || (overflow_idx as usize) >= module_overflow_count {
+                    return Err("Module overflow posting index out of bounds".into());
+                }
+                CompactPosting::ExternalOverflow { overflow_idx }
+            }
+            other => return Err(format!("Unknown module posting kind {other}")),
+        };
+
+        entries.push(ModuleBlockEntry {
+            slash_off: slash_start as u32,
+            slash_len: (slash_end - slash_start) as u32,
+            raw_off: raw_start as u32,
+            raw_len: (raw_end - raw_start) as u32,
+            doc_count: entry_doc_count,
+            has_module_acl_nodes,
+            posting,
+        });
+    }
+
+    let inline_posting_bytes = r.read_slice(inline_posting_len)?.to_vec();
+    if r.remaining() != 0 {
+        return Err("Trailing bytes in search module block".into());
+    }
+
+    for entry in &entries {
+        if let CompactPosting::InlineVarint { byte_off, byte_len } = entry.posting {
+            let start = byte_off as usize;
+            validate_delta_varint_postings(
+                &inline_posting_bytes[start..start + byte_len as usize],
+                entry.doc_count,
+                doc_count,
+            )?;
+        }
+    }
+
+    let block = DecodedModuleBlock {
+        first_module_idx,
+        string_arena,
+        entries,
+        inline_posting_bytes,
+    };
+    if block.slash(&block.entries[0]) != expected_first_slash
+        || block.slash(&block.entries[block.entries.len() - 1]) != expected_last_slash
+    {
+        return Err("Search module block boundary mismatch with directory".into());
+    }
+    Ok(block)
+}
+
+fn parse_overflow_posting_section(
+    raw: &[u8],
+    doc_count: usize,
+) -> Result<DecodedOverflowPosting, String> {
+    let mut r = ByteReader::new(raw);
+    let count = r.read_u32()? as usize;
+    if count == 0 || count > doc_count {
+        return Err("Overflow posting count out of bounds".into());
+    }
+    let mut doc_ids = Vec::with_capacity(count.min(r.remaining()));
+    let mut doc = r.read_varint_u32()?;
+    if (doc as usize) >= doc_count {
+        return Err("Overflow posting doc_id out of bounds".into());
+    }
+    doc_ids.push(doc);
+    for _ in 1..count {
+        let delta = r.read_varint_u32()?;
+        if delta == 0 {
+            return Err("Overflow posting doc_ids not strictly ascending".into());
+        }
+        doc = doc
+            .checked_add(delta)
+            .ok_or_else(|| "Overflow posting doc_id overflow".to_string())?;
+        if (doc as usize) >= doc_count {
+            return Err("Overflow posting doc_id out of bounds".into());
+        }
+        doc_ids.push(doc);
+    }
+    if r.remaining() != 0 {
+        return Err("Trailing bytes in overflow posting section".into());
+    }
+    Ok(DecodedOverflowPosting { doc_ids })
 }
 
 fn parse_modules_section(raw: &[u8], doc_count: usize) -> Result<LoadedModules, String> {
@@ -1551,7 +3994,7 @@ fn write_section_desc(
     dst: &mut Vec<u8>,
     idx: usize,
     offsets: &[u64],
-    comp_sections: &[(Vec<u8>, u32, [u8; 32])],
+    comp_sections: &[CompressedSection],
 ) {
     let (comp, uncomp_len, sha) = &comp_sections[idx];
     write_u64_le(dst, offsets[idx]);
@@ -1560,11 +4003,12 @@ fn write_section_desc(
     dst.extend_from_slice(sha);
 }
 
+#[cfg(test)]
 fn write_opt_section_desc(
     dst: &mut Vec<u8>,
     idx_opt: Option<usize>,
     offsets: &[u64],
-    comp_sections: &[(Vec<u8>, u32, [u8; 32])],
+    comp_sections: &[CompressedSection],
 ) {
     if let Some(idx) = idx_opt {
         dst.push(1);
@@ -1633,9 +4077,9 @@ impl<'a> ByteReader<'a> {
         let end = self
             .pos
             .checked_add(len)
-            .ok_or_else(|| "Search v3 integer overflow".to_string())?;
+            .ok_or_else(|| "Search segment integer overflow".to_string())?;
         if end > self.buf.len() {
-            return Err("Unexpected EOF in search v3".into());
+            return Err("Unexpected EOF in search segment".into());
         }
         let s = &self.buf[self.pos..end];
         self.pos = end;
@@ -1661,12 +4105,29 @@ impl<'a> ByteReader<'a> {
         Ok(u64::from_le_bytes(self.read_fixed::<8>()?))
     }
 
+    fn read_varint_u32(&mut self) -> Result<u32, String> {
+        let mut value = 0u32;
+        let mut shift = 0u32;
+        for step in 0..5 {
+            let b = self.read_u8()?;
+            if step == 4 && b > 0x0f {
+                return Err("Search segment varint u32 overflow".into());
+            }
+            value |= u32::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+        Err("Unterminated varint u32 in search segment".into())
+    }
+
     fn read_string(&mut self) -> Result<String, String> {
         let len = self.read_u32()? as usize;
         let bytes = self.read_slice(len)?;
         std::str::from_utf8(bytes)
             .map(str::to_owned)
-            .map_err(|_| "Invalid UTF-8 string in search v3".to_string())
+            .map_err(|_| "Invalid UTF-8 string in search segment".to_string())
     }
 
     fn read_u32_vec(&mut self) -> Result<Vec<u32>, String> {

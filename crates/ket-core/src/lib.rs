@@ -39,7 +39,8 @@ pub use binding::{
 };
 pub use cache::{
     parse_byte_size_str, BaselineMemoryBreakdown, BoundedArcLru, CacheMetricsSnapshot,
-    HostedCacheBudgets, TenantBoundedArcLru, WorkspaceCacheBudgets, WorkspaceMemoryReport,
+    HostedCacheBudgets, SearchReadTelemetry, TenantBoundedArcLru, WorkspaceCacheBudgets,
+    WorkspaceMemoryReport,
 };
 pub use config::{
     default_machine_config_path, default_user_settings_path, default_value as config_default_value,

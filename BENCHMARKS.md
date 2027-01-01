@@ -171,6 +171,30 @@ python3 benchmarks/asset-context/run.py \
   --out target/bench-379/results.json
 ```
 
+## Suite Search Partition (Partitioned File & Module Search Indexes, `#380`)
+
+[Partitioned file and module search index study](docs/search-partition-benchmark.md) and [search-partition runner docs](benchmarks/search-partition/README.md) compare cold and 100-sample warm file-filtered, module-filtered, and unfiltered `ket_search` latencies, nearest-rank `p95`, peak RSS, `search_buckets` cache metrics, `searchIndexTelemetry` block/byte/reload/bypass counters, and `.ket/search/` on-disk sizes across `8 MiB`, `16 MiB`, `32 MiB` `KET_CACHE_SEARCH_BUCKET_BYTES` budgets and the default total workspace cache budget on disposable copies of pinned `rust-lang/rust` and `elastic/kibana` corpora:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib search_index
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test search_partition_bounds
+
+# Manual / nightly before/after budget sweep on pinned Rust and Kibana workspaces
+python3 -B benchmarks/search-partition/run.py \
+  --before-bin /path/to/before/ket \
+  --after-bin target/release/ket \
+  --before-rust-ws /path/to/before-rust-ws \
+  --after-rust-ws /path/to/after-rust-ws \
+  --before-kibana-ws /path/to/before-kibana-ws \
+  --after-kibana-ws /path/to/after-kibana-ws \
+  --budgets default,8MiB,16MiB,32MiB \
+  --samples 100 \
+  --out target/bench-380/results.json
+```
+
 ## Suite Managed Lifecycle (Managed Daemon Idle Release & On-Demand Wake, `#351`)
 
 [Managed workspace idle release and wake study](docs/managed-workspace-lifecycle.md) and [managed-lifecycle runner docs](benchmarks/managed-lifecycle/README.md) evaluate exit/restart vs in-process workspace unloading behind a lightweight listener and measure actual managed-daemon (`ket daemon start`) idle release, `#349` memory-pressure acceleration, language-worker retirement (`ket-lang-rust`), first-response wake latency, warm search median (`< 1 ms` goal) and p95, and concurrent multi-repository behavior on disposable APFS clones of `rust-lang/rust`, `elastic/kibana`, `rs0`, and `ts0`:
