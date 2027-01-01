@@ -477,6 +477,15 @@ pub fn proposal_patch_ids_digest(patch_ids: &[PatchId]) -> String {
     hex::encode(h.finalize())
 }
 
+/// Digest the required integration context shared by approval producers and clients.
+pub fn proposal_integration_context_digest(ctx: &serde_json::Value) -> Result<String, String> {
+    let bytes = serde_json::to_vec(ctx).map_err(|e| e.to_string())?;
+    let mut h = Sha512::new();
+    h.update(b"ket-proposal-integration-context-v1:");
+    h.update(&bytes);
+    Ok(hex::encode(h.finalize()))
+}
+
 /// Cryptographically bound approval record attached to a [`Proposal`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -2665,29 +2665,91 @@ pub(crate) fn validate_and_reconstruct_prepared_action_payload(
             .filter(|s| is_sha512_hex(s))
             .ok_or("Prepared ket_proposal_approve target has invalid patchIdsDigest")?;
         let expected_cert_id = caller_cert(caller_signer).map(|c| c.cert_id);
-        let expected_target = json!({
+        let mut expected_target = json!({
             "slug": slug,
             "targetTrack": target_track,
             "baseFrontier": base_frontier,
             "patchIdsDigest": patch_ids_digest,
             "certId": expected_cert_id,
         });
+        let version = match prepared.get("approvalVersion") {
+            None => 2,
+            Some(v) => {
+                let version = v.as_u64().filter(|v| matches!(v, 2 | 3))
+                    .ok_or("Unsupported proposal approval version")?;
+                let revision = prepared_target["revision"].as_u64().filter(|r| *r > 0)
+                    .ok_or("Invalid proposal revision")?;
+                let context = &prepared["integrationContext"];
+                let digest = ket_core::tracks::proposal_integration_context_digest(context)?;
+                if context["targetTrack"] != target_track || prepared["integrationContextDigestSha512"] != digest {
+                    return Err("Prepared approval integration context mismatch".into());
+                }
+                expected_target["approvalVersion"] = json!(version);
+                expected_target["revision"] = json!(revision);
+                expected_target["integrationContextDigestSha512"] = json!(digest);
+                version
+            }
+        };
+        if args.get("expectedRevision").is_some_and(|r| r != &prepared_target["revision"])
+            || args.get("expectedIntegrationContextDigestSha512").is_some_and(|d| d != &prepared_target["integrationContextDigestSha512"])
+            || args["approvalVersion"].as_u64().is_some_and(|v| v != version)
+            || (version == 2 && (prepared.get("approvalPayload").is_some() || prepared.get("proposalSelection").is_some()))
+        {
+            return Err("Prepared proposal approval version mismatch".into());
+        }
         if *prepared_target != expected_target {
             return Err(
                 "Prepared ket_proposal_approve target does not match requested approval".into(),
             );
         }
-        ket_crypto::canonical_proposal_approval_payload(
-            expected_workspace_id,
-            slug,
-            &target_track,
-            base_frontier,
-            patch_ids_digest,
-            expected_actor,
-            expected_cert_id.as_deref(),
-            nonce,
-            timestamp,
-        )?
+        if version == 3 {
+            use ket_crypto::change_set::{
+                proposal_approval_v3_signing_payload, proposal_selection_digest,
+                ProposalApprovalV3Payload, ProposalSelection, PROPOSAL_APPROVAL_V3_VERSION,
+            };
+            let selection: ProposalSelection = serde_json::from_value(prepared["proposalSelection"].clone())
+                .map_err(|e| format!("Invalid proposal selection: {e}"))?;
+            let ids: Vec<_> = selection.members.iter().map(|m| m.patch_id.clone()).collect();
+            let digest = proposal_selection_digest(&selection).map_err(|e| e.to_string())?;
+            if prepared["selectionDigestSha512"] != digest
+                || ket_core::proposal_patch_ids_digest(&ids) != patch_ids_digest
+                || selection.members.iter().any(|m| !is_sha512_hex(&m.patch_digest_sha512))
+            {
+                return Err("Prepared proposal selection mismatch".into());
+            }
+            let payload = ProposalApprovalV3Payload {
+                approver_cert_digest_sha256: caller_cert(caller_signer).as_ref().map(ket_crypto::cert_digest_sha256),
+                approver_cert_id: expected_cert_id,
+                approver_id: expected_actor.to_owned(),
+                base_frontier: base_frontier.to_owned(),
+                genesis_merkle_root_sha512: expected_workspace_id.strip_prefix("ket-ws-v1:")
+                    .filter(|root| is_sha512_hex(root)).ok_or("Invalid genesis workspace ID")?.to_owned(),
+                nonce: nonce.to_owned(),
+                protocol_version: PROPOSAL_APPROVAL_V3_VERSION,
+                revision: prepared_target["revision"].as_u64().ok_or("Missing proposal revision")?,
+                selection_digest_sha512: digest,
+                slug: slug.to_owned(),
+                target_track,
+                timestamp,
+                workspace_id: expected_workspace_id.to_owned(),
+            };
+            if json!(payload) != prepared["approvalPayload"] {
+                return Err("Prepared proposal approval payload mismatch".into());
+            }
+            proposal_approval_v3_signing_payload(&payload).map_err(|e| e.to_string())?
+        } else {
+            ket_crypto::canonical_proposal_approval_payload(
+                expected_workspace_id,
+                slug,
+                &target_track,
+                base_frontier,
+                patch_ids_digest,
+                expected_actor,
+                expected_cert_id.as_deref(),
+                nonce,
+                timestamp,
+            )?
+        }
     } else {
         let expected_target =
             build_expected_rpc_action_target(name, expected_actor, args, prepared_target)?;
@@ -3174,6 +3236,11 @@ where
         &args,
         &prepared,
     )?;
+    if name == "ket_proposal_approve" && prepared.get("approvalVersion").is_some() {
+        args["approvalVersion"] = prepared["approvalVersion"].clone();
+        args["expectedRevision"] = prepared["target"]["revision"].clone();
+        args["expectedIntegrationContextDigestSha512"] = prepared["integrationContextDigestSha512"].clone();
+    }
     let sig = key.sign_bytes(&canonical_payload)?;
     args["nonce"] = prepared["nonce"].clone();
     args["timestamp"] = prepared["timestamp"].clone();
@@ -3655,6 +3722,72 @@ mod tests {
             panic!("expected service backend");
         };
         *client
+    }
+
+    #[test]
+    fn service_approval_binds_revision_selection_and_context_before_signing() {
+        use ket_crypto::change_set::{
+            proposal_approval_v3_signing_payload, proposal_selection_digest,
+            ProposalApprovalV3Payload, ProposalSelection, ProposalSelectionMember,
+            PROPOSAL_APPROVAL_V3_VERSION, PROTOCOL_VERSION,
+        };
+        let signer = CallerSigner::human(ActorKeyPair::generate("alice").unwrap()).unwrap();
+        let ws_id = sample_workspace_id();
+        let context = json!({"targetTrack": "main", "protected": true});
+        let context_digest = ket_core::tracks::proposal_integration_context_digest(&context).unwrap();
+        let selection = ProposalSelection {
+            members: vec![ProposalSelectionMember {
+                change_set_id: "cs-1".into(),
+                member_index: 0,
+                patch_digest_sha512: sample_sha512(),
+                patch_id: "patch-1".into(),
+            }],
+            protocol_version: PROTOCOL_VERSION,
+        };
+        let payload = ProposalApprovalV3Payload {
+            approver_cert_digest_sha256: None,
+            approver_cert_id: None,
+            approver_id: "alice".into(),
+            base_frontier: "F1".into(),
+            genesis_merkle_root_sha512: "a".repeat(128),
+            nonce: "nonce-123".into(),
+            protocol_version: PROPOSAL_APPROVAL_V3_VERSION,
+            revision: 2,
+            selection_digest_sha512: proposal_selection_digest(&selection).unwrap(),
+            slug: "prop-1".into(),
+            target_track: "main".into(),
+            timestamp: 1_798_000_000,
+            workspace_id: ws_id.clone(),
+        };
+        let bytes = proposal_approval_v3_signing_payload(&payload).unwrap();
+        let args = json!({"slug": "prop-1", "targetTrack": "main", "expectedRevision": 2});
+        let prepared = json!({
+            "ok": true, "action": "ket_proposal_approve", "actorId": "alice",
+            "workspaceId": ws_id, "frontier": "F2", "nonce": payload.nonce,
+            "timestamp": payload.timestamp, "approvalVersion": 3,
+            "target": {
+                "slug": "prop-1", "targetTrack": "main", "baseFrontier": "F1",
+                "patchIdsDigest": ket_core::proposal_patch_ids_digest(&["patch-1".into()]),
+                "revision": 2, "certId": null, "approvalVersion": 3,
+                "integrationContextDigestSha512": context_digest,
+            },
+            "integrationContext": context, "integrationContextDigestSha512": context_digest,
+            "proposalSelection": selection, "selectionDigestSha512": payload.selection_digest_sha512,
+            "approvalPayload": payload, "canonicalPayloadB64": B64.encode(&bytes),
+        });
+        let validate = |response: &serde_json::Value| validate_and_reconstruct_prepared_action_payload(
+            "ket_proposal_approve", &ws_id, &signer, &args, response,
+        );
+        assert_eq!(validate(&prepared).unwrap().0, bytes);
+        for pointer in [
+            "/target/revision", "/integrationContext/protected", "/approvalVersion",
+            "/proposalSelection/members/0/patchId", "/approvalPayload/approverId",
+            "/approvalPayload/genesisMerkleRootSha512",
+        ] {
+            let mut changed = prepared.clone();
+            *changed.pointer_mut(pointer).unwrap() = json!("tampered");
+            assert!(validate(&changed).is_err(), "{pointer}");
+        }
     }
 
     #[test]

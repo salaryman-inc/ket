@@ -13767,6 +13767,11 @@ impl KetWorkspaceServer {
                     self.integration_context_json(&prop_snapshot, &target_track)?;
                 let integration_context_digest =
                     self.integration_context_digest(&prop_snapshot, &target_track)?;
+                if args.get("expectedRevision").is_some_and(|r| r.as_u64() != Some(prop_snapshot.revision.unwrap_or(1)))
+                    || args.get("expectedIntegrationContextDigestSha512").is_some_and(|d| d != &integration_context_digest)
+                {
+                    return Ok(self.reject(&approver, "Proposal revision or integration context changed after preparation"));
+                }
                 let target = json!({
                     "slug": slug,
                     "targetTrack": target_track,

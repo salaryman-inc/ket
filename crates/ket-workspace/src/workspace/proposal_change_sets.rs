@@ -3,9 +3,9 @@
 
 use super::{
     classify_node_read_access, json, patch_digest_sha512, verify_patch_signature, ActorKeyPair,
-    BTreeMap, BTreeSet, CapabilityPolicy, CausalPatch, Digest, GraphOp,
+    BTreeMap, BTreeSet, CapabilityPolicy, CausalPatch, GraphOp,
     KetWorkspaceServer, NodeKind, NodeReadAccess, PatchId, Proposal, ProposalApprovalRecord,
-    SemanticGraph, Sha512, TrackManager, Value,
+    SemanticGraph, TrackManager, Value,
 };
 use ket_core::{Assumption, FinalityState};
 use ket_crypto::change_set::{
@@ -726,11 +726,7 @@ impl KetWorkspaceServer {
         target_track: &str,
     ) -> Result<String, String> {
         let ctx = self.integration_context_json(prop, target_track)?;
-        let bytes = serde_json::to_vec(&ctx).map_err(|e| e.to_string())?;
-        let mut h = Sha512::new();
-        h.update(b"ket-proposal-integration-context-v1:");
-        h.update(&bytes);
-        Ok(hex::encode(h.finalize()))
+        ket_core::tracks::proposal_integration_context_digest(&ctx)
     }
 
     /// Assess whether verifying `merged_ids` over `base_ids` can safely use fine-grained affected

@@ -921,6 +921,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                     "slug": { "type": "string", "description": "Proposal slug to approve" },
                     "approverId": { "type": "string", "description": "Independent approver actor ID" },
                     "targetTrack": { "type": "string", "description": "Target track name (defaults to the proposal baseTrack)" },
+                    "expectedIntegrationContextDigestSha512": { "type": "string", "description": "Reject if integration requirements changed after preparation" },
                     "approvalVersion": { "type": "integer", "description": "Optional approval protocol version (3 for ket-proposal-approve-v3)" },
                     "approverCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the approver"),
                     "cert": cert_prop("Optional short-lived ML-DSA-87 certificate for the approver"),
