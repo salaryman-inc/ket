@@ -576,3 +576,90 @@ fn pressure_reclaim_frees_evictable_memory_before_admitting_in_flight_work() {
     drop(permit);
     assert_eq!(host.scheduler().telemetry_report().in_flight_reserved_bytes, 0);
 }
+
+#[test]
+fn host_tiers_bound_concurrent_fresh_imports_across_stores_without_starving_reads() {
+    let t8 = AggregateBudgetConfig::for_tier(ServiceBudgetTier::Budget8Gib);
+    let t16 = AggregateBudgetConfig::for_tier(ServiceBudgetTier::Standard16Gib);
+    let t32 = AggregateBudgetConfig::for_tier(ServiceBudgetTier::Workstation32PlusGib);
+    assert_eq!(t8.max_concurrent_imports, 1);
+    assert_eq!(t16.max_concurrent_imports, 1);
+    assert_eq!(t32.max_concurrent_imports, 2);
+
+    let cfg = t16.with_queue_bounds(8, 4, 4, Duration::from_secs(5));
+    let scheduler = Arc::new(AggregateWorkScheduler::new(cfg));
+    let mem = || HostMemorySnapshot::default();
+    let reclaim = |_| PressureReclaimReport::default();
+
+    let first = scheduler
+        .acquire(
+            WorkRequest {
+                store_key: "repo-fresh-1".to_owned(),
+                actor_id: "alice".to_owned(),
+                trust_boundary_id: "tb-a".to_owned(),
+                work_class: WorkClass::ExpensiveImport,
+                estimated_bytes: 128 * 1024 * 1024,
+                operation_label: "fresh_import".to_owned(),
+            },
+            None,
+            mem,
+            reclaim,
+        )
+        .unwrap();
+
+    let read_permit = scheduler
+        .acquire(
+            WorkRequest {
+                store_key: "repo-warm".to_owned(),
+                actor_id: "bob".to_owned(),
+                trust_boundary_id: "tb-b".to_owned(),
+                work_class: WorkClass::InteractiveRead,
+                estimated_bytes: 64 * 1024,
+                operation_label: "workspace.status".to_owned(),
+            },
+            None,
+            mem,
+            reclaim,
+        )
+        .expect("interactive reads must not be blocked by active fresh import");
+    drop(read_permit);
+
+    let sched_clone = Arc::clone(&scheduler);
+    let admitted_second = Arc::new(AtomicUsize::new(0));
+    let admitted_second_bg = Arc::clone(&admitted_second);
+    let handle = thread::spawn(move || {
+        let p = sched_clone
+            .acquire(
+                WorkRequest {
+                    store_key: "repo-fresh-2".to_owned(),
+                    actor_id: "bob".to_owned(),
+                    trust_boundary_id: "tb-b".to_owned(),
+                    work_class: WorkClass::ExpensiveImport,
+                    estimated_bytes: 128 * 1024 * 1024,
+                    operation_label: "fresh_import".to_owned(),
+                },
+                None,
+                HostMemorySnapshot::default,
+                |_| PressureReclaimReport::default(),
+            )
+            .unwrap();
+        admitted_second_bg.store(1, Ordering::SeqCst);
+        drop(p);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while scheduler.telemetry_report().queued_ops < 1 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(scheduler.telemetry_report().queued_ops, 1);
+    assert_eq!(
+        admitted_second.load(Ordering::SeqCst),
+        0,
+        "16 GiB host tier must serialize second concurrent fresh import"
+    );
+
+    drop(first);
+    handle.join().unwrap();
+    assert_eq!(admitted_second.load(Ordering::SeqCst), 1);
+    assert_eq!(scheduler.telemetry_report().active_expensive_ops, 0);
+}

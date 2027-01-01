@@ -30,9 +30,9 @@ use super::read::{
     NodeReadAccess,
 };
 use super::search_index_v3::{
-    is_search_segment_filename, open_backed_from_manifest, save_v4_segment, BackedBaseSegment,
-    BackedTrigramPosting, DecodedDocBlock, LoadedFilesHandle, LoadedModulesHandle,
-    PartitionedFilterPlan,
+    is_search_segment_filename, open_backed_from_manifest, save_v4_segment,
+    save_v4_segment_streaming, BackedBaseSegment, BackedTrigramPosting, DecodedDocBlock,
+    LoadedFilesHandle, LoadedModulesHandle, PartitionedFilterPlan,
 };
 #[cfg(test)]
 use super::search_index_v3::{save_v3_segment_for_test, save_v4_segment_with_config, PartitionConfig};
@@ -3815,24 +3815,6 @@ impl SearchIndexCache {
         arc
     }
 
-    /// Prebuild and persist the v3 file-backed search index from `graph` without retaining
-    /// `graph` in memory so callers can immediately swap to a file-backed [`SemanticGraph`].
-    pub(crate) fn prewarm_from_graph(&self, graph: &SemanticGraph) {
-        let budgets = self
-            .inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .budgets;
-        let mut built = SearchIndex::build(graph);
-        built.indexed_graph = None;
-        let arc = self.persist_and_maybe_reopen_backed(built, true, budgets);
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.current = Some(arc);
-    }
-
     /// Build and durably write the v3 file-backed search index to disk for a short-lived
     /// genesis worker, propagating write/disk-exhaustion errors without reopening in-process.
     ///
@@ -3859,6 +3841,543 @@ impl SearchIndexCache {
             std::mem::forget(built);
         }
         save_res?;
+        if delta_path.exists() {
+            let _ = fs::remove_file(&delta_path);
+        }
+        Ok(())
+    }
+
+    /// Build and durably write the v4 file-backed search index by streaming directly from
+    /// `.kpack` with 16-way monotonic range-partitioned trigram spilling into `staging_dir`.
+    ///
+    /// Never calls `graph.nodes.values_arc()` or holds full node bodies or all trigram
+    /// postings simultaneously in memory, keeping peak RAM bounded under `budget`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prewarm_from_kpack_streaming_strict(
+        &self,
+        pack_path: &Path,
+        pack_id: &str,
+        base_merkle_root: &str,
+        file_backed_graph: &SemanticGraph,
+        doc_order: &[(ket_core::SharedStr, String, String)],
+        staging_dir: &Path,
+        budget: &ket_core::IngestBudgetConfig,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        const NUM_PARTITIONS: usize = 16;
+
+        const fn trigram_partition(tg: u32) -> usize {
+            let b0 = ((tg >> 16) & 0xff) as u8;
+            match b0 {
+                0x00..=0x2f => 0,
+                0x30..=0x39 => 1,
+                0x3a..=0x5f => 2,
+                0x60..=0x61 => 3,
+                0x62..=0x63 => 4,
+                0x64..=0x65 => 5,
+                0x66..=0x67 => 6,
+                0x68..=0x69 => 7,
+                0x6a..=0x6c => 8,
+                0x6d..=0x6e => 9,
+                0x6f..=0x70 => 10,
+                0x71..=0x72 => 11,
+                0x73 => 12,
+                0x74..=0x75 => 13,
+                0x76..=0x7a => 14,
+                0x7b..=0xff => 15,
+            }
+        }
+
+        struct SpillPartition {
+            pairs: Vec<(u32, u32)>,
+            spill_path: PathBuf,
+            spill_file: Option<File>,
+            spilled_runs: usize,
+        }
+
+        impl Drop for SpillPartition {
+            fn drop(&mut self) {
+                self.spill_file = None;
+                let _ = fs::remove_file(&self.spill_path);
+            }
+        }
+
+        impl SpillPartition {
+            fn spill_to_disk(&mut self) -> Result<usize, String> {
+                if self.pairs.is_empty() {
+                    return Ok(0);
+                }
+                let freed_bytes = self.pairs.len() * std::mem::size_of::<(u32, u32)>();
+                self.pairs.sort_unstable();
+                self.pairs.dedup();
+                let mut raw = Vec::with_capacity(self.pairs.len() * 8);
+                for &(tg, doc_id) in &self.pairs {
+                    raw.extend_from_slice(&tg.to_le_bytes());
+                    raw.extend_from_slice(&doc_id.to_le_bytes());
+                }
+                let comp = ket_lang::zstd_compress_block(&raw, SEARCH_ZSTD_LEVEL)
+                    .map_err(|e| format!("Compress search spill partition: {e}"))?;
+                let comp_len = u32::try_from(comp.len())
+                    .map_err(|_| "Search spill run exceeds u32".to_string())?;
+                let uncomp_len = u32::try_from(raw.len())
+                    .map_err(|_| "Search spill uncompressed run exceeds u32".to_string())?;
+                if self.spill_file.is_none() {
+                    let mut opts = fs::OpenOptions::new();
+                    opts.read(true).write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let f = opts.open(&self.spill_path).map_err(|e| {
+                        format!(
+                            "Create search trigram spill {}: {e}",
+                            self.spill_path.display()
+                        )
+                    })?;
+                    self.spill_file = Some(f);
+                }
+                let f = self.spill_file.as_mut().expect("spill file open");
+                let err = |e: io::Error| {
+                    format!(
+                        "Write search trigram spill {}: {e}",
+                        self.spill_path.display()
+                    )
+                };
+                f.write_all(&comp_len.to_le_bytes()).map_err(err)?;
+                f.write_all(&uncomp_len.to_le_bytes()).map_err(err)?;
+                f.write_all(&comp).map_err(err)?;
+                self.spilled_runs += 1;
+                self.pairs = Vec::new();
+                Ok(freed_bytes)
+            }
+
+            fn load_all_and_delete(&mut self) -> Result<Vec<(u32, u32)>, String> {
+                let mut all = std::mem::take(&mut self.pairs);
+                if self.spilled_runs > 0 {
+                    if let Some(mut f) = self.spill_file.take() {
+                        use std::io::Seek as _;
+                        let err = |e: io::Error| {
+                            format!(
+                                "Read search trigram spill {}: {e}",
+                                self.spill_path.display()
+                            )
+                        };
+                        f.flush().map_err(err)?;
+                        f.seek(io::SeekFrom::Start(0)).map_err(err)?;
+                        let mut decompressor = ket_lang::ZstdBlockDecompressor::new()?;
+                        let mut comp_buf = Vec::new();
+                        let mut raw_buf = Vec::new();
+                        for _ in 0..self.spilled_runs {
+                            let mut hdr = [0u8; 8];
+                            f.read_exact(&mut hdr).map_err(err)?;
+                            let comp_len =
+                                u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                            let uncomp_len =
+                                u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                            comp_buf.resize(comp_len, 0);
+                            f.read_exact(&mut comp_buf).map_err(err)?;
+                            decompressor.decompress_into(&comp_buf, &mut raw_buf, uncomp_len)?;
+                            all.reserve(uncomp_len / 8);
+                            for chunk in raw_buf.as_chunks::<8>().0 {
+                                let tg = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                                let doc_id =
+                                    u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                                all.push((tg, doc_id));
+                            }
+                        }
+                    }
+                    let _ = fs::remove_file(&self.spill_path);
+                    self.spilled_runs = 0;
+                }
+                Ok(all)
+            }
+        }
+
+        #[derive(Default)]
+        struct StreamDocInfo {
+            kind_bits: u32,
+            scope_id: Option<String>,
+            flags: u8,
+            body_only_sig_refs: Vec<NodeId>,
+            effective_file: Option<String>,
+        }
+
+        let Some(ref dir) = self.persist_dir else {
+            return Ok(());
+        };
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Create search index directory {}: {e}", dir.display()))?;
+        let index_path = dir.join(INDEX_FILE_NAME);
+        let delta_path = dir.join(DELTA_FILE_NAME);
+
+        let doc_count = doc_order.len();
+        let bitset_word_len = doc_count.div_ceil(64);
+        let mut id_to_doc: HashMap<&str, u32> = HashMap::with_capacity(doc_count);
+        for (idx, (_, _, id)) in doc_order.iter().enumerate() {
+            id_to_doc.insert(id.as_str(), idx as u32);
+        }
+
+        let mut raw_docs: Vec<StreamDocInfo> = (0..doc_count)
+            .map(|_| StreamDocInfo::default())
+            .collect();
+        let mut partitions: Vec<SpillPartition> = (0..NUM_PARTITIONS)
+            .map(|p| SpillPartition {
+                pairs: Vec::new(),
+                spill_path: staging_dir.join(format!("search-tg-part-{p:02}.bin")),
+                spill_file: None,
+                spilled_runs: 0,
+            })
+            .collect();
+        let spill_budget = budget.search_spill_buffer_bytes.max(256 * 1024);
+        let mut buffered_bytes: usize = 0;
+        let mut tg_scratch: Vec<u32> = Vec::with_capacity(512);
+
+        crate::object_pack::stream_nodes_from_kpack_sequential(
+            pack_path,
+            pack_id,
+            cancel,
+            |node| {
+                let Some(&doc_id) = id_to_doc.get(node.id.as_str()) else {
+                    return Ok(());
+                };
+                let mut flags = 0u8;
+                let mut scope_id = None;
+                let mut body_only_sig_refs = Vec::new();
+                if node.is_opaque_scope() {
+                    flags |= FLAG_OPAQUE_SCOPE;
+                    scope_id = node.confidentiality_scope().map(str::to_owned);
+                } else if node.is_body_only() {
+                    flags |= FLAG_BODY_ONLY;
+                    body_only_sig_refs =
+                        extract_contract_refs(&node.contract, node.is_span_indexed());
+                } else if node.kind.is_secret() {
+                    flags |= FLAG_SECRET;
+                    if let Some(ref meta) = node.secret_metadata {
+                        flags |= FLAG_HAS_SECRET_META_SCOPE;
+                        scope_id = Some(meta.scope_id.clone());
+                    }
+                }
+                let kind_bits = compute_kind_bits(&node);
+                let effective_file =
+                    ket_core::effective_file_path_for_node_cow(&node).map(Cow::into_owned);
+
+                if let Ok(rendered) = render_safe_node_code_cow(&node, file_backed_graph) {
+                    if !node.is_opaque_scope()
+                        && !node.is_body_only()
+                        && !node.kind.is_secret()
+                        && rendered.as_ref() == node.body.as_str()
+                    {
+                        flags |= FLAG_RENDER_MATCHES_BODY;
+                    }
+                    extract_node_trigrams(
+                        &node.module,
+                        &node.name,
+                        &node.contract.signature,
+                        rendered.as_ref(),
+                        &mut tg_scratch,
+                    );
+                    for &tg in &tg_scratch {
+                        let p = trigram_partition(tg);
+                        partitions[p].pairs.push((tg, doc_id));
+                    }
+                    buffered_bytes = buffered_bytes
+                        .saturating_add(tg_scratch.len() * std::mem::size_of::<(u32, u32)>());
+                } else {
+                    flags |= FLAG_HAS_RENDER_ERROR;
+                }
+
+                raw_docs[doc_id as usize] = StreamDocInfo {
+                    kind_bits,
+                    scope_id,
+                    flags,
+                    body_only_sig_refs,
+                    effective_file,
+                };
+
+                while buffered_bytes >= spill_budget {
+                    let Some((largest_idx, _)) = partitions
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, part)| part.pairs.len())
+                    else {
+                        break;
+                    };
+                    if partitions[largest_idx].pairs.len() < 1024 {
+                        break;
+                    }
+                    let freed = partitions[largest_idx].spill_to_disk()?;
+                    buffered_bytes = buffered_bytes.saturating_sub(freed);
+                }
+                Ok(())
+            },
+        )?;
+        drop(id_to_doc);
+        drop(tg_scratch);
+
+        let mut mod_groups: BTreeMap<(String, ket_core::SharedStr), (Vec<u32>, bool)> =
+            BTreeMap::new();
+        let mut file_groups: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut scope_intern: BTreeMap<String, u32> = BTreeMap::new();
+        let mut opaque_scopes_set: BTreeSet<u32> = BTreeSet::new();
+        let mut secret_scopes_set: BTreeSet<u32> = BTreeSet::new();
+        let mut render_error_docs: Vec<u32> = Vec::new();
+        let mut body_only_sig_dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        let mut opaque_doc_count = 0u32;
+
+        let mut doc_scope_idx: Vec<u32> = Vec::with_capacity(doc_count);
+        let mut idx = 0usize;
+        while idx < doc_count {
+            let run_mod = &doc_order[idx].0;
+            let run_start = idx;
+            let mut run_has_acl = false;
+            while idx < doc_count && doc_order[idx].0 == *run_mod {
+                let doc_id = idx as u32;
+                let info = &mut raw_docs[idx];
+                if (info.flags & (FLAG_OPAQUE_SCOPE | FLAG_SECRET)) == 0 {
+                    run_has_acl = true;
+                }
+                if let Some(fp) = info.effective_file.take() {
+                    if let Some(list) = file_groups.get_mut(fp.as_str()) {
+                        list.push(doc_id);
+                    } else {
+                        file_groups.insert(fp, vec![doc_id]);
+                    }
+                }
+                let s_idx = if let Some(ref sc) = info.scope_id {
+                    let assigned = if let Some(&existing) = scope_intern.get(sc.as_str()) {
+                        existing
+                    } else {
+                        let next_id = scope_intern.len() as u32;
+                        scope_intern.insert(sc.clone(), next_id);
+                        next_id
+                    };
+                    if (info.flags & FLAG_OPAQUE_SCOPE) != 0 {
+                        opaque_scopes_set.insert(assigned);
+                    } else if (info.flags & FLAG_HAS_SECRET_META_SCOPE) != 0 {
+                        secret_scopes_set.insert(assigned);
+                    }
+                    assigned
+                } else {
+                    NONE_IDX
+                };
+                if (info.flags & FLAG_OPAQUE_SCOPE) != 0 {
+                    opaque_doc_count += 1;
+                }
+                if (info.flags & FLAG_HAS_RENDER_ERROR) != 0 {
+                    render_error_docs.push(doc_id);
+                }
+                for target_id in &info.body_only_sig_refs {
+                    body_only_sig_dependents
+                        .entry(target_id.clone())
+                        .or_default()
+                        .push(doc_order[idx].2.clone());
+                }
+                doc_scope_idx.push(s_idx);
+                idx += 1;
+            }
+            let mod_slash = run_mod.replace("__", "/");
+            let dids: Vec<u32> = (run_start as u32..idx as u32).collect();
+            let entry = mod_groups
+                .entry((mod_slash, run_mod.clone()))
+                .or_insert_with(|| (Vec::new(), false));
+            if entry.0.is_empty() {
+                entry.0 = dids;
+            } else {
+                entry.0.extend(dids);
+            }
+            if run_has_acl {
+                entry.1 = true;
+            }
+        }
+        for deps in body_only_sig_dependents.values_mut() {
+            deps.sort_unstable();
+            deps.dedup();
+        }
+
+        let exact_arena_len: usize = mod_groups
+            .keys()
+            .map(|(mod_slash, raw_mod)| {
+                raw_mod.len()
+                    + if mod_slash.as_str() == raw_mod.as_str() {
+                        0
+                    } else {
+                        mod_slash.len()
+                    }
+            })
+            .sum::<usize>()
+            + file_groups.keys().map(String::len).sum::<usize>()
+            + scope_intern.keys().map(String::len).sum::<usize>()
+            + doc_order
+                .iter()
+                .map(|(_, name, id)| id.len() + name.len())
+                .sum::<usize>();
+        let mut string_arena: Vec<u8> = Vec::with_capacity(exact_arena_len);
+        let intern_str = |arena: &mut Vec<u8>, s: &str| -> (u32, u32) {
+            let off = arena.len() as u32;
+            arena.extend_from_slice(s.as_bytes());
+            (off, s.len() as u32)
+        };
+
+        let mut modules: Vec<ModuleBucket> = Vec::with_capacity(mod_groups.len());
+        let mut module_doc_ids: Vec<u32> = Vec::with_capacity(doc_count);
+        let mut doc_module_idx: Vec<u32> = vec![0; doc_count];
+        for ((mod_slash, raw_mod), (dids, has_acl)) in mod_groups {
+            let m_idx = modules.len() as u32;
+            let (raw_off, raw_len) = intern_str(&mut string_arena, &raw_mod);
+            let (slash_off, slash_len) = if mod_slash.as_str() == raw_mod.as_str() {
+                (raw_off, raw_len)
+            } else {
+                intern_str(&mut string_arena, &mod_slash)
+            };
+            let doc_ids_off = module_doc_ids.len() as u32;
+            let doc_ids_len = dids.len() as u32;
+            for did in dids {
+                doc_module_idx[did as usize] = m_idx;
+                module_doc_ids.push(did);
+            }
+            modules.push(ModuleBucket {
+                raw_off,
+                raw_len,
+                slash_off,
+                slash_len,
+                doc_ids_off,
+                doc_ids_len,
+                has_module_acl_nodes: has_acl,
+            });
+        }
+
+        let mut files: Vec<FileBucket> = Vec::with_capacity(file_groups.len());
+        let mut file_doc_ids: Vec<u32> = Vec::with_capacity(doc_count);
+        let mut doc_file_idx: Vec<u32> = vec![NONE_IDX; doc_count];
+        for (fp, dids) in file_groups {
+            let f_idx = files.len() as u32;
+            let (path_off, path_len) = intern_str(&mut string_arena, &fp);
+            let doc_ids_off = file_doc_ids.len() as u32;
+            let doc_ids_len = dids.len() as u32;
+            for did in dids {
+                doc_file_idx[did as usize] = f_idx;
+                file_doc_ids.push(did);
+            }
+            files.push(FileBucket {
+                path_off,
+                path_len,
+                doc_ids_off,
+                doc_ids_len,
+            });
+        }
+
+        let mut scopes: Vec<String> = vec![String::new(); scope_intern.len()];
+        for (sc, s_idx) in scope_intern {
+            scopes[s_idx as usize] = sc;
+        }
+        let opaque_scope_indices: Vec<u32> = opaque_scopes_set.into_iter().collect();
+        let secret_scope_indices: Vec<u32> = secret_scopes_set.into_iter().collect();
+
+        let mut docs: Vec<BaseDocMeta> = Vec::with_capacity(doc_count);
+        for (i, ((_, name, id), info)) in doc_order.iter().zip(raw_docs.iter()).enumerate() {
+            let (node_id_off, node_id_len) = intern_str(&mut string_arena, id);
+            let (name_off, name_len) = intern_str(&mut string_arena, name);
+            docs.push(BaseDocMeta {
+                node_id_off,
+                node_id_len,
+                name_off,
+                name_len,
+                module_idx: doc_module_idx[i],
+                file_idx: doc_file_idx[i],
+                kind_bits: info.kind_bits,
+                scope_idx: doc_scope_idx[i],
+                flags: info.flags,
+            });
+        }
+        drop(raw_docs);
+        drop(doc_module_idx);
+        drop(doc_file_idx);
+        drop(doc_scope_idx);
+
+        let t_save = std::time::Instant::now();
+        save_v4_segment_streaming(
+            &index_path,
+            staging_dir,
+            base_merkle_root,
+            &string_arena,
+            &docs,
+            &modules,
+            &module_doc_ids,
+            &files,
+            &file_doc_ids,
+            &scopes,
+            &opaque_scope_indices,
+            &secret_scope_indices,
+            opaque_doc_count,
+            &render_error_docs,
+            &body_only_sig_dependents,
+            bitset_word_len,
+            |sink| {
+                for part in &mut partitions {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err("Ingestion cancelled while writing search trigrams".into());
+                    }
+                    let mut pairs = part.load_all_and_delete()?;
+                    if pairs.is_empty() {
+                        continue;
+                    }
+                    pairs.sort_unstable();
+                    pairs.dedup();
+                    let mut entries: Vec<TrigramEntry> = Vec::new();
+                    let mut posting_bytes: Vec<u8> = Vec::new();
+                    let mut bitset_words: Vec<u64> = Vec::new();
+                    let mut pos = 0usize;
+                    while pos < pairs.len() {
+                        let tg = pairs[pos].0;
+                        let start = pos;
+                        while pos < pairs.len() && pairs[pos].0 == tg {
+                            pos += 1;
+                        }
+                        let run = &pairs[start..pos];
+                        let count = run.len() as u32;
+                        let use_bitset = doc_count >= BITSET_MIN_DOCS
+                            && (count as usize) * 8 >= doc_count;
+                        if use_bitset {
+                            let word_offset = bitset_words.len() as u64;
+                            bitset_words.resize(bitset_words.len() + bitset_word_len, 0u64);
+                            let target = &mut bitset_words[word_offset as usize..];
+                            for &(_, did) in run {
+                                target[(did as usize) >> 6] |= 1u64 << ((did as usize) & 63);
+                            }
+                            entries.push(TrigramEntry {
+                                trigram: tg,
+                                count,
+                                is_bitset: 1,
+                                offset: word_offset,
+                                byte_len: 0,
+                            });
+                        } else {
+                            let byte_offset = posting_bytes.len() as u64;
+                            let mut prev_doc = 0u32;
+                            for (i, &(_, did)) in run.iter().enumerate() {
+                                let delta = if i == 0 { did } else { did - prev_doc };
+                                write_varint_u32(delta, &mut posting_bytes);
+                                prev_doc = did;
+                            }
+                            let byte_len = (posting_bytes.len() as u64 - byte_offset) as u32;
+                            entries.push(TrigramEntry {
+                                trigram: tg,
+                                count,
+                                is_bitset: 0,
+                                offset: byte_offset,
+                                byte_len,
+                            });
+                        }
+                    }
+                    drop(pairs);
+                    sink.push_sorted_partition(&entries, &posting_bytes, &bitset_words)?;
+                }
+                Ok(())
+            },
+        )?;
+        ket_core::startup_profile_span("search.save_v4_streaming", t_save, "");
+
         if delta_path.exists() {
             let _ = fs::remove_file(&delta_path);
         }

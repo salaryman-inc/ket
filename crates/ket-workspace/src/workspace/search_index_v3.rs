@@ -3262,6 +3262,741 @@ fn persist_segment_and_manifest(
     Ok(seg_path)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StreamedSectionMeta {
+    rel_offset: u64,
+    comp_len: u32,
+    uncomp_len: u32,
+    sha256: [u8; 32],
+}
+
+struct StreamingSectionFile {
+    path: PathBuf,
+    writer: Option<BufWriter<fs::File>>,
+    metas: Vec<StreamedSectionMeta>,
+    rel_cur: u64,
+    total_uncompressed: u64,
+}
+
+impl Drop for StreamingSectionFile {
+    fn drop(&mut self) {
+        self.writer = None;
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl StreamingSectionFile {
+    fn create_in(staging_dir: &Path) -> Result<Self, String> {
+        let path = staging_dir.join("search-v4-sections.tmp");
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&path)
+            .map_err(|e| format!("Create search staging file {}: {e}", path.display()))?;
+        Ok(Self {
+            path,
+            writer: Some(BufWriter::with_capacity(256 * 1024, file)),
+            metas: Vec::new(),
+            rel_cur: 0,
+            total_uncompressed: 0,
+        })
+    }
+
+    fn push_raw(&mut self, raw: &[u8]) -> Result<usize, String> {
+        let comp = ket_lang::zstd_compress_block(raw, SEARCH_ZSTD_LEVEL)
+            .map_err(|e| format!("Compress search segment block: {e}"))?;
+        let sha256 = fast_sha256(&comp);
+        let comp_len = u32::try_from(comp.len())
+            .map_err(|_| "Compressed search segment block exceeds u32".to_string())?;
+        let uncomp_len = u32::try_from(raw.len())
+            .map_err(|_| "Uncompressed search segment block exceeds u32".to_string())?;
+        let w = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| "Search staging section file already closed".to_string())?;
+        w.write_all(&comp)
+            .map_err(|e| format!("Write search staging file {}: {e}", self.path.display()))?;
+        let idx = self.metas.len();
+        self.metas.push(StreamedSectionMeta {
+            rel_offset: self.rel_cur,
+            comp_len,
+            uncomp_len,
+            sha256,
+        });
+        self.rel_cur = self.rel_cur.saturating_add(u64::from(comp_len));
+        self.total_uncompressed = self.total_uncompressed.saturating_add(raw.len() as u64);
+        Ok(idx)
+    }
+
+    fn write_desc(&self, dst: &mut Vec<u8>, sec_idx: usize) {
+        let m = self.metas[sec_idx];
+        write_u64_le(dst, m.rel_offset);
+        write_u32_le(dst, m.comp_len);
+        write_u32_le(dst, m.uncomp_len);
+        dst.extend_from_slice(&m.sha256);
+    }
+
+    fn flush_sections(&mut self) -> Result<(), String> {
+        if let Some(ref mut w) = self.writer {
+            w.flush()
+                .map_err(|e| format!("Flush search staging file {}: {e}", self.path.display()))?;
+        }
+        self.writer = None;
+        Ok(())
+    }
+}
+
+/// Sink passed to partitioned trigram producers during streaming v4 search segment construction.
+pub(super) struct StreamingTrigramSink<'a> {
+    sections: &'a mut StreamingSectionFile,
+    pending_tg_blocks: Vec<PendingTrigramBlock>,
+    bitset_word_len: usize,
+}
+
+impl std::fmt::Debug for StreamingTrigramSink<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamingTrigramSink")
+            .field("blocks", &self.pending_tg_blocks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamingTrigramSink<'_> {
+    /// Append one sorted range partition of trigram entries into 96 KiB compressed blocks,
+    /// streaming each block immediately to private staging disk.
+    pub(super) fn push_sorted_partition(
+        &mut self,
+        trigram_entries: &[TrigramEntry],
+        posting_bytes: &[u8],
+        bitset_words: &[u64],
+    ) -> Result<(), String> {
+        if trigram_entries.is_empty() {
+            return Ok(());
+        }
+        let mut cur_start = 0usize;
+        let mut cur_bytes = 0usize;
+        let bitset_word_len = self.bitset_word_len;
+        let mut flush_range = |start: usize, end: usize| -> Result<(), String> {
+            if start >= end {
+                return Ok(());
+            }
+            let slice = &trigram_entries[start..end];
+            let mut local_postings = Vec::new();
+            let mut local_bitsets: Vec<u64> = Vec::new();
+            let mut local_entries = Vec::with_capacity(slice.len());
+            for te in slice {
+                if te.is_bitset != 0 {
+                    let off = local_bitsets.len() as u64;
+                    let src_start = te.offset as usize;
+                    local_bitsets
+                        .extend_from_slice(&bitset_words[src_start..src_start + bitset_word_len]);
+                    local_entries.push(TrigramEntry {
+                        trigram: te.trigram,
+                        count: te.count,
+                        is_bitset: 1,
+                        offset: off,
+                        byte_len: 0,
+                    });
+                } else {
+                    let off = local_postings.len() as u64;
+                    let src_start = te.offset as usize;
+                    local_postings.extend_from_slice(
+                        &posting_bytes[src_start..src_start + te.byte_len as usize],
+                    );
+                    local_entries.push(TrigramEntry {
+                        trigram: te.trigram,
+                        count: te.count,
+                        is_bitset: 0,
+                        offset: off,
+                        byte_len: te.byte_len,
+                    });
+                }
+            }
+            let mut buf = Vec::with_capacity(
+                16 + local_entries.len() * 21 + local_postings.len() + local_bitsets.len() * 8,
+            );
+            write_u32_le(&mut buf, local_entries.len() as u32);
+            for te in &local_entries {
+                write_u32_le(&mut buf, te.trigram);
+                write_u32_le(&mut buf, te.count);
+                buf.push(te.is_bitset);
+                write_u64_le(&mut buf, te.offset);
+                write_u32_le(&mut buf, te.byte_len);
+            }
+            write_u32_le(&mut buf, local_postings.len() as u32);
+            buf.extend_from_slice(&local_postings);
+            write_u32_le(&mut buf, local_bitsets.len() as u32);
+            for &w in &local_bitsets {
+                write_u64_le(&mut buf, w);
+            }
+            let section_idx = self.sections.push_raw(&buf)?;
+            self.pending_tg_blocks.push(PendingTrigramBlock {
+                first_trigram: slice[0].trigram,
+                last_trigram: slice[slice.len() - 1].trigram,
+                section_idx,
+            });
+            Ok(())
+        };
+
+        for (idx, te) in trigram_entries.iter().enumerate() {
+            let est = 21
+                + if te.is_bitset != 0 {
+                    bitset_word_len * 8
+                } else {
+                    te.byte_len as usize
+                };
+            if idx > cur_start && cur_bytes + est > TRIGRAM_BLOCK_TARGET_BYTES {
+                flush_range(cur_start, idx)?;
+                cur_start = idx;
+                cur_bytes = 0;
+            }
+            cur_bytes += est;
+        }
+        flush_range(cur_start, trigram_entries.len())
+    }
+}
+
+/// Stream-write a v4 search segment (`seg-<hash>.v4.bin` + `index.v1.bin`) using a private
+/// temporary section payload file inside `staging_dir` so compressed sections and trigram
+/// partitions are never retained simultaneously in RAM.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn save_v4_segment_streaming<FEmit>(
+    manifest_path: &Path,
+    staging_dir: &Path,
+    base_merkle_root: &str,
+    string_arena: &[u8],
+    docs: &[BaseDocMeta],
+    modules: &[ModuleBucket],
+    module_doc_ids: &[u32],
+    files: &[FileBucket],
+    file_doc_ids: &[u32],
+    scopes: &[String],
+    opaque_scope_indices: &[u32],
+    secret_scope_indices: &[u32],
+    opaque_doc_count: u32,
+    render_error_docs: &[u32],
+    body_only_sig_dependents: &BTreeMap<NodeId, Vec<NodeId>>,
+    bitset_word_len: usize,
+    emit_trigrams: FEmit,
+) -> Result<PathBuf, String>
+where
+    FEmit: FnOnce(&mut StreamingTrigramSink<'_>) -> Result<(), String>,
+{
+    let dir = manifest_path
+        .parent()
+        .ok_or_else(|| format!("Invalid search index path {}", manifest_path.display()))?;
+    ensure_directory(dir)?;
+    let cfg = PartitionConfig::default();
+    let mut sections = StreamingSectionFile::create_in(staging_dir)?;
+
+    let arena_str = |off: u32, len: u32| -> &str {
+        let s = off as usize;
+        let e = s + len as usize;
+        std::str::from_utf8(&string_arena[s..e]).unwrap_or("")
+    };
+
+    let encode_streaming_posting = |dids: &[u32],
+                                    overflow_threshold: usize,
+                                    scratch_varint: &mut Vec<u8>,
+                                    inline_postings: &mut Vec<u8>,
+                                    sections: &mut StreamingSectionFile,
+                                    overflow_indices: &mut Vec<usize>|
+     -> Result<CompactPosting, String> {
+        if dids.is_empty() {
+            return Ok(CompactPosting::InlineRange { first_doc_id: 0 });
+        }
+        if is_contiguous_range(dids) {
+            return Ok(CompactPosting::InlineRange {
+                first_doc_id: dids[0],
+            });
+        }
+        scratch_varint.clear();
+        encode_delta_varint(dids, scratch_varint);
+        if scratch_varint.len() > overflow_threshold {
+            let mut ov_buf = Vec::with_capacity(4 + scratch_varint.len());
+            write_u32_le(&mut ov_buf, dids.len() as u32);
+            ov_buf.extend_from_slice(scratch_varint);
+            let sec_idx = sections.push_raw(&ov_buf)?;
+            let overflow_idx = overflow_indices.len() as u32;
+            overflow_indices.push(sec_idx);
+            Ok(CompactPosting::ExternalOverflow { overflow_idx })
+        } else {
+            let byte_off = inline_postings.len() as u32;
+            let byte_len = scratch_varint.len() as u32;
+            inline_postings.extend_from_slice(scratch_varint);
+            Ok(CompactPosting::InlineVarint { byte_off, byte_len })
+        }
+    };
+
+    let mut has_non_canonical_module_slash = false;
+    let mut pending_mod_blocks: Vec<PendingModuleBlock> = Vec::new();
+    let mut mod_overflow_section_indices: Vec<usize> = Vec::new();
+    {
+        let mut cur_start = 0usize;
+        let mut cur_est_bytes = 0usize;
+        let mut scratch_varint = Vec::new();
+
+        let mut flush_mod_range =
+            |start: usize, end: usize, sections: &mut StreamingSectionFile| -> Result<(), String> {
+                if start >= end {
+                    return Ok(());
+                }
+                let slice = &modules[start..end];
+                let mut total_str_bytes = 0usize;
+                let mut has_any_acl = false;
+                let mut encoded_postings: Vec<CompactPosting> = Vec::with_capacity(slice.len());
+                let mut inline_postings: Vec<u8> = Vec::new();
+
+                for m in slice {
+                    let slash_s = arena_str(m.slash_off, m.slash_len);
+                    let raw_s = arena_str(m.raw_off, m.raw_len);
+                    if slash_s.starts_with('/') || slash_s.contains("//") {
+                        has_non_canonical_module_slash = true;
+                    }
+                    total_str_bytes += slash_s.len();
+                    if raw_s != slash_s {
+                        total_str_bytes += raw_s.len();
+                    }
+                    has_any_acl |= m.has_module_acl_nodes;
+                    let dids = &module_doc_ids
+                        [m.doc_ids_off as usize..m.doc_ids_off as usize + m.doc_ids_len as usize];
+                    let posting = encode_streaming_posting(
+                        dids,
+                        cfg.overflow_posting_threshold_bytes,
+                        &mut scratch_varint,
+                        &mut inline_postings,
+                        sections,
+                        &mut mod_overflow_section_indices,
+                    )?;
+                    encoded_postings.push(posting);
+                }
+
+                let mut buf = Vec::with_capacity(
+                    16 + slice.len() * 24 + total_str_bytes / 2 + inline_postings.len(),
+                );
+                write_u32_le(&mut buf, slice.len() as u32);
+                write_u32_le(&mut buf, total_str_bytes as u32);
+                write_u32_le(&mut buf, inline_postings.len() as u32);
+
+                let mut prev_slash = "";
+                let mut prev_raw = "";
+                for (m, posting) in slice.iter().zip(&encoded_postings) {
+                    let slash_s = arena_str(m.slash_off, m.slash_len);
+                    let raw_s = arena_str(m.raw_off, m.raw_len);
+                    let shared_s = shared_prefix_utf8_bytes(prev_slash, slash_s);
+                    let suffix_s = &slash_s.as_bytes()[shared_s..];
+                    write_varint_u32(shared_s as u32, &mut buf);
+                    write_varint_u32(suffix_s.len() as u32, &mut buf);
+                    buf.extend_from_slice(suffix_s);
+
+                    if raw_s == slash_s {
+                        buf.push(MOD_RAW_SAME_AS_SLASH);
+                    } else if !raw_s.contains('/') && slash_s.replace('/', "__") == raw_s {
+                        buf.push(MOD_RAW_DUNDER_FROM_SLASH);
+                    } else {
+                        buf.push(MOD_RAW_EXPLICIT);
+                        let shared_r = shared_prefix_utf8_bytes(prev_raw, raw_s);
+                        let suffix_r = &raw_s.as_bytes()[shared_r..];
+                        write_varint_u32(shared_r as u32, &mut buf);
+                        write_varint_u32(suffix_r.len() as u32, &mut buf);
+                        buf.extend_from_slice(suffix_r);
+                    }
+                    prev_slash = slash_s;
+                    prev_raw = raw_s;
+
+                    let acl_bit = if m.has_module_acl_nodes { 0x04 } else { 0 };
+                    match *posting {
+                        CompactPosting::InlineRange { first_doc_id } => {
+                            buf.push(POSTING_INLINE_RANGE | acl_bit);
+                            write_varint_u32(m.doc_ids_len, &mut buf);
+                            write_varint_u32(first_doc_id, &mut buf);
+                        }
+                        CompactPosting::InlineVarint { byte_off, byte_len } => {
+                            buf.push(POSTING_INLINE_VARINT | acl_bit);
+                            write_varint_u32(m.doc_ids_len, &mut buf);
+                            write_varint_u32(byte_off, &mut buf);
+                            write_varint_u32(byte_len, &mut buf);
+                        }
+                        CompactPosting::ExternalOverflow { overflow_idx } => {
+                            buf.push(POSTING_EXTERNAL_VARINT | acl_bit);
+                            write_varint_u32(m.doc_ids_len, &mut buf);
+                            write_varint_u32(overflow_idx, &mut buf);
+                        }
+                    }
+                }
+                buf.extend_from_slice(&inline_postings);
+
+                let first_slash = arena_str(slice[0].slash_off, slice[0].slash_len).to_owned();
+                let last_slash = arena_str(
+                    slice[slice.len() - 1].slash_off,
+                    slice[slice.len() - 1].slash_len,
+                )
+                .to_owned();
+                let section_idx = sections.push_raw(&buf)?;
+                pending_mod_blocks.push(PendingModuleBlock {
+                    first_module_idx: start as u32,
+                    module_count: slice.len() as u32,
+                    first_slash,
+                    last_slash,
+                    has_any_acl_nodes: has_any_acl,
+                    section_idx,
+                });
+                Ok(())
+            };
+
+        for (idx, m) in modules.iter().enumerate() {
+            let dids = &module_doc_ids
+                [m.doc_ids_off as usize..m.doc_ids_off as usize + m.doc_ids_len as usize];
+            let est_post = if is_contiguous_range(dids) {
+                0
+            } else {
+                (dids.len() * 2).min(cfg.overflow_posting_threshold_bytes)
+            };
+            let est = 32 + m.slash_len as usize + m.raw_len as usize + est_post;
+            if idx > cur_start
+                && (idx - cur_start >= cfg.block_max_entries
+                    || cur_est_bytes + est > cfg.block_target_bytes)
+            {
+                flush_mod_range(cur_start, idx, &mut sections)?;
+                cur_start = idx;
+                cur_est_bytes = 0;
+            }
+            cur_est_bytes += est;
+        }
+        flush_mod_range(cur_start, modules.len(), &mut sections)?;
+    }
+
+    let mut has_non_canonical_file_slash = false;
+    let mut pending_file_blocks: Vec<PendingFileBlock> = Vec::new();
+    let mut file_overflow_section_indices: Vec<usize> = Vec::new();
+    {
+        let mut cur_start = 0usize;
+        let mut cur_est_bytes = 0usize;
+        let mut scratch_varint = Vec::new();
+
+        let mut flush_file_range =
+            |start: usize, end: usize, sections: &mut StreamingSectionFile| -> Result<(), String> {
+                if start >= end {
+                    return Ok(());
+                }
+                let slice = &files[start..end];
+                let mut total_path_bytes = 0usize;
+                let mut encoded_postings: Vec<CompactPosting> = Vec::with_capacity(slice.len());
+                let mut inline_postings: Vec<u8> = Vec::new();
+
+                for f in slice {
+                    let path_s = arena_str(f.path_off, f.path_len);
+                    if path_s.starts_with('/') || path_s.contains("//") {
+                        has_non_canonical_file_slash = true;
+                    }
+                    total_path_bytes += path_s.len();
+                    let dids = &file_doc_ids
+                        [f.doc_ids_off as usize..f.doc_ids_off as usize + f.doc_ids_len as usize];
+                    let posting = encode_streaming_posting(
+                        dids,
+                        cfg.overflow_posting_threshold_bytes,
+                        &mut scratch_varint,
+                        &mut inline_postings,
+                        sections,
+                        &mut file_overflow_section_indices,
+                    )?;
+                    encoded_postings.push(posting);
+                }
+
+                let mut buf = Vec::with_capacity(
+                    16 + slice.len() * 20 + total_path_bytes / 2 + inline_postings.len(),
+                );
+                write_u32_le(&mut buf, slice.len() as u32);
+                write_u32_le(&mut buf, total_path_bytes as u32);
+                write_u32_le(&mut buf, inline_postings.len() as u32);
+
+                let mut prev_path = "";
+                for (f, posting) in slice.iter().zip(&encoded_postings) {
+                    let path_s = arena_str(f.path_off, f.path_len);
+                    let shared = shared_prefix_utf8_bytes(prev_path, path_s);
+                    let suffix = &path_s.as_bytes()[shared..];
+                    write_varint_u32(shared as u32, &mut buf);
+                    write_varint_u32(suffix.len() as u32, &mut buf);
+                    buf.extend_from_slice(suffix);
+                    prev_path = path_s;
+
+                    write_varint_u32(f.doc_ids_len, &mut buf);
+                    match *posting {
+                        CompactPosting::InlineRange { first_doc_id } => {
+                            buf.push(POSTING_INLINE_RANGE);
+                            write_varint_u32(first_doc_id, &mut buf);
+                        }
+                        CompactPosting::InlineVarint { byte_off, byte_len } => {
+                            buf.push(POSTING_INLINE_VARINT);
+                            write_varint_u32(byte_off, &mut buf);
+                            write_varint_u32(byte_len, &mut buf);
+                        }
+                        CompactPosting::ExternalOverflow { overflow_idx } => {
+                            buf.push(POSTING_EXTERNAL_VARINT);
+                            write_varint_u32(overflow_idx, &mut buf);
+                        }
+                    }
+                }
+                buf.extend_from_slice(&inline_postings);
+
+                let first_path = arena_str(slice[0].path_off, slice[0].path_len).to_owned();
+                let last_path = arena_str(
+                    slice[slice.len() - 1].path_off,
+                    slice[slice.len() - 1].path_len,
+                )
+                .to_owned();
+                let section_idx = sections.push_raw(&buf)?;
+                pending_file_blocks.push(PendingFileBlock {
+                    first_file_idx: start as u32,
+                    file_count: slice.len() as u32,
+                    first_path,
+                    last_path,
+                    section_idx,
+                });
+                Ok(())
+            };
+
+        for (idx, f) in files.iter().enumerate() {
+            let dids = &file_doc_ids
+                [f.doc_ids_off as usize..f.doc_ids_off as usize + f.doc_ids_len as usize];
+            let est_post = if is_contiguous_range(dids) {
+                0
+            } else {
+                (dids.len() * 2).min(cfg.overflow_posting_threshold_bytes)
+            };
+            let est = 24 + f.path_len as usize + est_post;
+            if idx > cur_start
+                && (idx - cur_start >= cfg.block_max_entries
+                    || cur_est_bytes + est > cfg.block_target_bytes)
+            {
+                flush_file_range(cur_start, idx, &mut sections)?;
+                cur_start = idx;
+                cur_est_bytes = 0;
+            }
+            cur_est_bytes += est;
+        }
+        flush_file_range(cur_start, files.len(), &mut sections)?;
+    }
+
+    let mut pending_doc_blocks = Vec::with_capacity(docs.len().div_ceil(DOC_BLOCK_SIZE));
+    for (chunk_idx, chunk) in docs.chunks(DOC_BLOCK_SIZE).enumerate() {
+        let first_doc_id = (chunk_idx * DOC_BLOCK_SIZE) as u32;
+        let mut local_arena = Vec::with_capacity(chunk.len() * 64);
+        let mut local_docs = Vec::with_capacity(chunk.len());
+        let mut mod_spans: Vec<(u32, u32)> = Vec::with_capacity(chunk.len());
+        let mut mod_intern: std::collections::HashMap<u32, (u32, u32)> =
+            std::collections::HashMap::new();
+        for d in chunk {
+            let nid = arena_str(d.node_id_off, d.node_id_len);
+            let nid_off = local_arena.len() as u32;
+            local_arena.extend_from_slice(nid.as_bytes());
+            let name = arena_str(d.name_off, d.name_len);
+            let name_off = local_arena.len() as u32;
+            local_arena.extend_from_slice(name.as_bytes());
+            let m_span = *mod_intern.entry(d.module_idx).or_insert_with(|| {
+                let m = &modules[d.module_idx as usize];
+                let mraw = arena_str(m.raw_off, m.raw_len);
+                let off = local_arena.len() as u32;
+                local_arena.extend_from_slice(mraw.as_bytes());
+                (off, mraw.len() as u32)
+            });
+            mod_spans.push(m_span);
+            local_docs.push(BaseDocMeta {
+                node_id_off: nid_off,
+                node_id_len: d.node_id_len,
+                name_off,
+                name_len: d.name_len,
+                module_idx: d.module_idx,
+                file_idx: d.file_idx,
+                kind_bits: d.kind_bits,
+                scope_idx: d.scope_idx,
+                flags: d.flags,
+            });
+        }
+        let first_mod = &modules[chunk[0].module_idx as usize];
+        let first_module_raw = arena_str(first_mod.raw_off, first_mod.raw_len).to_owned();
+        let first_name = arena_str(chunk[0].name_off, chunk[0].name_len).to_owned();
+        let first_node_id = arena_str(chunk[0].node_id_off, chunk[0].node_id_len).to_owned();
+
+        let mut buf = Vec::with_capacity(local_arena.len() + local_docs.len() * 41 + 16);
+        write_u32_le(&mut buf, local_arena.len() as u32);
+        buf.extend_from_slice(&local_arena);
+        write_u32_le(&mut buf, local_docs.len() as u32);
+        for (d, &(moff, mlen)) in local_docs.iter().zip(&mod_spans) {
+            write_u32_le(&mut buf, d.node_id_off);
+            write_u32_le(&mut buf, d.node_id_len);
+            write_u32_le(&mut buf, d.name_off);
+            write_u32_le(&mut buf, d.name_len);
+            write_u32_le(&mut buf, d.module_idx);
+            write_u32_le(&mut buf, d.file_idx);
+            write_u32_le(&mut buf, d.kind_bits);
+            write_u32_le(&mut buf, d.scope_idx);
+            buf.push(d.flags);
+            write_u32_le(&mut buf, moff);
+            write_u32_le(&mut buf, mlen);
+        }
+        let section_idx = sections.push_raw(&buf)?;
+        pending_doc_blocks.push(PendingDocBlock {
+            first_doc_id,
+            doc_count: chunk.len() as u32,
+            first_module_raw,
+            first_name,
+            first_node_id,
+            section_idx,
+        });
+    }
+
+    let pending_tg_blocks = {
+        let mut sink = StreamingTrigramSink {
+            sections: &mut sections,
+            pending_tg_blocks: Vec::new(),
+            bitset_word_len,
+        };
+        emit_trigrams(&mut sink)?;
+        sink.pending_tg_blocks
+    };
+    sections.flush_sections()?;
+
+    let mut hdr_raw = Vec::with_capacity(64 * 1024);
+    write_common_header_prefix(
+        &mut hdr_raw,
+        base_merkle_root,
+        opaque_doc_count,
+        modules.len() as u32,
+        files.len() as u32,
+        scopes,
+        opaque_scope_indices,
+        secret_scope_indices,
+        render_error_docs,
+        body_only_sig_dependents,
+    );
+
+    let mut bucket_flags = 0u8;
+    if has_non_canonical_module_slash {
+        bucket_flags |= BUCKET_HEADER_FLAG_NON_CANONICAL_MOD_SLASH;
+    }
+    if has_non_canonical_file_slash {
+        bucket_flags |= BUCKET_HEADER_FLAG_NON_CANONICAL_FILE_SLASH;
+    }
+    hdr_raw.push(bucket_flags);
+
+    write_u32_le(&mut hdr_raw, pending_mod_blocks.len() as u32);
+    for pm in &pending_mod_blocks {
+        write_u32_le(&mut hdr_raw, pm.first_module_idx);
+        write_u32_le(&mut hdr_raw, pm.module_count);
+        write_str_le(&mut hdr_raw, &pm.first_slash);
+        write_str_le(&mut hdr_raw, &pm.last_slash);
+        hdr_raw.push(u8::from(pm.has_any_acl_nodes));
+        sections.write_desc(&mut hdr_raw, pm.section_idx);
+    }
+    write_u32_le(&mut hdr_raw, mod_overflow_section_indices.len() as u32);
+    for &sec_idx in &mod_overflow_section_indices {
+        sections.write_desc(&mut hdr_raw, sec_idx);
+    }
+
+    write_u32_le(&mut hdr_raw, pending_file_blocks.len() as u32);
+    for pf in &pending_file_blocks {
+        write_u32_le(&mut hdr_raw, pf.first_file_idx);
+        write_u32_le(&mut hdr_raw, pf.file_count);
+        write_str_le(&mut hdr_raw, &pf.first_path);
+        write_str_le(&mut hdr_raw, &pf.last_path);
+        sections.write_desc(&mut hdr_raw, pf.section_idx);
+    }
+    write_u32_le(&mut hdr_raw, file_overflow_section_indices.len() as u32);
+    for &sec_idx in &file_overflow_section_indices {
+        sections.write_desc(&mut hdr_raw, sec_idx);
+    }
+
+    write_u32_le(&mut hdr_raw, pending_doc_blocks.len() as u32);
+    for pb in &pending_doc_blocks {
+        write_u32_le(&mut hdr_raw, pb.first_doc_id);
+        write_u32_le(&mut hdr_raw, pb.doc_count);
+        write_str_le(&mut hdr_raw, &pb.first_module_raw);
+        write_str_le(&mut hdr_raw, &pb.first_name);
+        write_str_le(&mut hdr_raw, &pb.first_node_id);
+        sections.write_desc(&mut hdr_raw, pb.section_idx);
+    }
+    write_u32_le(&mut hdr_raw, pending_tg_blocks.len() as u32);
+    for pt in &pending_tg_blocks {
+        write_u32_le(&mut hdr_raw, pt.first_trigram);
+        write_u32_le(&mut hdr_raw, pt.last_trigram);
+        sections.write_desc(&mut hdr_raw, pt.section_idx);
+    }
+
+    let hdr_comp = ket_lang::zstd_compress_block(&hdr_raw, SEARCH_ZSTD_LEVEL)
+        .map_err(|e| format!("Compress search v4 header: {e}"))?;
+    let seg_file_len = (SEG_PREAMBLE_LEN + hdr_comp.len()) as u64 + sections.rel_cur;
+    let total_uncompressed = sections.total_uncompressed + hdr_raw.len() as u64;
+
+    let mut preamble_prefix = [0u8; 40];
+    preamble_prefix[0..8].copy_from_slice(SEG_MAGIC_V4);
+    preamble_prefix[8..12].copy_from_slice(&BASE_FORMAT_VERSION_V4.to_le_bytes());
+    preamble_prefix[12..16].copy_from_slice(&SEARCH_FLAG_ZSTD.to_le_bytes());
+    preamble_prefix[16..20].copy_from_slice(&(docs.len() as u32).to_le_bytes());
+    preamble_prefix[20..24].copy_from_slice(&(hdr_comp.len() as u32).to_le_bytes());
+    preamble_prefix[24..28].copy_from_slice(&(hdr_raw.len() as u32).to_le_bytes());
+    preamble_prefix[28..32].copy_from_slice(&0u32.to_le_bytes());
+    preamble_prefix[32..40].copy_from_slice(&seg_file_len.to_le_bytes());
+
+    let mut h = ket_crypto::FastSha256::new();
+    h.update(&preamble_prefix);
+    h.update(&hdr_comp);
+    let hdr_sha256 = h.finalize();
+
+    let seg_filename = format!("seg-{}.v4.bin", &hex::encode(hdr_sha256)[..16]);
+    let seg_path = dir.join(&seg_filename);
+    {
+        let err = |e: io::Error| format!("Write search segment {}: {e}", seg_path.display());
+        let tmp = tempfile::Builder::new()
+            .prefix(".ket-sseg-tmp-")
+            .tempfile_in(dir)
+            .map_err(err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tmp
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        {
+            let mut w = BufWriter::with_capacity(256 * 1024, tmp.as_file());
+            w.write_all(&preamble_prefix).map_err(err)?;
+            w.write_all(&hdr_sha256).map_err(err)?;
+            w.write_all(&hdr_comp).map_err(err)?;
+            let mut src = fs::File::open(&sections.path).map_err(err)?;
+            io::copy(&mut src, &mut w).map_err(err)?;
+            w.flush().map_err(err)?;
+        }
+        drop(sections);
+        tmp.as_file().sync_all().map_err(err)?;
+        tmp.persist(&seg_path)
+            .map_err(|e| format!("Persist search segment {}: {}", seg_path.display(), e.error))?;
+    }
+
+    let mut manifest = Vec::with_capacity(256);
+    manifest.extend_from_slice(INDEX_MAGIC);
+    write_u32_le(&mut manifest, BASE_FORMAT_VERSION_V4);
+    write_u32_le(&mut manifest, SEARCH_FLAG_ZSTD | SEARCH_FLAG_EXTERNAL_SEG);
+    write_u64_le(&mut manifest, total_uncompressed);
+    write_str_le(&mut manifest, &seg_filename);
+    write_u64_le(&mut manifest, seg_file_len);
+    manifest.extend_from_slice(&hdr_sha256);
+    write_str_le(&mut manifest, base_merkle_root);
+    let m_sha = fast_sha256(&manifest);
+    manifest.extend_from_slice(&m_sha);
+
+    ket_crypto::persistence::write_atomic(manifest_path, &manifest)?;
+    let _ = sync_directory(dir);
+
+    prune_stale_search_segments(dir, &seg_filename);
+    Ok(seg_path)
+}
+
 pub(super) fn is_search_segment_filename(name: &str) -> bool {
     name.starts_with("seg-") && (name.ends_with(".v3.bin") || name.ends_with(".v4.bin"))
 }

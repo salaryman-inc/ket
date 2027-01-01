@@ -39,6 +39,31 @@ pub struct LanguageIngestArcs {
     pub modules: Vec<ModuleName>,
 }
 
+/// Summary statistics returned by a streaming language ingestion pass.
+#[derive(Debug, Clone, Default)]
+pub struct LanguageIngestStreamStats {
+    pub files_ingested: usize,
+    pub assets_ingested: usize,
+    pub edges_resolved: usize,
+    pub modules: Vec<ModuleName>,
+}
+
+/// Summary returned by [`LanguageRegistry::ingest_polyglot_streaming`] before cross-file linking.
+#[derive(Debug, Clone)]
+pub struct StreamingPolyglotSummary {
+    pub languages_detected: Vec<String>,
+    pub loaded_language_ids: Vec<String>,
+    pub files_ingested: usize,
+    pub assets_ingested: usize,
+    pub nodes_streamed: usize,
+    pub edges_resolved: usize,
+    pub has_custom_resource_linkers: bool,
+    pub has_adapter_resource_extractors: bool,
+    pub has_resource_registry: bool,
+    pub has_any_derived_sidecars: bool,
+    pub gate_metrics: ket_core::ByteBudgetMetrics,
+}
+
 #[derive(Debug, Clone)]
 pub struct LanguageBindRequest {
     pub module: ModuleName,
@@ -187,6 +212,46 @@ pub trait LanguageAdapter: Send + Sync {
         self.ingest_files_arcs(source_dir, &text_files)
     }
 
+    /// Stream extracted nodes directly into `on_node` under bounded memory and backpressure.
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_files_streaming_with_budget(
+        &self,
+        source_dir: &Path,
+        files: &[PathBuf],
+        skip_non_text: bool,
+        _budget: &ket_core::IngestBudgetConfig,
+        _gate: &ket_core::ByteBudgetGate,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        on_node: &mut dyn FnMut(SemanticNode) -> Result<(), String>,
+    ) -> Result<LanguageIngestStreamStats, String> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("Ingestion cancelled before adapter ingest".into());
+        }
+        let out = if skip_non_text {
+            self.ingest_candidate_files_arcs(source_dir, files)?
+        } else {
+            self.ingest_files_arcs(source_dir, files)?
+        };
+        for arc_node in out.nodes {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err("Ingestion cancelled while streaming adapter nodes".into());
+            }
+            let node = Arc::try_unwrap(arc_node).unwrap_or_else(|a| (*a).clone());
+            on_node(node)?;
+        }
+        Ok(LanguageIngestStreamStats {
+            files_ingested: out.files_ingested,
+            assets_ingested: out.assets_ingested,
+            edges_resolved: out.edges_resolved,
+            modules: out.modules,
+        })
+    }
+
+    /// Return `true` when this adapter synthesizes additional resources in [`Self::extract_resources`].
+    fn has_resource_extractor(&self) -> bool {
+        false
+    }
+
     /// Retire any idle worker process owned by this adapter without disturbing active requests.
     fn retire_idle_worker(&self) -> bool {
         false
@@ -319,6 +384,7 @@ pub struct LanguageRegistry {
     ext_to_lang: BTreeMap<String, String>,
     loaded: RwLock<BTreeMap<String, Arc<dyn LanguageAdapter>>>,
     resource_linkers: Vec<ResourceLinker>,
+    has_custom_resource_linkers: bool,
     resource_registry: Option<Arc<crate::resource::ResourceRegistry>>,
 }
 
@@ -354,6 +420,7 @@ impl LanguageRegistry {
             ext_to_lang: BTreeMap::new(),
             loaded: RwLock::new(BTreeMap::new()),
             resource_linkers: Vec::new(),
+            has_custom_resource_linkers: false,
             resource_registry: None,
         }
     }
@@ -506,7 +573,27 @@ impl LanguageRegistry {
     where
         F: Fn(&SemanticGraph) -> PolyglotResourceLinkResult + Send + Sync + 'static,
     {
+        self.has_custom_resource_linkers = true;
         self.resource_linkers.push(Box::new(linker));
+    }
+
+    pub(crate) fn register_builtin_resource_linker<F>(&mut self, linker: F)
+    where
+        F: Fn(&SemanticGraph) -> PolyglotResourceLinkResult + Send + Sync + 'static,
+    {
+        self.resource_linkers.push(Box::new(linker));
+    }
+
+    /// Return `true` when any non-default custom resource linker has been registered.
+    pub const fn has_custom_resource_linkers(&self) -> bool {
+        self.has_custom_resource_linkers
+    }
+
+    pub(crate) fn run_resource_linkers(
+        &self,
+        graph: &SemanticGraph,
+    ) -> Vec<PolyglotResourceLinkResult> {
+        self.resource_linkers.iter().map(|l| l(graph)).collect()
     }
 
     pub fn is_loaded(&self, id: &str) -> bool {
@@ -860,6 +947,217 @@ impl LanguageRegistry {
             None,
             &crate::storage_codec::StorageCodecRegistry::default(),
         )
+    }
+
+    /// Stream-ingest a polyglot repository under bounded memory and backpressure, invoking
+    /// `on_node` for each extracted language, resource, or asset node without retaining
+    /// all node bodies in memory simultaneously.
+    pub fn ingest_polyglot_streaming<F>(
+        &self,
+        root_dir: &Path,
+        chunk_store: Option<&crate::chunk_store::ChunkStore>,
+        codec_registry: &crate::storage_codec::StorageCodecRegistry,
+        budget: &ket_core::IngestBudgetConfig,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        mut on_node: F,
+    ) -> Result<StreamingPolyglotSummary, String>
+    where
+        F: FnMut(SemanticNode) -> Result<(), String>,
+    {
+        let check_cancel = |stage: &str| -> Result<(), String> {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(format!("Ingestion cancelled during {stage}"));
+            }
+            Ok(())
+        };
+        check_cancel("discovery")?;
+
+        let t_discover = std::time::Instant::now();
+        let files = crate::project_files(root_dir)?;
+        ket_core::startup_profile_span(
+            "ingest.discover_files",
+            t_discover,
+            &format!("files={}", files.len()),
+        );
+        check_cancel("classification")?;
+
+        let t_classify = std::time::Instant::now();
+        let skip_prefilter = !self.has_format_matchers();
+        let by_language: BTreeMap<String, Vec<PathBuf>> = if skip_prefilter {
+            let mut map: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+            for path in &files {
+                let rel = path
+                    .strip_prefix(root_dir)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if let Some(lang) = self.language_for_path(&rel) {
+                    map.entry(lang.to_owned()).or_default().push(path.clone());
+                }
+            }
+            map
+        } else {
+            self.sources_by_language(root_dir, &files)?
+        };
+        ket_core::startup_profile_span(
+            "ingest.classify_languages",
+            t_classify,
+            &format!(
+                "langs={} matched={}",
+                by_language.len(),
+                by_language.values().map(Vec::len).sum::<usize>()
+            ),
+        );
+        let has_any_derived_sidecars = files.iter().any(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".ket-derived"))
+        });
+
+        let mut language_path_set: HashSet<&Path> =
+            HashSet::with_capacity(by_language.values().map(Vec::len).sum());
+        for paths in by_language.values() {
+            for p in paths {
+                language_path_set.insert(p.as_path());
+            }
+        }
+        let mut non_lang_files: Vec<PathBuf> =
+            Vec::with_capacity(files.len().saturating_sub(language_path_set.len()));
+        let mut lang_files_all: Vec<PathBuf> = Vec::with_capacity(language_path_set.len());
+        for path in files {
+            if language_path_set.contains(path.as_path()) {
+                lang_files_all.push(path);
+            } else {
+                non_lang_files.push(path);
+            }
+        }
+        drop(language_path_set);
+
+        let mut loaded_adapters: Vec<(String, Arc<dyn LanguageAdapter>, Vec<PathBuf>)> =
+            Vec::with_capacity(by_language.len());
+        let mut has_adapter_resource_extractors = false;
+        let mut loaded_language_ids = Vec::with_capacity(by_language.len());
+        for (lang_id, paths) in by_language {
+            let adapter = self.get_adapter(&lang_id)?;
+            if adapter.has_resource_extractor() {
+                has_adapter_resource_extractors = true;
+            }
+            loaded_language_ids.push(lang_id.clone());
+            loaded_adapters.push((lang_id, adapter, paths));
+        }
+
+        let gate = ket_core::ByteBudgetGate::new(budget.max_inflight_bytes);
+        let mut represented_files: HashSet<String> = HashSet::with_capacity(lang_files_all.len());
+        let mut languages_detected = Vec::with_capacity(loaded_adapters.len());
+        let mut files_ingested = 0usize;
+        let mut assets_ingested = 0usize;
+        let mut nodes_streamed = 0usize;
+        let mut edges_resolved = 0usize;
+
+        for (lang_id, adapter, paths) in &loaded_adapters {
+            check_cancel(&format!("language {lang_id}"))?;
+            let t_lang = std::time::Instant::now();
+            let mut lang_nodes = 0usize;
+            let stats = adapter.ingest_files_streaming_with_budget(
+                root_dir,
+                paths.as_slice(),
+                skip_prefilter,
+                budget,
+                &gate,
+                cancel,
+                &mut |node| {
+                    if let Some(ref fp) = node.file_path {
+                        represented_files.insert(fp.as_str().to_owned());
+                    }
+                    lang_nodes += 1;
+                    nodes_streamed += 1;
+                    on_node(node)
+                },
+            );
+            let _ = adapter.retire_idle_worker();
+            let stats = stats?;
+            ket_core::startup_profile_span(
+                &format!("ingest.worker.{lang_id}"),
+                t_lang,
+                &format!("files={} nodes={lang_nodes}", stats.files_ingested),
+            );
+            if stats.files_ingested > 0 || !skip_prefilter {
+                languages_detected.push(lang_id.clone());
+            }
+            files_ingested += stats.files_ingested;
+            assets_ingested += stats.assets_ingested;
+            edges_resolved += stats.edges_resolved;
+        }
+
+        check_cancel("non-language assets")?;
+        let res_reg_ref = self.resource_registry.as_deref();
+        let opaque_ref = &self.opaque;
+        let mut asset_interner = ket_core::ScopedNodeInterner::new();
+        let t_assets = std::time::Instant::now();
+        let non_lang_count = unrepresented_files_streaming(
+            root_dir,
+            non_lang_files,
+            None,
+            chunk_store,
+            codec_registry,
+            res_reg_ref,
+            opaque_ref,
+            has_any_derived_sidecars,
+            budget,
+            &gate,
+            cancel,
+            &mut |mut asset| {
+                asset_interner.intern_node(&mut asset);
+                asset.compact();
+                nodes_streamed += 1;
+                on_node(asset)
+            },
+        )?;
+        assets_ingested += non_lang_count;
+        ket_core::startup_profile_span(
+            "ingest.unrepresented_files",
+            t_assets,
+            &format!("assets={non_lang_count}"),
+        );
+
+        if !lang_files_all.is_empty() {
+            check_cancel("fallback assets")?;
+            let fallback_count = unrepresented_files_streaming(
+                root_dir,
+                lang_files_all,
+                Some(&represented_files),
+                chunk_store,
+                codec_registry,
+                res_reg_ref,
+                opaque_ref,
+                has_any_derived_sidecars,
+                budget,
+                &gate,
+                cancel,
+                &mut |mut asset| {
+                    asset_interner.intern_node(&mut asset);
+                    asset.compact();
+                    nodes_streamed += 1;
+                    on_node(asset)
+                },
+            )?;
+            assets_ingested += fallback_count;
+        }
+        drop(asset_interner);
+
+        Ok(StreamingPolyglotSummary {
+            languages_detected,
+            loaded_language_ids,
+            files_ingested,
+            assets_ingested,
+            nodes_streamed,
+            edges_resolved,
+            has_custom_resource_linkers: self.has_custom_resource_linkers,
+            has_adapter_resource_extractors,
+            has_resource_registry: self.resource_registry.is_some(),
+            has_any_derived_sidecars,
+            gate_metrics: gate.metrics(),
+        })
     }
 
     /// Ingest a polyglot repository while streaming binary/large assets directly into
@@ -1959,6 +2257,147 @@ fn unrepresented_files_with_options<'a>(
         store.flush_batch()?;
     }
     Ok(assets)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unrepresented_files_streaming(
+    root: &Path,
+    files: Vec<PathBuf>,
+    represented: Option<&HashSet<String>>,
+    chunk_store: Option<&crate::chunk_store::ChunkStore>,
+    codec_registry: &crate::storage_codec::StorageCodecRegistry,
+    resource_registry: Option<&crate::resource::ResourceRegistry>,
+    opaque: &BTreeSet<String>,
+    check_derived_sidecars: bool,
+    budget: &ket_core::IngestBudgetConfig,
+    gate: &ket_core::ByteBudgetGate,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_node: &mut dyn FnMut(SemanticNode) -> Result<(), String>,
+) -> Result<usize, String> {
+    let mut pending: Vec<(PathBuf, String)> = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if represented.is_none_or(|rep| !rep.contains(rel.as_str())) {
+            pending.push((path, rel));
+        }
+    }
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let batched_store = chunk_store
+        .map(|store| store.with_write_batch_budget(budget.chunk_batch_max_bytes));
+    let effective_store = batched_store.as_ref();
+
+    let ingest_one = |path: &Path, rel: &str| -> Result<Vec<SemanticNode>, String> {
+        let file_len = fs::metadata(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?
+            .len();
+        let permit_bytes = usize::try_from(file_len.min(
+            crate::assets::BINARY_INLINE_THRESHOLD as u64,
+        ))
+        .unwrap_or(crate::assets::BINARY_INLINE_THRESHOLD)
+        .max(1);
+        let _permit = gate.acquire(permit_bytes, cancel)?;
+        if let Some(res_reg) = resource_registry.filter(|_| {
+            !opaque.contains(rel) && (!check_derived_sidecars || !crate::derived::has_sidecar(path))
+        }) {
+            if !res_reg.claims_file(path, rel)? {
+                return Ok(vec![crate::assets::try_asset_node_from_file_checked(
+                    path,
+                    rel,
+                    effective_store,
+                    None,
+                    codec_registry,
+                    check_derived_sidecars,
+                )?]);
+            }
+            let out = res_reg.ingest_path(path, rel, effective_store, codec_registry)?;
+            Ok(out.nodes)
+        } else {
+            Ok(vec![crate::assets::try_asset_node_from_file_checked(
+                path,
+                rel,
+                effective_store,
+                None,
+                codec_registry,
+                check_derived_sidecars,
+            )?])
+        }
+    };
+
+    let mut emitted = 0usize;
+    let workers = budget.effective_workers(pending.len());
+    let window_size = (workers.saturating_mul(16)).clamp(16, 128);
+    if pending.len() >= 32 && workers > 1 {
+        let ingest_ref = &ingest_one;
+        for window in pending.chunks(window_size) {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err("Ingestion cancelled during asset scan".into());
+            }
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let worker_outputs: Vec<Result<_, String>> =
+                std::thread::scope(|scope| {
+                    let next_ref = &next_idx;
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        handles.push(scope.spawn(move || {
+                            let mut part = Vec::new();
+                            loop {
+                                if cancel.is_some_and(|c| {
+                                    c.load(std::sync::atomic::Ordering::Relaxed)
+                                }) {
+                                    return Err("Ingestion cancelled during asset scan".into());
+                                }
+                                let idx = next_ref
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= window.len() {
+                                    break;
+                                }
+                                let (ref path, ref rel) = window[idx];
+                                part.push((idx, ingest_ref(path, rel)?));
+                            }
+                            Ok::<_, String>(part)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("unrepresented_files streaming asset worker"))
+                        .collect()
+                });
+            let mut ordered: Vec<Vec<SemanticNode>> = vec![Vec::new(); window.len()];
+            for part in worker_outputs {
+                for (idx, nodes_for_file) in part? {
+                    ordered[idx] = nodes_for_file;
+                }
+            }
+            for nodes_for_file in ordered {
+                for node in nodes_for_file {
+                    emitted += 1;
+                    on_node(node)?;
+                }
+            }
+        }
+    } else {
+        for (path, rel) in &pending {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err("Ingestion cancelled during asset scan".into());
+            }
+            for node in ingest_one(path, rel)? {
+                emitted += 1;
+                on_node(node)?;
+            }
+        }
+    }
+
+    if let Some(ref store) = batched_store {
+        store.flush_batch()?;
+    }
+    Ok(emitted)
 }
 
 pub(crate) fn ingest_adapter(

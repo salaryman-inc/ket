@@ -288,6 +288,135 @@ pub(crate) struct CompactHeaderInput<'a> {
     pub(crate) blob_sha384: [u8; 48],
 }
 
+/// Owned compact node header metadata with raw `SHA-384` digests for body-free streaming encoding.
+#[derive(Debug, Clone)]
+pub(crate) struct CompactHeaderOwned {
+    pub(crate) id: String,
+    pub(crate) module: ket_core::SharedStr,
+    pub(crate) name: String,
+    pub(crate) kind: NodeKind,
+    pub(crate) language: ket_core::SharedStr,
+    pub(crate) contract_sha384: [u8; 48],
+    pub(crate) blob_sha384: [u8; 48],
+}
+
+fn encode_compact_block_from_owned(
+    slice: &[CompactHeaderOwned],
+) -> Result<EncodedCompactBlock, String> {
+    let mut modules: Vec<&str> = Vec::new();
+    let mut module_map: HashMap<&str, u32> = HashMap::new();
+    let mut langs: Vec<&str> = Vec::new();
+    let mut lang_map: HashMap<&str, u32> = HashMap::new();
+
+    let mut hashes_raw = Vec::with_capacity(slice.len() * HASH_PAIR_LEN);
+    let mut entry_meta: Vec<(&str, &str, u32, u32, u8)> = Vec::with_capacity(slice.len());
+
+    for item in slice {
+        hashes_raw.extend_from_slice(&item.contract_sha384);
+        hashes_raw.extend_from_slice(&item.blob_sha384);
+
+        let mod_idx = if let Some(&idx) = module_map.get(item.module.as_str()) {
+            idx
+        } else {
+            let idx = u32::try_from(modules.len())
+                .map_err(|_| "Compact checkpoint module table overflow".to_string())?;
+            modules.push(item.module.as_str());
+            module_map.insert(item.module.as_str(), idx);
+            idx
+        };
+        let lang_idx = if let Some(&idx) = lang_map.get(item.language.as_str()) {
+            idx
+        } else {
+            let idx = u32::try_from(langs.len())
+                .map_err(|_| "Compact checkpoint language table overflow".to_string())?;
+            langs.push(item.language.as_str());
+            lang_map.insert(item.language.as_str(), idx);
+            idx
+        };
+        entry_meta.push((
+            item.id.as_str(),
+            item.name.as_str(),
+            mod_idx,
+            lang_idx,
+            node_kind_to_tag(&item.kind),
+        ));
+    }
+
+    let mut meta_raw = Vec::with_capacity(slice.len() * 64 + 1024);
+    meta_raw.extend_from_slice(&(modules.len() as u32).to_le_bytes());
+    for m in &modules {
+        push_len_prefixed(&mut meta_raw, m)?;
+    }
+    meta_raw.extend_from_slice(&(langs.len() as u32).to_le_bytes());
+    for l in &langs {
+        push_len_prefixed(&mut meta_raw, l)?;
+    }
+    meta_raw.extend_from_slice(&(entry_meta.len() as u32).to_le_bytes());
+    for (id, name, mod_idx, lang_idx, kind_tag) in entry_meta {
+        push_len_prefixed(&mut meta_raw, id)?;
+        push_len_prefixed(&mut meta_raw, name)?;
+        meta_raw.extend_from_slice(&mod_idx.to_le_bytes());
+        meta_raw.extend_from_slice(&lang_idx.to_le_bytes());
+        meta_raw.push(kind_tag);
+    }
+
+    if meta_raw.len() > MAX_UNCOMPRESSED_BLOCK_META_BYTES {
+        return Err("Compact checkpoint metadata block exceeds maximum size".into());
+    }
+    let meta_uncompressed_len = u32::try_from(meta_raw.len())
+        .map_err(|_| "Compact checkpoint block length overflow".to_string())?;
+    let meta_compressed = ket_lang::zstd_compress_block(&meta_raw, ZSTD_LEVEL)
+        .map_err(|e| format!("Compact checkpoint zstd compress: {e}"))?;
+    let entry_count = u32::try_from(slice.len())
+        .map_err(|_| "Compact checkpoint entry count overflow".to_string())?;
+
+    Ok(EncodedCompactBlock {
+        meta_compressed,
+        meta_uncompressed_len,
+        hashes_raw,
+        entry_count,
+    })
+}
+
+/// Encode a large full base [`FrontierCheckpoint`] directly from sorted owned compact headers
+/// without requiring live [`SemanticNode`] bodies in memory.
+pub(crate) fn encode_compact_checkpoint_from_owned(
+    checkpoint_shell: &FrontierCheckpoint,
+    sorted_headers: &[CompactHeaderOwned],
+) -> Result<Option<Vec<u8>>, String> {
+    if checkpoint_shell.base_checkpoint.is_some() || sorted_headers.is_empty() {
+        return Ok(None);
+    }
+    let empty_cp = FrontierCheckpoint {
+        frontier_id: checkpoint_shell.frontier_id.clone(),
+        frontier_index: checkpoint_shell.frontier_index,
+        merkle_root_hex: checkpoint_shell.merkle_root_hex.clone(),
+        log_entry_count: checkpoint_shell.log_entry_count,
+        history_hash: checkpoint_shell.history_hash.clone(),
+        prefix_cache_sha512: checkpoint_shell.prefix_cache_sha512.clone(),
+        base_checkpoint: None,
+        delta_packs: Vec::new(),
+        removed_node_ids: Vec::new(),
+        node_headers: BTreeMap::new(),
+    };
+    let meta_json = schema::encode(&empty_cp)?;
+    if meta_json.len() > MAX_META_JSON_BYTES {
+        return Ok(None);
+    }
+    let slices: Vec<&[CompactHeaderOwned]> = sorted_headers
+        .chunks(TARGET_ENTRIES_PER_BLOCK)
+        .collect();
+    let mut blocks = Vec::with_capacity(slices.len());
+    for slice in slices {
+        blocks.push(encode_compact_block_from_owned(slice)?);
+    }
+    Ok(Some(assemble_compact_checkpoint_bytes(
+        &meta_json,
+        sorted_headers.len(),
+        &blocks,
+    )))
+}
+
 fn encode_compact_block_from_inputs(
     slice: &[CompactHeaderInput<'_>],
 ) -> Result<EncodedCompactBlock, String> {

@@ -7,13 +7,15 @@
 //! fail-closed `schemaVersion` checking, `0o600` Unix permissions, and exhaustive
 //! `ket fsck` verification.
 
+use crate::checkpoint_codec::CompactHeaderOwned;
 use crate::object_store::{ContentObjectStore, NodeHeader};
 use ket_core::{
-    hash_contract_bytes, prehash_semantic_node, GraphAuxMeta, PrehashedMerkleEntry,
-    ScopedNodeInterner, SemanticGraph, SemanticNode, SharedStr,
-    BoundedArcLru, CacheMetricsSnapshot, WorkspaceCacheBudgets,
+    compute_root_from_shard_summaries, compute_shard_summary_from_leaves, hash_contract_bytes,
+    prehash_semantic_node, prehash_semantic_node_with_digest, BoundedArcLru, CacheMetricsSnapshot,
+    GraphAuxMeta, MerkleShardLeaf, MerkleShardSummary, PrehashedMerkleEntry, ScopedNodeInterner,
+    SemanticGraph, SemanticNode, SharedStr, WorkspaceCacheBudgets,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use ket_crypto::persistence::{ensure_directory, sync_directory};
@@ -1103,6 +1105,404 @@ pub(crate) fn build_and_write_object_pack(
             node_locs,
         },
     })
+}
+
+/// Result returned when streaming a staged node spool directly into a durable `.kpack` file.
+#[derive(Debug)]
+pub(crate) struct StreamedObjectPack {
+    pub(crate) pack_id: String,
+    pub(crate) merkle_root_hex: String,
+    pub(crate) node_count: usize,
+    pub(crate) compact_headers: Vec<CompactHeaderOwned>,
+    pub(crate) bytes_written: usize,
+}
+
+#[derive(Clone, Copy)]
+enum SpoolPackSource<'a> {
+    Spool(usize),
+    Added(&'a str),
+}
+
+/// Stream public nodes from a [`ket_lang::StagedNodeSpool`] + [`ket_lang::StagedCrossFileLinks`]
+/// directly into a content-addressed `.ket/objects/packs/<sha384>.kpack` file in bounded memory,
+/// never retaining compressed blocks or full node bodies simultaneously in RAM.
+pub(crate) fn build_and_write_object_pack_streaming_from_spool(
+    packs_dir: &Path,
+    spool: &mut ket_lang::StagedNodeSpool,
+    links: &ket_lang::StagedCrossFileLinks,
+    cancel: Option<&AtomicBool>,
+) -> Result<StreamedObjectPack, String> {
+    let mut order = Vec::with_capacity(spool.len() + links.added_nodes.len());
+    for (idx, rec) in spool.records().iter().enumerate() {
+        if links.added_nodes.contains_key(&rec.id) {
+            continue;
+        }
+        order.push((
+            SpoolPackSource::Spool(idx),
+            rec.module.clone(),
+            rec.file_path.clone(),
+            rec.order_rank,
+            rec.id.clone(),
+        ));
+    }
+    for (id, node) in &links.added_nodes {
+        order.push((
+            SpoolPackSource::Added(id.as_str()),
+            node.module.clone(),
+            node.file_path.clone(),
+            node.order_rank,
+            node.id.clone(),
+        ));
+    }
+    order.sort_unstable_by(|a, b| {
+        (
+            a.1.as_str(),
+            a.2.as_deref().unwrap_or(""),
+            a.3.unwrap_or(i64::MAX),
+            a.4.as_str(),
+        )
+            .cmp(&(
+                b.1.as_str(),
+                b.2.as_deref().unwrap_or(""),
+                b.3.unwrap_or(i64::MAX),
+                b.4.as_str(),
+            ))
+    });
+
+    let node_count = order.len();
+    ensure_directory(packs_dir)?;
+    let err = |e: io::Error| format!("Atomic streaming pack write in {}: {e}", packs_dir.display());
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".ket-pack-tmp-")
+        .tempfile_in(packs_dir)
+        .map_err(err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(err)?;
+    }
+
+    let placeholder_hdr = [0u8; HEADER_LEN];
+    tmp.as_file_mut().write_all(&placeholder_hdr).map_err(err)?;
+
+    let mut block_metas: Vec<BlockMeta> = Vec::new();
+    let mut index_entries: Vec<IndexEntry> = Vec::with_capacity(node_count);
+    let mut compact_headers: Vec<CompactHeaderOwned> = Vec::with_capacity(node_count);
+    let mut shard_leaves: Vec<Vec<MerkleShardLeaf>> = (0..256).map(|_| Vec::new()).collect();
+
+    let mut cur_offset = HEADER_LEN as u64;
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(TARGET_BLOCK_BYTES + 4096);
+    let mut merkle_scratch: Vec<u8> = Vec::with_capacity(8192);
+    let mut pending_block_entries: Vec<(u32, u32, [u8; 48])> = Vec::new();
+
+    let flush_block = |file: &mut File,
+                       raw_buf: &mut Vec<u8>,
+                       pending: &mut Vec<(u32, u32, [u8; 48])>,
+                       block_metas: &mut Vec<BlockMeta>,
+                       index_entries: &mut Vec<IndexEntry>,
+                       cur_offset: &mut u64|
+     -> Result<(), String> {
+        if raw_buf.is_empty() {
+            return Ok(());
+        }
+        let uncompressed_len = u32::try_from(raw_buf.len())
+            .map_err(|_| "Uncompressed object pack block exceeds u32".to_string())?;
+        if raw_buf.len() > MAX_UNCOMPRESSED_BLOCK_BYTES {
+            return Err(format!(
+                "Single node block of {} bytes exceeds maximum pack block size",
+                raw_buf.len()
+            ));
+        }
+        let compressed = ket_lang::zstd_compress_block(raw_buf, ZSTD_LEVEL)
+            .map_err(|e| format!("zstd pack compress: {e}"))?;
+        let compressed_len = u32::try_from(compressed.len())
+            .map_err(|_| "Compressed block exceeds u32".to_string())?;
+        let block_idx = u32::try_from(block_metas.len())
+            .map_err(|_| "Object pack block count overflow".to_string())?;
+        file.write_all(&compressed).map_err(err)?;
+        block_metas.push(BlockMeta {
+            file_offset: *cur_offset,
+            compressed_len,
+            uncompressed_len,
+        });
+        *cur_offset = cur_offset.saturating_add(u64::from(compressed_len));
+        for (offset_in_block, raw_len, sha384) in pending.drain(..) {
+            index_entries.push(IndexEntry {
+                sha384,
+                block_idx,
+                offset_in_block,
+                raw_len,
+            });
+        }
+        raw_buf.clear();
+        Ok(())
+    };
+
+    for (src, _, _, _, _) in order {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Ingestion cancelled while writing object pack".into());
+        }
+        let mut node = match src {
+            SpoolPackSource::Spool(idx) => {
+                let mut n = spool.read_node(idx)?;
+                links.apply_to_node(&mut n);
+                n
+            }
+            SpoolPackSource::Added(id) => links
+                .added_nodes
+                .get(id)
+                .ok_or_else(|| format!("Missing added resource node {id}"))?
+                .clone(),
+        };
+        node.compact();
+
+        let est = estimated_node_bytes(&node);
+        if !raw_buf.is_empty() && raw_buf.len().saturating_add(est) > TARGET_BLOCK_BYTES {
+            flush_block(
+                tmp.as_file_mut(),
+                &mut raw_buf,
+                &mut pending_block_entries,
+                &mut block_metas,
+                &mut index_entries,
+                &mut cur_offset,
+            )?;
+        }
+
+        let offset = raw_buf.len();
+        if ket_lang::legacy_binary_asset_digest(&node).is_some() {
+            serde_json::to_writer(&mut raw_buf, &ContentObjectStore::stored_node(&node))
+                .map_err(|e| e.to_string())?;
+        } else {
+            serde_json::to_writer(&mut raw_buf, &node).map_err(|e| e.to_string())?;
+        }
+        let raw_slice = &raw_buf[offset..];
+        let raw_len = u32::try_from(raw_slice.len())
+            .map_err(|_| format!("Node {} exceeds 4 GiB pack blob limit", node.id))?;
+        let offset_u32 = u32::try_from(offset)
+            .map_err(|_| format!("Block overflow serializing node {}", node.id))?;
+        let blob_sha384: [u8; 48] = fast_sha384(raw_slice);
+        let contract_sha384: [u8; 48] = hash_contract_bytes(&node.contract);
+
+        let id = node.id.clone();
+        let module = node.module.clone();
+        let name = node.name.clone();
+        let kind = node.kind.clone();
+        let language = node.language.clone();
+
+        let (_, value_digest, entry) =
+            prehash_semantic_node_with_digest(Arc::new(node), &mut merkle_scratch, fast_sha512);
+        let byte_idx = entry.key_hash[0] as usize;
+        shard_leaves[byte_idx].push(MerkleShardLeaf {
+            key_hash: entry.key_hash,
+            key: entry.key,
+            value_digest,
+            leaf_hash: entry.leaf_hash,
+        });
+
+        compact_headers.push(CompactHeaderOwned {
+            id,
+            module,
+            name,
+            kind,
+            language,
+            contract_sha384,
+            blob_sha384,
+        });
+        pending_block_entries.push((offset_u32, raw_len, blob_sha384));
+
+        if raw_buf.len() >= TARGET_BLOCK_BYTES {
+            flush_block(
+                tmp.as_file_mut(),
+                &mut raw_buf,
+                &mut pending_block_entries,
+                &mut block_metas,
+                &mut index_entries,
+                &mut cur_offset,
+            )?;
+        }
+    }
+
+    flush_block(
+        tmp.as_file_mut(),
+        &mut raw_buf,
+        &mut pending_block_entries,
+        &mut block_metas,
+        &mut index_entries,
+        &mut cur_offset,
+    )?;
+    drop(raw_buf);
+    drop(merkle_scratch);
+
+    index_entries.sort_unstable_by_key(|a| a.sha384);
+    index_entries.dedup_by(|a, b| a.sha384 == b.sha384);
+    let entry_count = index_entries.len();
+    let block_count = block_metas.len();
+    let index_offset = cur_offset;
+
+    {
+        let mut table_writer = BufWriter::with_capacity(256 * 1024, tmp.as_file_mut());
+        for meta in &block_metas {
+            table_writer
+                .write_all(&meta.file_offset.to_le_bytes())
+                .map_err(err)?;
+            table_writer
+                .write_all(&meta.compressed_len.to_le_bytes())
+                .map_err(err)?;
+            table_writer
+                .write_all(&meta.uncompressed_len.to_le_bytes())
+                .map_err(err)?;
+        }
+        for entry in &index_entries {
+            table_writer.write_all(&entry.sha384).map_err(err)?;
+            table_writer
+                .write_all(&entry.block_idx.to_le_bytes())
+                .map_err(err)?;
+            table_writer
+                .write_all(&entry.offset_in_block.to_le_bytes())
+                .map_err(err)?;
+            table_writer
+                .write_all(&entry.raw_len.to_le_bytes())
+                .map_err(err)?;
+        }
+        table_writer.flush().map_err(err)?;
+    }
+
+    let mut header_bytes = [0u8; HEADER_LEN];
+    header_bytes[0..8].copy_from_slice(PACK_MAGIC);
+    header_bytes[8..12].copy_from_slice(&PACK_SCHEMA_VERSION.to_le_bytes());
+    header_bytes[12..16].copy_from_slice(&FLAG_ZSTD.to_le_bytes());
+    header_bytes[16..20].copy_from_slice(&(entry_count as u32).to_le_bytes());
+    header_bytes[20..24].copy_from_slice(&(block_count as u32).to_le_bytes());
+    header_bytes[24..32].copy_from_slice(&index_offset.to_le_bytes());
+
+    let file = tmp.as_file_mut();
+    file.seek(SeekFrom::Start(0)).map_err(err)?;
+    file.write_all(&header_bytes).map_err(err)?;
+    file.flush().map_err(err)?;
+    file.seek(SeekFrom::Start(0)).map_err(err)?;
+
+    let mut hasher = FastSha384::new();
+    let mut hash_buf = vec![0u8; 256 * 1024];
+    let mut hashed_bytes = 0usize;
+    loop {
+        let n = file.read(&mut hash_buf).map_err(err)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&hash_buf[..n]);
+        hashed_bytes = hashed_bytes.saturating_add(n);
+    }
+    let pack_sha384: [u8; 48] = hasher.finalize();
+    file.write_all(&pack_sha384).map_err(err)?;
+    file.write_all(PACK_FOOTER_MAGIC).map_err(err)?;
+    file.flush().map_err(err)?;
+    let total_written = hashed_bytes.saturating_add(FOOTER_LEN);
+
+    let pack_id = hex::encode(pack_sha384);
+    let pack_path = packs_dir.join(format!("{pack_id}.kpack"));
+    let bytes_written = if pack_path.is_file() {
+        drop(tmp);
+        0
+    } else {
+        tmp.as_file().sync_all().map_err(err)?;
+        let sibling = tmp.into_temp_path().keep().map_err(|e| err(e.error))?;
+        if let Err(e) = fs::rename(&sibling, &pack_path) {
+            let _ = fs::remove_file(&sibling);
+            return Err(format!("Atomic pack write {}: {e}", pack_path.display()));
+        }
+        sync_directory(packs_dir)?;
+        total_written
+    };
+
+    let mut shard_summaries: Box<[MerkleShardSummary; 256]> =
+        vec![MerkleShardSummary::default(); 256]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+    for (idx, leaves) in shard_leaves.iter().enumerate() {
+        if !leaves.is_empty() {
+            shard_summaries[idx] = compute_shard_summary_from_leaves(leaves, fast_sha512);
+        }
+    }
+    let merkle_root_hex = hex::encode(compute_root_from_shard_summaries(
+        &shard_summaries,
+        fast_sha512,
+    ));
+
+    compact_headers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Ok(StreamedObjectPack {
+        pack_id,
+        merkle_root_hex,
+        node_count,
+        compact_headers,
+        bytes_written,
+    })
+}
+
+/// Sequentially stream and decode every [`SemanticNode`] from a verified `.kpack` archive one
+/// 512 KiB block at a time, using a single reusable decompression buffer so peak memory stays
+/// strictly bounded regardless of total repository node count.
+pub(crate) fn stream_nodes_from_kpack_sequential(
+    pack_path: &Path,
+    expected_pack_id: &str,
+    cancel: Option<&AtomicBool>,
+    mut on_node: impl FnMut(SemanticNode) -> Result<(), String>,
+) -> Result<(), String> {
+    let layout = read_kpack_layout_for_graph(pack_path, expected_pack_id)?;
+    let mut per_block: Vec<Vec<(u32, u32, [u8; 48])>> = vec![Vec::new(); layout.blocks.len()];
+    for entry in &layout.entries {
+        per_block[entry.block_idx as usize].push((
+            entry.offset_in_block,
+            entry.raw_len,
+            entry.sha384,
+        ));
+    }
+    let mut file = File::open(pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
+    let mut decompressor = ket_lang::ZstdBlockDecompressor::new()?;
+    let mut comp_buf = Vec::new();
+    let mut raw_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 4096);
+
+    for (b_idx, meta) in layout.blocks.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Ingestion cancelled while streaming object pack".into());
+        }
+        let items = &per_block[b_idx];
+        if items.is_empty() {
+            continue;
+        }
+        file.seek(SeekFrom::Start(meta.file_offset))
+            .map_err(|e| format!("{}: {e}", pack_path.display()))?;
+        comp_buf.resize(meta.compressed_len as usize, 0);
+        file.read_exact(&mut comp_buf)
+            .map_err(|e| format!("{}: {e}", pack_path.display()))?;
+        decompress_block_into(
+            layout.flags,
+            &comp_buf,
+            meta.uncompressed_len,
+            &mut decompressor,
+            &mut raw_buf,
+        )?;
+        for &(off, len, expected_sha) in items {
+            let s = off as usize;
+            let e = s + len as usize;
+            let slice = raw_buf
+                .get(s..e)
+                .ok_or_else(|| format!("Corrupt object pack {}: slice out of range", pack_path.display()))?;
+            if fast_sha384(slice) != expected_sha {
+                return Err(format!(
+                    "SHA-384 mismatch streaming packed object from {}",
+                    pack_path.display()
+                ));
+            }
+            let mut node: SemanticNode = serde_json::from_slice(slice)
+                .map_err(|err| format!("Corrupt packed node JSON: {err}"))?;
+            node.compact();
+            on_node(node)?;
+        }
+    }
+    Ok(())
 }
 
 /// Read, integrity-verify, and parallel-decode all [`SemanticNode`]s from a `.kpack` file.

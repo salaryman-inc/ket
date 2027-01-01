@@ -3299,8 +3299,14 @@ impl ServiceIpcHandler for UserServiceHandler {
 
         let mutates = ctx.operation_policy.mutates_state;
         let records_receipt = mutates && operation_records_receipt(&request.operation, &request.payload);
-        let (work_class, estimated_bytes) =
+        let (mut work_class, mut estimated_bytes) =
             classify_work_request(&request.operation, &request.payload, mutates);
+        if !ket_workspace::workspace::genesis_already_published(&ctx.store.canonical_store_root) {
+            work_class = WorkClass::ExpensiveImport;
+            let fresh_reserve = (ket_core::IngestBudgetConfig::from_env().max_inflight_bytes as u64)
+                .clamp(64 * 1024 * 1024, 256 * 1024 * 1024);
+            estimated_bytes = estimated_bytes.max(fresh_reserve);
+        }
         let coordinator = self.verification_coordinator();
         let skip_initial_verify_permit = work_class == WorkClass::ExpensiveVerify
             && coordinator.has_active_job_for_scope(&store_key, &worker_scope.trust_boundary_digest);

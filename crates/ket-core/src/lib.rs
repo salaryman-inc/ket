@@ -9,6 +9,7 @@ pub mod diff;
 pub use diff::{diff_frontiers, SemanticFrontierDiff};
 pub mod graph;
 pub mod info_flow;
+pub mod ingest_budget;
 pub mod intern;
 pub mod merkle;
 pub mod migration;
@@ -93,6 +94,10 @@ pub use info_flow::{
     InfoFlowViolation, InfoFlowViolationKind, OversizedBlobMode,
     DEFAULT_GIT_EXPORT_MAX_BLOB_BYTES, PRIVATE_LENS_DIR_PREFIX, PRIVATE_LENS_LANGUAGE,
     PRIVATE_LENS_MODULE_PREFIX,
+};
+pub use ingest_budget::{
+    ByteBudgetGate, ByteBudgetMetrics, ByteBudgetPermit, IngestBudgetConfig, IngestHostProfile,
+    DEFAULT_INGEST_SPOOL_THRESHOLD, DEFAULT_MAX_PARSE_FILE_BYTES, INGEST_BUDGET_ENV_KEYS,
 };
 pub use intern::{
     ArenaSpan, CompactStrArena, CompactStrArenaBuilder, InternerStats, NodeInternerStats,

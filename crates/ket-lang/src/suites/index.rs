@@ -705,6 +705,248 @@ impl WitnessIndex {
         Ok(index)
     }
 
+    /// Build a fresh witness index by streaming [`SemanticNode`] values one at a time while
+    /// resolving cross-file symbol metadata against a file-backed [`SemanticGraph`].
+    ///
+    /// Never calls `graph.nodes.values()` and avoids holding all node bodies in RAM.
+    pub fn build_from_streaming_nodes<F>(
+        registry: &LanguageRegistry,
+        file_backed_graph: &SemanticGraph,
+        max_workers: usize,
+        stream_nodes: F,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(&mut dyn FnMut(SemanticNode) -> Result<(), String>) -> Result<(), String>,
+    {
+        let mut all_package_langs = BTreeSet::new();
+        for &(id, _, _) in crate::official::LANGUAGES {
+            if registry.is_package(id) {
+                all_package_langs.insert(id.to_owned());
+            }
+        }
+        let _workers = crate::official::Scope::enter_for_languages(registry, &all_package_langs)?;
+        let registry_fingerprints = registry.witness_registry_fingerprints()?;
+        let mut intern = InternTable::default();
+        let mut combined_sources: Vec<(HotSourceRecord, EditSourceRecord)> = Vec::new();
+
+        let t_scan = std::time::Instant::now();
+        let mut pending_ts: Vec<(NodeId, String, String)> = Vec::new();
+        let mut pending_py: Vec<(NodeId, String, String)> = Vec::new();
+        let mut active_plugin_langs: BTreeSet<String> = BTreeSet::new();
+
+        let mut visitor = |node: SemanticNode| -> Result<(), String> {
+            if !node.kind.is_secret()
+                && !node.is_opaque_scope()
+                && registry.may_discover_plugin_tests(&node.language)
+            {
+                active_plugin_langs.insert(node.language.as_str().to_owned());
+            }
+            let Some(path) = node.file_path.as_deref() else {
+                return Ok(());
+            };
+            if standalone_test(path) && node.kind == NodeKind::Asset {
+                let Ok(source) = String::from_utf8(asset_bytes(&node)?) else {
+                    return Ok(());
+                };
+                if python_file(path) {
+                    pending_py.push((node.id, path.to_owned(), source));
+                } else {
+                    pending_ts.push((node.id, path.to_owned(), source));
+                }
+            } else if node.language == "rs" {
+                if let Some(pair) = extract_rust_source_record(file_backed_graph, &node, &mut intern)?
+                {
+                    combined_sources.push(pair);
+                }
+            }
+            Ok(())
+        };
+        stream_nodes(&mut visitor)?;
+        ket_core::startup_profile_span(
+            "witness.scan_nodes_streaming",
+            t_scan,
+            &format!(
+                "ts={} py={} rs={}",
+                pending_ts.len(),
+                pending_py.len(),
+                combined_sources.len()
+            ),
+        );
+
+        let t_imports = std::time::Instant::now();
+        let parsed_ts = if pending_ts.is_empty() {
+            Vec::new()
+        } else {
+            let batch_inputs: Vec<(&str, &str)> = pending_ts
+                .iter()
+                .map(|(_, path, src)| (path.as_str(), src.as_str()))
+                .collect();
+            crate::ts::relative_imports_batch(&batch_inputs)?
+        };
+        let parsed_py = if pending_py.is_empty() {
+            Vec::new()
+        } else {
+            let batch_inputs: Vec<&str> = pending_py
+                .iter()
+                .map(|(_, _, src)| src.as_str())
+                .collect();
+            crate::python::imports_batch(&batch_inputs)?
+        };
+        ket_core::startup_profile_span("witness.imports_batch", t_imports, "");
+
+        let t_records = std::time::Instant::now();
+        if !pending_ts.is_empty() || !pending_py.is_empty() {
+            let mut needed_modules: HashSet<String> = HashSet::new();
+            let mut need_assets = false;
+            for ((_, path, source), imports) in pending_ts.iter().zip(&parsed_ts) {
+                for imp in imports {
+                    if let Some(file) = relative_file(path, &imp.specifier) {
+                        let stem = file.strip_suffix(".js").unwrap_or(&file);
+                        let module = crate::ts::file_to_ts_module(Path::new(""), Path::new(stem));
+                        needed_modules.insert(format!("{module}__index"));
+                        needed_modules.insert(module);
+                    }
+                }
+                if !need_assets
+                    && source
+                        .split(['\'', '"'])
+                        .skip(1)
+                        .step_by(2)
+                        .any(|lit| relative_file(path, lit).is_some())
+                {
+                    need_assets = true;
+                }
+            }
+            for imports in &parsed_py {
+                for (module, _) in imports.values() {
+                    needed_modules.insert(module.replace('.', "__"));
+                }
+            }
+            let scoped =
+                OwnedScopedModuleIndex::build(file_backed_graph, &needed_modules, need_assets);
+            let lookup = ModuleLookup::ScopedOwned(&scoped);
+            let effective_workers = max_workers.clamp(1, 12);
+
+            if pending_ts.len() >= 128 && effective_workers > 1 {
+                let workers = effective_workers.min(pending_ts.len());
+                let paired_ts: Vec<(NodeId, String, String, Vec<crate::ts::ParsedTsImport>)> =
+                    pending_ts
+                        .into_iter()
+                        .zip(parsed_ts)
+                        .map(|((id, p, s), imp)| (id, p, s, imp))
+                        .collect();
+                let chunk_size = paired_ts.len().div_ceil(workers);
+                let parts: Vec<(InternTable, Vec<(HotSourceRecord, EditSourceRecord)>)> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for chunk in paired_ts.chunks(chunk_size) {
+                            handles.push(scope.spawn(move || {
+                                let mut local_intern = InternTable::default();
+                                let mut local_out = Vec::with_capacity(chunk.len());
+                                for (node_id, path, source, imports) in chunk {
+                                    local_out.push(build_ts_source_record_by_id(
+                                        lookup,
+                                        node_id,
+                                        path,
+                                        source,
+                                        imports,
+                                        &mut local_intern,
+                                    ));
+                                }
+                                (local_intern, local_out)
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("witness ts record builder panicked"))
+                            .collect()
+                    });
+                for (local_intern, mut local_records) in parts {
+                    let remap: Vec<u32> = (0..local_intern.len())
+                        .map(|idx| intern.intern(local_intern.resolve(idx as u32)))
+                        .collect();
+                    for (hot, edit) in &mut local_records {
+                        for hc in &mut hot.cases {
+                            for id in &mut hc.unbound_idents {
+                                *id = remap[*id as usize];
+                            }
+                            hc.unbound_idents.sort_unstable();
+                            hc.unbound_idents.dedup();
+                        }
+                        for ec in &mut edit.cases {
+                            for id in &mut ec.bound_idents {
+                                *id = remap[*id as usize];
+                            }
+                            ec.bound_idents.sort_unstable();
+                            ec.bound_idents.dedup();
+                        }
+                    }
+                    combined_sources.extend(local_records);
+                }
+            } else {
+                for ((node_id, path, source), imports) in pending_ts.into_iter().zip(parsed_ts) {
+                    combined_sources.push(build_ts_source_record_by_id(
+                        lookup,
+                        &node_id,
+                        &path,
+                        &source,
+                        &imports,
+                        &mut intern,
+                    ));
+                }
+            }
+            for ((node_id, path, source), imports) in pending_py.into_iter().zip(parsed_py) {
+                combined_sources.push(build_py_source_record_by_id(
+                    lookup,
+                    &node_id,
+                    &path,
+                    &source,
+                    &imports,
+                    &mut intern,
+                ));
+            }
+        }
+        ket_core::startup_profile_span("witness.build_records", t_records, "");
+
+        combined_sources.sort_by(|a, b| a.0.source_node_id.cmp(&b.0.source_node_id));
+        let (builtin_sources, edit_sources): (Vec<_>, Vec<_>) =
+            combined_sources.into_iter().unzip();
+
+        let mut plugin_buckets = Vec::new();
+        let mut plugin_ref_deps = Vec::new();
+        for lang_id in active_plugin_langs {
+            if let Some((bucket, deps)) =
+                discover_plugin_bucket(registry, file_backed_graph, &lang_id)?
+            {
+                plugin_buckets.push(bucket);
+                plugin_ref_deps.push(deps);
+            }
+        }
+
+        let mut index = Self {
+            graph_merkle_root: file_backed_graph.merkle_root_hex(),
+            registry_fingerprints,
+            intern,
+            builtin_sources,
+            plugin_buckets,
+            edit_meta: EditMetaState::Loaded(EditMetadata {
+                sources: edit_sources,
+                plugin_ref_deps,
+            }),
+            suites: Vec::new(),
+            direct_target_pairs: Vec::new(),
+            rs_postings: CsrPostings::default(),
+            ts_postings: CsrPostings::default(),
+            py_postings: CsrPostings::default(),
+            rust_stmt_self_fallback: HashMap::new(),
+            watch_maps: None,
+            backed: None,
+        };
+        index.compact_intern_if_needed();
+        index.rebuild_derived();
+        Ok(index)
+    }
+
     /// Incrementally update this index from `prev_graph` to `new_graph` in `O(|diff| + |affected|)`.
     pub fn update_from_diff(
         &mut self,
@@ -2852,24 +3094,106 @@ impl<'a> ScopedModuleIndex<'a> {
     }
 }
 
+struct OwnedScopedSymbol {
+    id: NodeId,
+    name: String,
+    language: ket_core::SharedStr,
+    is_default_export: bool,
+    exported: bool,
+}
+
+struct OwnedScopedModuleIndex {
+    by_module: HashMap<String, Vec<OwnedScopedSymbol>>,
+    assets_by_name: HashMap<String, NodeId>,
+}
+
+impl OwnedScopedModuleIndex {
+    fn build(
+        graph: &SemanticGraph,
+        needed_modules: &HashSet<String>,
+        need_assets: bool,
+    ) -> Self {
+        let mut by_module: HashMap<String, Vec<OwnedScopedSymbol>> =
+            HashMap::with_capacity(needed_modules.len());
+        let mut assets_by_name: HashMap<String, NodeId> = HashMap::new();
+        for module in needed_modules {
+            let metas = graph.get_node_metas_by_module(module);
+            if !metas.is_empty() {
+                let symbols = metas
+                    .into_iter()
+                    .map(|m| OwnedScopedSymbol {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        language: m.language.clone(),
+                        is_default_export: m.is_default_export,
+                        exported: m.exported,
+                    })
+                    .collect();
+                by_module.insert(module.clone(), symbols);
+            }
+        }
+        if need_assets {
+            for m in graph.get_node_metas_by_module("__assets__") {
+                assets_by_name
+                    .entry(m.name.clone())
+                    .or_insert_with(|| m.id.clone());
+            }
+        }
+        Self {
+            by_module,
+            assets_by_name,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ModuleLookup<'a> {
     Graph(&'a SemanticGraph),
     Scoped(&'a ScopedModuleIndex<'a>),
+    ScopedOwned(&'a OwnedScopedModuleIndex),
 }
 
 impl<'a> ModuleLookup<'a> {
-    fn visit_module(self, module: &str, mut f: impl FnMut(&'a SemanticNode)) {
+    fn visit_ts_symbols(
+        self,
+        module: &str,
+        mut f: impl FnMut(&str, &str, &str, bool, bool),
+    ) {
         match self {
             Self::Graph(graph) => {
                 for node in graph.get_nodes_by_module(module) {
-                    f(node);
+                    f(
+                        node.id.as_str(),
+                        node.name.as_str(),
+                        node.language.as_str(),
+                        node.is_default_export,
+                        node.exported,
+                    );
                 }
             }
             Self::Scoped(scoped) => {
                 if let Some(nodes) = scoped.by_module.get(module) {
                     for &node in nodes {
-                        f(node);
+                        f(
+                            node.id.as_str(),
+                            node.name.as_str(),
+                            node.language.as_str(),
+                            node.is_default_export,
+                            node.exported,
+                        );
+                    }
+                }
+            }
+            Self::ScopedOwned(scoped) => {
+                if let Some(nodes) = scoped.by_module.get(module) {
+                    for node in nodes {
+                        f(
+                            node.id.as_str(),
+                            node.name.as_str(),
+                            node.language.as_str(),
+                            node.is_default_export,
+                            node.exported,
+                        );
                     }
                 }
             }
@@ -2883,16 +3207,22 @@ impl<'a> ModuleLookup<'a> {
                 .by_module
                 .get(module)
                 .is_some_and(|nodes| !nodes.is_empty()),
+            Self::ScopedOwned(scoped) => scoped
+                .by_module
+                .get(module)
+                .is_some_and(|nodes| !nodes.is_empty()),
         }
     }
 
-    fn find_by_module_and_name(self, module: &str, name: &str) -> Option<&'a SemanticNode> {
+    fn find_id_by_module_and_name(self, module: &str, name: &str) -> Option<&'a str> {
         match self {
-            Self::Graph(graph) => graph.find_by_module_and_name(module, name),
+            Self::Graph(graph) => graph
+                .find_by_module_and_name(module, name)
+                .map(|n| n.id.as_str()),
             Self::Scoped(scoped) => {
                 if module == "__assets__" {
                     if let Some(&asset) = scoped.assets_by_name.get(name) {
-                        return Some(asset);
+                        return Some(asset.id.as_str());
                     }
                 }
                 scoped
@@ -2901,6 +3231,20 @@ impl<'a> ModuleLookup<'a> {
                     .iter()
                     .copied()
                     .find(|n| n.name == name)
+                    .map(|n| n.id.as_str())
+            }
+            Self::ScopedOwned(scoped) => {
+                if module == "__assets__" {
+                    if let Some(asset_id) = scoped.assets_by_name.get(name) {
+                        return Some(asset_id.as_str());
+                    }
+                }
+                scoped
+                    .by_module
+                    .get(module)?
+                    .iter()
+                    .find(|n| n.name == name)
+                    .map(|n| n.id.as_str())
             }
         }
     }
@@ -2909,6 +3253,17 @@ impl<'a> ModuleLookup<'a> {
 fn build_ts_source_record(
     lookup: ModuleLookup<'_>,
     node: &SemanticNode,
+    path: &str,
+    source: &str,
+    parsed_imports: &[crate::ts::ParsedTsImport],
+    intern: &mut InternTable,
+) -> (HotSourceRecord, EditSourceRecord) {
+    build_ts_source_record_by_id(lookup, &node.id, path, source, parsed_imports, intern)
+}
+
+fn build_ts_source_record_by_id(
+    lookup: ModuleLookup<'_>,
+    node_id: &str,
     path: &str,
     source: &str,
     parsed_imports: &[crate::ts::ParsedTsImport],
@@ -2936,7 +3291,7 @@ fn build_ts_source_record(
     }
     let ts_asset_bases: Vec<String> = asset_bases_set.into_iter().collect();
     let all_idents = intern_code_idents(source, intern);
-    let static_direct_targets = vec![node.id.clone()];
+    let static_direct_targets = vec![node_id.to_owned()];
 
     let mut hot_case = HotCaseRecord {
         id: format!("suite:{path}"),
@@ -2956,7 +3311,7 @@ fn build_ts_source_record(
 
     (
         HotSourceRecord {
-            source_node_id: node.id.clone(),
+            source_node_id: node_id.to_owned(),
             language: WitnessLang::TypeScript,
             path: path.to_owned(),
             is_rust_statement: false,
@@ -2977,6 +3332,17 @@ fn build_py_source_record(
     parsed_imports: &BTreeMap<String, (String, String)>,
     intern: &mut InternTable,
 ) -> (HotSourceRecord, EditSourceRecord) {
+    build_py_source_record_by_id(lookup, &node.id, path, source, parsed_imports, intern)
+}
+
+fn build_py_source_record_by_id(
+    lookup: ModuleLookup<'_>,
+    node_id: &str,
+    path: &str,
+    source: &str,
+    parsed_imports: &BTreeMap<String, (String, String)>,
+    intern: &mut InternTable,
+) -> (HotSourceRecord, EditSourceRecord) {
     let py_imports: Vec<CachedPyImport> = parsed_imports
         .iter()
         .map(|(alias, (module, name))| CachedPyImport {
@@ -2986,7 +3352,7 @@ fn build_py_source_record(
         })
         .collect();
     let all_idents = intern_code_idents(source, intern);
-    let static_direct_targets = vec![node.id.clone()];
+    let static_direct_targets = vec![node_id.to_owned()];
 
     let mut hot_case = HotCaseRecord {
         id: format!("suite:{path}"),
@@ -3006,7 +3372,7 @@ fn build_py_source_record(
 
     (
         HotSourceRecord {
-            source_node_id: node.id.clone(),
+            source_node_id: node_id.to_owned(),
             language: WitnessLang::Python,
             path: path.to_owned(),
             is_rust_statement: false,
@@ -3037,19 +3403,22 @@ fn resolve_ts_case(
             index_mod = format!("{}__index", imp.module);
             index_mod.as_str()
         };
-        lookup.visit_module(module_key, |symbol| {
-            if symbol.language == "ts"
-                && match imp.imported_name.as_str() {
-                    "default" => symbol.is_default_export,
-                    "*" => symbol.exported,
-                    name => name == symbol.name,
+        lookup.visit_ts_symbols(
+            module_key,
+            |sym_id, sym_name, sym_lang, is_default_export, exported| {
+                if sym_lang == "ts"
+                    && match imp.imported_name.as_str() {
+                        "default" => is_default_export,
+                        "*" => exported,
+                        name => name == sym_name,
+                    }
+                {
+                    bound.insert(imp.imported_name.as_str());
+                    bound.insert(imp.local_name.as_str());
+                    direct.insert(sym_id.to_owned());
                 }
-            {
-                bound.insert(imp.imported_name.as_str());
-                bound.insert(imp.local_name.as_str());
-                direct.insert(symbol.id.clone());
-            }
-        });
+            },
+        );
     }
 
     for base in &edit_case.ts_asset_bases {
@@ -3058,8 +3427,8 @@ fn resolve_ts_case(
             &format!("{base}.js"),
             &format!("{base}/index.js"),
         ] {
-            if let Some(asset) = lookup.find_by_module_and_name("__assets__", candidate) {
-                direct.insert(asset.id.clone());
+            if let Some(asset_id) = lookup.find_id_by_module_and_name("__assets__", candidate) {
+                direct.insert(asset_id.to_owned());
             }
         }
     }
@@ -3090,10 +3459,10 @@ fn resolve_py_case(
     let mut bound: BTreeSet<&str> = BTreeSet::new();
 
     for imp in &edit_case.py_imports {
-        if let Some(symbol) = lookup.find_by_module_and_name(&imp.module_dunder, &imp.name) {
+        if let Some(sym_id) = lookup.find_id_by_module_and_name(&imp.module_dunder, &imp.name) {
             bound.insert(imp.name.as_str());
             bound.insert(imp.alias.as_str());
-            direct.insert(symbol.id.clone());
+            direct.insert(sym_id.to_owned());
         }
     }
 

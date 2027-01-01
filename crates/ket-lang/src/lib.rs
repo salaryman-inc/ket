@@ -118,6 +118,7 @@ pub use formatters::ProjectionFormatters;
 pub mod sandbox;
 pub mod derived;
 pub mod secrets;
+pub mod streaming_ingest;
 pub mod stubs;
 pub mod surgical;
 pub mod svelte;
@@ -151,8 +152,8 @@ pub use python::PythonLanguageAdapter;
 pub use registry::{
     verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, IncrementalRelinkReport,
     LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestArcs,
-    LanguageIngestNodes, LanguageIngestOutput, LanguageRegistry, PolyglotIngestSummary,
-    PolyglotResourceLinkResult,
+    LanguageIngestNodes, LanguageIngestOutput, LanguageIngestStreamStats, LanguageRegistry,
+    PolyglotIngestSummary, PolyglotResourceLinkResult, StreamingPolyglotSummary,
 };
 pub use replay::{
     collect_touched_node_ids, relink_advanced_frontier_on_repo, replay_frontier_batch_on_graph,
@@ -199,6 +200,10 @@ pub use secrets::{
     EnvVarReference, SecretLeakFinding, TrackSecretCheckContext, ENV_CONTRACT_WITNESS_ID,
     SCRUBBED_SECRET_PLACEHOLDER, SECRET_SCANNER_WITNESS_ID,
 };
+pub use streaming_ingest::{
+    resolve_builtin_links_streaming, StagedCrossFileLinks, StagedNodeDelta, StagedNodeRecord,
+    StagedNodeSpool, StagedRepoIngest, StreamingRepoSummary,
+};
 pub use stubs::{
     contract_stub_file_path, project_contract_stub_module, render_node_contract_stub,
     render_node_meta_contract_stub,
@@ -244,11 +249,11 @@ pub fn create_default_language_registry() -> LanguageRegistry {
         Arc::new(BloodLanguageAdapter)
     });
     registry.register_lazy("rs", &[".rs"], || Arc::new(RustLanguageAdapter));
-    registry.register_resource_linker(link_tauri_commands);
-    registry.register_resource_linker(link_openapi_contracts);
-    registry.register_resource_linker(link_sql_prisma_contracts);
-    registry.register_resource_linker(link_graphql_contracts);
-    registry.register_resource_linker(link_env_contracts);
+    registry.register_builtin_resource_linker(link_tauri_commands);
+    registry.register_builtin_resource_linker(link_openapi_contracts);
+    registry.register_builtin_resource_linker(link_sql_prisma_contracts);
+    registry.register_builtin_resource_linker(link_graphql_contracts);
+    registry.register_builtin_resource_linker(link_env_contracts);
     registry
 }
 

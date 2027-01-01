@@ -90,6 +90,43 @@ const SAFE_KET_ENV_KEYS: &[&str] = &[
     "KET_WORKSPACE_CACHE_BUDGET_BYTES",
 ];
 
+static GENESIS_STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct GenesisStagingDir {
+    path: PathBuf,
+}
+
+impl GenesisStagingDir {
+    fn create(ket_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(ket_dir).map_err(|e| format!("{}: {e}", ket_dir.display()))?;
+        let seq = GENESIS_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = ket_dir.join(format!(".staging-genesis-{pid}-{seq}"));
+        if path.exists() {
+            let _ = fs::remove_dir_all(&path);
+        }
+        fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for GenesisStagingDir {
+    fn drop(&mut self) {
+        if self.path.exists() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 static GENESIS_WORKER_EXE: OnceLock<PathBuf> = OnceLock::new();
 static GENESIS_UNSAFE_UNSANDBOXED: AtomicBool = AtomicBool::new(false);
 
@@ -162,6 +199,23 @@ pub fn sweep_stale_genesis_artifacts(ket_dir: &Path, remove_unpublished_pack: bo
     sweep_stale_staging_dirs(&ket_dir.join("objects"));
     sweep_stale_staging_dirs(&ket_dir.join("chunks"));
 
+    if let Ok(entries) = fs::read_dir(ket_dir) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !name.starts_with(".staging-genesis-") {
+                continue;
+            }
+            let path = entry.path();
+            if fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+
     for dir in [
         ket_dir.to_path_buf(),
         ket_dir.join("checkpoints"),
@@ -185,7 +239,11 @@ pub fn sweep_stale_genesis_artifacts(ket_dir: &Path, remove_unpublished_pack: bo
 /// Construct the scrubbed, credential-free environment allowlist for a genesis worker child.
 pub fn scrubbed_genesis_env(unsafe_unsandboxed_witnesses: bool) -> Vec<(OsString, OsString)> {
     let mut env_pairs: Vec<(OsString, OsString)> = Vec::new();
-    for key in SAFE_OS_ENV_KEYS.iter().chain(SAFE_KET_ENV_KEYS.iter()) {
+    for key in SAFE_OS_ENV_KEYS
+        .iter()
+        .chain(SAFE_KET_ENV_KEYS.iter())
+        .chain(ket_core::INGEST_BUDGET_ENV_KEYS.iter())
+    {
         if let Some(val) = std::env::var_os(key) {
             env_pairs.push((OsString::from(key), val));
         }
@@ -351,6 +409,353 @@ pub fn run_genesis_worker_for_exit(source_dir: &Path, store_root: &Path) -> Resu
     run_genesis_worker_inner(source_dir, store_root, true)
 }
 
+/// Output of unified streaming genesis publication shared by both standalone in-process
+/// loading and isolated `ket genesis-worker` execution.
+pub(crate) struct PublishedGenesis {
+    pub(crate) checkpoint: crate::object_store::FrontierCheckpoint,
+    pub(crate) graph: Option<ket_core::SemanticGraph>,
+}
+
+fn cleanup_aborted_fresh_genesis(
+    store_root: &Path,
+    created_pack_path: Option<&Path>,
+    created_pack_id: Option<&str>,
+) {
+    let ket_dir = store_root.join(".ket");
+    if genesis_already_published(store_root) {
+        sweep_stale_genesis_artifacts(&ket_dir, false);
+        return;
+    }
+    if let Some(pack_path) = created_pack_path {
+        if is_regular_non_symlink(pack_path) {
+            let _ = fs::remove_file(pack_path);
+        }
+    }
+    if let Some(pack_id) = created_pack_id {
+        let graph_dir = ket_dir.join("graph");
+        if let Ok(entries) = fs::read_dir(&graph_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name
+                    .to_str()
+                    .is_some_and(|n| n.contains(pack_id) && n.ends_with(".kgraph"))
+                {
+                    let p = entry.path();
+                    if is_regular_non_symlink(&p) {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
+        }
+    }
+    let witness_path = ket_dir.join("witness-index.bin");
+    if is_regular_non_symlink(&witness_path) {
+        let _ = fs::remove_file(&witness_path);
+    }
+    let search_dir = ket_dir.join("search");
+    if let Ok(entries) = fs::read_dir(&search_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if is_regular_non_symlink(&p) {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    sweep_stale_genesis_artifacts(&ket_dir, true);
+}
+
+/// Unified bounded streaming fresh genesis ingestion and atomic publication pipeline.
+///
+/// Used identically by standalone in-process initialization and isolated `ket genesis-worker`
+/// processes so standalone and shared hosting always produce byte-identical graph state,
+/// Merkle roots, checkpoints, search indexes, and witness indexes while staying within
+/// configured ingestion memory and temporary-space budgets.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_streaming_genesis_locked(
+    source_dir: &Path,
+    store_root: &Path,
+    registry: &LanguageRegistry,
+    object_store: &ContentObjectStore,
+    search_index: &SearchIndexCache,
+    return_graph: bool,
+    strict_companions: bool,
+    skip_transient_drops_on_exit: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<PublishedGenesis, String> {
+    let ket_dir = store_root.join(".ket");
+    let budget = ket_core::IngestBudgetConfig::from_env();
+    let staging = GenesisStagingDir::create(&ket_dir)?;
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("Genesis cancelled before ingestion".into());
+    }
+
+    let t_ingest = Instant::now();
+    let codecs = StorageCodecRegistry::default();
+    let staged_ingest = match registry.ingest_polyglot_to_spool(
+        source_dir,
+        staging.path(),
+        Some(object_store.chunk_store()),
+        &codecs,
+        &budget,
+        cancel,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            drop(staging);
+            cleanup_aborted_fresh_genesis(store_root, None, None);
+            return Err(e);
+        }
+    };
+    let _ = registry.retire_idle_workers();
+    let total_nodes = staged_ingest.total_node_count();
+    ket_core::startup_profile_span(
+        "workspace.genesis_ingest",
+        t_ingest,
+        &format!(
+            "files={} assets={} nodes={} spool_bytes={}",
+            staged_ingest.summary.files_ingested,
+            staged_ingest.summary.assets_ingested,
+            total_nodes,
+            staged_ingest.spool.compressed_bytes_on_disk()
+        ),
+    );
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        drop(staged_ingest);
+        drop(staging);
+        cleanup_aborted_fresh_genesis(store_root, None, None);
+        return Err("Genesis cancelled after ingestion".into());
+    }
+
+    let use_streaming_spool_pack = staged_ingest.fallback_graph.is_none()
+        && !staged_ingest.spool.has_secret_or_confidential()
+        && total_nodes >= budget.spool_node_threshold
+        && total_nodes > 0;
+
+    if use_streaming_spool_pack {
+        let mut staged_ingest = staged_ingest;
+        let t_persist_all = Instant::now();
+        let pack_stage = match object_store.stage_genesis_from_spool_locked(
+            &mut staged_ingest.spool,
+            &staged_ingest.links,
+            cancel,
+        ) {
+            Ok(stage) => stage,
+            Err(e) => {
+                drop(staged_ingest);
+                drop(staging);
+                cleanup_aborted_fresh_genesis(store_root, None, None);
+                return Err(e);
+            }
+        };
+        drop(staged_ingest);
+
+        let created_pack_path = pack_stage.pack_path.clone();
+        let created_pack_id = pack_stage.pack_id.clone();
+
+        let abort_cleanup = |err: String| {
+            cleanup_aborted_fresh_genesis(
+                store_root,
+                Some(created_pack_path.as_path()),
+                Some(created_pack_id.as_str()),
+            );
+            Err(err)
+        };
+
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            drop(staging);
+            return abort_cleanup("Genesis cancelled after pack creation".into());
+        }
+
+        let t_kgraph = Instant::now();
+        let backed_graph = match crate::graph_store::build_and_open_streaming_file_backed_graph(
+            store_root,
+            &pack_stage.pack_path,
+            &pack_stage.pack_id,
+            &pack_stage.merkle_root_hex,
+            budget.max_workers,
+            cancel,
+        ) {
+            Ok(graph) => graph.with_project_root(source_dir).with_store_root(store_root),
+            Err(e) => {
+                drop(staging);
+                return abort_cleanup(e);
+            }
+        };
+        ket_core::startup_profile_span("workspace.genesis_kgraph", t_kgraph, "");
+
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            drop(staging);
+            return abort_cleanup("Genesis cancelled after kgraph build".into());
+        }
+
+        let t_search = Instant::now();
+        let search_res = search_index.prewarm_from_kpack_streaming_strict(
+            &pack_stage.pack_path,
+            &pack_stage.pack_id,
+            &pack_stage.merkle_root_hex,
+            &backed_graph,
+            &pack_stage.doc_order,
+            staging.path(),
+            &budget,
+            cancel,
+        );
+        ket_core::startup_profile_span("workspace.genesis_search_index", t_search, "");
+        if let Err(e) = search_res {
+            if strict_companions || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                drop(staging);
+                return abort_cleanup(e);
+            }
+        }
+
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            drop(staging);
+            return abort_cleanup("Genesis cancelled after search index build".into());
+        }
+
+        let t_wit = Instant::now();
+        let wit_res = witness_index::build_and_persist_genesis_streaming_strict(
+            store_root,
+            registry,
+            &backed_graph,
+            &pack_stage.pack_path,
+            &pack_stage.pack_id,
+            budget.max_workers,
+            cancel,
+        );
+        ket_core::startup_profile_span("workspace.genesis_witness_index", t_wit, "");
+        if let Err(e) = wit_res {
+            if strict_companions || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                drop(staging);
+                return abort_cleanup(e);
+            }
+        }
+
+        drop(staging);
+        ket_core::startup_profile_span("workspace.genesis_streaming_persist", t_persist_all, "");
+
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return abort_cleanup("Genesis cancelled before atomic publication".into());
+        }
+
+        let staged_cp =
+            pack_stage.into_staged_checkpoint(return_graph.then_some(backed_graph));
+        if let Err(e) = object_store.commit_genesis_manifest_locked(&staged_cp) {
+            return abort_cleanup(e);
+        }
+
+        if return_graph {
+            if let Some(ref g) = staged_cp.backed_graph {
+                search_index.attach_indexed_graph(g);
+            }
+        }
+
+        return Ok(PublishedGenesis {
+            checkpoint: staged_cp.checkpoint,
+            graph: staged_cp.backed_graph,
+        });
+    }
+
+    let mut graph = match staged_ingest.into_materialized_graph(source_dir, cancel) {
+        Ok(g) => g.with_store_root(store_root),
+        Err(e) => {
+            drop(staging);
+            cleanup_aborted_fresh_genesis(store_root, None, None);
+            return Err(e);
+        }
+    };
+    drop(staging);
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        cleanup_aborted_fresh_genesis(store_root, None, None);
+        return Err("Genesis cancelled before checkpoint staging".into());
+    }
+
+    let t_persist_all = Instant::now();
+    let t_cp = Instant::now();
+    let staged = match object_store.stage_genesis_checkpoint_locked(
+        &graph,
+        return_graph,
+        strict_companions,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            cleanup_aborted_fresh_genesis(store_root, None, None);
+            return Err(e);
+        }
+    };
+    ket_core::startup_profile_span("workspace.genesis_checkpoint", t_cp, "");
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        cleanup_aborted_fresh_genesis(store_root, None, None);
+        return Err("Genesis cancelled after checkpoint staging".into());
+    }
+
+    let t_search = Instant::now();
+    let search_res = search_index.prewarm_to_disk_strict(&graph, skip_transient_drops_on_exit);
+    ket_core::startup_profile_span("workspace.genesis_search_index", t_search, "");
+    if let Err(e) = search_res {
+        if strict_companions {
+            cleanup_aborted_fresh_genesis(store_root, None, None);
+            return Err(e);
+        }
+    }
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        cleanup_aborted_fresh_genesis(store_root, None, None);
+        return Err("Genesis cancelled after search index build".into());
+    }
+
+    let t_wit = Instant::now();
+    let wit_res = witness_index::build_and_persist_genesis_strict(store_root, registry, &graph);
+    ket_core::startup_profile_span("workspace.genesis_witness_index", t_wit, "");
+    if let Err(e) = wit_res {
+        if strict_companions {
+            cleanup_aborted_fresh_genesis(store_root, None, None);
+            return Err(e);
+        }
+    }
+    ket_core::startup_profile_span("workspace.genesis_sequential_persist", t_persist_all, "");
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        cleanup_aborted_fresh_genesis(store_root, None, None);
+        return Err("Genesis cancelled before atomic publication".into());
+    }
+
+    if let Err(e) = object_store.commit_genesis_manifest_locked(&staged) {
+        cleanup_aborted_fresh_genesis(store_root, None, None);
+        return Err(e);
+    }
+
+    let final_graph = if return_graph {
+        let g = if let Some(backed) = staged.backed_graph {
+            let _ = std::thread::Builder::new()
+                .name("ket-genesis-reclaim".into())
+                .spawn(move || drop(graph));
+            backed
+                .with_project_root(source_dir)
+                .with_store_root(store_root)
+        } else {
+            graph.clear_lazy_indexes();
+            graph
+        };
+        search_index.attach_indexed_graph(&g);
+        Some(g)
+    } else {
+        if skip_transient_drops_on_exit {
+            std::mem::forget(graph);
+            std::mem::forget(staged.backed_graph);
+        }
+        None
+    };
+
+    Ok(PublishedGenesis {
+        checkpoint: staged.checkpoint,
+        graph: final_graph,
+    })
+}
+
 fn run_genesis_worker_inner(
     source_dir: &Path,
     store_root: &Path,
@@ -403,94 +808,27 @@ fn run_genesis_worker_inner(
         registry: &registry,
     };
 
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("Genesis worker cancelled before ingestion".into());
-    }
-
-    let t_ingest = Instant::now();
-    let codecs = StorageCodecRegistry::default();
-    let ingested = registry.ingest_polyglot_repo_with_store(
-        source_dir,
-        Some(object_store.chunk_store()),
-        &codecs,
-    )?;
-    ket_core::startup_profile_span(
-        "workspace.genesis_ingest",
-        t_ingest,
-        &format!(
-            "files={} assets={} nodes={}",
-            ingested.files_ingested, ingested.assets_ingested, ingested.nodes_extracted
-        ),
-    );
-
-    if cancelled.load(Ordering::Relaxed) {
-        sweep_stale_genesis_artifacts(&ket_dir, true);
-        return Err("Genesis worker cancelled after ingestion".into());
-    }
-
-    let graph = ingested.graph.with_store_root(store_root);
     let cache_budgets = ket_core::WorkspaceCacheBudgets::from_env();
     let search_index = SearchIndexCache::new(Some(ket_dir.join("search")));
     search_index.set_budgets(cache_budgets);
     object_store.set_pack_catalog_budget_bytes(cache_budgets.pack_catalog_bytes);
 
-    let t_persist_all = Instant::now();
-    let (staged_res, wit_res, search_res) = std::thread::scope(|scope| {
-        let cp_handle = scope.spawn(|| {
-            let t_cp = Instant::now();
-            let res = object_store.stage_genesis_checkpoint_locked(&graph, false, true);
-            ket_core::startup_profile_span("workspace.genesis_checkpoint", t_cp, "");
-            res
-        });
-        let wit_handle = scope.spawn(|| {
-            let t_wit = Instant::now();
-            let res =
-                witness_index::build_and_persist_genesis_strict(store_root, &registry, &graph);
-            ket_core::startup_profile_span("workspace.genesis_witness_index", t_wit, "");
-            res
-        });
-        let search_handle = scope.spawn(|| {
-            let t_search = Instant::now();
-            let res = search_index.prewarm_to_disk_strict(&graph, skip_transient_drops_on_exit);
-            ket_core::startup_profile_span("workspace.genesis_search_index", t_search, "");
-            res
-        });
-        let staged_res = cp_handle
-            .join()
-            .unwrap_or_else(|_| Err("Genesis checkpoint worker panicked".into()));
-        let wit_res = wit_handle
-            .join()
-            .unwrap_or_else(|_| Err("Genesis witness index worker panicked".into()));
-        let search_res = search_handle
-            .join()
-            .unwrap_or_else(|_| Err("Genesis search index worker panicked".into()));
-        (staged_res, wit_res, search_res)
-    });
-    ket_core::startup_profile_span("workspace.genesis_parallel_persist", t_persist_all, "");
-
-    let staged = match (staged_res, wit_res, search_res) {
-        (Ok(staged), Ok(()), Ok(())) => staged,
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-            sweep_stale_genesis_artifacts(&ket_dir, true);
-            return Err(e);
-        }
-    };
-
-    if cancelled.load(Ordering::Relaxed) {
-        sweep_stale_genesis_artifacts(&ket_dir, true);
-        return Err("Genesis worker cancelled before atomic publication".into());
-    }
-
-    if let Err(e) = object_store.commit_genesis_manifest_locked(&staged) {
-        sweep_stale_genesis_artifacts(&ket_dir, true);
-        return Err(e);
-    }
+    let published = publish_streaming_genesis_locked(
+        source_dir,
+        store_root,
+        &registry,
+        &object_store,
+        &search_index,
+        false,
+        true,
+        skip_transient_drops_on_exit,
+        Some(&cancelled),
+    )?;
 
     drop(retire_guard);
     drop(lock);
     if skip_transient_drops_on_exit {
-        std::mem::forget(graph);
-        std::mem::forget(staged);
+        std::mem::forget(published);
     }
 
     Ok(())

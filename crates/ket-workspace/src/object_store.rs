@@ -1222,6 +1222,30 @@ pub(crate) struct StagedGenesisCheckpoint {
     pub(crate) backed_graph: Option<SemanticGraph>,
 }
 
+/// Staged `.kpack` and deferred `genesis.json` manifest built directly from a streaming spool.
+#[derive(Debug)]
+pub(crate) struct StreamedGenesisPackStage {
+    pub(crate) checkpoint: FrontierCheckpoint,
+    pub(crate) encoded_manifest: Vec<u8>,
+    pub(crate) pack_id: String,
+    pub(crate) pack_path: PathBuf,
+    pub(crate) merkle_root_hex: String,
+    pub(crate) doc_order: Vec<(ket_core::SharedStr, String, String)>,
+}
+
+impl StreamedGenesisPackStage {
+    pub(crate) fn into_staged_checkpoint(
+        self,
+        backed_graph: Option<SemanticGraph>,
+    ) -> StagedGenesisCheckpoint {
+        StagedGenesisCheckpoint {
+            checkpoint: self.checkpoint,
+            encoded_manifest: self.encoded_manifest,
+            backed_graph,
+        }
+    }
+}
+
 struct CheckpointDeltaWriteOutput {
     stats: CheckpointWriteStats,
     checkpoint: FrontierCheckpoint,
@@ -2394,6 +2418,102 @@ impl ContentObjectStore {
                 .deferred_manifest
                 .ok_or_else(|| "Staged genesis checkpoint missing manifest bytes".to_string())?,
             backed_graph: out.backed_graph,
+        })
+    }
+
+    /// Stream public nodes from a staged-body spool directly into `.ket/objects/packs/<sha384>.kpack`
+    /// and publish `genesis.pack` while deferring atomic `genesis.json` publication until all
+    /// companion indexes (`.kgraph`, search, witness) are durably written.
+    pub(crate) fn stage_genesis_from_spool_locked(
+        &self,
+        spool: &mut ket_lang::StagedNodeSpool,
+        links: &ket_lang::StagedCrossFileLinks,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<StreamedGenesisPackStage, String> {
+        let t_pack = std::time::Instant::now();
+        let streamed = crate::object_pack::build_and_write_object_pack_streaming_from_spool(
+            &self.packs_dir,
+            spool,
+            links,
+            cancel,
+        )?;
+        ket_core::startup_profile_span(
+            "checkpoint.stream_kpack_from_spool",
+            t_pack,
+            &format!(
+                "nodes={} pack_bytes={}",
+                streamed.node_count, streamed.bytes_written
+            ),
+        );
+
+        let pack_id = streamed.pack_id;
+        let pack_path = self.packs_dir.join(format!("{pack_id}.kpack"));
+        let merkle_root_hex = streamed.merkle_root_hex;
+        let checkpoint_shell = FrontierCheckpoint {
+            frontier_id: "F0".to_string(),
+            frontier_index: 0,
+            merkle_root_hex: merkle_root_hex.clone(),
+            log_entry_count: 0,
+            node_headers: BTreeMap::new(),
+            history_hash: None,
+            prefix_cache_sha512: None,
+            base_checkpoint: None,
+            delta_packs: Vec::new(),
+            removed_node_ids: Vec::new(),
+        };
+
+        let mut compact_headers = streamed.compact_headers;
+        compact_headers.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        let encoded_manifest: Vec<u8> = if let Some(compact) =
+            crate::checkpoint_codec::encode_compact_checkpoint_from_owned(
+                &checkpoint_shell,
+                &compact_headers,
+            )? {
+            compact
+        } else {
+            let fallback_headers: Vec<NodeHeader> = compact_headers
+                .iter()
+                .map(|item| NodeHeader {
+                    id: item.id.clone(),
+                    module: item.module.to_string(),
+                    name: item.name.clone(),
+                    kind: item.kind.clone(),
+                    language: item.language.to_string(),
+                    contract_hash: hex::encode(item.contract_sha384),
+                    blob_hash: hex::encode(item.blob_sha384),
+                })
+                .collect();
+            Self::encode_checkpoint_manifest_parallel(&checkpoint_shell, &fallback_headers)?
+                .into_bytes()
+        };
+
+        let mut doc_order: Vec<(ket_core::SharedStr, String, String)> = compact_headers
+            .into_iter()
+            .map(|h| (h.module, h.name, h.id))
+            .collect();
+        doc_order.sort_unstable_by(|a, b| {
+            (a.0.as_str(), a.1.as_str(), a.2.as_str()).cmp(&(
+                b.0.as_str(),
+                b.1.as_str(),
+                b.2.as_str(),
+            ))
+        });
+
+        let pack_ref = CheckpointPackRef {
+            merkle_root_hex: merkle_root_hex.clone(),
+            object_packs: vec![pack_id.clone()],
+            extra_nodes: Vec::new(),
+        };
+        let pack_encoded = schema::encode(&pack_ref)?;
+        let _ = self.publish_checkpoint_pack_only("genesis", &pack_encoded)?;
+
+        Ok(StreamedGenesisPackStage {
+            checkpoint: checkpoint_shell,
+            encoded_manifest,
+            pack_id,
+            pack_path,
+            merkle_root_hex,
+            doc_order,
         })
     }
 

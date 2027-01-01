@@ -1,0 +1,814 @@
+//! Deterministic PR CI regression and fault-injection tests for Issue #382
+//! (Stream fresh ingestion with bounded queues, staged bodies, backpressure, and atomic publication).
+
+use ket_core::IngestBudgetConfig;
+use ket_daemon::workspace::{
+    genesis_already_published, run_genesis_worker, KetWorkspaceServer, McpProfile,
+    GENESIS_IN_PROCESS_ENV,
+};
+use ket_lang::{create_default_language_registry, StorageCodecRegistry};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+
+fn write_file(root: &Path, rel: &str, content: &[u8]) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, content).unwrap();
+}
+
+fn create_rich_polyglot_fixture(root: &Path) {
+    write_file(
+        root,
+        "Cargo.toml",
+        b"[package]\nname = \"poly_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        root,
+        "src/lib.rs",
+        br#"
+pub fn calc_price(base: i64, tax: i64) -> i64 {
+    base + tax
+}
+
+#[tauri::command]
+pub fn get_invoice(id: String) -> String {
+    format!("invoice:{id}")
+}
+
+#[test]
+fn test_calc_price() {
+    assert_eq!(calc_price(10, 2), 12);
+}
+"#,
+    );
+    write_file(
+        root,
+        "web/client.ts",
+        br#"
+import { invoke } from "@tauri-apps/api/core";
+
+export async function fetchInvoice(id: string): Promise<string> {
+    const apiBase = process.env.API_BASE_URL ?? "localhost";
+    const resp = await fetch(`${apiBase}/api/v1/invoices`);
+    const cmd = await invoke("get_invoice", { id });
+    return `${resp.status}:${cmd}`;
+}
+"#,
+    );
+    write_file(
+        root,
+        "web/client.test.ts",
+        br#"
+import { fetchInvoice } from "./client";
+
+export function verifyClient() {
+    return typeof fetchInvoice === "function";
+}
+"#,
+    );
+    write_file(
+        root,
+        "py/billing.py",
+        b"import os\n\ndef compute_discount(amount):\n    rate = os.environ.get(\"DISCOUNT_RATE\", \"10\")\n    return amount - int(rate)\n",
+    );
+    write_file(
+        root,
+        "py/test_billing.py",
+        b"from billing import compute_discount\n\ndef test_compute_discount():\n    assert compute_discount(100) == 90\n",
+    );
+    write_file(
+        root,
+        "openapi.yaml",
+        br"openapi: 3.0.0
+info:
+  title: Demo API
+  version: 1.0.0
+paths:
+  /api/v1/invoices:
+    get:
+      operationId: listInvoices
+      responses:
+        '200':
+          description: ok
+",
+    );
+    write_file(
+        root,
+        "prisma/schema.prisma",
+        br"model Invoice {
+  id    String @id
+  total Int
+}
+",
+    );
+    write_file(
+        root,
+        "graphql/schema.graphql",
+        br"type Invoice {
+  id: ID!
+  total: Int!
+}
+
+type Query {
+  invoice(id: ID!): Invoice
+}
+",
+    );
+    write_file(
+        root,
+        ".env.example",
+        b"API_BASE_URL=api.example.com\nDISCOUNT_RATE=10\n",
+    );
+    write_file(
+        root,
+        "docs/notes.md",
+        b"# Billing Architecture\n\nUses `calc_price`, `fetchInvoice`, and `compute_discount`.\n",
+    );
+}
+
+fn create_skewed_fixture(root: &Path) {
+    for i in 0..48usize {
+        write_file(
+            root,
+            &format!("src/tiny_{i:03}.rs"),
+            format!(
+                "pub fn tiny_fn_{i:03}(x: i64) -> i64 {{\n    x + {i}\n}}\n"
+            )
+            .as_bytes(),
+        );
+    }
+
+    let mut oversized_src = String::with_capacity(420_000);
+    for i in 0..600usize {
+        let _ = write!(
+            oversized_src,
+            "pub fn mega_helper_{i:04}(v: i64) -> i64 {{\n    let tag = \"mega_marker_{i:04}_payload_padding_for_skewed_size_testing\";\n    v + (tag.len() as i64) + {i}\n}}\n"
+        );
+    }
+    write_file(root, "src/oversized_module.rs", oversized_src.as_bytes());
+
+    let mut extreme_src = String::with_capacity(140_000);
+    extreme_src.push_str("export const EXTREME_DATA = [\n");
+    for i in 0..2400usize {
+        let _ = writeln!(
+            extreme_src,
+            "  \"extreme_row_{i:05}_deterministic_lossless_payload\","
+        );
+    }
+    extreme_src.push_str("];\n");
+    write_file(root, "web/extreme_generated.ts", extreme_src.as_bytes());
+
+    let mut binary_blob = vec![0u8; 320 * 1024];
+    for (idx, byte) in binary_blob.iter_mut().enumerate() {
+        *byte = ((idx.wrapping_mul(31) ^ (idx >> 3)) & 0xff) as u8;
+    }
+    binary_blob[0] = 0;
+    binary_blob[1] = 0xff;
+    write_file(root, "assets/skewed_model.bin", &binary_blob);
+}
+
+fn collect_relative_files(root: &Path) -> BTreeSet<String> {
+    fn walk(base: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == ".ket" || name == ".ket-lens" {
+                continue;
+            }
+            if path.is_dir() {
+                walk(base, &path, out);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn assert_no_leftover_staging_or_temp_artifacts(store_root: &Path) {
+    let ket_dir = store_root.join(".ket");
+    for dir in [
+        ket_dir.clone(),
+        ket_dir.join("checkpoints"),
+        ket_dir.join("graph"),
+        ket_dir.join("objects").join("packs"),
+        ket_dir.join("search"),
+    ] {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".staging-")
+                    && !name.starts_with(".tmp")
+                    && !name.starts_with(".ket-pack-tmp-")
+                    && !name.starts_with(".ket-kgraph-tmp-")
+                    && !name.starts_with(".ket-sseg-tmp-")
+                    && !name.starts_with("search-tg-part-")
+                    && !name.starts_with("search-v4-sections")
+                    && name != "nodes-spool.bin",
+                "leftover temporary/staging artifact found at {}",
+                entry.path().display()
+            );
+        }
+    }
+}
+
+fn assert_no_partial_published_state(store_root: &Path) {
+    let ket_dir = store_root.join(".ket");
+    assert!(
+        !genesis_already_published(store_root),
+        "aborted fresh genesis must never publish genesis.json + genesis.pack"
+    );
+    assert!(
+        !ket_dir.join("checkpoints/genesis.json").exists(),
+        "aborted fresh genesis must leave no genesis.json"
+    );
+    assert!(
+        !ket_dir.join("checkpoints/genesis.pack").exists(),
+        "aborted fresh genesis must leave no orphan genesis.pack"
+    );
+    assert!(
+        !ket_dir.join("witness-index.bin").exists(),
+        "aborted fresh genesis must leave no orphan witness-index.bin"
+    );
+    assert_no_leftover_staging_or_temp_artifacts(store_root);
+}
+
+struct StdioMcpClient {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
+impl StdioMcpClient {
+    fn spawn(root: &Path, extra_env: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ket"));
+        cmd.args(["serve", &root.to_string_lossy(), "--profile", "full"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn call_tool(&mut self, id: u64, name: &str, arguments: &Value) -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "EOF waiting for response to {name}");
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert!(resp.get("error").is_none(), "RPC error for {name}: {resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn close_and_wait(mut self) {
+        self.stdin = None;
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "ket serve exited with {status}");
+    }
+}
+
+impl Drop for StdioMcpClient {
+    fn drop(&mut self) {
+        self.stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn streaming_spool_cross_file_links_match_legacy_in_memory_graph_exactly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let staging_dir = tmp.path().join("staging");
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::create_dir_all(&staging_dir).unwrap();
+    create_rich_polyglot_fixture(&repo_dir);
+
+    let reg = create_default_language_registry();
+    let codecs = StorageCodecRegistry::default();
+    let legacy = reg
+        .ingest_polyglot_repo_with_store(&repo_dir, None, &codecs)
+        .unwrap();
+
+    let budget = IngestBudgetConfig {
+        spool_node_threshold: 1,
+        max_workers: 2,
+        ..IngestBudgetConfig::for_profile(ket_core::IngestHostProfile::Budget8Gib)
+    };
+    let staged = reg
+        .ingest_polyglot_to_spool(&repo_dir, &staging_dir, None, &codecs, &budget, None)
+        .unwrap();
+    assert!(staged.fallback_graph.is_none());
+    assert!(staged.links.polyglot_resources_linked > 0);
+
+    let streaming_graph = staged.into_materialized_graph(&repo_dir, None).unwrap();
+    assert_eq!(
+        streaming_graph.nodes.len(),
+        legacy.graph.nodes.len(),
+        "streaming spool node count must match legacy in-memory graph"
+    );
+    if streaming_graph.merkle_root_hex() != legacy.graph.merkle_root_hex() {
+        let mut diffs = Vec::new();
+        for (id, legacy_node) in &legacy.graph.nodes {
+            match streaming_graph.nodes.get(id) {
+                None => diffs.push(format!("missing in streaming: {id}")),
+                Some(stream_node) if stream_node != legacy_node => {
+                    diffs.push(format!(
+                        "diff node {id}:\n  stream edges={:?} assumptions={:?}\n  legacy edges={:?} assumptions={:?}",
+                        stream_node.edges,
+                        stream_node.assumptions,
+                        legacy_node.edges,
+                        legacy_node.assumptions,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        panic!(
+            "streaming spool Merkle root mismatch:\n{}",
+            diffs.join("\n")
+        );
+    }
+
+    let summary = reg
+        .ingest_polyglot_streaming_summary(&repo_dir, &budget, None)
+        .unwrap();
+    assert_eq!(summary.files_ingested, legacy.files_ingested);
+    assert_eq!(summary.assets_ingested, legacy.assets_ingested);
+    assert_eq!(summary.nodes_extracted, legacy.nodes_extracted);
+    assert_eq!(
+        summary.polyglot_resources_linked,
+        legacy.polyglot_resources_linked
+    );
+}
+
+#[test]
+fn streaming_genesis_is_deterministic_across_worker_counts_and_preserves_standalone_shared_parity() {
+    let mut roots_and_modes = Vec::new();
+    for (label, extra_env) in [
+        (
+            "isolated_w1",
+            vec![
+                ("KET_INGEST_SPOOL_THRESHOLD", "1"),
+                ("KET_INGEST_MAX_WORKERS", "1"),
+                ("KET_INGEST_BUDGET_PROFILE", "8gib"),
+            ],
+        ),
+        (
+            "isolated_w2",
+            vec![
+                ("KET_INGEST_SPOOL_THRESHOLD", "1"),
+                ("KET_INGEST_MAX_WORKERS", "2"),
+                ("KET_INGEST_BUDGET_PROFILE", "16gib"),
+            ],
+        ),
+        (
+            "isolated_w4",
+            vec![
+                ("KET_INGEST_SPOOL_THRESHOLD", "1"),
+                ("KET_INGEST_MAX_WORKERS", "4"),
+                ("KET_INGEST_BUDGET_PROFILE", "32gib"),
+            ],
+        ),
+        (
+            "standalone_in_process_w2",
+            vec![
+                ("KET_INGEST_SPOOL_THRESHOLD", "1"),
+                ("KET_INGEST_MAX_WORKERS", "2"),
+                (GENESIS_IN_PROCESS_ENV, "1"),
+            ],
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        create_rich_polyglot_fixture(&repo_dir);
+        roots_and_modes.push((label, extra_env, repo_dir, tmp));
+    }
+
+    let mut merkle_roots = Vec::new();
+    let mut search_snapshots = Vec::new();
+    let mut witness_counts = Vec::new();
+
+    for (label, extra_env, repo_dir, tmp_dir) in &roots_and_modes {
+        let mut client = StdioMcpClient::spawn(repo_dir, extra_env);
+        let search = client.call_tool(1, "ket_search", &json!({"query": "calc_price", "limit": 10}));
+        let read = client.call_tool(
+            2,
+            "ket_read",
+            &json!({"symbol": "lib::calc_price", "includeContext": true}),
+        );
+        assert!(
+            read["code"].as_str().unwrap().contains("base + tax"),
+            "{label}: read failed: {read}"
+        );
+        let read_py = client.call_tool(
+            3,
+            "ket_read",
+            &json!({"symbol": "py__billing::compute_discount", "includeContext": true}),
+        );
+        assert!(
+            read_py["code"].as_str().unwrap().contains("DISCOUNT_RATE"),
+            "{label}: py read failed: {read_py}"
+        );
+        client.close_and_wait();
+
+        assert!(genesis_already_published(repo_dir), "{label}: genesis not published");
+        assert!(
+            repo_dir.join(".ket/search/index.v1.bin").is_file(),
+            "{label}: missing search manifest"
+        );
+        assert!(
+            repo_dir.join(".ket/witness-index.bin").is_file(),
+            "{label}: missing witness index"
+        );
+        assert_no_leftover_staging_or_temp_artifacts(repo_dir);
+
+        let init = Command::new(env!("CARGO_BIN_EXE_ket"))
+            .current_dir(repo_dir)
+            .args(["init"])
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "{label}: ket init failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        ket_daemon::workspace::maintenance::fsck(repo_dir, false, None)
+            .unwrap_or_else(|e| panic!("{label}: ket fsck failed: {e}"));
+
+        let ws = KetWorkspaceServer::new(repo_dir, None, McpProfile::Full).unwrap();
+        assert!(
+            ws.repo.graph.is_file_backed(),
+            "{label}: streaming spool genesis must hydrate as file-backed graph"
+        );
+        merkle_roots.push((*label, ws.repo.graph.merkle_root_hex()));
+        search_snapshots.push((*label, search["matches"].clone()));
+        let rust_wits = read["context"]["witnesses"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let py_wits = read_py["context"]["witnesses"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            rust_wits
+                .iter()
+                .any(|w| w["id"] == "suite:src/lib.rs:test_calc_price"),
+            "{label}: missing Rust witness in context read: {read}"
+        );
+        assert!(
+            py_wits
+                .iter()
+                .any(|w| w["id"] == "suite:py/test_billing.py"),
+            "{label}: missing Python witness in context read: {read_py}"
+        );
+        witness_counts.push((*label, rust_wits.len() + py_wits.len()));
+        drop(ws);
+
+        let export_dir = tmp_dir.path().join("exported");
+        let export = Command::new(env!("CARGO_BIN_EXE_ket"))
+            .args([
+                "export",
+                &repo_dir.to_string_lossy(),
+                &export_dir.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            export.status.success(),
+            "{label}: ket export failed: {}",
+            String::from_utf8_lossy(&export.stderr)
+        );
+        let orig_files = collect_relative_files(repo_dir);
+        let exp_files = collect_relative_files(&export_dir);
+        assert_eq!(orig_files, exp_files, "{label}: exported file set mismatch");
+        for rel in orig_files {
+            assert_eq!(
+                fs::read(repo_dir.join(&rel)).unwrap(),
+                fs::read(export_dir.join(&rel)).unwrap(),
+                "{label}: byte-for-byte export fidelity mismatch for {rel}"
+            );
+        }
+    }
+
+    for (label, root) in &merkle_roots[1..] {
+        assert_eq!(
+            root, &merkle_roots[0].1,
+            "Merkle root mismatch between {} and {}",
+            merkle_roots[0].0, label
+        );
+    }
+    for (label, matches) in &search_snapshots[1..] {
+        assert_eq!(
+            matches, &search_snapshots[0].1,
+            "Search results mismatch between {} and {}",
+            search_snapshots[0].0, label
+        );
+    }
+    for (label, count) in &witness_counts[1..] {
+        assert_eq!(
+            count, &witness_counts[0].1,
+            "Witness count mismatch between {} and {}",
+            witness_counts[0].0, label
+        );
+    }
+    assert!(witness_counts[0].1 >= 2, "expected Rust + Py/TS witnesses discovered");
+}
+
+#[test]
+fn skewed_sizes_oversized_source_and_extreme_file_offload_preserve_lossless_fidelity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("skewed_repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    create_skewed_fixture(&repo_dir);
+
+    let env_vars = [
+        ("KET_INGEST_SPOOL_THRESHOLD", "1"),
+        ("KET_INGEST_MAX_INFLIGHT_BYTES", "131072"),
+        ("KET_INGEST_OVERSIZED_FILE_BYTES", "65536"),
+        ("KET_INGEST_MAX_PARSE_FILE_BYTES", "100000"),
+        ("KET_INGEST_SEARCH_BUFFER_BYTES", "65536"),
+        ("KET_INGEST_MAX_WORKERS", "2"),
+    ];
+
+    let mut client = StdioMcpClient::spawn(&repo_dir, &env_vars);
+    let tiny_hit = client.call_tool(1, "ket_search", &json!({"query": "tiny_fn_042", "limit": 5}));
+    assert_eq!(tiny_hit["totalMatching"], 1, "expected tiny file hit: {tiny_hit}");
+
+    let extreme_hit = client.call_tool(
+        2,
+        "ket_search",
+        &json!({"query": "extreme_generated.ts", "limit": 5}),
+    );
+    assert!(
+        extreme_hit["totalMatching"].as_u64().unwrap_or(0) >= 1,
+        "extreme file offloaded to BlobRef asset should remain indexed by asset metadata: {extreme_hit}"
+    );
+    client.close_and_wait();
+
+    assert!(genesis_already_published(&repo_dir));
+    assert_no_leftover_staging_or_temp_artifacts(&repo_dir);
+
+    let ws = KetWorkspaceServer::new(&repo_dir, None, McpProfile::Full).unwrap();
+    let reg = create_default_language_registry();
+    let export_dir = tmp.path().join("exported_skewed");
+    reg.export_polyglot_graph(&ws.repo.graph, &export_dir).unwrap();
+    for rel in collect_relative_files(&repo_dir) {
+        assert_eq!(
+            fs::read(repo_dir.join(&rel)).unwrap(),
+            fs::read(export_dir.join(&rel)).unwrap(),
+            "skewed/oversized/extreme file must round-trip losslessly: {rel}"
+        );
+    }
+
+    let ingest_out = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .args(["ingest", &repo_dir.to_string_lossy()])
+        .envs(env_vars)
+        .output()
+        .unwrap();
+    assert!(
+        ingest_out.status.success(),
+        "ket ingest failed on skewed corpus: {}",
+        String::from_utf8_lossy(&ingest_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&ingest_out.stdout);
+    assert!(stdout.contains("filesIngested:"), "{stdout}");
+    assert!(stdout.contains("assetsIngested:"), "{stdout}");
+}
+
+#[test]
+fn fault_disk_full_or_unwritable_companion_cleans_up_and_recovers_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("disk_fault_repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    create_rich_polyglot_fixture(&repo_dir);
+
+    let blocking_dir = repo_dir.join(".ket/search/index.v1.bin");
+    fs::create_dir_all(&blocking_dir).unwrap();
+
+    let failed = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .args([
+            "genesis-worker",
+            "--",
+            &repo_dir.to_string_lossy(),
+            &repo_dir.to_string_lossy(),
+        ])
+        .env("KET_INGEST_SPOOL_THRESHOLD", "1")
+        .env("KET_INGEST_SEARCH_BUFFER_BYTES", "65536")
+        .output()
+        .unwrap();
+    assert!(
+        !failed.status.success(),
+        "genesis worker must fail when companion index persistence hits an I/O error"
+    );
+    assert_no_partial_published_state(&repo_dir);
+
+    fs::remove_dir_all(&blocking_dir).unwrap();
+
+    let recovered = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .args([
+            "genesis-worker",
+            "--",
+            &repo_dir.to_string_lossy(),
+            &repo_dir.to_string_lossy(),
+        ])
+        .env("KET_INGEST_SPOOL_THRESHOLD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        recovered.status.success(),
+        "recovery after fault removal failed: {}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    assert!(genesis_already_published(&repo_dir));
+    assert_no_leftover_staging_or_temp_artifacts(&repo_dir);
+
+    let init = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .current_dir(&repo_dir)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "ket init after recovery failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    ket_daemon::workspace::maintenance::fsck(&repo_dir, false, None)
+        .unwrap_or_else(|e| panic!("fsck after recovery failed: {e}"));
+}
+
+#[test]
+fn fault_cancellation_and_worker_failure_leave_no_partial_state_or_temp_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cancel_repo = tmp.path().join("cancel_repo");
+    fs::create_dir_all(&cancel_repo).unwrap();
+    create_rich_polyglot_fixture(&cancel_repo);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ket"))
+        .args([
+            "genesis-worker",
+            "--",
+            &cancel_repo.to_string_lossy(),
+            &cancel_repo.to_string_lossy(),
+        ])
+        .env("KET_GENESIS_PARENT_LIFELINE", "1")
+        .env("KET_INGEST_SPOOL_THRESHOLD", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "closed parent lifeline must cancel genesis worker cleanly"
+    );
+    assert_no_partial_published_state(&cancel_repo);
+
+    let reg = create_default_language_registry();
+    let codecs = StorageCodecRegistry::default();
+    let staging = tmp.path().join("cancel_staging");
+    fs::create_dir_all(&staging).unwrap();
+    let cancelled = AtomicBool::new(true);
+    let budget = IngestBudgetConfig::for_profile(ket_core::IngestHostProfile::Budget8Gib);
+    let err = reg
+        .ingest_polyglot_to_spool(
+            &cancel_repo,
+            &staging,
+            None,
+            &codecs,
+            &budget,
+            Some(&cancelled),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_ascii_lowercase().contains("cancel"),
+        "expected cancellation error, got: {err}"
+    );
+    assert!(
+        !staging.join("nodes-spool.bin").exists(),
+        "cancelled spool must clean up nodes-spool.bin on drop"
+    );
+
+    let broken_repo = tmp.path().join("broken_plugin_repo");
+    fs::create_dir_all(&broken_repo).unwrap();
+    create_rich_polyglot_fixture(&broken_repo);
+    write_file(
+        &broken_repo,
+        "ket.plugins",
+        b"{ invalid json for plugin contract",
+    );
+    let worker_err = run_genesis_worker(&broken_repo, &broken_repo).unwrap_err();
+    assert!(!worker_err.is_empty());
+    assert_no_partial_published_state(&broken_repo);
+}
+
+#[test]
+fn stale_streaming_staging_artifacts_are_swept_and_shared_host_matches_standalone_parity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let standalone_dir = tmp.path().join("standalone");
+    let shared_dir = tmp.path().join("shared");
+    fs::create_dir_all(&standalone_dir).unwrap();
+    fs::create_dir_all(&shared_dir).unwrap();
+    create_rich_polyglot_fixture(&standalone_dir);
+    create_rich_polyglot_fixture(&shared_dir);
+
+    let stale_staging = shared_dir.join(".ket/.staging-genesis-999999-0");
+    fs::create_dir_all(&stale_staging).unwrap();
+    fs::write(stale_staging.join("nodes-spool.bin"), b"corrupt-spool").unwrap();
+    fs::write(stale_staging.join("search-tg-part-00.bin"), b"corrupt-part").unwrap();
+    fs::create_dir_all(shared_dir.join(".ket/checkpoints")).unwrap();
+    fs::write(shared_dir.join(".ket/checkpoints/genesis.pack"), b"orphan-pack").unwrap();
+
+    let mut standalone_client = StdioMcpClient::spawn(
+        &standalone_dir,
+        &[
+            ("KET_INGEST_SPOOL_THRESHOLD", "1"),
+            (GENESIS_IN_PROCESS_ENV, "1"),
+        ],
+    );
+    let standalone_search = standalone_client.call_tool(
+        1,
+        "ket_search",
+        &json!({"query": "fetchInvoice", "limit": 10}),
+    );
+    standalone_client.close_and_wait();
+
+    let mut shared_client = StdioMcpClient::spawn(
+        &shared_dir,
+        &[
+            ("KET_INGEST_SPOOL_THRESHOLD", "1"),
+            ("KET_INGEST_BUDGET_PROFILE", "16gib"),
+        ],
+    );
+    let shared_search = shared_client.call_tool(
+        1,
+        "ket_search",
+        &json!({"query": "fetchInvoice", "limit": 10}),
+    );
+    shared_client.close_and_wait();
+
+    assert!(!stale_staging.exists(), "stale .staging-genesis-* must be swept");
+    assert_no_leftover_staging_or_temp_artifacts(&shared_dir);
+    assert_eq!(standalone_search["matches"], shared_search["matches"]);
+
+    let hosted_ws = KetWorkspaceServer::open_hosted_for_review(&shared_dir, None, McpProfile::Full)
+        .unwrap();
+    let shared_root = hosted_ws.repo.graph.merkle_root_hex();
+    let shared_nodes = hosted_ws.repo.graph.nodes.len();
+    drop(hosted_ws);
+
+    let standalone_ws = KetWorkspaceServer::new(&standalone_dir, None, McpProfile::Full).unwrap();
+    assert_eq!(
+        standalone_ws.repo.graph.merkle_root_hex(),
+        shared_root,
+        "standalone and hosted shared workspace open must yield identical graph Merkle root"
+    );
+    assert_eq!(
+        standalone_ws.repo.graph.nodes.len(),
+        shared_nodes,
+        "standalone and hosted shared workspace open must yield identical node counts"
+    );
+}

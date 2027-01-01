@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -1934,6 +1934,57 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
     pack_id: &str,
     expected_merkle_root_hex: &str,
 ) -> Result<(), String> {
+    build_graph_index_streaming_from_kpack_with_options(
+        store_root,
+        pack_path,
+        pack_id,
+        expected_merkle_root_hex,
+        8,
+        None,
+    )
+}
+
+/// Build `.kgraph` from `.kpack` with explicit worker cap and cancellation support, returning
+/// the opened verified file-backed [`SemanticGraph`].
+pub(crate) fn build_and_open_streaming_file_backed_graph(
+    store_root: &Path,
+    pack_path: &Path,
+    pack_id: &str,
+    expected_merkle_root_hex: &str,
+    max_workers: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<SemanticGraph, String> {
+    build_graph_index_streaming_from_kpack_with_options(
+        store_root,
+        pack_path,
+        pack_id,
+        expected_merkle_root_hex,
+        max_workers,
+        cancel,
+    )?;
+    let (backing, aux_meta) = FileBackedGraphStore::open_after_fresh_build(
+        store_root,
+        pack_path,
+        pack_id,
+        expected_merkle_root_hex,
+    )?;
+    let merkle_backing: Arc<dyn MerkleBacking<SemanticNode>> = Arc::clone(&backing) as _;
+    let index_backing: Arc<dyn GraphIndexBacking> = backing as _;
+    Ok(
+        SemanticGraph::from_file_backed(merkle_backing, index_backing, aux_meta, fast_sha512)
+            .with_store_root(store_root),
+    )
+}
+
+/// Budget- and cancellation-aware streaming `.kgraph` builder from an authoritative `.kpack`.
+pub(crate) fn build_graph_index_streaming_from_kpack_with_options(
+    store_root: &Path,
+    pack_path: &Path,
+    pack_id: &str,
+    expected_merkle_root_hex: &str,
+    max_workers: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
     let layout = read_kpack_layout_for_graph(pack_path, pack_id)?;
     let expected_pack_bytes = decode_sha384_hex(pack_id)?;
     let expected_root_bytes = decode_sha512_hex(expected_merkle_root_hex)?;
@@ -1964,12 +2015,16 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
 
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
-        .min(8);
+        .min(max_workers.clamp(1, 8));
 
     let block_count = layout.blocks.len();
+    let batch_blocks = STREAM_BUILD_BATCH_BLOCKS.min(workers.saturating_mul(2).max(2));
     let mut batch_start = 0usize;
     while batch_start < block_count {
-        let batch_end = (batch_start + STREAM_BUILD_BATCH_BLOCKS).min(block_count);
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Ingestion cancelled while building graph index".into());
+        }
+        let batch_end = (batch_start + batch_blocks).min(block_count);
         let mut compressed_batch: Vec<(usize, Vec<u8>, u32)> =
             Vec::with_capacity(batch_end - batch_start);
         for (b_idx, meta) in layout
@@ -2153,6 +2208,7 @@ pub(crate) fn build_graph_index_streaming_from_kpack(
         &by_name,
         &rev_edges,
         &shard_leaves,
+        max_workers,
     );
     ket_core::startup_profile_span("kgraph.write_compress_sync", t_write, "");
     res
@@ -2548,13 +2604,70 @@ fn write_kgraph_file(
     by_name: &BTreeMap<String, Vec<(String, String)>>,
     rev_edges: &BTreeMap<String, Vec<String>>,
     shard_leaves: &[Vec<MerkleShardLeaf>],
+    max_workers: usize,
 ) -> Result<(), String> {
     let mut raw_blocks: Vec<Vec<u8>> = Vec::new();
     let mut comp_blocks: Vec<(Vec<u8>, u32, [u8; 64])> = Vec::new();
 
-    let meta_dir_entries = pack_node_meta_blocks(node_metas, &mut raw_blocks);
+    let compress_one = |raw: &Vec<u8>| -> Result<(Vec<u8>, u32, [u8; 64]), String> {
+        let comp = ket_lang::zstd_compress_block(raw, KGRAPH_ZSTD_LEVEL)
+            .map_err(|e| format!("Compress graph index block: {e}"))?;
+        let sha = fast_sha512(&comp);
+        let uncomp_len = u32::try_from(raw.len())
+            .map_err(|_| "Graph index block exceeds u32 length".to_string())?;
+        Ok((comp, uncomp_len, sha))
+    };
+    let flush_raw_group = |raw_blocks: &mut Vec<Vec<u8>>,
+                           comp_blocks: &mut Vec<(Vec<u8>, u32, [u8; 64])>|
+     -> Result<(), String> {
+        if raw_blocks.is_empty() {
+            return Ok(());
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(max_workers.clamp(1, 16))
+            .min(raw_blocks.len());
+        if workers <= 1 {
+            for raw in raw_blocks.drain(..) {
+                comp_blocks.push(compress_one(&raw)?);
+            }
+        } else {
+            let chunk_size = raw_blocks.len().div_ceil(workers);
+            let parts = std::thread::scope(|scope| {
+                let handles: Vec<_> = raw_blocks
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        scope.spawn(move || {
+                            chunk
+                                .iter()
+                                .map(compress_one)
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(raw_blocks.len());
+                for h in handles {
+                    let part = h
+                        .join()
+                        .map_err(|_| "Graph index compress worker panicked".to_string())??;
+                    out.extend(part);
+                }
+                Ok::<_, String>(out)
+            })?;
+            comp_blocks.extend(parts);
+            raw_blocks.clear();
+        }
+        Ok(())
+    };
 
-    let module_meta = pack_key_list_blocks(by_module, &mut raw_blocks);
+    let meta_dir_entries = pack_node_meta_blocks(node_metas, &mut raw_blocks);
+    flush_raw_group(&mut raw_blocks, &mut comp_blocks)?;
+
+    let module_base = comp_blocks.len();
+    let module_meta: Vec<(String, usize)> = pack_key_list_blocks(by_module, &mut raw_blocks)
+        .into_iter()
+        .map(|(k, i)| (k, i + module_base))
+        .collect();
     let all_modules_idx = if by_module.is_empty() {
         None
     } else {
@@ -2563,11 +2676,17 @@ fn write_kgraph_file(
         for m in by_module.keys() {
             write_str_le(&mut buf, m);
         }
-        let idx = raw_blocks.len();
+        let idx = module_base + raw_blocks.len();
         raw_blocks.push(buf);
         Some(idx)
     };
-    let file_meta = pack_key_list_blocks(by_file, &mut raw_blocks);
+    flush_raw_group(&mut raw_blocks, &mut comp_blocks)?;
+
+    let file_base = comp_blocks.len();
+    let file_meta: Vec<(String, usize)> = pack_key_list_blocks(by_file, &mut raw_blocks)
+        .into_iter()
+        .map(|(k, i)| (k, i + file_base))
+        .collect();
     let all_files_idx = if by_file.is_empty() {
         None
     } else {
@@ -2576,13 +2695,27 @@ fn write_kgraph_file(
         for f in by_file.keys() {
             write_str_le(&mut buf, f);
         }
-        let idx = raw_blocks.len();
+        let idx = file_base + raw_blocks.len();
         raw_blocks.push(buf);
         Some(idx)
     };
-    let name_meta = pack_name_lang_blocks(by_name, &mut raw_blocks);
-    let rev_meta = pack_key_list_blocks(rev_edges, &mut raw_blocks);
+    flush_raw_group(&mut raw_blocks, &mut comp_blocks)?;
 
+    let name_base = comp_blocks.len();
+    let name_meta: Vec<(String, usize)> = pack_name_lang_blocks(by_name, &mut raw_blocks)
+        .into_iter()
+        .map(|(k, i)| (k, i + name_base))
+        .collect();
+    flush_raw_group(&mut raw_blocks, &mut comp_blocks)?;
+
+    let rev_base = comp_blocks.len();
+    let rev_meta: Vec<(String, usize)> = pack_key_list_blocks(rev_edges, &mut raw_blocks)
+        .into_iter()
+        .map(|(k, i)| (k, i + rev_base))
+        .collect();
+    flush_raw_group(&mut raw_blocks, &mut comp_blocks)?;
+
+    let shard_base = comp_blocks.len();
     let mut shard_block_indices: [Option<usize>; 256] = [None; 256];
     for (byte_idx, leaves) in shard_leaves.iter().enumerate() {
         if leaves.is_empty() {
@@ -2596,51 +2729,10 @@ fn write_kgraph_file(
             buf.extend_from_slice(&leaf.leaf_hash);
             write_str_le(&mut buf, &leaf.key);
         }
-        shard_block_indices[byte_idx] = Some(raw_blocks.len());
+        shard_block_indices[byte_idx] = Some(shard_base + raw_blocks.len());
         raw_blocks.push(buf);
     }
-
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(16)
-        .min(raw_blocks.len().max(1));
-    let compress_one = |raw: &Vec<u8>| -> Result<(Vec<u8>, u32, [u8; 64]), String> {
-        let comp = ket_lang::zstd_compress_block(raw, KGRAPH_ZSTD_LEVEL)
-            .map_err(|e| format!("Compress graph index block: {e}"))?;
-        let sha = fast_sha512(&comp);
-        let uncomp_len = u32::try_from(raw.len())
-            .map_err(|_| "Graph index block exceeds u32 length".to_string())?;
-        Ok((comp, uncomp_len, sha))
-    };
-    if workers <= 1 {
-        for raw in &raw_blocks {
-            comp_blocks.push(compress_one(raw)?);
-        }
-    } else {
-        let chunk_size = raw_blocks.len().div_ceil(workers);
-        let parts = std::thread::scope(|scope| {
-            let handles: Vec<_> = raw_blocks
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(compress_one)
-                            .collect::<Result<Vec<_>, _>>()
-                    })
-                })
-                .collect();
-            let mut out = Vec::with_capacity(raw_blocks.len());
-            for h in handles {
-                let part = h
-                    .join()
-                    .map_err(|_| "Graph index compress worker panicked".to_string())??;
-                out.extend(part);
-            }
-            Ok::<_, String>(out)
-        })?;
-        comp_blocks = parts;
-    }
+    flush_raw_group(&mut raw_blocks, &mut comp_blocks)?;
     drop(raw_blocks);
 
     let mut header_raw = Vec::with_capacity(64 * 1024);

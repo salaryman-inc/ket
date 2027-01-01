@@ -344,21 +344,38 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ChunkWriteBatchState {
     pending_chunks: HashMap<String, (PathBuf, Vec<u8>)>,
     pending_manifests: HashMap<String, (PathBuf, Vec<u8>)>,
     buffered_bytes: usize,
+    max_batch_bytes: usize,
     swept_stale: bool,
 }
 
+impl Default for ChunkWriteBatchState {
+    fn default() -> Self {
+        Self::with_max_bytes(CHUNK_BATCH_MAX_BYTES)
+    }
+}
+
 impl ChunkWriteBatchState {
+    fn with_max_bytes(max_batch_bytes: usize) -> Self {
+        Self {
+            pending_chunks: HashMap::new(),
+            pending_manifests: HashMap::new(),
+            buffered_bytes: 0,
+            max_batch_bytes: max_batch_bytes.max(64 * 1024),
+            swept_stale: false,
+        }
+    }
+
     fn total_files(&self) -> usize {
         self.pending_chunks.len() + self.pending_manifests.len()
     }
 
     fn should_flush(&self) -> bool {
-        self.buffered_bytes >= CHUNK_BATCH_MAX_BYTES || self.total_files() >= CHUNK_BATCH_MAX_FILES
+        self.buffered_bytes >= self.max_batch_bytes || self.total_files() >= CHUNK_BATCH_MAX_FILES
     }
 }
 
@@ -425,12 +442,19 @@ impl ChunkStore {
     ///
     /// Callers must call [`Self::flush_batch`] before treating ingested assets as durable.
     pub fn with_write_batch(&self) -> Self {
+        self.with_write_batch_budget(CHUNK_BATCH_MAX_BYTES)
+    }
+
+    /// Return a handle sharing this store's paths with an explicitly byte-bounded durable write batch.
+    pub fn with_write_batch_budget(&self, max_batch_bytes: usize) -> Self {
         Self {
             backing: self.backing.clone(),
             chunks_dir: self.chunks_dir.clone(),
             manifests_dir: self.manifests_dir.clone(),
             packs_dir: self.packs_dir.clone(),
-            batch: Some(Arc::new(Mutex::new(ChunkWriteBatchState::default()))),
+            batch: Some(Arc::new(Mutex::new(ChunkWriteBatchState::with_max_bytes(
+                max_batch_bytes,
+            )))),
             pack_catalog: Arc::clone(&self.pack_catalog),
         }
     }
