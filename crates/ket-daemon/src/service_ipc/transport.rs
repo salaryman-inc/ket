@@ -213,6 +213,21 @@ pub struct AuthenticatedRequestContext {
     pub verified_caller: VerifiedCallerAuthority,
     /// Server-derived operation policy enforced for this request.
     pub operation_policy: ServerOperationPolicy,
+    /// Per-request event-driven cancellation signal tripped automatically on HTTP disconnect.
+    pub cancel: crate::workspace::SubscriberCancelSignal,
+}
+
+struct DisconnectCancelGuard {
+    cancel: crate::workspace::SubscriberCancelSignal,
+    completed: bool,
+}
+
+impl Drop for DisconnectCancelGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cancel.cancel();
+        }
+    }
 }
 
 /// Integration trait implemented by `#408`'s multi-store per-user service to plug into
@@ -1100,6 +1115,12 @@ async fn handle_dispatch(
         None
     };
 
+    let cancel = crate::workspace::SubscriberCancelSignal::new();
+    let mut disconnect_guard = DisconnectCancelGuard {
+        cancel: cancel.clone(),
+        completed: false,
+    };
+
     let ctx = AuthenticatedRequestContext {
         session_id: verified.session.session_id.clone(),
         client_id: verified.session.client_id.clone(),
@@ -1110,6 +1131,7 @@ async fn handle_dispatch(
         store,
         verified_caller,
         operation_policy,
+        cancel,
     };
 
     let handler = Arc::clone(&shared.handler);
@@ -1119,6 +1141,7 @@ async fn handle_dispatch(
         handler.handle_request(&ctx, &request)
     })
     .await;
+    disconnect_guard.completed = true;
 
     let result = match exec_result {
         Ok(inner) => inner,
@@ -1250,6 +1273,7 @@ async fn handle_reconcile(
         store,
         verified_caller,
         operation_policy,
+        cancel: crate::workspace::SubscriberCancelSignal::new(),
     };
     match shared.handler.reconcile_receipt(&ctx, &req) {
         Ok(outcome) => {
@@ -1386,6 +1410,7 @@ async fn handle_resume(
         store,
         verified_caller,
         operation_policy,
+        cancel: crate::workspace::SubscriberCancelSignal::new(),
     };
 
     match shared.handler.resume_subscription(

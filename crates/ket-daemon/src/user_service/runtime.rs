@@ -13,7 +13,8 @@ use super::operations::{
 };
 use super::paths::{
     current_process_rss_bytes, ensure_private_state_dir, refuse_symlink, verify_private_file,
-    SERVICE_CONTROL_FILE, SERVICE_REGISTRY_FILE, WORKSPACE_STORAGE_SCHEMA_VERSION,
+    SERVICE_CONTROL_FILE, SERVICE_REGISTRY_FILE, SERVICE_VERIFICATION_LEASES_FILE,
+    WORKSPACE_STORAGE_SCHEMA_VERSION,
 };
 use crate::server::{LifecycleClock, SystemClock};
 use crate::service_ipc::{
@@ -294,6 +295,8 @@ pub struct UserServiceConfig {
     pub host_policy: HostEvictionPolicy,
     /// Aggregate `#412`/`#423` proposed memory budget and fair bounded queueing configuration.
     pub aggregate_budget: AggregateBudgetConfig,
+    /// Shared verification job coordination caps, fairness, and lease tracking (`#413`).
+    pub verification_config: Option<crate::workspace::SharedVerificationConfig>,
     /// Optional worker pool policy override for external language/evidence workers.
     pub worker_pool_policy: Option<WorkerPoolPolicy>,
     /// Open options applied whenever a cold local repository activates.
@@ -336,6 +339,7 @@ impl UserServiceConfig {
             port: 0,
             host_policy: HostEvictionPolicy::default(),
             aggregate_budget: AggregateBudgetConfig::default(),
+            verification_config: None,
             worker_pool_policy: None,
             open_options: LocalOpenOptions::default().with_profile(crate::McpProfile::Full),
             service_offer: NegotiationOffer::default_v1(),
@@ -374,6 +378,7 @@ pub struct UserServiceServer {
     control_path: PathBuf,
     control_stop: Option<oneshot::Sender<()>>,
     control_handle: Option<JoinHandle<()>>,
+    crashed: bool,
 }
 
 impl std::fmt::Debug for UserServiceServer {
@@ -406,6 +411,17 @@ impl UserServiceServer {
             if max_bytes > 0 && max_bytes < aggregate_budget.aggregate_cache_bytes {
                 aggregate_budget.aggregate_cache_bytes = max_bytes;
             }
+        }
+        let mut verification_config = config.verification_config.clone().unwrap_or_else(|| {
+            crate::workspace::SharedVerificationConfig::default().with_worker_caps(
+                aggregate_budget.max_concurrent_expensive_ops,
+                aggregate_budget.max_per_workspace_in_flight_ops,
+            )
+        });
+        let lease_path = config.state_dir.join(SERVICE_VERIFICATION_LEASES_FILE);
+        refuse_symlink(&lease_path)?;
+        if verification_config.lease_store_path.is_none() {
+            verification_config.lease_store_path = Some(lease_path);
         }
 
         let registry = DisposableRegistry::load_or_empty(registry_path);
@@ -456,6 +472,12 @@ impl UserServiceServer {
         )?;
         handler.set_cursor_mac_key(*ipc_server.cursor_mac_key());
         let descriptor = ipc_server.descriptor().clone();
+        let verification_coordinator = crate::workspace::SharedVerificationCoordinator::start(
+            verification_config,
+            descriptor.service_id.clone(),
+            descriptor.service_epoch,
+        );
+        handler.set_verification_coordinator(verification_coordinator);
 
         let std_listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| {
             WorkspaceError::from_io_error("Bind per-user service control listener", &e)
@@ -556,6 +578,7 @@ impl UserServiceServer {
             control_path,
             control_stop: Some(control_stop),
             control_handle: Some(control_handle),
+            crashed: false,
         })
     }
 
@@ -587,6 +610,13 @@ impl UserServiceServer {
     /// Borrow the opt-in [`BackgroundSyncManager`].
     pub const fn background_sync(&self) -> &Arc<BackgroundSyncManager> {
         &self.background_sync
+    }
+
+    /// Borrow the shared verification job coordinator (`#413`).
+    pub fn verification_coordinator(
+        &self,
+    ) -> Arc<crate::workspace::SharedVerificationCoordinator> {
+        self.handler.verification_coordinator()
     }
 
     /// Return a cloneable event-driven wakeup and shutdown handle for this service instance.
@@ -653,6 +683,7 @@ impl UserServiceServer {
             host: self.handler.host().telemetry_report(),
             background_sync: self.background_sync.summary(),
             worker_pool: worker_pool_telemetry(),
+            verification_jobs: self.handler.verification_coordinator().telemetry_report(),
             event_driven_wait_mode: true,
             idle_sweep_wakeups_total: self.shutdown_handle.wakeups_total(),
             next_idle_deadline_ms: next_deadline_ms,
@@ -694,6 +725,7 @@ impl UserServiceServer {
                 WorkspaceError::stale_state("Per-user service IPC server already shut down")
             })?;
         let fence = server.stop_intentionally(policy)?;
+        self.handler.verification_coordinator().shutdown();
         let _ = self.handler.host().shutdown();
         self.handler.clear_streams();
         Ok(fence)
@@ -716,6 +748,7 @@ impl UserServiceServer {
                 WorkspaceError::stale_state("Per-user service IPC server already shut down")
             })?;
         let fence = server.disable_and_release(policy)?;
+        self.handler.verification_coordinator().shutdown();
         let _ = self.handler.host().shutdown();
         self.handler.clear_streams();
         Ok(fence)
@@ -724,7 +757,11 @@ impl UserServiceServer {
     /// Simulate an abrupt crash (dropping locks without updating `ownership.json`) for recovery tests.
     pub fn simulate_crash(mut self) {
         self.background_sync.shutdown();
+        self.crashed = true;
         self.shutdown_control_leaving_stale();
+        self.handler
+            .verification_coordinator()
+            .simulate_crash_leaving_stale_leases();
         let _ = self.handler.host().shutdown();
         self.handler.clear_streams();
         let server = self
@@ -845,12 +882,16 @@ impl UserServiceServer {
 impl Drop for UserServiceServer {
     fn drop(&mut self) {
         self.background_sync.shutdown();
+        if self.crashed {
+            return;
+        }
         self.shutdown_control();
         let _ = self
             .ipc_server
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        self.handler.verification_coordinator().shutdown();
         let _ = self.handler.host().shutdown();
         self.handler.clear_streams();
     }
@@ -1037,6 +1078,7 @@ async fn handle_control_status(
         host: state.handler.host().telemetry_report(),
         background_sync: state.background_sync.summary(),
         worker_pool: worker_pool_telemetry(),
+        verification_jobs: state.handler.verification_coordinator().telemetry_report(),
         event_driven_wait_mode: true,
         idle_sweep_wakeups_total: state.shutdown_handle.wakeups_total(),
         next_idle_deadline_ms: next_deadline_ms,

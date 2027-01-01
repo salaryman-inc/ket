@@ -56,6 +56,11 @@ pub use native::{
     NativeServiceAdapter, PreviousVersionSnapshot, RegistrationHealth, ServiceLaunchSpec,
     ServiceRegistrationRecord, SERVICE_REGISTRATION_SCHEMA_VERSION,
 };
+pub use crate::workspace::{
+    ScopedVerificationDiagnostics, SharedVerificationConfig, SharedVerificationCoordinator,
+    SharedVerificationError, SharedVerificationTelemetry, SubscriberCancelSignal,
+    VerificationLeaseRecord, VerificationPriority,
+};
 pub use operations::{
     canonical_repo_name_for_store, classify_service_operation, classify_work_request,
     operation_records_receipt, BackgroundSyncDisableRequest, BackgroundSyncEnrollRequest,
@@ -67,6 +72,7 @@ pub use operations::{
     ServiceWorkspaceDiagnostics, SubscribeRequest, SubscribeResponse, OP_BACKGROUND_SYNC_DISABLE,
     OP_BACKGROUND_SYNC_ENROLL, OP_BACKGROUND_SYNC_QUEUE_SUBMISSION, OP_BACKGROUND_SYNC_STATUS,
     OP_BACKGROUND_SYNC_TRIGGER, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
+    classify_verification_priority,
     OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
     OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST,
     OP_LENS_OPEN, OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL,
@@ -93,6 +99,7 @@ pub use paths::{
     verify_private_file, SERVICE_BACKGROUND_SYNC_FILE, SERVICE_CONTROL_FILE,
     SERVICE_LIFECYCLE_LOCK_FILE, SERVICE_LOG_FILE, SERVICE_REGISTRATION_FILE,
     SERVICE_REGISTRY_FILE, SERVICE_START_LOCK_FILE, WORKSPACE_STORAGE_SCHEMA_VERSION,
+    SERVICE_VERIFICATION_LEASES_FILE,
 };
 pub use runtime::{
     notify_all_services_cancelled, ServiceControlDescriptor, ServiceShutdownHandle,

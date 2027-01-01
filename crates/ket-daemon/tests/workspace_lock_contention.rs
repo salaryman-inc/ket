@@ -609,6 +609,7 @@ fn user_service_dry_check_releases_workspace_lock_and_runtime_mutex() {
                 session_id: None,
                 metadata: std::collections::BTreeMap::new(),
                 target_track: None,
+                priority: None,
             },
             clock_for_check.as_ref(),
         )

@@ -6,9 +6,19 @@ mod candidate;
 pub use candidate::{BlockedLandingRecord, CandidateFingerprint, CandidateScopeMode, LensCheckOptions};
 pub(crate) mod change_set;
 pub use change_set::{
-    ChangeSetPublicationOptions, ChangeSetPublicationOutcome, HistoricalChangeSetEvidence,
+    ChangeSetPublicationOptions, ChangeSetPublicationOutcome, DetachedChangeSetVerifyJob,
+    HistoricalChangeSetEvidence, PreparedChangeSetLanding, PreverifiedChangeSet,
     PublishedChangeSetReport, VerifiedFrontierCheckout, WorkspaceChangeSetPublishOptions,
     WorkspaceChangeSetVerifyOptions,
+};
+pub mod shared_verify;
+pub use shared_verify::{
+    current_verification_subscriber_context, enter_verification_subscriber_context,
+    graph_has_sensitive_nodes, DeliveryAuthorizerFn, JobResourceAcquirerFn,
+    ScopedVerificationDiagnostics, SharedVerificationConfig, SharedVerificationCoordinator,
+    SharedVerificationError, SharedVerificationKey, SharedVerificationKeyInput,
+    SharedVerificationTelemetry, SubscriberCancelSignal, VerificationLeaseRecord,
+    VerificationPriority, VerificationSubscriberContext, VerificationSubscriberGuard,
 };
 mod check;
 pub mod commit;
@@ -1679,7 +1689,7 @@ impl DetachedVerifier {
         witnesses: &[Witness],
         patches: &[CausalPatch],
     ) -> VerificationResult {
-        self.as_checks().verify(repo, graph, witnesses, patches)
+        self.verify_for_track(repo, graph, witnesses, patches, None)
     }
 
     pub(crate) fn verify_for_track(
@@ -1690,8 +1700,314 @@ impl DetachedVerifier {
         patches: &[CausalPatch],
         target_track: Option<&str>,
     ) -> VerificationResult {
+        if let Some(sub_ctx) = shared_verify::current_verification_subscriber_context() {
+            if sub_ctx.cancel.is_cancelled() {
+                let err = SharedVerificationError::Cancelled(
+                    "Verification subscriber cancelled".to_owned(),
+                );
+                sub_ctx.record_error(err.clone());
+                return deps::failure(err.to_string());
+            }
+            let coalesce_key =
+                self.build_coalesce_key_for_track(&sub_ctx, repo, graph, witnesses, patches, target_track);
+            let mut worker_verifier = self.clone();
+            let repo_owned = repo.clone();
+            let graph_owned = graph.clone();
+            let witnesses_owned = witnesses.to_vec();
+            let patches_owned = patches.to_vec();
+            let track_owned = target_track.map(str::to_owned);
+            match sub_ctx.coordinator.execute_or_join(
+                &sub_ctx,
+                coalesce_key,
+                move |job_cancel| {
+                    worker_verifier.cancel = Some(job_cancel);
+                    worker_verifier.as_checks().verify_for_track(
+                        &repo_owned,
+                        &graph_owned,
+                        &witnesses_owned,
+                        &patches_owned,
+                        track_owned.as_deref(),
+                    )
+                },
+            ) {
+                Ok(result) => return result,
+                Err(err) => {
+                    sub_ctx.record_error(err.clone());
+                    return deps::failure(err.to_string());
+                }
+            }
+        }
         self.as_checks()
             .verify_for_track(repo, graph, witnesses, patches, target_track)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_on_demand(
+        &self,
+        repo: &KetRepo,
+        witnesses: &[Witness],
+        selected_suite_ids: Option<&BTreeSet<String>>,
+        run_suites: bool,
+        run_static_witnesses: bool,
+        tests_only: bool,
+        target_track: Option<&str>,
+    ) -> VerificationResult {
+        if let Some(sub_ctx) = shared_verify::current_verification_subscriber_context() {
+            if sub_ctx.cancel.is_cancelled() {
+                let err = SharedVerificationError::Cancelled(
+                    "Verification subscriber cancelled".to_owned(),
+                );
+                sub_ctx.record_error(err.clone());
+                return deps::failure(err.to_string());
+            }
+            let coalesce_key = self.build_coalesce_key_on_demand(
+                &sub_ctx,
+                repo,
+                witnesses,
+                selected_suite_ids,
+                run_suites,
+                run_static_witnesses,
+                tests_only,
+                target_track,
+            );
+            let mut worker_verifier = self.clone();
+            let repo_owned = repo.clone();
+            let witnesses_owned = witnesses.to_vec();
+            let selected_owned = selected_suite_ids.cloned();
+            let track_owned = target_track.map(str::to_owned);
+            match sub_ctx.coordinator.execute_or_join(
+                &sub_ctx,
+                coalesce_key,
+                move |job_cancel| {
+                    worker_verifier.cancel = Some(job_cancel);
+                    worker_verifier.as_checks().verify_on_demand(
+                        &repo_owned,
+                        &witnesses_owned,
+                        selected_owned.as_ref(),
+                        run_suites,
+                        run_static_witnesses,
+                        tests_only,
+                        track_owned.as_deref(),
+                    )
+                },
+            ) {
+                Ok(result) => return result,
+                Err(err) => {
+                    sub_ctx.record_error(err.clone());
+                    return deps::failure(err.to_string());
+                }
+            }
+        }
+        self.as_checks().verify_on_demand(
+            repo,
+            witnesses,
+            selected_suite_ids,
+            run_suites,
+            run_static_witnesses,
+            tests_only,
+            target_track,
+        )
+    }
+
+    fn deps_policy_fingerprint(&self, graph: &SemanticGraph, patches: &[CausalPatch]) -> String {
+        let mut h = Sha512::new();
+        h.update(b"ket-shared-deps-policy-v1:");
+        if let Some(ref cfg) = self.deps.config {
+            if let Ok(raw) = serde_json::to_vec(cfg) {
+                h.update([1u8]);
+                h.update(&raw);
+            }
+        } else {
+            h.update([0u8]);
+        }
+        let wanted = self.deps.wanted(graph);
+        h.update((wanted.len() as u64).to_be_bytes());
+        for (k, v) in &wanted {
+            h.update((k.len() as u64).to_be_bytes());
+            h.update(k.as_bytes());
+            h.update((v.len() as u64).to_be_bytes());
+            h.update(v.as_bytes());
+        }
+        if !wanted.is_empty() {
+            h.update([u8::from(self.deps.signed)]);
+            let allow_deps = self.override_allow_network.unwrap_or_else(|| {
+                !patches.is_empty()
+                    && patches.iter().all(|patch| {
+                        self.deps
+                            .cert_grants
+                            .get(&patch.id)
+                            .copied()
+                            .unwrap_or_else(|| {
+                                self.policies
+                                    .get(&patch.author)
+                                    .is_some_and(|p| p.allow_new_network_effect)
+                            })
+                    })
+            });
+            h.update([u8::from(allow_deps)]);
+        }
+        hex::encode(&h.finalize()[..32])
+    }
+
+    fn build_coalesce_key_for_track(
+        &self,
+        sub_ctx: &VerificationSubscriberContext,
+        repo: &KetRepo,
+        graph: &SemanticGraph,
+        witnesses: &[Witness],
+        patches: &[CausalPatch],
+        target_track: Option<&str>,
+    ) -> Option<SharedVerificationKey> {
+        let checks = self.as_checks();
+        checks.sync_policy_to_cache();
+        let policy = checks.sandbox_policy(graph, patches);
+        if self.bypass_cache
+            || checks.has_injected_secrets()
+            || !self.redaction.secret_values().is_empty()
+            || !self.redaction.opaque_identifiers().is_empty()
+            || sandbox_policy_bypass_reason(&policy).is_some()
+            || bundles::external(patches)
+            || shared_verify::graph_has_sensitive_nodes(&repo.graph)
+            || shared_verify::graph_has_sensitive_nodes(graph)
+            || graph_nondeterminism_reason(&repo.graph).is_some()
+            || graph_nondeterminism_reason(graph).is_some()
+            || self.tests.require_trust().is_err()
+            || !self.tests.all_applicable_probes_cacheable(target_track)
+        {
+            return None;
+        }
+        if crate::plugins::verification_registry(&repo.graph, graph)
+            .ok()
+            .is_none_or(|p| p.is_some())
+        {
+            return None;
+        }
+        let cfg_digest = config_and_asset_digest_checked(graph, CUSTOM_CACHE_MARKERS, None).ok()?;
+        let policy_salt = self.cache.effective_salt_for_policy(&policy);
+        let env_fp = if self.custom.is_some() {
+            environment_fingerprint_for_lang("*", &policy).ok()?
+        } else {
+            ket_lang::warm::graph_verification_environment_token(graph, &policy, &policy_salt)
+                .ok()?
+        };
+        let adapters = self.registry.witness_registry_fingerprints().ok()?;
+        if adapters.values().any(|fp| fp == "uncacheable") {
+            return None;
+        }
+        let mut red_base_roots = Vec::new();
+        if self.tests.red_to_green {
+            for patch in patches {
+                let snap = repo.graph_at_frontier(&patch.base_frontier)?;
+                if shared_verify::graph_has_sensitive_nodes(snap) {
+                    return None;
+                }
+                red_base_roots.push(snap.merkle_root_hex());
+            }
+        }
+        let base_merkle = repo.graph.merkle_root_hex();
+        let cand_merkle = graph.merkle_root_hex();
+        let tests_fp = candidate::tests_policy_fingerprint(&self.tests);
+        let deps_fp = self.deps_policy_fingerprint(graph, patches);
+        let sandbox_fp = ket_lang::sandbox_policy_fingerprint(&policy);
+        Some(SharedVerificationKey::compute(&SharedVerificationKeyInput {
+            store_key: &sub_ctx.store_key,
+            workspace_id: &sub_ctx.workspace_id,
+            trust_scope_digest: &sub_ctx.worker_scope.trust_boundary_digest,
+            mode_tag: "candidate_for_track",
+            scope: self.scope,
+            base_merkle_root: &base_merkle,
+            candidate_merkle_root: &cand_merkle,
+            red_base_merkle_roots: &red_base_roots,
+            patches,
+            witnesses,
+            target_track,
+            selected_suite_ids: None,
+            run_suites: !self.tests.runners.is_empty(),
+            run_static_witnesses: true,
+            tests_only: false,
+            custom_verifier_fp: self.custom.is_some().then_some(self.custom_fp.as_str()),
+            tests_policy_fingerprint: &tests_fp,
+            deps_policy_fingerprint: &deps_fp,
+            sandbox_policy_fingerprint: &sandbox_fp,
+            config_and_asset_digest: &cfg_digest,
+            environment_fingerprint: &env_fp,
+            adapter_fingerprints: &adapters,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_coalesce_key_on_demand(
+        &self,
+        sub_ctx: &VerificationSubscriberContext,
+        repo: &KetRepo,
+        witnesses: &[Witness],
+        selected_suite_ids: Option<&BTreeSet<String>>,
+        run_suites: bool,
+        run_static_witnesses: bool,
+        tests_only: bool,
+        target_track: Option<&str>,
+    ) -> Option<SharedVerificationKey> {
+        let graph = &repo.graph;
+        let checks = self.as_checks();
+        checks.sync_policy_to_cache();
+        let policy = checks.sandbox_policy(graph, &[]);
+        if self.bypass_cache
+            || checks.has_injected_secrets()
+            || !self.redaction.secret_values().is_empty()
+            || !self.redaction.opaque_identifiers().is_empty()
+            || sandbox_policy_bypass_reason(&policy).is_some()
+            || shared_verify::graph_has_sensitive_nodes(graph)
+            || graph_nondeterminism_reason(graph).is_some()
+            || (run_suites && self.tests.require_trust().is_err())
+        {
+            return None;
+        }
+        if crate::plugins::registry_for(graph, crate::plugins::Operation::Verify, &[], false)
+            .ok()
+            .is_none_or(|p| p.is_some())
+        {
+            return None;
+        }
+        let cfg_digest = config_and_asset_digest_checked(graph, CUSTOM_CACHE_MARKERS, None).ok()?;
+        let policy_salt = self.cache.effective_salt_for_policy(&policy);
+        let env_fp = if self.custom.is_some() {
+            environment_fingerprint_for_lang("*", &policy).ok()?
+        } else {
+            ket_lang::warm::graph_verification_environment_token(graph, &policy, &policy_salt)
+                .ok()?
+        };
+        let adapters = self.registry.witness_registry_fingerprints().ok()?;
+        if adapters.values().any(|fp| fp == "uncacheable") {
+            return None;
+        }
+        let merkle = graph.merkle_root_hex();
+        let tests_fp = candidate::tests_policy_fingerprint(&self.tests);
+        let deps_fp = self.deps_policy_fingerprint(graph, &[]);
+        let sandbox_fp = ket_lang::sandbox_policy_fingerprint(&policy);
+        Some(SharedVerificationKey::compute(&SharedVerificationKeyInput {
+            store_key: &sub_ctx.store_key,
+            workspace_id: &sub_ctx.workspace_id,
+            trust_scope_digest: &sub_ctx.worker_scope.trust_boundary_digest,
+            mode_tag: "on_demand",
+            scope: self.scope,
+            base_merkle_root: &merkle,
+            candidate_merkle_root: &merkle,
+            red_base_merkle_roots: &[],
+            patches: &[],
+            witnesses,
+            target_track,
+            selected_suite_ids,
+            run_suites,
+            run_static_witnesses,
+            tests_only,
+            custom_verifier_fp: self.custom.is_some().then_some(self.custom_fp.as_str()),
+            tests_policy_fingerprint: &tests_fp,
+            deps_policy_fingerprint: &deps_fp,
+            sandbox_policy_fingerprint: &sandbox_fp,
+            config_and_asset_digest: &cfg_digest,
+            environment_fingerprint: &env_fp,
+            adapter_fingerprints: &adapters,
+        }))
     }
 
     fn as_checks(&self) -> Checks<'_> {
@@ -1816,7 +2132,7 @@ impl DetachedCheckJob {
 
 impl DetachedEditCheckJob {
     fn execute(self) -> Value {
-        let verification = self.verifier.as_checks().verify_for_track(
+        let verification = self.verifier.verify_for_track(
             &self.repo,
             &self.candidate_graph,
             &self.targeted_witnesses,
@@ -1863,7 +2179,7 @@ impl DetachedEditCheckJob {
 
 impl DetachedOnDemandCheckJob {
     fn execute(self) -> Value {
-        let mut verification = self.verifier.as_checks().verify_on_demand(
+        let mut verification = self.verifier.verify_on_demand(
             &self.repo,
             &self.selection.registered_witnesses,
             self.selection.selected_suite_ids.as_ref(),
@@ -1958,14 +2274,14 @@ impl SpeculativeSolveJob {
     }
 
     pub fn execute(mut self) -> PreverifiedSolve {
-        let checks = self.verifier.as_checks();
+        let verifier = &self.verifier;
         let target_track = self.target_track.as_deref();
         let results = RefCell::new(PreverifiedResults::new());
         let _ = self
             .repo
             .solve_with_context(Some(&|repo, graph, witnesses, patches| {
                 let key = preverified_key(repo, graph, witnesses, patches, target_track);
-                let res = checks.verify_for_track(repo, graph, witnesses, patches, target_track);
+                let res = verifier.verify_for_track(repo, graph, witnesses, patches, target_track);
                 results.borrow_mut().insert(key, res.clone());
                 res
             }));
@@ -4356,6 +4672,44 @@ impl KetWorkspaceServer {
             && self.patch_counter == token.patch_counter
             && self.authority_fingerprint() == token.authority_fingerprint
             && self.audit_entry_count() == token.log_entry_count
+    }
+
+    /// Return a deterministic fingerprint covering live frontier, graph Merkle root, test/probe
+    /// policy, and sandbox settings for detecting invalidation during detached dry-run checks.
+    pub fn verification_policy_state_fingerprint(&self) -> String {
+        let mut h = Sha512::new();
+        h.update(b"ket-verify-live-state-v1:");
+        h.update(self.repo.frontier_id().as_bytes());
+        h.update([0u8]);
+        h.update(self.repo.graph.merkle_root_hex().as_bytes());
+        h.update([0u8]);
+        h.update(candidate::tests_policy_fingerprint(&self.tests).as_bytes());
+        h.update([0u8]);
+        h.update([u8::from(self.unsafe_unsandboxed_witnesses)]);
+        h.update([u8::from(self.sandbox_caps.require_isolation)]);
+        h.update(self.sandbox_caps.max_memory_bytes.to_be_bytes());
+        h.update(self.sandbox_caps.max_processes.to_be_bytes());
+        h.update(self.sandbox_caps.max_cpu_secs.to_be_bytes());
+        h.update(self.sandbox_caps.max_output_bytes.to_be_bytes());
+        h.update(self.sandbox_caps.timeout_secs.to_be_bytes());
+        hex::encode(&h.finalize()[..32])
+    }
+
+    /// Return a deterministic fingerprint of active test, probe, and sandbox verification policy
+    /// (excluding live frontier) for invalidation checks on `LocalOnly` dry checks.
+    pub fn verification_policy_only_fingerprint(&self) -> String {
+        let mut h = Sha512::new();
+        h.update(b"ket-verify-policy-only-v1:");
+        h.update(candidate::tests_policy_fingerprint(&self.tests).as_bytes());
+        h.update([0u8]);
+        h.update([u8::from(self.unsafe_unsandboxed_witnesses)]);
+        h.update([u8::from(self.sandbox_caps.require_isolation)]);
+        h.update(self.sandbox_caps.max_memory_bytes.to_be_bytes());
+        h.update(self.sandbox_caps.max_processes.to_be_bytes());
+        h.update(self.sandbox_caps.max_cpu_secs.to_be_bytes());
+        h.update(self.sandbox_caps.max_output_bytes.to_be_bytes());
+        h.update(self.sandbox_caps.timeout_secs.to_be_bytes());
+        hex::encode(&h.finalize()[..32])
     }
 
     pub fn matches_preverified(&self, preverified: &PreverifiedSolve) -> bool {
@@ -6851,6 +7205,45 @@ impl KetWorkspaceServer {
         drop(lock);
         self.run_decisions(job)?;
         Ok(value)
+    }
+
+    /// Revalidate `preverified` under `.ket/lock` and commit a locally signed lens edit atomically.
+    /// Returns `Ok(None)` if workspace state, authority, or verification policy changed during
+    /// detached verification so the caller never advances the frontier using stale evidence.
+    pub fn commit_preverified_lens_with_options(
+        &mut self,
+        preverified: PreverifiedSolve,
+        patch: CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> Result<Option<LensPatchOutcome>, String> {
+        self.ensure_legacy_tentative_resolved_before_land()?;
+        let lock = self.lock_current()?;
+        if !self.matches_preverified(&preverified) {
+            return Ok(None);
+        }
+        let (value, job) = self.with_preverified_results(preverified.results, |ws| {
+            ws.commit_with_decisions_locked_when(
+                &lock,
+                true,
+                |ws| ws.land_signed_lens_inner(patch, cert, fresh),
+                |outcome| {
+                    !matches!(
+                        outcome,
+                        LensPatchOutcome::NoOp { .. }
+                            | LensPatchOutcome::VerificationFailed { .. }
+                            | LensPatchOutcome::CausalConflict { .. }
+                            | LensPatchOutcome::StructuralConflict { .. }
+                    )
+                },
+            )
+        })?;
+        if matches!(value, LensPatchOutcome::VerificationFailed { .. }) {
+            self.persist_metadata()?;
+        }
+        drop(lock);
+        self.run_decisions(job)?;
+        Ok(Some(value))
     }
 
     fn land_signed_lens_inner(
