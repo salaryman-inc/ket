@@ -2808,20 +2808,36 @@ pub fn verify_and_sign_clean_resolution(
     }
     let mut signed_req = candidate.request.clone();
     if let Some(ref cs_cand) = candidate.unsigned_change_set {
+        let Some(genesis_hex) = candidate
+            .expected_workspace
+            .strip_prefix(ket_crypto::change_set::WORKSPACE_ID_PREFIX)
+        else {
+            return Ok(None);
+        };
+        let Ok(expected_repo) = ket_crypto::change_set::RepositoryBinding::from_genesis_root(genesis_hex)
+        else {
+            return Ok(None);
+        };
+        if !verify_clean_resolution_candidate_header(
+            cs_cand,
+            &patch,
+            &expected_repo,
+            &candidate.expected_track,
+            candidate.cert.as_ref(),
+        ) {
+            return Ok(None);
+        }
         let intended = vec![ket_crypto::change_set::IntendedMemberOperation::from_causal_patch(&patch)];
         let (signed_cs, binding) = cs_cand
             .review_and_sign_with_key(
                 signer,
                 candidate.cert.as_ref(),
-                &cs_cand.repository,
+                &expected_repo,
                 &candidate.expected_track,
                 &intended,
                 commit_now_secs(),
             )
             .map_err(|e| format!("Clean resolution change-set signing failed: {e}"))?;
-        if signed_cs.envelope.header.repository.workspace_id != candidate.expected_workspace {
-            return Ok(None);
-        }
         signed_req["signedChangeSet"] =
             serde_json::to_value(&signed_cs).map_err(|e| e.to_string())?;
         signed_req["expectedChangeSetId"] =
@@ -2833,6 +2849,1127 @@ pub fn verify_and_sign_clean_resolution(
     }
     signed_req["prepareOnly"] = false.into();
     Ok(Some((signed_req, patch.id)))
+}
+
+fn verify_clean_resolution_candidate_header(
+    cs_cand: &ket_crypto::change_set::PreparedChangeSetCandidate,
+    patch: &CausalPatch,
+    expected_repo: &ket_crypto::change_set::RepositoryBinding,
+    expected_track: &str,
+    expected_cert: Option<&ShortLivedCert>,
+) -> bool {
+    let expected_cert_id = expected_cert.map(|c| c.cert_id.as_str());
+    let expected_cert_digest = expected_cert.map(ket_crypto::cert_digest_sha256);
+    if cs_cand.repository != *expected_repo
+        || cs_cand.candidate_binding.author != patch.author
+        || cs_cand.intent != patch.intent
+        || cs_cand.goal_id != patch.goal_id
+        || cs_cand.base_frontier != patch.base_frontier
+        || cs_cand.parents != patch.parents
+        || cs_cand.metadata != patch.metadata
+        || cs_cand.authorization_context.target_track != expected_track
+        || cs_cand.authorization_context.solve_mode != "immediate"
+        || cs_cand.authorization_context.cert_id.as_deref() != expected_cert_id
+        || cs_cand.authorization_context.cert_digest_sha256 != expected_cert_digest
+        || cs_cand.authorization_context.policy_context_digest_sha512.is_some()
+        || cs_cand.application_constraints
+            != ket_crypto::change_set::ApplicationConstraints::atomic_default(
+                cs_cand.application_constraints.requires_independent_cosign,
+            )
+        || cs_cand.members.len() != 1
+    {
+        return false;
+    }
+    let member_patch = cs_cand.members[0].to_causal_patch();
+    member_patch.id == patch.id
+        && member_patch.author == patch.author
+        && member_patch.intent == patch.intent
+        && member_patch.goal_id == patch.goal_id
+        && member_patch.base_frontier == patch.base_frontier
+        && member_patch.parents == patch.parents
+        && member_patch.metadata == patch.metadata
+        && member_patch.principal == patch.principal
+        && member_patch.co_signed == patch.co_signed
+        && member_patch.mutates == patch.mutates
+        && member_patch.assumes == patch.assumes
+        && member_patch.read_deps == patch.read_deps
+        && member_patch.witnesses == patch.witnesses
+        && member_patch.removed_witnesses == patch.removed_witnesses
+}
+
+/// Locally verify a daemon-prepared clean auto-resolution candidate against independently
+/// established [`LocalLensLandTrust`] before signing (`#391`).
+pub fn verify_and_sign_clean_resolution_with_trust(
+    candidate: &DaemonCleanResolutionCandidate,
+    signer: &ActorKeyPair,
+    trust: &LocalLensLandTrust,
+) -> Result<Option<(serde_json::Value, PatchId)>, String> {
+    if candidate.expected_workspace != trust.expected_repository.workspace_id
+        || candidate.expected_track != trust.expected_track
+        || candidate.cert.as_ref().map(|c| &c.cert_id) != trust.cert.as_ref().map(|c| &c.cert_id)
+    {
+        return Err(
+            "Prepared clean-resolution candidate disagrees with locally trusted workspace, track, or certificate"
+                .into(),
+        );
+    }
+    let patch_corr = candidate.unsigned_patch.correlation();
+    if patch_corr.goal_id != trust.expected_correlation.goal_id
+        || patch_corr.session_id != trust.expected_correlation.session_id
+    {
+        return Err(
+            "Prepared clean-resolution candidate correlation disagrees with requested goal/session"
+                .into(),
+        );
+    }
+    for (k, v) in &trust.expected_correlation.metadata {
+        if patch_corr.metadata.get(k) != Some(v) {
+            return Err(format!(
+                "Prepared clean-resolution candidate metadata disagrees on key '{k}'"
+            ));
+        }
+    }
+    if let Some(ref merged_path) = candidate.merged_path {
+        let norm = ket_lang::surgical::normalize_rel_path(merged_path);
+        if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&norm) {
+            return Err(format!(
+                "Prepared clean-resolution candidate targets unchanged file '{norm}'"
+            ));
+        }
+    }
+    verify_and_sign_clean_resolution(candidate, signer)
+}
+
+/// Independently computed thin-client local trust anchor for verifying service/daemon
+/// prepared `ket-change-set-v1` lens landings before ML-DSA-87 signing or local
+/// reconciliation (`#391`).
+///
+/// Computed strictly from CLI inputs, local `.ket/` metadata (read-only, zero
+/// `KetWorkspaceServer` opens and zero `.ket/lock` acquisitions), `.ket-lens/manifest.json`,
+/// `.ket-lens/pending-land.json`, and local working directory files.
+#[derive(Debug, Clone)]
+pub struct LocalLensLandTrust {
+    pub store_root: PathBuf,
+    pub expected_repository: ket_crypto::change_set::RepositoryBinding,
+    pub default_landing_track: String,
+    pub expected_track: String,
+    pub expected_actor: String,
+    pub expected_principal: Principal,
+    pub expected_intent: String,
+    pub expected_correlation: ket_core::PatchCorrelation,
+    pub expected_operation_id: String,
+    pub expected_header_metadata: BTreeMap<String, String>,
+    pub expected_requires_cosign: bool,
+    pub cert: Option<ShortLivedCert>,
+    pub format_activation_active: bool,
+    pub local_log_entry_count: u64,
+    pub local_live_frontier_ordinal: u64,
+    pub allow_pre_reconciled: bool,
+    pub manifest: Option<LocalLensManifest>,
+    pub allowed_base_frontiers: BTreeSet<FrontierId>,
+    pub has_modified_tracked_file: bool,
+    pub has_new_untracked_file: bool,
+    pub local_changed_paths: BTreeMap<String, Option<String>>,
+    pub local_file_bytes: BTreeMap<String, Vec<u8>>,
+    pub manifest_node_to_file: BTreeMap<NodeId, String>,
+    pub manifest_node_names: BTreeMap<NodeId, String>,
+}
+
+impl LocalLensLandTrust {
+    /// Load locally trusted repository/epoch, track, constraints, manifest/source edits,
+    /// correlation, principal, and operation ID without opening `KetWorkspaceServer`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(
+        store_root: &Path,
+        known_workspace_id: Option<&str>,
+        work_dir: &Path,
+        effective_actor: &str,
+        message: &str,
+        original_correlation: &ket_core::PatchCorrelation,
+        original_operation_id: Option<&str>,
+        requested_target_track: Option<&str>,
+        cert: Option<&ShortLivedCert>,
+    ) -> Result<Self, String> {
+        let canonical_store_root = fs::canonicalize(store_root).map_err(|e| {
+            format!(
+                "Cannot canonicalize local store root {}: {e}",
+                store_root.display()
+            )
+        })?;
+        let local_ws_id = crate::engine::read_genesis_workspace_id(&canonical_store_root)?
+            .ok_or_else(|| {
+                format!(
+                    "Cannot read local genesis workspace identity from {}",
+                    canonical_store_root.display()
+                )
+            })?;
+        if let Some(known) = known_workspace_id {
+            if known != local_ws_id {
+                return Err(format!(
+                    "Service/store workspace identity '{known}' disagrees with local genesis identity '{local_ws_id}'"
+                ));
+            }
+        }
+        let genesis_hex = local_ws_id
+            .strip_prefix(ket_crypto::change_set::WORKSPACE_ID_PREFIX)
+            .ok_or_else(|| format!("Invalid local workspace identity '{local_ws_id}'"))?;
+        let expected_repository =
+            ket_crypto::change_set::RepositoryBinding::from_genesis_root(genesis_hex)
+                .map_err(|e| format!("Invalid local genesis root: {e}"))?;
+
+        let ket_dir = canonical_store_root.join(".ket");
+        let config_json: serde_json::Value = {
+            let raw = fs::read(ket_dir.join("config.json")).map_err(|e| {
+                format!("Cannot read local store config.json: {e}")
+            })?;
+            serde_json::from_slice(&raw)
+                .map_err(|e| format!("Malformed local store config.json: {e}"))?
+        };
+        let state_json: Option<serde_json::Value> = {
+            let state_path = ket_dir.join("state.json");
+            if state_path.is_file() {
+                let raw = fs::read(&state_path)
+                    .map_err(|e| format!("Cannot read local store state.json: {e}"))?;
+                Some(
+                    serde_json::from_slice(&raw)
+                        .map_err(|e| format!("Malformed local store state.json: {e}"))?,
+                )
+            } else {
+                None
+            }
+        };
+
+        let default_landing_track = state_json
+            .as_ref()
+            .and_then(|s| s.get("defaultLanding").and_then(serde_json::Value::as_str))
+            .or_else(|| {
+                config_json
+                    .pointer("/tracks/defaultLanding")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("dev")
+            .to_owned();
+        let expected_track = requested_target_track
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| default_landing_track.clone(), str::to_owned);
+
+        let track_requires_approval = state_json
+            .as_ref()
+            .and_then(|s| {
+                s.get("tracks")
+                    .and_then(|t| t.get(&expected_track))
+                    .and_then(|t| t.get("requireApproval"))
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .or_else(|| {
+                config_json
+                    .pointer("/tracks/tracks")
+                    .and_then(|t| t.get(&expected_track))
+                    .and_then(|t| t.get("requireApproval"))
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .unwrap_or(false);
+        let actor_requires_approval = config_json
+            .pointer("/access/requireApproval")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str() == Some(effective_actor))
+            });
+        let expected_requires_cosign = track_requires_approval || actor_requires_approval;
+
+        let is_human = config_json
+            .get("humanActors")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(effective_actor)));
+        let local_log_entry_count = state_json
+            .as_ref()
+            .and_then(|s| s.get("logEntryCount").and_then(serde_json::Value::as_u64))
+            .unwrap_or(0);
+        let local_live_frontier_ordinal = state_json
+            .as_ref()
+            .and_then(|s| s.get("frontierTips").and_then(serde_json::Value::as_object))
+            .and_then(|map| map.keys().filter_map(|k| frontier_ordinal(k)).max())
+            .unwrap_or(0);
+
+        let cfg_activation: Option<ket_crypto::change_set::FormatActivationRecord> =
+            match config_json.get("formatActivation") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
+                    format!("Malformed local config.json formatActivation: {e}")
+                })?),
+            };
+        let state_activation: Option<ket_crypto::change_set::FormatActivationRecord> =
+            match state_json.as_ref().and_then(|s| s.get("formatActivation")) {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
+                    format!("Malformed local state.json formatActivation: {e}")
+                })?),
+            };
+        if let (Some(ref c_act), Some(ref s_act)) = (&cfg_activation, &state_activation) {
+            if c_act != s_act {
+                return Err(
+                    "Local config.json and state.json formatActivation disagree".into(),
+                );
+            }
+        }
+        let format_activation_active = match cfg_activation.or(state_activation) {
+            None => false,
+            Some(act) => {
+                let mut keys = ket_crypto::KeyRegistry::default();
+                if let Some(pk_map) = config_json
+                    .get("publicKeys")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    for (actor, pk_val) in pk_map {
+                        if let Some(pk_b64) = pk_val.as_str() {
+                            keys.register_public_key(actor, pk_b64);
+                        }
+                    }
+                }
+                ket_crypto::change_set::verify_format_activation_record(
+                    &act,
+                    &expected_repository,
+                    &keys,
+                    None,
+                )
+                .map_err(|e| format!("Local formatActivation verification failed: {e}"))?;
+                act.payload.min_write_protocol_version
+                    >= ket_crypto::change_set::MIN_WRITE_PROTOCOL_VERSION_V2
+                    && local_log_entry_count >= act.payload.activation_log_index
+            }
+        };
+
+        let manifest_path = work_dir.join(".ket-lens").join("manifest.json");
+        let manifest = if manifest_path.is_file() {
+            let loaded = LocalLensManifest::load(work_dir)?;
+            if let Some(ref bound_store) = loaded.store_root {
+                let canonical_bound = fs::canonicalize(bound_store).map_err(|e| {
+                    format!(
+                        "Cannot canonicalize lens manifest storeRoot {}: {e}",
+                        bound_store.display()
+                    )
+                })?;
+                if canonical_bound != canonical_store_root {
+                    return Err(format!(
+                        "Lens manifest storeRoot {} disagrees with local store {}",
+                        canonical_bound.display(),
+                        canonical_store_root.display()
+                    ));
+                }
+            }
+            Some(loaded)
+        } else {
+            None
+        };
+
+        let expected_correlation = if let Some(ref m) = manifest {
+            m.patch_correlation(original_correlation.clone())?
+        } else {
+            ket_core::validate_metadata(&original_correlation.metadata)?;
+            original_correlation.clone()
+        };
+
+        let mut local_changed_paths: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut local_file_bytes = BTreeMap::new();
+        let mut manifest_node_to_file = BTreeMap::new();
+        let mut manifest_node_names = BTreeMap::new();
+        let mut allowed_base_frontiers = BTreeSet::new();
+        let mut has_modified_tracked_file = false;
+        let mut has_new_untracked_file = false;
+
+        let (expected_operation_id, allow_pre_reconciled) = if let Some(ref m) = manifest {
+            local_changed_paths = m.changed_paths(work_dir)?;
+            for (rel, expected_hash) in &local_changed_paths {
+                let is_tracked = m.file_hashes.contains_key(rel)
+                    || m.preserved_file_bases.contains_key(rel);
+                if is_tracked {
+                    has_modified_tracked_file = true;
+                } else {
+                    has_new_untracked_file = true;
+                }
+                if let Some(hash) = expected_hash {
+                    let path = ket_lang::resolve_output_file(work_dir, rel)?;
+                    let bytes = fs::read(&path).map_err(|e| {
+                        format!("Cannot read local lens file {}: {e}", path.display())
+                    })?;
+                    if digest(&bytes) != *hash {
+                        return Err(format!(
+                            "Local lens file '{rel}' changed while preparing to sign; retry `ket land`"
+                        ));
+                    }
+                    local_file_bytes.insert(rel.clone(), bytes);
+                }
+            }
+            for (rel, nodes) in &m.base_file_nodes {
+                for node_id in nodes.keys() {
+                    manifest_node_to_file.insert(node_id.clone(), rel.clone());
+                }
+            }
+            for (node_id, pb) in &m.preserved_node_bases {
+                if let Some(ref fp) = pb.file_path {
+                    manifest_node_to_file
+                        .entry(node_id.clone())
+                        .or_insert_with(|| ket_lang::surgical::normalize_rel_path(fp));
+                }
+            }
+            for names in m.base_node_names.values() {
+                for (node_id, name) in names {
+                    manifest_node_names.insert(node_id.clone(), name.clone());
+                }
+            }
+            allowed_base_frontiers = m.referenced_base_frontiers();
+
+            let input_fingerprint = compute_lens_submission_fingerprint(
+                effective_actor,
+                &m.base_frontier,
+                message,
+                expected_correlation.goal_id.as_deref(),
+                expected_correlation.session_id.as_deref(),
+                &local_changed_paths,
+            );
+            let existing_pending = load_pending_lens_submission(work_dir)?;
+            if let Some(explicit) = original_operation_id {
+                validate_operation_id(explicit)?;
+                (explicit.to_owned(), true)
+            } else if let Some(ref prev) = existing_pending {
+                if prev.actor_id == effective_actor
+                    && prev.base_frontier == m.base_frontier
+                    && prev.input_fingerprint == input_fingerprint
+                {
+                    (prev.operation_id.clone(), true)
+                } else {
+                    (generate_operation_id("lensop")?, false)
+                }
+            } else {
+                (generate_operation_id("lensop")?, false)
+            }
+        } else {
+            allowed_base_frontiers.insert(format!("F{local_live_frontier_ordinal}"));
+            if let Some(explicit) = original_operation_id {
+                validate_operation_id(explicit)?;
+                (explicit.to_owned(), true)
+            } else {
+                (generate_operation_id("lensop")?, false)
+            }
+        };
+
+        let mut expected_header_metadata = expected_correlation.metadata.clone();
+        attach_operation_id_metadata(&mut expected_header_metadata, &expected_operation_id)?;
+
+        let expected_principal = Principal {
+            actor_id: effective_actor.to_owned(),
+            actor_type: if is_human {
+                ActorType::Human
+            } else {
+                ActorType::Agent
+            },
+            delegated_by: "ket-operator".to_owned(),
+            session_id: expected_correlation.session_id.clone(),
+        };
+
+        Ok(Self {
+            store_root: canonical_store_root,
+            expected_repository,
+            default_landing_track,
+            expected_track,
+            expected_actor: effective_actor.to_owned(),
+            expected_principal,
+            expected_intent: message.to_owned(),
+            expected_correlation,
+            expected_operation_id,
+            expected_header_metadata,
+            expected_requires_cosign,
+            cert: cert.cloned(),
+            format_activation_active,
+            local_log_entry_count,
+            local_live_frontier_ordinal,
+            allow_pre_reconciled,
+            manifest,
+            allowed_base_frontiers,
+            has_modified_tracked_file,
+            has_new_untracked_file,
+            local_changed_paths,
+            local_file_bytes,
+            manifest_node_to_file,
+            manifest_node_names,
+        })
+    }
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n")
+}
+
+fn verify_body_matches_local_bytes(
+    rel: &str,
+    body: &str,
+    blob_ref: Option<&ket_core::BlobRef>,
+    disk_bytes: &[u8],
+) -> Result<(), String> {
+    if let Some(blob) = blob_ref {
+        if !body.is_empty() {
+            return Err(format!(
+                "Prepared lens op for '{rel}' has both blob_ref and inline body"
+            ));
+        }
+        let actual_sha512 = digest(disk_bytes);
+        if blob.sha512 != actual_sha512 {
+            return Err(format!(
+                "Prepared lens blob digest for '{rel}' does not match local file contents"
+            ));
+        }
+        return Ok(());
+    }
+    let disk_text = std::str::from_utf8(disk_bytes).map_err(|_| {
+        format!("Prepared lens text op targets non-UTF-8 local file '{rel}'")
+    })?;
+    let disk_norm = normalize_newlines(disk_text);
+    let body_norm = normalize_newlines(body);
+    let trimmed = body_norm.trim();
+    if trimmed.is_empty() {
+        if !disk_norm.trim().is_empty() {
+            return Err(format!(
+                "Prepared lens op for '{rel}' has empty body while local file is non-empty"
+            ));
+        }
+        return Ok(());
+    }
+    if !disk_norm.contains(trimmed) {
+        return Err(format!(
+            "Prepared lens op body for '{rel}' does not match local file contents on disk"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_lens_member_ops_against_local_files(
+    ops: &[GraphOp],
+    trust: &LocalLensLandTrust,
+    work_dir: &Path,
+    touched_files: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if ops.is_empty() {
+        return Err("Prepared lens change-set member has zero operations".into());
+    }
+    for op in ops {
+        match op {
+            GraphOp::ResolveSuperposition { .. } => {
+                return Err(
+                    "Prepared lens land candidate cannot contain ResolveSuperposition operations"
+                        .into(),
+                );
+            }
+            GraphOp::MutateBody {
+                node_id,
+                new_body,
+                new_blob_ref,
+                ..
+            } => {
+                let rel = trust
+                    .manifest_node_to_file
+                    .get(node_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "Prepared lens MutateBody targets node '{node_id}' not present in local lens manifest"
+                        )
+                    })?;
+                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
+                    return Err(format!(
+                        "Prepared lens MutateBody targets unmodified local file '{rel}' (node '{node_id}')"
+                    ));
+                }
+                let disk_bytes = load_trusted_local_file_bytes(trust, work_dir, &rel)?;
+                verify_body_matches_local_bytes(&rel, new_body, new_blob_ref.as_ref(), &disk_bytes)?;
+                if new_blob_ref.is_none() {
+                    if let Some(expected_name) = trust.manifest_node_names.get(node_id) {
+                        if !expected_name.is_empty()
+                            && !expected_name.starts_with("__")
+                            && !expected_name.contains(['/', '.', ' ', ':'])
+                            && !new_body.contains(expected_name.as_str())
+                        {
+                            return Err(format!(
+                                "Prepared lens MutateBody for node '{node_id}' does not match expected symbol '{expected_name}'"
+                            ));
+                        }
+                    }
+                }
+                touched_files.insert(rel);
+            }
+            GraphOp::ChangeContract {
+                node_id,
+                new_contract,
+                new_body,
+                new_blob_ref,
+                ..
+            } => {
+                let rel = trust
+                    .manifest_node_to_file
+                    .get(node_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "Prepared lens ChangeContract targets node '{node_id}' not present in local lens manifest"
+                        )
+                    })?;
+                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
+                    return Err(format!(
+                        "Prepared lens ChangeContract targets unmodified local file '{rel}' (node '{node_id}')"
+                    ));
+                }
+                let disk_bytes = load_trusted_local_file_bytes(trust, work_dir, &rel)?;
+                verify_body_matches_local_bytes(&rel, new_body, new_blob_ref.as_ref(), &disk_bytes)?;
+                if new_blob_ref.is_none() {
+                    if let Some(expected_name) = trust.manifest_node_names.get(node_id) {
+                        if !expected_name.is_empty()
+                            && !expected_name.starts_with("__")
+                            && !expected_name.contains(['/', '.', ' ', ':'])
+                            && !new_body.contains(expected_name.as_str())
+                        {
+                            return Err(format!(
+                                "Prepared lens ChangeContract for node '{node_id}' does not match expected symbol '{expected_name}'"
+                            ));
+                        }
+                    }
+                    if new_contract.signature.trim().is_empty() {
+                        return Err(format!(
+                            "Prepared lens ChangeContract for node '{node_id}' has empty signature"
+                        ));
+                    }
+                }
+                touched_files.insert(rel);
+            }
+            GraphOp::AddNode { node } => {
+                let raw_rel = node.file_path.as_deref().ok_or_else(|| {
+                    format!(
+                        "Prepared lens AddNode '{}' is missing a local file path",
+                        node.id
+                    )
+                })?;
+                ket_core::validate_relative_path(raw_rel)
+                    .map_err(|e| format!("Unsafe file path in prepared AddNode '{raw_rel}': {e}"))?;
+                let rel = ket_lang::surgical::normalize_rel_path(raw_rel);
+                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
+                    return Err(format!(
+                        "Prepared lens AddNode '{}' targets unmodified local file '{rel}'",
+                        node.id
+                    ));
+                }
+                let disk_bytes = load_trusted_local_file_bytes(trust, work_dir, &rel)?;
+                verify_body_matches_local_bytes(
+                    &rel,
+                    &node.body,
+                    node.blob_ref.as_deref(),
+                    &disk_bytes,
+                )?;
+                if let Some(lang) = ket_lang::surgical::infer_file_language(&rel) {
+                    if lang != "asset"
+                        && !lang.starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX)
+                        && node.kind != NodeKind::Asset
+                        && !node.kind.is_resource_semantic()
+                    {
+                        let expected_module = ket_lang::surgical::infer_module_name(&rel, lang);
+                        if node.module != expected_module {
+                            return Err(format!(
+                                "Prepared lens AddNode '{}' module '{}' disagrees with local file '{rel}' (expected '{expected_module}')",
+                                node.id, node.module
+                            ));
+                        }
+                    }
+                }
+                touched_files.insert(rel);
+            }
+            GraphOp::RemoveNode { node_id } => {
+                let rel = trust
+                    .manifest_node_to_file
+                    .get(node_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "Prepared lens RemoveNode targets node '{node_id}' not present in local lens manifest"
+                        )
+                    })?;
+                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
+                    return Err(format!(
+                        "Prepared lens RemoveNode targets unmodified local file '{rel}' (node '{node_id}')"
+                    ));
+                }
+                touched_files.insert(rel);
+            }
+            GraphOp::SetProjection { node_id, .. } => {
+                let rel = trust
+                    .manifest_node_to_file
+                    .get(node_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "Prepared lens SetProjection targets node '{node_id}' not present in local lens manifest"
+                        )
+                    })?;
+                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
+                    return Err(format!(
+                        "Prepared lens SetProjection targets unmodified local file '{rel}' (node '{node_id}')"
+                    ));
+                }
+                touched_files.insert(rel);
+            }
+            GraphOp::RenameSymbol { node_id, new_name } => {
+                let rel = trust
+                    .manifest_node_to_file
+                    .get(node_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "Prepared lens RenameSymbol targets node '{node_id}' not present in local lens manifest"
+                        )
+                    })?;
+                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
+                    return Err(format!(
+                        "Prepared lens RenameSymbol targets unmodified local file '{rel}' (node '{node_id}')"
+                    ));
+                }
+                let disk_bytes = load_trusted_local_file_bytes(trust, work_dir, &rel)?;
+                let disk_text = std::str::from_utf8(&disk_bytes).map_err(|_| {
+                    format!("Prepared lens RenameSymbol targets non-UTF-8 local file '{rel}'")
+                })?;
+                if new_name.trim().is_empty() || !disk_text.contains(new_name.as_str()) {
+                    return Err(format!(
+                        "Prepared lens RenameSymbol '{new_name}' does not appear in local file '{rel}'"
+                    ));
+                }
+                touched_files.insert(rel);
+            }
+            GraphOp::MoveNode {
+                node_id,
+                target_file_path,
+                ..
+            } => {
+                let src_rel = trust
+                    .manifest_node_to_file
+                    .get(node_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "Prepared lens MoveNode targets node '{node_id}' not present in local lens manifest"
+                        )
+                    })?;
+                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&src_rel) {
+                    return Err(format!(
+                        "Prepared lens MoveNode source file '{src_rel}' is unmodified (node '{node_id}')"
+                    ));
+                }
+                touched_files.insert(src_rel);
+                if let Some(raw_target) = target_file_path {
+                    ket_core::validate_relative_path(raw_target).map_err(|e| {
+                        format!("Unsafe targetFilePath in prepared MoveNode '{raw_target}': {e}")
+                    })?;
+                    let target_rel = ket_lang::surgical::normalize_rel_path(raw_target);
+                    if trust.manifest.is_some()
+                        && !trust.local_changed_paths.contains_key(&target_rel)
+                    {
+                        return Err(format!(
+                            "Prepared lens MoveNode target file '{target_rel}' is unmodified"
+                        ));
+                    }
+                    let _ = load_trusted_local_file_bytes(trust, work_dir, &target_rel)?;
+                    touched_files.insert(target_rel);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_trusted_local_file_bytes(
+    trust: &LocalLensLandTrust,
+    work_dir: &Path,
+    rel: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(bytes) = trust.local_file_bytes.get(rel) {
+        return Ok(bytes.clone());
+    }
+    if trust.manifest.is_some() {
+        return Err(format!(
+            "Prepared lens op targets local file '{rel}' that does not exist on disk"
+        ));
+    }
+    let path = ket_lang::resolve_output_file(work_dir, rel)?;
+    fs::read(&path).map_err(|e| format!("Cannot read local file {}: {e}", path.display()))
+}
+
+fn verify_prepared_paths_against_local_trust(
+    prepared: &DaemonLandPrepareResponse,
+    trust: &LocalLensLandTrust,
+) -> Result<(), String> {
+    if trust.manifest.is_none() {
+        return Ok(());
+    }
+    for rel in &prepared.processed {
+        if !trust.local_changed_paths.contains_key(rel) {
+            return Err(format!(
+                "Service/daemon prepared response lists unmodified file '{rel}' in processed"
+            ));
+        }
+    }
+    for (rel, hash) in &prepared.submitted {
+        match trust.local_changed_paths.get(rel) {
+            Some(Some(expected_hash)) if expected_hash == hash => {}
+            _ => {
+                return Err(format!(
+                    "Service/daemon prepared response submitted hash for '{rel}' disagrees with local disk"
+                ));
+            }
+        }
+    }
+    for (rel, hash) in &prepared.accepted {
+        match trust.local_changed_paths.get(rel) {
+            Some(Some(expected_hash)) if expected_hash == hash => {}
+            _ => {
+                return Err(format!(
+                    "Service/daemon prepared response accepted hash for '{rel}' disagrees with local disk"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify a service/daemon `pre_reconciled_change_set` before local reconciliation (`#391`).
+///
+/// Cryptographically validates the committed `.ket/log.jsonl` entry (read-only, zero
+/// workspace opens) against [`LocalLensLandTrust`] and `signer_key`.
+pub fn verify_pre_reconciled_lens_change_set(
+    pre_cs: &crate::workspace::PublishedChangeSetReport,
+    prepared: &DaemonLandPrepareResponse,
+    trust: &LocalLensLandTrust,
+    work_dir: &Path,
+    signer_key: &ActorKeyPair,
+) -> Result<(), String> {
+    if !trust.format_activation_active {
+        return Err(
+            "Refusing pre_reconciled_change_set: local store does not have active v2 change-set format"
+                .into(),
+        );
+    }
+    if !trust.allow_pre_reconciled {
+        return Err(
+            "Refusing pre_reconciled_change_set for a freshly generated operationId".into(),
+        );
+    }
+    if prepared.operation_id.as_deref() != Some(trust.expected_operation_id.as_str()) {
+        return Err(
+            "Service/daemon pre_reconciled_change_set operationId disagrees with local request"
+                .into(),
+        );
+    }
+    if prepared.correlation != trust.expected_correlation {
+        return Err(
+            "Service/daemon pre_reconciled_change_set correlation disagrees with local request"
+                .into(),
+        );
+    }
+    if pre_cs.member_patch_ids.is_empty()
+        || !pre_cs
+            .change_set_id
+            .starts_with(ket_crypto::change_set::CHANGE_SET_ID_PREFIX)
+        || pre_cs.change_set_id.len() != ket_crypto::change_set::CHANGE_SET_ID_PREFIX.len() + 128
+    {
+        return Err("Service/daemon pre_reconciled_change_set has invalid changeSetId or empty members".into());
+    }
+    verify_prepared_paths_against_local_trust(prepared, trust)?;
+
+    let log_path = trust.store_root.join(".ket").join("log.jsonl");
+    let raw = fs::read_to_string(&log_path).map_err(|e| {
+        format!(
+            "Cannot read local audit log {} to verify pre_reconciled_change_set: {e}",
+            log_path.display()
+        )
+    })?;
+    let mut matched_v2: Option<ket_crypto::change_set::LogEntryV2> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = ket_crypto::change_set::parse_audit_log_line(trimmed.as_bytes()) else {
+            continue;
+        };
+        if let ket_crypto::change_set::AuditLogEntry::V2(v2) = entry {
+            if v2.envelope.change_set_id == pre_cs.change_set_id {
+                matched_v2 = Some(v2);
+                break;
+            }
+        }
+    }
+    let Some(v2) = matched_v2 else {
+        return Err(format!(
+            "Refusing spoofed pre_reconciled_change_set '{}': not found in local .ket/log.jsonl",
+            pre_cs.change_set_id
+        ));
+    };
+    if v2.index != pre_cs.log_index {
+        return Err(
+            "Refusing pre_reconciled_change_set: log index disagrees with local .ket/log.jsonl"
+                .into(),
+        );
+    }
+    if v2.entry_hash != pre_cs.entry_hash {
+        return Err(
+            "Refusing pre_reconciled_change_set: entry hash disagrees with local .ket/log.jsonl"
+                .into(),
+        );
+    }
+    let header = &v2.envelope.header;
+    let actual_member_ids: Vec<PatchId> = v2.members.iter().map(|m| m.patch_id.clone()).collect();
+    if header.repository != trust.expected_repository
+        || header.author != trust.expected_actor
+        || header.principal.as_ref() != Some(&trust.expected_principal)
+        || header.intent != trust.expected_intent
+        || header.goal_id != trust.expected_correlation.goal_id
+        || header.metadata != trust.expected_header_metadata
+        || header.authorization_context.target_track != trust.expected_track
+        || header.authorization_context.solve_mode != "immediate"
+        || header.authorization_context.cert_id
+            != trust.cert.as_ref().map(|c| c.cert_id.clone())
+        || actual_member_ids != pre_cs.member_patch_ids
+    {
+        return Err(
+            "Refusing pre_reconciled_change_set: committed change set does not match requested operation, correlation, track, repository, or principal"
+                .into(),
+        );
+    }
+    let mut local_keys = ket_crypto::KeyRegistry::default();
+    local_keys.register_public_key(&signer_key.actor_id, &signer_key.public_key_b64);
+    let signed = ket_crypto::change_set::SignedChangeSet {
+        envelope: v2.envelope,
+        members: v2.members,
+    };
+    ket_crypto::change_set::verify_atomic_change_set_crypto(
+        &signed,
+        &trust.expected_repository,
+        &local_keys,
+        trust.cert.as_ref(),
+        &BTreeMap::new(),
+        true,
+        None,
+    )
+    .map_err(|e| {
+        format!("Refusing pre_reconciled_change_set: ML-DSA-87 verification failed: {e}")
+    })?;
+    let mut touched = BTreeSet::new();
+    for member in &signed.members {
+        verify_lens_member_ops_against_local_files(&member.mutates, trust, work_dir, &mut touched)?;
+    }
+    for rel in &prepared.processed {
+        if !touched.contains(rel) {
+            return Err(format!(
+                "Refusing pre_reconciled_change_set: processed file '{rel}' is not covered by committed change set"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify a prepared lens change-set candidate against [`LocalLensLandTrust`] and sign it (`#391`).
+///
+/// Independently validates repository/epoch, track, source/manifest edits, frontier,
+/// correlation, operation ID, constraints, metadata, and principal before ML-DSA-87 signing.
+pub fn verify_and_sign_prepared_lens_change_set(
+    cs_cand: &ket_crypto::change_set::PreparedChangeSetCandidate,
+    prepared: &DaemonLandPrepareResponse,
+    trust: &LocalLensLandTrust,
+    work_dir: &Path,
+    signer_key: &ActorKeyPair,
+) -> Result<
+    (
+        ket_crypto::change_set::SignedChangeSet,
+        ket_crypto::change_set::CandidateContentBinding,
+    ),
+    String,
+> {
+    if !trust.format_activation_active {
+        return Err(
+            "Refusing to sign ket-change-set-v1 candidate: local store does not have active v2 format activation"
+                .into(),
+        );
+    }
+    if prepared.operation_id.as_deref() != Some(trust.expected_operation_id.as_str()) {
+        return Err(
+            "Prepared lens response operationId disagrees with locally requested operationId"
+                .into(),
+        );
+    }
+    if prepared.correlation != trust.expected_correlation {
+        return Err(
+            "Prepared lens response correlation disagrees with locally requested correlation"
+                .into(),
+        );
+    }
+    if cs_cand.repository != trust.expected_repository {
+        return Err(
+            "Prepared lens change set repository disagrees with locally trusted store identity"
+                .into(),
+        );
+    }
+    if cs_cand.candidate_binding.author != trust.expected_actor {
+        return Err(
+            "Prepared lens change set author disagrees with locally resolved actor".into(),
+        );
+    }
+    if cs_cand.intent != trust.expected_intent {
+        return Err("Prepared lens change set intent disagrees with requested message".into());
+    }
+    if cs_cand.goal_id != trust.expected_correlation.goal_id {
+        return Err(
+            "Prepared lens change set goalId disagrees with locally requested goalId".into(),
+        );
+    }
+    if cs_cand.metadata != trust.expected_header_metadata {
+        return Err(
+            "Prepared lens change set metadata or operationId disagrees with locally requested values"
+                .into(),
+        );
+    }
+    let Some(cand_frontier_ord) = frontier_ordinal(&cs_cand.base_frontier) else {
+        return Err(format!(
+            "Prepared lens change set has invalid baseFrontier '{}'",
+            cs_cand.base_frontier
+        ));
+    };
+    let frontier_ok = if let Some(ref m) = trust.manifest {
+        if trust.allowed_base_frontiers.contains(&cs_cand.base_frontier) {
+            true
+        } else if !trust.has_modified_tracked_file && trust.has_new_untracked_file {
+            let min_ord = frontier_ordinal(&m.base_frontier).unwrap_or(0);
+            let live_ord = frontier_ordinal(&prepared.live_frontier).unwrap_or(min_ord);
+            let matches_live = cs_cand.base_frontier == prepared.live_frontier;
+            cand_frontier_ord >= min_ord && cand_frontier_ord <= live_ord && matches_live
+        } else {
+            false
+        }
+    } else {
+        cand_frontier_ord <= trust.local_live_frontier_ordinal
+            || cs_cand.base_frontier == prepared.live_frontier
+    };
+    if !frontier_ok {
+        return Err(format!(
+            "Prepared lens change set baseFrontier '{}' disagrees with local lens manifest frontier",
+            cs_cand.base_frontier
+        ));
+    }
+
+    let expected_cert_id = trust.cert.as_ref().map(|c| c.cert_id.as_str());
+    let expected_cert_digest = trust.cert.as_ref().map(ket_crypto::cert_digest_sha256);
+    if cs_cand.authorization_context.target_track != trust.expected_track
+        || cs_cand.authorization_context.solve_mode != "immediate"
+        || cs_cand.authorization_context.cert_id.as_deref() != expected_cert_id
+        || cs_cand.authorization_context.cert_digest_sha256 != expected_cert_digest
+        || cs_cand
+            .authorization_context
+            .policy_context_digest_sha512
+            .is_some()
+    {
+        return Err(
+            "Prepared lens change set authorizationContext disagrees with locally trusted track, solveMode, or certificate"
+                .into(),
+        );
+    }
+    let expected_constraints =
+        ket_crypto::change_set::ApplicationConstraints::atomic_default(trust.expected_requires_cosign);
+    if cs_cand.application_constraints != expected_constraints {
+        return Err(
+            "Prepared lens change set applicationConstraints disagree with local repository policy"
+                .into(),
+        );
+    }
+    if cs_cand.members.is_empty() || cs_cand.members.len() != prepared.batches.len() {
+        return Err(
+            "Prepared lens change set member count disagrees with prepared batches".into(),
+        );
+    }
+    verify_prepared_paths_against_local_trust(prepared, trust)?;
+
+    let mut unmatched_batches: Vec<bool> = vec![false; prepared.batches.len()];
+    let mut touched_files = BTreeSet::new();
+    let mut intended = Vec::with_capacity(cs_cand.members.len());
+    for member in &cs_cand.members {
+        let matched_idx = prepared.batches.iter().enumerate().find_map(|(i, b)| {
+            (!unmatched_batches[i]
+                && member.mutates == b.ops
+                && member.assumes == b.assumes
+                && member.read_deps == b.read_deps)
+                .then_some(i)
+        });
+        let Some(idx) = matched_idx else {
+            return Err(
+                "Prepared lens change-set member diverged from prepared lens batches".into(),
+            );
+        };
+        unmatched_batches[idx] = true;
+        if member.author != trust.expected_actor
+            || member.intent != trust.expected_intent
+            || member.goal_id != trust.expected_correlation.goal_id
+            || member.metadata != trust.expected_correlation.metadata
+            || member.principal.as_ref() != Some(&trust.expected_principal)
+            || member.base_frontier != cs_cand.base_frontier
+            || member.co_signed
+            || !member.witnesses.is_empty()
+            || !member.removed_witnesses.is_empty()
+        {
+            return Err(
+                "Prepared lens change-set member identity, correlation, frontier, or witness fields failed local verification"
+                    .into(),
+            );
+        }
+        verify_lens_member_ops_against_local_files(
+            &member.mutates,
+            trust,
+            work_dir,
+            &mut touched_files,
+        )?;
+        intended.push(ket_crypto::change_set::IntendedMemberOperation {
+            author: trust.expected_actor.clone(),
+            principal: Some(trust.expected_principal.clone()),
+            intent: trust.expected_intent.clone(),
+            goal_id: trust.expected_correlation.goal_id.clone(),
+            parents: member.parents.clone(),
+            assumes: member.assumes.clone(),
+            mutates: member.mutates.clone(),
+            witnesses: Vec::new(),
+            read_deps: member.read_deps.clone(),
+            removed_witnesses: Vec::new(),
+            co_signed: false,
+            metadata: trust.expected_correlation.metadata.clone(),
+        });
+    }
+    for rel in &prepared.processed {
+        if !touched_files.contains(rel) {
+            return Err(format!(
+                "Prepared lens response claims processed file '{rel}' not covered by verified change-set members"
+            ));
+        }
+    }
+    for rel in prepared.accepted.keys().chain(prepared.submitted.keys()) {
+        if !touched_files.contains(rel) {
+            return Err(format!(
+                "Prepared lens response claims accepted/submitted file '{rel}' not covered by verified change-set members"
+            ));
+        }
+    }
+
+    cs_cand
+        .review_and_sign_with_key(
+            signer_key,
+            trust.cert.as_ref(),
+            &trust.expected_repository,
+            &trust.expected_track,
+            &intended,
+            commit_now_secs(),
+        )
+        .map_err(|e| format!("Local change-set verification/signing failed: {e}"))
 }
 
 /// Reconcile a local lens directory from a snapshotted committed graph without holding `.ket/lock`.

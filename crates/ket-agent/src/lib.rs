@@ -453,6 +453,8 @@ pub struct AgentSigner {
     cache: Arc<Mutex<BindingContextCache>>,
     cert_ref: Arc<Mutex<CertRefState>>,
     registry: Arc<Mutex<Arc<LanguageRegistry>>>,
+    pinned_workspace_id: Mutex<Option<String>>,
+    pinned_default_track: Mutex<Option<String>>,
     renewal_stop: Arc<(Mutex<bool>, Condvar)>,
     renewal_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -502,9 +504,57 @@ impl AgentSigner {
             cache: Arc::new(Mutex::new(BindingContextCache::default())),
             cert_ref: Arc::new(Mutex::new(CertRefState::default())),
             registry: Arc::new(Mutex::new(Arc::new(create_default_language_registry()))),
+            pinned_workspace_id: Mutex::new(None),
+            pinned_default_track: Mutex::new(None),
             renewal_stop: Arc::new((Mutex::new(false), Condvar::new())),
             renewal_thread: Mutex::new(None),
         })
+    }
+
+    /// Pin this signer to an independently verified repository `workspaceId` (`ket-ws-v1:...`)
+    /// so a compromised server cannot redirect signing to another repository (`#391`).
+    #[must_use]
+    pub fn with_expected_workspace_id(self, workspace_id: impl Into<String>) -> Self {
+        *self
+            .pinned_workspace_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(workspace_id.into());
+        self
+    }
+
+    /// Pin this signer to an independently verified default landing track when tool calls
+    /// omit an explicit `targetTrack` (`#391`).
+    #[must_use]
+    pub fn with_expected_default_track(self, track: impl Into<String>) -> Self {
+        *self
+            .pinned_default_track
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(track.into());
+        self
+    }
+
+    fn verify_or_pin_workspace_id(&self, observed_ws: &str) -> Result<(), String> {
+        let trimmed = observed_ws.trim();
+        let Some(genesis_hex) = trimmed.strip_prefix(ket_crypto::change_set::WORKSPACE_ID_PREFIX)
+        else {
+            return Err(format!("Invalid workspaceId '{observed_ws}'"));
+        };
+        ket_crypto::change_set::RepositoryBinding::from_genesis_root(genesis_hex)
+            .map_err(|e| format!("Invalid workspaceId '{observed_ws}': {e}"))?;
+        let mut guard = self
+            .pinned_workspace_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_deref() {
+            Some(pinned) if pinned != trimmed => Err(format!(
+                "Prepared workspaceId '{trimmed}' disagrees with pinned session workspace '{pinned}'"
+            )),
+            Some(_) => Ok(()),
+            None => {
+                *guard = Some(trimmed.to_owned());
+                Ok(())
+            }
+        }
     }
 
     /// Enable compact `certRef` and lost-response reconciliation directly (for direct tool
@@ -1144,20 +1194,140 @@ impl AgentSigner {
                 let candidate: PreparedChangeSetCandidate =
                     serde_json::from_value(unsigned_cs_val)
                         .map_err(|e| format!("Invalid unsignedChangeSet candidate: {e}"))?;
-                let expected_ws = prepared["workspaceId"]
-                    .as_str()
+                let expected_ws = patch
+                    .authorization
+                    .as_ref()
+                    .map(|a| a.workspace_id.as_str())
+                    .or_else(|| prepared["workspaceId"].as_str())
                     .ok_or("Missing workspaceId in prepared response")?;
-                if candidate.repository.workspace_id != expected_ws {
+                self.verify_or_pin_workspace_id(expected_ws)?;
+                let genesis_hex = expected_ws
+                    .strip_prefix(ket_crypto::change_set::WORKSPACE_ID_PREFIX)
+                    .ok_or("Invalid expected workspaceId format")?;
+                let expected_repository =
+                    ket_crypto::change_set::RepositoryBinding::from_genesis_root(genesis_hex)
+                        .map_err(|e| format!("Invalid expected repository binding: {e}"))?;
+                let requested_track = request["params"]["arguments"]["targetTrack"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty());
+                let pinned_default_track = self
+                    .pinned_default_track
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let expected_track_owned = if let Some(explicit) = requested_track {
+                    explicit.to_owned()
+                } else if let Some(pinned) = pinned_default_track {
+                    pinned
+                } else {
+                    patch
+                        .authorization
+                        .as_ref()
+                        .map(|a| a.target_track.clone())
+                        .or_else(|| prepared["targetTrack"].as_str().map(str::to_owned))
+                        .ok_or("Missing targetTrack in prepared response")?
+                };
+                if let Some(ref scope) = commit_cert.scope {
+                    if !ket_crypto::allows_pattern(&scope.allowed_tracks, &expected_track_owned) {
+                        return Err(format!(
+                            "Prepared targetTrack '{expected_track_owned}' is outside agent certificate scope"
+                        ));
+                    }
+                }
+                let expected_solve_mode = if resolve {
+                    "immediate"
+                } else {
+                    request["params"]["arguments"]["solveMode"]
+                        .as_str()
+                        .unwrap_or_else(|| {
+                            if request["params"]["arguments"]["solve"].as_bool() == Some(false) {
+                                "queue"
+                            } else {
+                                "immediate"
+                            }
+                        })
+                };
+                let expected_cert_digest = cert_digest_sha256(&commit_cert);
+                if candidate.repository != expected_repository {
                     return Err(
-                        "Prepared unsignedChangeSet workspaceId disagrees with workspace binding"
+                        "Prepared unsignedChangeSet repository disagrees with locally verified workspace binding"
                             .into(),
                     );
                 }
-                let expected_track = request["params"]["arguments"]["targetTrack"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| prepared["targetTrack"].as_str())
-                    .ok_or("Missing targetTrack in prepared response")?;
+                if candidate.candidate_binding.author != patch.author
+                    || candidate.candidate_binding.author != commit_cert.actor_id
+                    || candidate.intent != patch.intent
+                    || candidate.goal_id != patch.goal_id
+                    || candidate.base_frontier != patch.base_frontier
+                    || candidate.parents != patch.parents
+                    || candidate.metadata != patch.metadata
+                    || candidate
+                        .metadata
+                        .get(ket_core::OPERATION_ID_METADATA_KEY)
+                        .map(String::as_str)
+                        != Some(op_id.as_str())
+                {
+                    return Err(
+                        "Prepared unsignedChangeSet header identity, frontier, correlation, or operationId disagrees with requested edit"
+                            .into(),
+                    );
+                }
+                if candidate.authorization_context.target_track != expected_track_owned
+                    || candidate.authorization_context.solve_mode != expected_solve_mode
+                    || candidate.authorization_context.cert_id.as_deref()
+                        != Some(commit_cert.cert_id.as_str())
+                    || candidate.authorization_context.cert_digest_sha256.as_deref()
+                        != Some(expected_cert_digest.as_str())
+                    || candidate
+                        .authorization_context
+                        .policy_context_digest_sha512
+                        .is_some()
+                {
+                    return Err(
+                        "Prepared unsignedChangeSet authorizationContext disagrees with requested track, solveMode, or active certificate"
+                            .into(),
+                    );
+                }
+                let expected_constraints =
+                    ket_crypto::change_set::ApplicationConstraints::atomic_default(
+                        candidate.application_constraints.requires_independent_cosign,
+                    );
+                if candidate.application_constraints != expected_constraints
+                    || (patch.co_signed
+                        && !candidate.application_constraints.requires_independent_cosign)
+                {
+                    return Err(
+                        "Prepared unsignedChangeSet applicationConstraints failed local verification"
+                            .into(),
+                    );
+                }
+                if candidate.members.len() != 1 {
+                    return Err(
+                        "Prepared unsignedChangeSet for single MCP call must contain exactly one member"
+                            .into(),
+                    );
+                }
+                let member_patch = candidate.members[0].to_causal_patch();
+                if member_patch.id != patch.id
+                    || member_patch.author != patch.author
+                    || member_patch.intent != patch.intent
+                    || member_patch.goal_id != patch.goal_id
+                    || member_patch.base_frontier != patch.base_frontier
+                    || member_patch.parents != patch.parents
+                    || member_patch.metadata != patch.metadata
+                    || member_patch.principal != patch.principal
+                    || member_patch.co_signed != patch.co_signed
+                    || member_patch.mutates != patch.mutates
+                    || member_patch.assumes != patch.assumes
+                    || member_patch.read_deps != patch.read_deps
+                    || member_patch.witnesses != patch.witnesses
+                    || member_patch.removed_witnesses != patch.removed_witnesses
+                {
+                    return Err(
+                        "Prepared unsignedChangeSet member payload disagrees with locally validated patch"
+                            .into(),
+                    );
+                }
                 let intended = vec![IntendedMemberOperation::from_causal_patch(&patch)];
                 let now_unix = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1167,8 +1337,8 @@ impl AgentSigner {
                     .map_err(|e| e.to_string())?;
                 let (signed_cs, binding) = cs_signer
                     .review_and_sign_candidate(
-                        &candidate.repository,
-                        expected_track,
+                        &expected_repository,
+                        &expected_track_owned,
                         &intended,
                         &candidate,
                         now_unix,

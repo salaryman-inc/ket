@@ -1508,3 +1508,698 @@ fn cli_subprocess_check_and_land_json_and_queued_multi_author_solve() {
 
     let _ = fsck(&fixture.store, false, None).unwrap();
 }
+
+#[test]
+#[allow(clippy::redundant_clone)]
+fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_submitting() {
+    use ket_core::GraphOp;
+    use ket_crypto::change_set::{
+        ApplicationConstraints, RepositoryBinding,
+    };
+    use ket_daemon::server::DaemonWorkspaceContext;
+    use ket_daemon::{
+        prepare_lens_land, verify_and_sign_prepared_lens_change_set,
+        verify_pre_reconciled_lens_change_set, LocalLensLandTrust,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    let (fixture, mut ws) = TestFixture::new(true);
+    let lens_dir = fixture.dir.path().join("tamper-lens");
+    open_human_lens(&ws.registry, &ws.repo.graph, &lens_dir, &ws.repo.frontier_id()).unwrap();
+    // Bind manifest storeRoot so CLI daemon discovery finds fixture.store cleanly.
+    let mut manifest = ket_daemon::LocalLensManifest::load(&lens_dir).unwrap();
+    manifest.store_root = Some(fixture.store.clone());
+    manifest.source_dir = Some(fixture.store.clone());
+    manifest.save(&lens_dir).unwrap();
+
+    // Edit ONLY mod_a.py locally to return 42. mod_b.py and mod_c.py remain unmodified.
+    fs::write(lens_dir.join("mod_a.py"), "def alpha():\n    return 42\n").unwrap();
+
+    let requested_corr = PatchCorrelation {
+        goal_id: Some("goal-orig".to_owned()),
+        session_id: Some("sess-orig".to_owned()),
+        metadata: BTreeMap::from([("ticket".to_owned(), "KET-391".to_owned())]),
+    };
+    let explicit_op_id = "lensop-explicit-391";
+    let local_trust = LocalLensLandTrust::load(
+        &fixture.store,
+        Some(&ws.workspace_id()),
+        &lens_dir,
+        "operator",
+        "Intended alpha update",
+        &requested_corr,
+        Some(explicit_op_id),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(local_trust.format_activation_active);
+    assert_eq!(local_trust.expected_operation_id, explicit_op_id);
+    assert_eq!(local_trust.expected_track, "dev");
+
+    // Prepare a real valid DaemonLandPrepareResponse from the honest workspace.
+    let honest_prepared = prepare_lens_land(
+        &mut ws,
+        &DaemonLandPrepareRequest {
+            work_dir: lens_dir.clone(),
+            actor_id: "operator".to_owned(),
+            intent: "Intended alpha update".to_owned(),
+            correlation: requested_corr.clone(),
+            operation_id: Some(local_trust.expected_operation_id.clone()),
+            target_track: None,
+            fresh: false,
+            cert: None,
+        },
+    )
+    .unwrap();
+    let honest_cs = honest_prepared
+        .unsigned_change_set
+        .clone()
+        .expect("honest unsigned_change_set");
+
+    // Sanity: honest candidate verifies and signs cleanly.
+    let (signed_ok, _binding_ok) = verify_and_sign_prepared_lens_change_set(
+        &honest_cs,
+        &honest_prepared,
+        &local_trust,
+        &lens_dir,
+        &fixture.operator,
+    )
+    .expect("honest candidate must verify and sign");
+    assert_eq!(
+        signed_ok.envelope.header.repository,
+        local_trust.expected_repository
+    );
+    assert_eq!(
+        signed_ok.envelope.header.authorization_context.target_track,
+        "dev"
+    );
+
+    // 1. Altered repository (workspaceId + genesis root) -> REJECTED.
+    {
+        let mut bad_cs = honest_cs.clone();
+        bad_cs.repository = RepositoryBinding::from_genesis_root("a".repeat(128)).unwrap();
+        let err = verify_and_sign_prepared_lens_change_set(
+            &bad_cs,
+            &honest_prepared,
+            &local_trust,
+            &lens_dir,
+            &fixture.operator,
+        )
+        .unwrap_err();
+        assert!(err.contains("repository"), "unexpected error: {err}");
+    }
+
+    // 2. Altered track -> REJECTED (never trusts cs_cand.authorization_context.target_track).
+    {
+        let mut bad_cs = honest_cs.clone();
+        bad_cs.authorization_context.target_track = "main".to_owned();
+        let err = verify_and_sign_prepared_lens_change_set(
+            &bad_cs,
+            &honest_prepared,
+            &local_trust,
+            &lens_dir,
+            &fixture.operator,
+        )
+        .unwrap_err();
+        assert!(err.contains("authorizationContext"), "unexpected error: {err}");
+    }
+
+    // 3. Altered frontier -> REJECTED.
+    {
+        let mut bad_cs = honest_cs.clone();
+        bad_cs.base_frontier = "F99".to_owned();
+        bad_cs.members[0].base_frontier = "F99".to_owned();
+        let err = verify_and_sign_prepared_lens_change_set(
+            &bad_cs,
+            &honest_prepared,
+            &local_trust,
+            &lens_dir,
+            &fixture.operator,
+        )
+        .unwrap_err();
+        assert!(err.contains("baseFrontier"), "unexpected error: {err}");
+    }
+
+    // 4. Jointly altered correlation (goalId / metadata) in BOTH prepared AND cs_cand -> REJECTED.
+    {
+        let mut bad_prep = honest_prepared.clone();
+        let mut bad_cs = honest_cs.clone();
+        bad_prep.correlation.goal_id = Some("goal-hijacked".to_owned());
+        bad_cs.goal_id = Some("goal-hijacked".to_owned());
+        bad_cs.members[0].goal_id = Some("goal-hijacked".to_owned());
+        let err = verify_and_sign_prepared_lens_change_set(
+            &bad_cs,
+            &bad_prep,
+            &local_trust,
+            &lens_dir,
+            &fixture.operator,
+        )
+        .unwrap_err();
+        assert!(err.contains("correlation"), "unexpected error: {err}");
+    }
+
+    // 5. Jointly altered operationId in BOTH prepared AND cs_cand metadata -> REJECTED.
+    {
+        let mut bad_prep = honest_prepared.clone();
+        let mut bad_cs = honest_cs.clone();
+        bad_prep.operation_id = Some("lensop-forged".to_owned());
+        bad_cs.metadata.insert(
+            ket_core::OPERATION_ID_METADATA_KEY.to_owned(),
+            "lensop-forged".to_owned(),
+        );
+        let err = verify_and_sign_prepared_lens_change_set(
+            &bad_cs,
+            &bad_prep,
+            &local_trust,
+            &lens_dir,
+            &fixture.operator,
+        )
+        .unwrap_err();
+        assert!(err.contains("operationId"), "unexpected error: {err}");
+    }
+
+    // 6. Altered constraints (prePublicationVerified=false / subsetApplication) -> REJECTED.
+    {
+        let mut bad_cs = honest_cs.clone();
+        bad_cs.application_constraints = ApplicationConstraints {
+            pre_publication_verified: false,
+            ..ApplicationConstraints::atomic_default(false)
+        };
+        let err = verify_and_sign_prepared_lens_change_set(
+            &bad_cs,
+            &honest_prepared,
+            &local_trust,
+            &lens_dir,
+            &fixture.operator,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("applicationConstraints"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 7. Altered principal (sessionId / actorType) -> REJECTED.
+    {
+        let mut bad_cs = honest_cs.clone();
+        if let Some(ref mut p) = bad_cs.members[0].principal {
+            p.session_id = Some("sess-forged".to_owned());
+        }
+        let err = verify_and_sign_prepared_lens_change_set(
+            &bad_cs,
+            &honest_prepared,
+            &local_trust,
+            &lens_dir,
+            &fixture.operator,
+        )
+        .unwrap_err();
+        assert!(err.contains("member"), "unexpected error: {err}");
+    }
+
+    // 8. JOINTLY ALTERED batch AND candidate: forged body in mod_a.py (return 666 vs disk return 42).
+    let mut jointly_altered_body_prep = honest_prepared.clone();
+    {
+        let forged_ops = vec![GraphOp::MutateBody {
+            node_id: honest_cs.members[0].mutates[0].target_node_id().to_owned(),
+            new_body: "def alpha():\n    return 666\n".to_owned(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+            new_blob_ref: None,
+        }];
+        jointly_altered_body_prep.batches[0].ops.clone_from(&forged_ops);
+        let mut bad_cs = honest_cs.clone();
+        bad_cs.members[0].mutates = forged_ops;
+        jointly_altered_body_prep.unsigned_change_set = Some(bad_cs.clone());
+        let err = verify_and_sign_prepared_lens_change_set(
+            &bad_cs,
+            &jointly_altered_body_prep,
+            &local_trust,
+            &lens_dir,
+            &fixture.operator,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("does not match local file contents"),
+            "expected local disk mismatch, got: {err}"
+        );
+    }
+
+    // 9. JOINTLY ALTERED batch AND candidate: smuggled edit to UNMODIFIED mod_b.py.
+    {
+        let beta_node_id = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.module == "mod_b")
+            .unwrap()
+            .id
+            .clone();
+        let mut bad_prep = honest_prepared.clone();
+        let smuggled_ops = vec![GraphOp::MutateBody {
+            node_id: beta_node_id,
+            new_body: "def beta():\n    return 2\n".to_owned(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+            new_blob_ref: None,
+        }];
+        bad_prep.batches[0].ops.clone_from(&smuggled_ops);
+        let mut bad_cs = honest_cs.clone();
+        bad_cs.members[0].mutates = smuggled_ops;
+        let err = verify_and_sign_prepared_lens_change_set(
+            &bad_cs,
+            &bad_prep,
+            &local_trust,
+            &lens_dir,
+            &fixture.operator,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unmodified local file"),
+            "expected unmodified file rejection, got: {err}"
+        );
+    }
+
+    // 10. Spoofed pre_reconciled_change_set -> REJECTED before any local reconciliation!
+    {
+        let fake_pre = ket_daemon::workspace::PublishedChangeSetReport {
+            change_set_id: format!("cs1_{}", "b".repeat(128)),
+            log_index: 0,
+            entry_hash: "c".repeat(128),
+            frontier: "F1".to_owned(),
+            merkle_root_hex: "d".repeat(128),
+            member_patch_ids: vec!["p_1_operator".to_owned()],
+            deduplicated: true,
+            attempts: 1,
+        };
+        let err = verify_pre_reconciled_lens_change_set(
+            &fake_pre,
+            &honest_prepared,
+            &local_trust,
+            &lens_dir,
+            &fixture.operator,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not found in local .ket/log.jsonl")
+                || err.contains("Cannot read local audit log"),
+            "expected spoofed pre_reconciled rejection, got: {err}"
+        );
+    }
+
+    // 11. End-to-end CLI `ket land` subprocess against a MALICIOUS MOCK ACTIVE DAEMON serving:
+    //     (a) jointly altered batch + unsignedChangeSet, and
+    //     (b) spoofed pre_reconciled_change_set.
+    //     Assert non-zero exit AND ZERO submit / reconcile calls!
+    let ws_id = ws.workspace_id();
+    let revision = ws.revision_id().unwrap();
+    let default_track = ws.default_landing_track();
+    let public_keys = ws
+        .keys
+        .keys
+        .iter()
+        .map(|(k, v)| (k.clone(), v.public_key_b64.clone()))
+        .collect();
+    let enrolled_actors = ws.keys.keys.keys().cloned().collect();
+    drop(ws);
+
+    let fake_home = fixture.dir.path().join("tamper-home");
+    let key_dir = fake_home.join(".ket").join("keys");
+    fs::create_dir_all(&key_dir).unwrap();
+    let key_path = key_dir.join("operator.json");
+    fs::write(&key_path, serde_json::to_vec_pretty(&fixture.operator).unwrap()).unwrap();
+
+    for scenario in ["jointly_altered", "spoofed_pre_reconciled"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = format!("tok-{scenario}");
+
+        // Hold an exclusive lock on .ket/daemon.lock + write exact schemaVersion=1 daemon.json
+        // so `ket land` routes through our malicious mock active daemon!
+        let daemon_lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(fixture.store.join(".ket").join("daemon.lock"))
+            .unwrap();
+        daemon_lock_file.try_lock().unwrap();
+        let desc = json!({
+            "schemaVersion": 1,
+            "addr": format!("http://{addr}"),
+            "token": token,
+            "pid": std::process::id(),
+        });
+        fs::write(
+            fixture.store.join(".ket").join("daemon.json"),
+            serde_json::to_vec_pretty(&desc).unwrap(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let submit_calls = Arc::new(AtomicUsize::new(0));
+        let reconcile_calls = Arc::new(AtomicUsize::new(0));
+        let prepare_clone = Arc::clone(&prepare_calls);
+        let submit_clone = Arc::clone(&submit_calls);
+        let reconcile_clone = Arc::clone(&reconcile_calls);
+
+        let ctx_resp = DaemonWorkspaceContext {
+            source_dir: fixture.store.clone(),
+            store_root: fixture.store.clone(),
+            workspace_id: ws_id.clone(),
+            frontier: "F0".to_owned(),
+            revision: revision.clone(),
+            default_landing_track: default_track.clone(),
+            key_id: None,
+            unsafe_unsandboxed_witnesses: false,
+            remotes: BTreeMap::new(),
+            revoked_actors: std::collections::BTreeSet::new(),
+            public_keys: Clone::clone(&public_keys),
+            enrolled_actors: Clone::clone(&enrolled_actors),
+            active_certs: BTreeMap::new(),
+            remote_freshness: None,
+            change_set_protocol_active: true,
+        };
+        let mut prepare_payload = jointly_altered_body_prep.clone();
+        if scenario == "spoofed_pre_reconciled" {
+            prepare_payload.unsigned_change_set = None;
+            prepare_payload.pre_reconciled_change_set =
+                Some(ket_daemon::workspace::PublishedChangeSetReport {
+                    change_set_id: format!("cs1_{}", "e".repeat(128)),
+                    log_index: 0,
+                    entry_hash: "f".repeat(128),
+                    frontier: "F1".to_owned(),
+                    merkle_root_hex: "1".repeat(128),
+                    member_patch_ids: vec!["p_1_operator".to_owned()],
+                    deduplicated: true,
+                    attempts: 1,
+                });
+        }
+
+        let server_thread = thread::spawn(move || {
+            while !stop_clone.load(Ordering::SeqCst) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut buf = vec![0u8; 65536];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or_default();
+                let path = first_line.split_whitespace().nth(1).unwrap_or_default();
+                if path == "/api/daemon/ping" {
+                    let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                    let _ = stream.flush();
+                    continue;
+                }
+                let body_bytes = if path == "/api/workspace/context" {
+                    serde_json::to_vec(&Ok::<_, String>(&ctx_resp)).unwrap()
+                } else if path == "/api/lens/land/prepare" {
+                    prepare_clone.fetch_add(1, Ordering::SeqCst);
+                    let mut resp = prepare_payload.clone();
+                    if let Some(body_start) = req_str.find("\r\n\r\n") {
+                        if let Ok(req_json) =
+                            serde_json::from_str::<Value>(&req_str[body_start + 4..])
+                        {
+                            if let Some(op_id) = req_json["operationId"].as_str() {
+                                resp.operation_id = Some(op_id.to_owned());
+                                if let Some(ref mut cs) = resp.unsigned_change_set {
+                                    cs.metadata.insert(
+                                        ket_core::OPERATION_ID_METADATA_KEY.to_owned(),
+                                        op_id.to_owned(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    serde_json::to_vec(&Ok::<_, String>(&resp)).unwrap()
+                } else if path.starts_with("/api/lens/land") {
+                    submit_clone.fetch_add(1, Ordering::SeqCst);
+                    br#"{"Err":"unexpected submit"}"#.to_vec()
+                } else if path.starts_with("/api/lens/reconcile") {
+                    reconcile_clone.fetch_add(1, Ordering::SeqCst);
+                    br#"{"Err":"unexpected reconcile"}"#.to_vec()
+                } else {
+                    br#"{"Ok":true}"#.to_vec()
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_bytes.len()
+                );
+                let _ = stream.write_all(http_resp.as_bytes());
+                let _ = stream.write_all(&body_bytes);
+                let _ = stream.flush();
+            }
+        });
+
+        let ket_bin = env!("CARGO_BIN_EXE_ket");
+        let out = Command::new(ket_bin)
+            .current_dir(&lens_dir)
+            .env("HOME", &fake_home)
+            .env("KET_SIGNING_KEY", &key_path)
+            .env("KET_SERVICE_MODE", "embedded")
+            .args([
+                "land",
+                "--json",
+                "--actor",
+                "operator",
+                "--goal",
+                "goal-orig",
+                "--session",
+                "sess-orig",
+                "--meta",
+                "ticket=KET-391",
+                "--operation-id",
+                explicit_op_id,
+                "-m",
+                "Intended alpha update",
+            ])
+            .output()
+            .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+        drop(daemon_lock_file);
+
+        assert_eq!(
+            prepare_calls.load(Ordering::SeqCst),
+            1,
+            "scenario '{scenario}' must have routed through mock active daemon prepare endpoint! stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success(),
+            "scenario '{scenario}' must fail closed! stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            submit_calls.load(Ordering::SeqCst),
+            0,
+            "scenario '{scenario}' must NEVER sign or submit to daemon"
+        );
+        assert_eq!(
+            reconcile_calls.load(Ordering::SeqCst),
+            0,
+            "scenario '{scenario}' must NEVER run local reconcile"
+        );
+        assert_eq!(
+            fs::read_to_string(lens_dir.join("mod_a.py")).unwrap(),
+            "def alpha():\n    return 42\n"
+        );
+    }
+    let _ = fs::remove_file(fixture.store.join(".ket").join("daemon.json"));
+    let _ = fs::remove_file(fixture.store.join(".ket").join("daemon.lock"));
+}
+
+#[test]
+fn agent_signer_rejects_tampered_change_set_candidate_headers_without_signing_or_submitting() {
+    use ket_crypto::change_set::{ApplicationConstraints, RepositoryBinding};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    type Mutator = (&'static str, Box<dyn Fn(&mut PreparedChangeSetCandidate)>);
+
+    let (fixture, mut ws) = TestFixture::new(true);
+    let (alice_key, alice_cert) = fixture.issue_agent(
+        &mut ws,
+        "alice",
+        &["*"],
+        &["dev", "staging"],
+        None,
+        false,
+    );
+    let real_ws_id = ws.workspace_id();
+
+    let base_req = rpc_tool_call(
+        1,
+        "ket_land",
+        &json!({
+            "symbol": "mod_a::alpha",
+            "code": "def alpha():\n    return 42\n",
+            "intent": "Legitimate edit",
+            "goalId": "goal-a1",
+            "targetTrack": "dev",
+        }),
+    );
+
+    let cases: Vec<Mutator> = vec![
+        (
+            "altered_repository",
+            Box::new(|c| {
+                c.repository = RepositoryBinding::from_genesis_root("a".repeat(128)).unwrap();
+            }),
+        ),
+        (
+            "altered_target_track",
+            Box::new(|c| {
+                c.authorization_context.target_track = "staging".to_owned();
+            }),
+        ),
+        (
+            "altered_solve_mode",
+            Box::new(|c| {
+                c.authorization_context.solve_mode = "queue".to_owned();
+            }),
+        ),
+        (
+            "altered_goal_id",
+            Box::new(|c| {
+                c.goal_id = Some("goal-forged".to_owned());
+                c.members[0].goal_id = Some("goal-forged".to_owned());
+            }),
+        ),
+        (
+            "altered_intent",
+            Box::new(|c| {
+                c.intent = "Hijacked intent".to_owned();
+                c.members[0].intent = "Hijacked intent".to_owned();
+            }),
+        ),
+        (
+            "altered_base_frontier",
+            Box::new(|c| {
+                c.base_frontier = "F99".to_owned();
+                c.members[0].base_frontier = "F99".to_owned();
+            }),
+        ),
+        (
+            "altered_metadata_op_id",
+            Box::new(|c| {
+                c.metadata.insert(
+                    ket_core::OPERATION_ID_METADATA_KEY.to_owned(),
+                    "op-forged".to_owned(),
+                );
+            }),
+        ),
+        (
+            "altered_constraints",
+            Box::new(|c| {
+                c.application_constraints = ApplicationConstraints {
+                    pre_publication_verified: false,
+                    ..ApplicationConstraints::atomic_default(false)
+                };
+            }),
+        ),
+        (
+            "altered_principal",
+            Box::new(|c| {
+                if let Some(ref mut p) = c.members[0].principal {
+                    p.delegated_by = "attacker".to_owned();
+                }
+            }),
+        ),
+        (
+            "altered_member_body",
+            Box::new(|c| {
+                if let ket_core::GraphOp::MutateBody { ref mut new_body, .. } =
+                    c.members[0].mutates[0]
+                {
+                    *new_body = "def alpha():\n    return 999\n".to_owned();
+                }
+            }),
+        ),
+    ];
+
+    for (label, mutate_cs) in cases {
+        let signer = AgentSigner::new(alice_key.clone(), alice_cert.clone())
+            .unwrap()
+            .with_expected_workspace_id(&real_ws_id)
+            .with_expected_default_track("dev");
+        let send_calls = AtomicUsize::new(0);
+        let err = signer
+            .forward_with_timings(base_req.clone(), |msg| {
+                let call_idx = send_calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    call_idx, 0,
+                    "case '{label}' must NEVER send a second (submit) request after tampered prepareOnly"
+                );
+                let name = msg["params"]["name"].as_str().unwrap();
+                let args = &msg["params"]["arguments"];
+                let mut out = ws.call_tool(name, args)?;
+                let mut cs: PreparedChangeSetCandidate =
+                    serde_json::from_value(out["unsignedChangeSet"].clone()).unwrap();
+                mutate_cs(&mut cs);
+                out["unsignedChangeSet"] = serde_json::to_value(&cs).unwrap();
+                Ok(json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {
+                        "isError": false,
+                        "content": [{ "type": "text", "text": serde_json::to_string(&out).unwrap() }]
+                    }
+                }))
+            })
+            .unwrap_err();
+        assert_eq!(
+            send_calls.load(Ordering::SeqCst),
+            1,
+            "case '{label}' must stop after prepareOnly without signing/submitting (err={err})"
+        );
+    }
+
+    // Also verify pinned workspace redirection fails closed even if unsignedPatch AND
+    // unsignedChangeSet are consistent with another repository!
+    let wrong_ws_signer = AgentSigner::new(alice_key, alice_cert)
+        .unwrap()
+        .with_expected_workspace_id(format!("ket-ws-v1:{}", "f".repeat(128)));
+    let redirect_calls = AtomicUsize::new(0);
+    let redirect_err = wrong_ws_signer
+        .forward_with_timings(base_req, |msg| {
+            let call_idx = redirect_calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(call_idx, 0, "workspace redirect must NEVER submit");
+            let name = msg["params"]["name"].as_str().unwrap();
+            let args = &msg["params"]["arguments"];
+            let out = ws.call_tool(name, args)?;
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "isError": false,
+                    "content": [{ "type": "text", "text": serde_json::to_string(&out).unwrap() }]
+                }
+            }))
+        })
+        .unwrap_err();
+    assert!(
+        redirect_err.contains("pinned session workspace"),
+        "expected pinned workspace rejection, got: {redirect_err}"
+    );
+    assert_eq!(redirect_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ws.audit_entry_count(), 0);
+}

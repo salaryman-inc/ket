@@ -724,77 +724,6 @@ impl Drop for RemoteUploadLeaseDrop {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_and_sign_prepared_lens_change_set(
-    cs_cand: &ket_crypto::change_set::PreparedChangeSetCandidate,
-    batches: &[ket_daemon::PreparedLandBatch],
-    effective_actor: &str,
-    message: &str,
-    expected_correlation: &ket_core::PatchCorrelation,
-    expected_workspace_id: &str,
-    signer_key: &ket_crypto::ActorKeyPair,
-    cert: Option<&ket_crypto::ShortLivedCert>,
-) -> Result<
-    (
-        ket_crypto::change_set::SignedChangeSet,
-        ket_crypto::change_set::CandidateContentBinding,
-    ),
-    String,
-> {
-    if cs_cand.repository.workspace_id != expected_workspace_id
-        || cs_cand.intent != message
-        || cs_cand.goal_id != expected_correlation.goal_id
-        || cs_cand.authorization_context.solve_mode != "immediate"
-        || cs_cand.members.len() != batches.len()
-    {
-        return Err("Prepared lens change set failed local verification before signing".into());
-    }
-    let mut unmatched_batches: Vec<bool> = vec![false; batches.len()];
-    let mut intended = Vec::with_capacity(cs_cand.members.len());
-    for member in &cs_cand.members {
-        let matched_idx = batches.iter().enumerate().find_map(|(i, b)| {
-            (!unmatched_batches[i]
-                && member.mutates == b.ops
-                && member.assumes == b.assumes
-                && member.read_deps == b.read_deps)
-                .then_some(i)
-        });
-        let Some(idx) = matched_idx else {
-            return Err(
-                "Prepared lens change-set member diverged from expected local lens operations"
-                    .into(),
-            );
-        };
-        unmatched_batches[idx] = true;
-        if member.author != effective_actor
-            || member.intent != message
-            || member.goal_id != expected_correlation.goal_id
-        {
-            return Err(
-                "Prepared lens change-set member identity/metadata failed local verification"
-                    .into(),
-            );
-        }
-        intended.push(ket_crypto::change_set::IntendedMemberOperation::from_causal_patch(
-            &member.to_causal_patch(),
-        ));
-    }
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let expected_track = cs_cand.authorization_context.target_track.clone();
-    cs_cand
-        .review_and_sign_with_key(
-            signer_key,
-            cert,
-            &cs_cand.repository,
-            &expected_track,
-            &intended,
-            now_unix,
-        )
-        .map_err(|e| format!("Local change-set verification/signing failed: {e}"))
-}
-
-#[allow(clippy::too_many_arguments)]
 fn land_via_user_service(
     client: &ket_daemon::user_service::UserServiceClient,
     store: &ket_daemon::service_ipc::CanonicalStoreIdentity,
@@ -803,10 +732,10 @@ fn land_via_user_service(
     manifest: Option<&LocalLensManifest>,
     message: &str,
     actor: Option<String>,
-    correlation: ket_core::PatchCorrelation,
+    correlation: &ket_core::PatchCorrelation,
     key_file: Option<&Path>,
     cert_file: Option<&Path>,
-    operation_id: Option<String>,
+    operation_id: Option<&str>,
     max_retries: Option<usize>,
     fresh: bool,
     unsafe_unsandboxed_witnesses: bool,
@@ -828,7 +757,7 @@ fn land_via_user_service(
     let _lens_lock =
         LensLock::acquire_with_timeout(effective_work_dir, retry_policy.lock_timeout())?;
     let _submission = ket_crypto::persistence::WorkspaceLock::acquire_file(
-        &ctx.store_root.join(".ket/daemon.land.lock"),
+        &store.canonical_store_root.join(".ket/daemon.land.lock"),
         retry_policy.lock_timeout(),
     )?;
     let (signer_key, cert, key_overridden) = daily::resolve_lens_credentials_from_context(
@@ -859,6 +788,39 @@ fn land_via_user_service(
         ));
     }
 
+    let local_trust = ket_daemon::LocalLensLandTrust::load(
+        &store.canonical_store_root,
+        Some(&store.workspace_id),
+        effective_work_dir,
+        &effective_actor,
+        message,
+        correlation,
+        operation_id,
+        None,
+        cert.as_ref(),
+    )?;
+    if ctx.workspace_id != local_trust.expected_repository.workspace_id {
+        return Err(format!(
+            "Per-user service workspaceId '{}' disagrees with locally trusted store '{}'",
+            ctx.workspace_id, local_trust.expected_repository.workspace_id
+        ));
+    }
+    if ctx.default_landing_track != local_trust.default_landing_track {
+        return Err(format!(
+            "Per-user service defaultLandingTrack '{}' disagrees with local store '{}'",
+            ctx.default_landing_track, local_trust.default_landing_track
+        ));
+    }
+    if let Ok(ctx_store) = std::fs::canonicalize(&ctx.store_root) {
+        if ctx_store != local_trust.store_root {
+            return Err(format!(
+                "Per-user service storeRoot '{}' disagrees with locally trusted store '{}'",
+                ctx_store.display(),
+                local_trust.store_root.display()
+            ));
+        }
+    }
+
     let prepared = client
         .prepare_lens_land(
             store,
@@ -867,8 +829,8 @@ fn land_via_user_service(
                 work_dir: effective_work_dir.to_path_buf(),
                 actor_id: effective_actor.clone(),
                 intent: message.to_owned(),
-                correlation,
-                operation_id,
+                correlation: correlation.clone(),
+                operation_id: Some(local_trust.expected_operation_id.clone()),
                 target_track: None,
                 fresh,
                 cert: cert.clone(),
@@ -877,11 +839,18 @@ fn land_via_user_service(
         )
         .map_err(cli_contract::map_workspace_err)?;
     let _upload_lease = RemoteUploadLeaseDrop {
-        store_root: ctx.store_root.clone(),
-        lease_id: prepared.upload_lease_id,
+        store_root: local_trust.store_root.clone(),
+        lease_id: prepared.upload_lease_id.clone(),
     };
 
-    if let Some(pre_cs) = prepared.pre_reconciled_change_set {
+    if let Some(ref pre_cs) = prepared.pre_reconciled_change_set {
+        ket_daemon::verify_pre_reconciled_lens_change_set(
+            pre_cs,
+            &prepared,
+            &local_trust,
+            effective_work_dir,
+            &signer_key,
+        )?;
         let all_landed_nodes: std::collections::BTreeSet<String> = prepared
             .batches
             .iter()
@@ -911,18 +880,18 @@ fn land_via_user_service(
             })
             .collect();
         return Ok(LensLandReport {
-            correlation: prepared.correlation,
+            correlation: local_trust.expected_correlation,
             ok: true,
             status: LensLandStatus::Landed,
             partial: false,
             frontier: rec.frontier,
-            change_set_id: Some(pre_cs.change_set_id),
+            change_set_id: Some(pre_cs.change_set_id.clone()),
             member_patch_ids: pre_cs.member_patch_ids.clone(),
             finality: std::collections::BTreeMap::new(),
-            landed_patches: pre_cs.member_patch_ids,
+            landed_patches: pre_cs.member_patch_ids.clone(),
             files: prepared.processed,
             outcomes,
-            operation_id: prepared.operation_id,
+            operation_id: Some(local_trust.expected_operation_id),
             reconciled: true,
             attempts: 1,
             contention: None,
@@ -936,30 +905,14 @@ fn land_via_user_service(
     }
 
     if let Some(ref cs_cand) = prepared.unsigned_change_set {
-        let (signed_cs, binding) = verify_and_sign_prepared_lens_change_set(
+        let (signed_cs, binding) = ket_daemon::verify_and_sign_prepared_lens_change_set(
             cs_cand,
-            &prepared.batches,
-            &effective_actor,
-            message,
-            &prepared.correlation,
-            &ctx.workspace_id,
+            &prepared,
+            &local_trust,
+            effective_work_dir,
             &signer_key,
-            cert.as_ref(),
         )?;
-        let req_op_id = prepared
-            .operation_id
-            .clone()
-            .or_else(|| {
-                signed_cs
-                    .envelope
-                    .header
-                    .metadata
-                    .get(OPERATION_ID_METADATA_KEY)
-                    .cloned()
-            })
-            .unwrap_or_else(|| {
-                ket_daemon::generate_operation_id("land").unwrap_or_else(|_| "land-op".into())
-            });
+        let req_op_id = local_trust.expected_operation_id.clone();
         let submit_req = ket_daemon::user_service::LandChangeSetSubmitRequest {
             signed_change_set: signed_cs,
             candidate_binding: Some(binding),
@@ -991,7 +944,7 @@ fn land_via_user_service(
                         &DaemonCleanResolutionRequest {
                             outcome: first_outcome,
                             actor_id: effective_actor,
-                            correlation: prepared.correlation.clone(),
+                            correlation: local_trust.expected_correlation.clone(),
                             cert,
                         },
                         &clock,
@@ -999,7 +952,11 @@ fn land_via_user_service(
                     .map_err(cli_contract::map_workspace_err)?;
                 if let Some(candidate) = clean_resp.candidate {
                     if let Some((signed_req, resolved_patch_id)) =
-                        verify_and_sign_clean_resolution(&candidate, &signer_key)?
+                        ket_daemon::verify_and_sign_clean_resolution_with_trust(
+                            &candidate,
+                            &signer_key,
+                            &local_trust,
+                        )?
                     {
                         let resolve_result = client
                             .call_tool(
@@ -1068,7 +1025,7 @@ fn land_via_user_service(
             Vec::new()
         };
         return Ok(LensLandReport {
-            correlation: prepared.correlation,
+            correlation: local_trust.expected_correlation,
             ok: resp.ok,
             status: resp.status,
             partial: false,
@@ -1079,7 +1036,7 @@ fn land_via_user_service(
             landed_patches,
             files: prepared.processed,
             outcomes: resp.outcomes,
-            operation_id: prepared.operation_id,
+            operation_id: Some(local_trust.expected_operation_id),
             reconciled: resp.reconciled || was_reconciled,
             attempts: resp.attempts.max(1),
             contention: resp.contention,
@@ -1389,14 +1346,15 @@ fn land_via_user_service(
 #[allow(clippy::too_many_arguments)]
 fn land_via_active_daemon(
     client: &DaemonClient,
+    local_store_root: &Path,
     effective_work_dir: &Path,
     manifest: Option<&LocalLensManifest>,
     message: &str,
     actor: Option<String>,
-    correlation: ket_core::PatchCorrelation,
+    correlation: &ket_core::PatchCorrelation,
     key_file: Option<&Path>,
     cert_file: Option<&Path>,
-    operation_id: Option<String>,
+    operation_id: Option<&str>,
     max_retries: Option<usize>,
     fresh: bool,
     unsafe_unsandboxed_witnesses: bool,
@@ -1414,7 +1372,7 @@ fn land_via_active_daemon(
     }
     let _lens_lock = LensLock::acquire_with_timeout(effective_work_dir, retry_policy.lock_timeout())?;
     let _submission = ket_crypto::persistence::WorkspaceLock::acquire_file(
-        &ctx.store_root.join(".ket/daemon.land.lock"),
+        &local_store_root.join(".ket/daemon.land.lock"),
         retry_policy.lock_timeout(),
     )?;
     let (signer_key, cert, key_overridden) = daily::resolve_lens_credentials_from_context(
@@ -1445,45 +1403,180 @@ fn land_via_active_daemon(
         ));
     }
 
+    let local_trust = ket_daemon::LocalLensLandTrust::load(
+        local_store_root,
+        None,
+        effective_work_dir,
+        &effective_actor,
+        message,
+        correlation,
+        operation_id,
+        None,
+        cert.as_ref(),
+    )?;
+    if ctx.workspace_id != local_trust.expected_repository.workspace_id {
+        return Err(format!(
+            "Active daemon workspaceId '{}' disagrees with locally trusted store '{}'",
+            ctx.workspace_id, local_trust.expected_repository.workspace_id
+        ));
+    }
+    if ctx.default_landing_track != local_trust.default_landing_track {
+        return Err(format!(
+            "Active daemon defaultLandingTrack '{}' disagrees with local store '{}'",
+            ctx.default_landing_track, local_trust.default_landing_track
+        ));
+    }
+    if let Ok(ctx_store) = std::fs::canonicalize(&ctx.store_root) {
+        if ctx_store != local_trust.store_root {
+            return Err(format!(
+                "Active daemon storeRoot '{}' disagrees with locally trusted store '{}'",
+                ctx_store.display(),
+                local_trust.store_root.display()
+            ));
+        }
+    }
+
     let prepared = client.prepare_lens_land_typed(&DaemonLandPrepareRequest {
         work_dir: effective_work_dir.to_path_buf(),
         actor_id: effective_actor.clone(),
         intent: message.to_owned(),
-        correlation,
-        operation_id,
+        correlation: correlation.clone(),
+        operation_id: Some(local_trust.expected_operation_id.clone()),
         target_track: None,
         fresh,
         cert: cert.clone(),
     }).map_err(cli_contract::map_workspace_err)?;
     let _upload_lease = RemoteUploadLeaseDrop {
-        store_root: ctx.store_root.clone(),
-        lease_id: prepared.upload_lease_id,
+        store_root: local_trust.store_root.clone(),
+        lease_id: prepared.upload_lease_id.clone(),
     };
 
-    if let Some(ref cs_cand) = prepared.unsigned_change_set {
-        let (signed_cs, binding) = verify_and_sign_prepared_lens_change_set(
-            cs_cand,
-            &prepared.batches,
-            &effective_actor,
-            message,
-            &prepared.correlation,
-            &ctx.workspace_id,
+    if let Some(ref pre_cs) = prepared.pre_reconciled_change_set {
+        ket_daemon::verify_pre_reconciled_lens_change_set(
+            pre_cs,
+            &prepared,
+            &local_trust,
+            effective_work_dir,
             &signer_key,
-            cert.as_ref(),
         )?;
-        let submit_req = ket_daemon::user_service::LandChangeSetSubmitRequest {
-            signed_change_set: signed_cs,
-            candidate_binding: Some(binding),
-            cert,
-            cosigner_certs: std::collections::BTreeMap::new(),
-            fresh,
-        };
-        let mut resp = client.land_change_set_with_options(&submit_req)?;
         let all_landed_nodes: std::collections::BTreeSet<String> = prepared
             .batches
             .iter()
             .flat_map(|b| b.batch_node_ids.iter().cloned())
             .collect();
+        let rec = client
+            .reconcile_lens_land_typed(&DaemonLandReconcileRequest {
+                work_dir: effective_work_dir.to_path_buf(),
+                processed: prepared.processed.clone(),
+                accepted: prepared.accepted,
+                landed_nodes: all_landed_nodes,
+                clear_reads: !pre_cs.member_patch_ids.is_empty(),
+            })
+            .map_err(cli_contract::map_workspace_err)?;
+        clear_pending_lens_submission(effective_work_dir)?;
+        let outcomes = pre_cs
+            .member_patch_ids
+            .iter()
+            .map(|pid| LensPatchOutcome::Landed {
+                patch_id: pid.clone(),
+                frontier: rec.frontier.clone(),
+            })
+            .collect();
+        return Ok(LensLandReport {
+            correlation: local_trust.expected_correlation,
+            ok: true,
+            status: LensLandStatus::Landed,
+            partial: false,
+            frontier: rec.frontier,
+            change_set_id: Some(pre_cs.change_set_id.clone()),
+            member_patch_ids: pre_cs.member_patch_ids.clone(),
+            finality: std::collections::BTreeMap::new(),
+            landed_patches: pre_cs.member_patch_ids.clone(),
+            files: prepared.processed,
+            outcomes,
+            operation_id: Some(local_trust.expected_operation_id),
+            reconciled: true,
+            attempts: 1,
+            contention: None,
+            superpositions: Vec::new(),
+            causal_conflicts: Vec::new(),
+            structural_conflicts: Vec::new(),
+            verification_failures: Vec::new(),
+            candidate: prepared.candidate,
+            evidence: None,
+        });
+    }
+
+    if let Some(ref cs_cand) = prepared.unsigned_change_set {
+        let (signed_cs, binding) = ket_daemon::verify_and_sign_prepared_lens_change_set(
+            cs_cand,
+            &prepared,
+            &local_trust,
+            effective_work_dir,
+            &signer_key,
+        )?;
+        let submit_req = ket_daemon::user_service::LandChangeSetSubmitRequest {
+            signed_change_set: signed_cs,
+            candidate_binding: Some(binding),
+            cert: cert.clone(),
+            cosigner_certs: std::collections::BTreeMap::new(),
+            fresh,
+        };
+        let mut resp = client.land_change_set_with_options(&submit_req)?;
+        let mut accepted = prepared.accepted;
+        let mut submitted = prepared.submitted;
+        let all_landed_nodes: std::collections::BTreeSet<String> = prepared
+            .batches
+            .iter()
+            .flat_map(|b| b.batch_node_ids.iter().cloned())
+            .collect();
+
+        if resp.status == LensLandStatus::Superposition && resp.member_patch_ids.len() == 1 {
+            if let Some(first_outcome) = resp.outcomes.first().cloned() {
+                let clean_resp = client
+                    .prepare_clean_resolution_typed(&DaemonCleanResolutionRequest {
+                        outcome: first_outcome,
+                        actor_id: effective_actor,
+                        correlation: local_trust.expected_correlation.clone(),
+                        cert,
+                    })
+                    .map_err(cli_contract::map_workspace_err)?;
+                if let Some(candidate) = clean_resp.candidate {
+                    if let Some((signed_req, resolved_patch_id)) =
+                        ket_daemon::verify_and_sign_clean_resolution_with_trust(
+                            &candidate,
+                            &signer_key,
+                            &local_trust,
+                        )?
+                    {
+                        let resolve_result = client.call_tool("ket_resolve", &signed_req)?;
+                        if resolve_result["ok"] == true {
+                            if let Some(path) = candidate.merged_path {
+                                if let Some(hash) = submitted.remove(&path) {
+                                    accepted.insert(path, hash);
+                                }
+                            }
+                            let next_frontier = resolve_result["frontier"]
+                                .as_str()
+                                .map_or_else(|| resp.frontier.clone(), str::to_owned);
+                            resp.ok = true;
+                            resp.status = LensLandStatus::Landed;
+                            resp.frontier.clone_from(&next_frontier);
+                            if let Some(cs_id) = resolve_result["changeSetId"].as_str() {
+                                cs_id.clone_into(&mut resp.change_set_id);
+                            }
+                            resp.member_patch_ids = vec![resolved_patch_id.clone()];
+                            resp.superpositions.clear();
+                            resp.outcomes = vec![LensPatchOutcome::Landed {
+                                patch_id: resolved_patch_id,
+                                frontier: next_frontier,
+                            }];
+                        }
+                    }
+                }
+            }
+        }
+
         if resp.ok {
             if !resp.member_patch_ids.is_empty()
                 || !prepared.current
@@ -1493,7 +1586,7 @@ fn land_via_active_daemon(
                     .reconcile_lens_land_typed(&DaemonLandReconcileRequest {
                         work_dir: effective_work_dir.to_path_buf(),
                         processed: prepared.processed.clone(),
-                        accepted: prepared.accepted,
+                        accepted,
                         landed_nodes: all_landed_nodes,
                         clear_reads: !resp.member_patch_ids.is_empty(),
                     })
@@ -1508,7 +1601,7 @@ fn land_via_active_daemon(
             Vec::new()
         };
         return Ok(LensLandReport {
-            correlation: prepared.correlation,
+            correlation: local_trust.expected_correlation,
             ok: resp.ok,
             status: resp.status,
             partial: false,
@@ -1519,7 +1612,7 @@ fn land_via_active_daemon(
             landed_patches,
             files: prepared.processed,
             outcomes: resp.outcomes,
-            operation_id: prepared.operation_id,
+            operation_id: Some(local_trust.expected_operation_id),
             reconciled: resp.reconciled,
             attempts: resp.attempts.max(1),
             contention: resp.contention,
@@ -2655,10 +2748,10 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         manifest.as_ref(),
                         &message,
                         actor,
-                        parsed_correlation,
+                        &parsed_correlation,
                         key_file.as_deref(),
                         cert_file.as_deref(),
-                        operation_id,
+                        operation_id.as_deref(),
                         max_retries,
                         fresh,
                         effective_unsandboxed,
@@ -2668,14 +2761,15 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 if let Some(ref client) = client {
                     land_via_active_daemon(
                         client,
+                        land_store_root,
                         &effective_work_dir,
                         manifest.as_ref(),
                         &message,
                         actor,
-                        parsed_correlation,
+                        &parsed_correlation,
                         key_file.as_deref(),
                         cert_file.as_deref(),
-                        operation_id,
+                        operation_id.as_deref(),
                         max_retries,
                         fresh,
                         effective_unsandboxed,
