@@ -10,6 +10,8 @@
 //! - Strict privacy and cross-workspace isolation (no restricted identities, paths, or counts
 //!   across or within workspaces) and full MCP compatibility (`ket_changes`, `resources/*`).
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+use base64::Engine as _;
 use ket_core::{CausalPatch, ConfidentialityEnvelope, ConfidentialityMode, EncryptedEnvValue};
 use ket_crypto::{sign_cert, sign_patch, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert};
 use ket_daemon::server::{DaemonSyncWorktreeRequest, LifecycleClock, ManualClock};
@@ -1969,6 +1971,1149 @@ fn mcp_compatibility_shares_durable_stream_epoch_seq_and_surfaces_new_semantic_e
         other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
             panic!("expected Replay matching MCP ket_changes, got {other:?}")
         }
+    }
+
+    server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+}
+
+#[test]
+fn oversize_single_event_returns_bounded_explicit_recovery_without_skip_or_spin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("keys");
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("repo-oversize");
+
+    let (owner_key, store_id) = init_multi_module_repo(
+        &repo,
+        &key_home,
+        "owner",
+        &[(
+            "pricing.py",
+            "def sym_alpha_one(x):\n    return x + 1\n\n\
+             def sym_alpha_two(x):\n    return x + 2\n\n\
+             def sym_alpha_three(x):\n    return x + 3\n\n\
+             def sym_alpha_four(x):\n    return x + 4\n\n\
+             def sym_alpha_five(x):\n    return x + 5\n\n\
+             def sym_alpha_six(x):\n    return x + 6\n",
+        )],
+    );
+    let signer = CallerSigner::human(owner_key.clone()).unwrap();
+
+    let clock = Arc::new(ManualClock::new(real_now_unix()));
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.open_options.key_home_override = Some(key_home);
+    let server = UserServiceServer::start(cfg).unwrap();
+    let client = connect_client(&state_dir, "oversize-cli", "owner", &clock);
+
+    let sym_filter = SubscriptionFilter {
+        categories: BTreeSet::from([SemanticEventCategory::Symbol]),
+        ..SubscriptionFilter::default()
+    };
+
+    let sub_initial = client
+        .subscribe_filtered(&store_id, &signer, sym_filter.clone(), &*clock)
+        .unwrap();
+
+    let big_edit = sign_mcp_tool(
+        &client,
+        &store_id,
+        &signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "changes": [
+                {"symbol": "pricing::sym_alpha_one", "code": "def sym_alpha_one(x):\n    return x + 101\n"},
+                {"symbol": "pricing::sym_alpha_two", "code": "def sym_alpha_two(x):\n    return x + 102\n"},
+                {"symbol": "pricing::sym_alpha_three", "code": "def sym_alpha_three(x):\n    return x + 103\n"},
+                {"symbol": "pricing::sym_alpha_four", "code": "def sym_alpha_four(x):\n    return x + 104\n"},
+                {"symbol": "pricing::sym_alpha_five", "code": "def sym_alpha_five(x):\n    return x + 105\n"},
+                {"symbol": "pricing::sym_alpha_six", "code": "def sym_alpha_six(x):\n    return x + 106\n"},
+            ],
+            "intent": "Multi-symbol commit producing single event > 1000 bytes",
+        }),
+        "op-oversize-big-1",
+        &clock,
+    );
+    assert_eq!(big_edit["ok"], true, "{big_edit}");
+
+    let (required_bytes, fresh_token) = match client
+        .resume_subscription_with_options(
+            &store_id,
+            &signer,
+            sub_initial.cursor_token.clone(),
+            Some(sym_filter.clone()),
+            None,
+            Some(512),
+            &*clock,
+        )
+        .unwrap()
+    {
+        ResumeSubscriptionResponse::ResetRequired {
+            reason:
+                CursorResetReason::EventExceedsByteBudget {
+                    required_bytes,
+                    max_bytes,
+                },
+            current_frontier,
+            fresh_cursor_token,
+            ..
+        } => {
+            assert_eq!(max_bytes, 512);
+            assert!(
+                required_bytes > 512,
+                "required_bytes ({required_bytes}) must exceed max_bytes (512)"
+            );
+            assert_eq!(current_frontier, "F1");
+            (required_bytes, fresh_cursor_token)
+        }
+        other => panic!(
+            "oversize first event must return explicit EventExceedsByteBudget reset, got {other:?}"
+        ),
+    };
+
+    match client
+        .resume_subscription_with_options(
+            &store_id,
+            &signer,
+            sub_initial.cursor_token,
+            Some(sym_filter.clone()),
+            None,
+            Some(required_bytes + 64),
+            &*clock,
+        )
+        .unwrap()
+    {
+        ResumeSubscriptionResponse::Replay {
+            events,
+            has_more,
+            truncated,
+            ..
+        } => {
+            assert_eq!(events.len(), 1);
+            assert!(!has_more && !truncated);
+            assert_eq!(events[0]["payload"]["changes"].as_array().unwrap().len(), 6);
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("retrying with larger max_bytes must deliver exact event, got {other:?}")
+        }
+    }
+
+    match client
+        .resume_subscription_with_options(
+            &store_id,
+            &signer,
+            fresh_token,
+            Some(sym_filter.clone()),
+            None,
+            Some(512),
+            &*clock,
+        )
+        .unwrap()
+    {
+        ResumeSubscriptionResponse::Replay {
+            events,
+            has_more,
+            truncated,
+            ..
+        } => {
+            assert!(events.is_empty());
+            assert!(
+                !has_more && !truncated,
+                "fresh_cursor after EventExceedsByteBudget must not spin"
+            );
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected idle Replay on fresh_cursor without spin, got {other:?}")
+        }
+    }
+
+    let mut consumer = ServiceEventConsumer::new(sym_filter).with_bounds(None, Some(1400));
+    consumer.subscribe(&client, &store_id, &signer, &*clock).unwrap();
+
+    let small_edit = sign_mcp_tool(
+        &client,
+        &store_id,
+        &signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "symbol": "pricing::sym_alpha_one",
+            "code": "def sym_alpha_one(x):\n    return x + 201\n",
+            "intent": "Small single-symbol edit",
+        }),
+        "op-oversize-small-2",
+        &clock,
+    );
+    assert_eq!(small_edit["ok"], true, "{small_edit}");
+
+    let big_edit_2 = sign_mcp_tool(
+        &client,
+        &store_id,
+        &signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "changes": [
+                {"symbol": "pricing::sym_alpha_one", "code": "def sym_alpha_one(x):\n    return x + 301\n"},
+                {"symbol": "pricing::sym_alpha_two", "code": "def sym_alpha_two(x):\n    return x + 302\n"},
+                {"symbol": "pricing::sym_alpha_three", "code": "def sym_alpha_three(x):\n    return x + 303\n"},
+                {"symbol": "pricing::sym_alpha_four", "code": "def sym_alpha_four(x):\n    return x + 304\n"},
+                {"symbol": "pricing::sym_alpha_five", "code": "def sym_alpha_five(x):\n    return x + 305\n"},
+                {"symbol": "pricing::sym_alpha_six", "code": "def sym_alpha_six(x):\n    return x + 306\n"},
+            ],
+            "intent": "Second oversize event after small event",
+        }),
+        "op-oversize-big-3",
+        &clock,
+    );
+    assert_eq!(big_edit_2["ok"], true, "{big_edit_2}");
+
+    match consumer.poll_batch(&client, &store_id, &signer, &*clock).unwrap() {
+        ServiceEventBatch::Events {
+            events,
+            has_more,
+            truncated,
+            ..
+        } => {
+            assert_eq!(events.len(), 1, "first small event must fit inside 1400B budget");
+            assert!(has_more && truncated);
+            assert_eq!(events[0]["frontier"], "F2");
+        }
+        other => panic!("expected first small event batch, got {other:?}"),
+    }
+
+    match consumer.poll_batch(&client, &store_id, &signer, &*clock).unwrap() {
+        ServiceEventBatch::ResetRequired {
+            reason:
+                CursorResetReason::EventExceedsByteBudget {
+                    required_bytes,
+                    max_bytes,
+                },
+            ..
+        } => {
+            assert_eq!(max_bytes, 1400);
+            assert!(required_bytes > 1400);
+            assert!(matches!(
+                consumer.state(),
+                ServiceConsumerState::Stale {
+                    reason: CursorResetReason::EventExceedsByteBudget { .. }
+                }
+            ));
+        }
+        other => panic!("expected EventExceedsByteBudget on second oversize event, got {other:?}"),
+    }
+    consumer.mark_reconciled();
+
+    let small_edit_after = sign_mcp_tool(
+        &client,
+        &store_id,
+        &signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "symbol": "pricing::sym_alpha_one",
+            "code": "def sym_alpha_one(x):\n    return x + 401\n",
+            "intent": "Post-recovery small edit",
+        }),
+        "op-oversize-small-4",
+        &clock,
+    );
+    assert_eq!(small_edit_after["ok"], true, "{small_edit_after}");
+
+    match consumer.poll_batch(&client, &store_id, &signer, &*clock).unwrap() {
+        ServiceEventBatch::Events { events, .. } => {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["frontier"], "F4");
+        }
+        other => panic!("expected post-recovery small event, got {other:?}"),
+    }
+
+    server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+}
+
+#[test]
+#[allow(clippy::similar_names)]
+fn restricted_subscriber_cannot_infer_hidden_counts_tokens_wire_seqs_or_hidden_goals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("keys");
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("repo-no-count-leak");
+
+    let (owner_key, store_id) = init_multi_module_repo(
+        &repo,
+        &key_home,
+        "owner",
+        &[
+            ("alpha.py", "def calcAlpha(x):\n    return x + 1\n"),
+            ("beta.py", "def secretBeta(y):\n    return y * 2\n"),
+        ],
+    );
+    let ca_key = ActorKeyPair::generate("priv-ca").unwrap();
+    let alpha_key = ActorKeyPair::generate("alpha-reader").unwrap();
+    let beta_key = ActorKeyPair::generate("beta-writer").unwrap();
+    let clock = Arc::new(ManualClock::new(real_now_unix()));
+    let now = clock.now_unix_secs();
+
+    let alpha_cert = sign_agent_cert(
+        &ca_key,
+        &alpha_key,
+        "alpha-priv-cert",
+        now,
+        CertScope {
+            allowed_modules: vec!["alpha".to_owned()],
+            allowed_read_modules: vec!["alpha".to_owned()],
+            allowed_tracks: vec!["*".to_owned()],
+            ..CertScope::default()
+        },
+    );
+    let beta_cert = sign_agent_cert(
+        &ca_key,
+        &beta_key,
+        "beta-priv-cert",
+        now,
+        CertScope {
+            allowed_modules: vec!["beta".to_owned()],
+            allowed_read_modules: vec!["beta".to_owned()],
+            allowed_tracks: vec!["*".to_owned()],
+            ..CertScope::default()
+        },
+    );
+
+    {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &repo,
+            None,
+            McpProfile::Full,
+            Some(key_home.clone()),
+        )
+        .unwrap();
+        ws.add_trusted_ca(&ca_key.public_only());
+        ws.register_public_key_agent(
+            "alpha-reader",
+            &alpha_key.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.register_public_key_agent(
+            "beta-writer",
+            &beta_key.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["beta".to_owned()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.persist_all().unwrap();
+    }
+
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.open_options.key_home_override = Some(key_home);
+    cfg.event_replay_capacity = 64;
+    let server = UserServiceServer::start(cfg).unwrap();
+
+    let owner_client = connect_client(&state_dir, "owner-priv-cli", "owner", &clock);
+    let alpha_client = connect_client(&state_dir, "alpha-priv-cli", "alpha-reader", &clock);
+    let beta_client = connect_client(&state_dir, "beta-priv-cli", "beta-writer", &clock);
+    let owner_signer = CallerSigner::human(owner_key.clone()).unwrap();
+    let alpha_signer = CallerSigner::agent(alpha_key, alpha_cert).unwrap();
+    let beta_signer = CallerSigner::agent(beta_key.clone(), beta_cert).unwrap();
+
+    let alpha_sub_before = alpha_client
+        .subscribe_filtered(&store_id, &alpha_signer, SubscriptionFilter::default(), &*clock)
+        .unwrap();
+    assert!(
+        alpha_sub_before.cursor_token.starts_with("ket-cur-v2."),
+        "restricted subscriber must receive sealed ket-cur-v2. token: {}",
+        alpha_sub_before.cursor_token
+    );
+    assert_eq!(alpha_sub_before.cursor.seq, 0);
+    assert_eq!(alpha_sub_before.earliest_available_seq, 0);
+    assert_eq!(alpha_sub_before.latest_seq, 0);
+    assert_eq!(alpha_sub_before.current_frontier, "scoped");
+
+    let decoded_envelope_bytes = B64_URL
+        .decode(
+            alpha_sub_before
+                .cursor_token
+                .strip_prefix("ket-cur-v2.")
+                .unwrap(),
+        )
+        .unwrap();
+    let decoded_envelope: Value = serde_json::from_slice(&decoded_envelope_bytes).unwrap();
+    assert!(decoded_envelope.get("seq").is_none());
+    assert!(decoded_envelope.get("storeSeq").is_none());
+    assert!(decoded_envelope.get("frontier").is_none());
+    assert!(decoded_envelope.get("streamEpoch").is_none());
+    assert!(decoded_envelope.get("scopeDigestSha256").is_none());
+
+    let forged_v1 = alpha_sub_before.cursor.encode_token().unwrap();
+    let forged_err = alpha_client
+        .resume_subscription(&store_id, &alpha_signer, forged_v1, None, &*clock)
+        .unwrap_err();
+    assert_eq!(
+        forged_err.code,
+        WorkspaceErrorCode::IntegrityError,
+        "re-encoding display cursor as ket-cur-v1. must fail closed"
+    );
+
+    let mut tampered_env = decoded_envelope;
+    let mut ct = B64_URL
+        .decode(tampered_env["c"].as_str().unwrap())
+        .unwrap();
+    ct[0] ^= 0xFF;
+    tampered_env["c"] = json!(B64_URL.encode(ct));
+    let tampered_v2 = format!(
+        "ket-cur-v2.{}",
+        B64_URL.encode(serde_json::to_vec(&tampered_env).unwrap())
+    );
+    let tamper_err = alpha_client
+        .resume_subscription(&store_id, &alpha_signer, tampered_v2, None, &*clock)
+        .unwrap_err();
+    assert_eq!(tamper_err.code, WorkspaceErrorCode::IntegrityError);
+
+    let owner_sub = owner_client
+        .subscribe(&store_id, &owner_signer, None, &*clock)
+        .unwrap();
+
+    let mut beta_patches = Vec::new();
+    for i in 1..=5 {
+        let res = sign_mcp_tool(
+            &beta_client,
+            &store_id,
+            &beta_signer,
+            &beta_key,
+            "ket_land",
+            json!({
+                "actorId": "beta-writer",
+                "symbol": "beta::secretBeta",
+                "code": format!("def secretBeta(y):\n    return y * {}\n", i + 2),
+                "intent": format!("Hidden beta edit {i}"),
+                "goalId": "goal_beta_hidden",
+            }),
+            &format!("op-hidden-beta-{i}"),
+            &clock,
+        );
+        assert_eq!(res["ok"], true, "{res}");
+        beta_patches.push(res["patchId"].as_str().unwrap().to_owned());
+    }
+    let complete_hidden_goal = sign_rpc_action_tool(
+        &owner_client,
+        &store_id,
+        &owner_signer,
+        &owner_key,
+        "ket_goal_complete",
+        json!({
+            "actorId": "owner",
+            "goalId": "goal_beta_hidden",
+            "summary": "Hidden beta goal done",
+        }),
+        "signature",
+        "op-hidden-goal-complete",
+        &clock,
+    );
+    assert_eq!(complete_hidden_goal["ok"], true, "{complete_hidden_goal}");
+
+    let ws_ctx = owner_client
+        .workspace_context(&store_id, &owner_signer, &*clock)
+        .unwrap();
+    let hidden_prop = sign_rpc_action_tool(
+        &owner_client,
+        &store_id,
+        &owner_signer,
+        &owner_key,
+        "ket_proposal_create",
+        json!({
+            "actorId": "owner",
+            "slug": "beta-hidden-proposal",
+            "baseTrack": ws_ctx.default_landing_track,
+            "patchIds": beta_patches,
+            "goalId": "goal_beta_hidden",
+            "complete": true,
+        }),
+        "signature",
+        "op-hidden-prop-create",
+        &clock,
+    );
+    assert_eq!(hidden_prop["ok"], true, "{hidden_prop}");
+
+    let owner_replay_after_hidden = owner_client
+        .resume_subscription(&store_id, &owner_signer, owner_sub.cursor_token, None, &*clock)
+        .unwrap();
+    let (owner_cursor_after_hidden, global_seq_after_hidden) = match owner_replay_after_hidden {
+        ResumeSubscriptionResponse::Replay {
+            latest_seq,
+            next_cursor_token,
+            ..
+        } => {
+            assert!(
+                latest_seq >= 15,
+                "expected >= 15 internal events from hidden beta activity, got {latest_seq}"
+            );
+            (next_cursor_token, latest_seq)
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected owner Replay, got {other:?}")
+        }
+    };
+
+    let alpha_after_only_hidden = alpha_client
+        .resume_subscription(
+            &store_id,
+            &alpha_signer,
+            alpha_sub_before.cursor_token.clone(),
+            None,
+            &*clock,
+        )
+        .unwrap();
+    let alpha_cursor_after_hidden = match &alpha_after_only_hidden {
+        ResumeSubscriptionResponse::Replay {
+            events,
+            next_cursor,
+            next_cursor_token,
+            has_more,
+            truncated,
+            earliest_available_seq,
+            latest_seq,
+        } => {
+            assert!(events.is_empty(), "only-hidden changes must emit 0 events: {events:?}");
+            assert_eq!(next_cursor.seq, 0, "next_cursor.seq must stay 0 after only-hidden changes");
+            assert_eq!(next_cursor.frontier, "scoped");
+            assert_eq!(*earliest_available_seq, 0);
+            assert_eq!(*latest_seq, 0, "latest_seq must stay 0 after only-hidden changes");
+            assert!(!*has_more && !*truncated);
+            assert!(next_cursor_token.starts_with("ket-cur-v2."));
+            assert_eq!(
+                next_cursor_token.len(),
+                alpha_sub_before.cursor_token.len(),
+                "padded sealed cursor token length must not leak internal seq growth"
+            );
+            let mut wire_val = serde_json::to_value(&alpha_after_only_hidden).unwrap();
+            wire_val["nextCursorToken"] = json!("<sealed>");
+            let wire = serde_json::to_string(&wire_val).unwrap();
+            assert!(!wire.contains("beta"), "must not leak beta: {wire}");
+            assert!(!wire.contains("goal_beta_hidden"), "must not leak hidden goalId: {wire}");
+            assert!(!wire.contains("\"F5\""), "must not leak global frontier F5: {wire}");
+            next_cursor_token.clone()
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected empty Replay after only-hidden changes, got {other:?}")
+        }
+    };
+
+    let alpha_fresh_sub = alpha_client
+        .subscribe_filtered(&store_id, &alpha_signer, SubscriptionFilter::default(), &*clock)
+        .unwrap();
+    assert_eq!(alpha_fresh_sub.cursor.seq, 0);
+    assert_eq!(alpha_fresh_sub.earliest_available_seq, 0);
+    assert_eq!(alpha_fresh_sub.latest_seq, 0);
+    assert_eq!(alpha_fresh_sub.current_frontier, "scoped");
+
+    let cross_edit = sign_mcp_tool(
+        &owner_client,
+        &store_id,
+        &owner_signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "changes": [
+                {"symbol": "alpha::calcAlpha", "code": "def calcAlpha(x):\n    return x + 50\n"},
+                {"symbol": "beta::secretBeta", "code": "def secretBeta(y):\n    return y * 50\n"},
+            ],
+            "intent": "Cross-module edit under hidden goal",
+            "goalId": "goal_cross_hidden",
+        }),
+        "op-cross-hidden-goal",
+        &clock,
+    );
+    assert_eq!(cross_edit["ok"], true, "{cross_edit}");
+
+    let complete_cross_goal = sign_rpc_action_tool(
+        &owner_client,
+        &store_id,
+        &owner_signer,
+        &owner_key,
+        "ket_goal_complete",
+        json!({
+            "actorId": "owner",
+            "goalId": "goal_cross_hidden",
+            "summary": "Cross-module goal done",
+        }),
+        "signature",
+        "op-cross-goal-complete",
+        &clock,
+    );
+    assert_eq!(complete_cross_goal["ok"], true, "{complete_cross_goal}");
+
+    let owner_cross_events = match owner_client
+        .resume_subscription(&store_id, &owner_signer, owner_cursor_after_hidden, None, &*clock)
+        .unwrap()
+    {
+        ResumeSubscriptionResponse::Replay { events, .. } => events,
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected owner Replay for cross edit, got {other:?}")
+        }
+    };
+    let owner_sym_ev = owner_cross_events
+        .iter()
+        .find(|ev| ev["type"] == "symbol.changed")
+        .unwrap();
+    let owner_sym_internal_id = owner_sym_ev["eventId"].as_str().unwrap().to_owned();
+    assert!(owner_sym_ev["seq"].as_u64().unwrap() > global_seq_after_hidden);
+
+    let alpha_cross_resp = alpha_client
+        .resume_subscription(
+            &store_id,
+            &alpha_signer,
+            alpha_cursor_after_hidden.clone(),
+            None,
+            &*clock,
+        )
+        .unwrap();
+    let (alpha_cursor_after_cross, alpha_sym_scoped_id) = match &alpha_cross_resp {
+        ResumeSubscriptionResponse::Replay {
+            events,
+            next_cursor,
+            next_cursor_token,
+            earliest_available_seq,
+            latest_seq,
+            ..
+        } => {
+            assert!(!events.is_empty());
+            for (idx, ev) in events.iter().enumerate() {
+                let expected_seq = (idx as u64) + 1;
+                assert_eq!(
+                    ev["seq"].as_u64(),
+                    Some(expected_seq),
+                    "restricted wire event seq must be caller-local 1..=N, not global: {events:?}"
+                );
+                assert_eq!(ev["frontier"], "scoped");
+                assert!(
+                    ev.get("goalId").is_none() && ev["payload"].get("goalId").is_none(),
+                    "cross-module goal touching restricted beta must be stripped: {ev}"
+                );
+            }
+            assert_eq!(next_cursor.seq, events.len() as u64);
+            assert_eq!(*earliest_available_seq, 0);
+            assert_eq!(*latest_seq, events.len() as u64);
+            let sym_ev = events
+                .iter()
+                .find(|ev| ev["type"] == "symbol.changed")
+                .unwrap();
+            let scoped_id = sym_ev["eventId"].as_str().unwrap().to_owned();
+            assert_ne!(
+                scoped_id, owner_sym_internal_id,
+                "restricted subscriber must receive caller-scoped opaque eventId, not internal eventId"
+            );
+            let mut wire_val = serde_json::to_value(&alpha_cross_resp).unwrap();
+            wire_val["nextCursorToken"] = json!("<sealed>");
+            let wire = serde_json::to_string(&wire_val).unwrap();
+            assert!(!wire.contains("goal_cross_hidden"), "leaked cross hidden goalId: {wire}");
+            assert!(!wire.contains("goal_beta_hidden"), "leaked beta hidden goalId: {wire}");
+            assert!(!wire.contains("secretBeta"), "leaked beta symbol: {wire}");
+            assert!(!wire.contains("\"F6\""), "leaked global frontier F6: {wire}");
+            (next_cursor_token.clone(), scoped_id)
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected Replay for alpha cross edit, got {other:?}")
+        }
+    };
+
+    match alpha_client
+        .resume_subscription(
+            &store_id,
+            &alpha_signer,
+            alpha_cursor_after_hidden,
+            None,
+            &*clock,
+        )
+        .unwrap()
+    {
+        ResumeSubscriptionResponse::Replay { events, .. } => {
+            let sym_ev = events
+                .iter()
+                .find(|ev| ev["type"] == "symbol.changed")
+                .unwrap();
+            assert_eq!(
+                sym_ev["eventId"].as_str(),
+                Some(alpha_sym_scoped_id.as_str()),
+                "replaying same sealed cursor must yield deterministic caller-scoped eventId"
+            );
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected deterministic replay, got {other:?}")
+        }
+    }
+
+    let alpha_pub_edit = sign_mcp_tool(
+        &owner_client,
+        &store_id,
+        &owner_signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "symbol": "alpha::calcAlpha",
+            "code": "def calcAlpha(x):\n    return x + 51\n",
+            "intent": "Alpha-only edit under alpha goal",
+            "goalId": "goal_alpha_visible",
+        }),
+        "op-alpha-visible-goal",
+        &clock,
+    );
+    assert_eq!(alpha_pub_edit["ok"], true, "{alpha_pub_edit}");
+    let complete_alpha_goal = sign_rpc_action_tool(
+        &owner_client,
+        &store_id,
+        &owner_signer,
+        &owner_key,
+        "ket_goal_complete",
+        json!({
+            "actorId": "owner",
+            "goalId": "goal_alpha_visible",
+            "summary": "Alpha goal complete",
+        }),
+        "signature",
+        "op-alpha-visible-goal-complete",
+        &clock,
+    );
+    assert_eq!(complete_alpha_goal["ok"], true, "{complete_alpha_goal}");
+
+    match alpha_client
+        .resume_subscription(&store_id, &alpha_signer, alpha_cursor_after_cross, None, &*clock)
+        .unwrap()
+    {
+        ResumeSubscriptionResponse::Replay { events, .. } => {
+            assert!(
+                events.iter().any(|ev| {
+                    ev["type"] == "symbol.changed" && ev["goalId"] == "goal_alpha_visible"
+                }),
+                "alpha-only goal must remain visible to alpha subscriber: {events:?}"
+            );
+            assert!(
+                events.iter().any(|ev| {
+                    ev["type"] == "goal.updated" && ev["goalId"] == "goal_alpha_visible"
+                }),
+                "alpha-only goal.updated must be delivered to alpha subscriber: {events:?}"
+            );
+        }
+        other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
+            panic!("expected alpha-only goal Replay, got {other:?}")
+        }
+    }
+
+    let alpha_changes = alpha_client
+        .call_tool(
+            &store_id,
+            &alpha_signer,
+            None,
+            "ket_changes",
+            json!({
+                "actorId": "alpha-reader",
+                "includeSnapshot": true,
+            }),
+            &*clock,
+        )
+        .unwrap();
+    assert_eq!(alpha_changes["ok"], true, "{alpha_changes}");
+    let mcp_wire = serde_json::to_string(&alpha_changes).unwrap();
+    assert!(mcp_wire.contains("alpha::calcAlpha"));
+    assert!(!mcp_wire.contains("secretBeta"));
+    assert!(!mcp_wire.contains("goal_beta_hidden"));
+    assert!(!mcp_wire.contains("goal_cross_hidden"));
+
+    server
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+
+    let state_dir_evict = tmp.path().join("state-evict");
+    let mut cfg_evict = UserServiceConfig::new(&state_dir_evict);
+    cfg_evict.clock = clock.clone();
+    cfg_evict.open_options.key_home_override = Some(tmp.path().join("keys"));
+    cfg_evict.event_replay_capacity = 4;
+    let server_evict = UserServiceServer::start(cfg_evict).unwrap();
+    let alpha_cli_ev = connect_client(&state_dir_evict, "alpha-ev-cli", "alpha-reader", &clock);
+    let beta_cli_ev = connect_client(&state_dir_evict, "beta-ev-cli", "beta-writer", &clock);
+
+    let sub_ev = alpha_cli_ev
+        .subscribe_filtered(&store_id, &alpha_signer, SubscriptionFilter::default(), &*clock)
+        .unwrap();
+    for i in 1..=5 {
+        let res = sign_mcp_tool(
+            &beta_cli_ev,
+            &store_id,
+            &beta_signer,
+            &beta_key,
+            "ket_land",
+            json!({
+                "actorId": "beta-writer",
+                "symbol": "beta::secretBeta",
+                "code": format!("def secretBeta(y):\n    return y * {}\n", 80 + i),
+                "intent": format!("Hidden churn eviction {i}"),
+            }),
+            &format!("op-evict-hidden-{i}"),
+            &clock,
+        );
+        assert_eq!(res["ok"], true, "{res}");
+    }
+
+    let cross_actor_err = beta_cli_ev
+        .resume_subscription(
+            &store_id,
+            &beta_signer,
+            sub_ev.cursor_token.clone(),
+            None,
+            &*clock,
+        )
+        .unwrap_err();
+    assert_eq!(cross_actor_err.code, WorkspaceErrorCode::PermissionDenied);
+
+    let evict_resp = alpha_cli_ev
+        .resume_subscription(&store_id, &alpha_signer, sub_ev.cursor_token, None, &*clock)
+        .unwrap();
+    let fresh_after_evict = match &evict_resp {
+        ResumeSubscriptionResponse::ResetRequired {
+            reason:
+                CursorResetReason::WindowEvicted {
+                    requested_seq,
+                    earliest_available_seq: r_ear,
+                    latest_seq: r_lat,
+                },
+            current_frontier,
+            earliest_available_seq,
+            latest_seq,
+            fresh_cursor,
+            fresh_cursor_token,
+        } => {
+            assert_eq!(*requested_seq, 0);
+            assert_eq!(*r_ear, 0);
+            assert_eq!(*r_lat, 0);
+            assert_eq!(current_frontier, "scoped");
+            assert_eq!(*earliest_available_seq, 0);
+            assert_eq!(*latest_seq, 0);
+            assert_eq!(fresh_cursor.seq, 0);
+            assert_eq!(fresh_cursor.frontier, "scoped");
+            assert!(fresh_cursor_token.starts_with("ket-cur-v2."));
+            fresh_cursor_token.clone()
+        }
+        other => panic!("expected redacted WindowEvicted reset, got {other:?}"),
+    };
+
+    let epoch_before_restart = server_evict.descriptor().service_epoch;
+    server_evict
+        .begin_drain_and_wait(DrainReason::Restart, BoundedWaitPolicy::default())
+        .unwrap();
+    server_evict
+        .stop_intentionally(BoundedWaitPolicy::default())
+        .unwrap();
+
+    let mut cfg_evict_2 = UserServiceConfig::new(&state_dir_evict);
+    cfg_evict_2.clock = clock.clone();
+    cfg_evict_2.open_options.key_home_override = Some(tmp.path().join("keys"));
+    cfg_evict_2.event_replay_capacity = 4;
+    let server_evict_2 = UserServiceServer::start(cfg_evict_2).unwrap();
+    let epoch_after_restart = server_evict_2.descriptor().service_epoch;
+    assert!(epoch_after_restart > epoch_before_restart);
+    let alpha_cli_ev_2 =
+        connect_client(&state_dir_evict, "alpha-ev-cli-2", "alpha-reader", &clock);
+    match alpha_cli_ev_2
+        .resume_subscription(&store_id, &alpha_signer, fresh_after_evict, None, &*clock)
+        .unwrap()
+    {
+        ResumeSubscriptionResponse::ResetRequired {
+            reason:
+                CursorResetReason::EpochRolledOver {
+                    previous_service_epoch,
+                    current_service_epoch,
+                    previous_frontier,
+                    ..
+                },
+            current_frontier,
+            earliest_available_seq,
+            latest_seq,
+            fresh_cursor,
+            fresh_cursor_token,
+        } => {
+            assert_eq!(previous_service_epoch, epoch_before_restart);
+            assert_eq!(current_service_epoch, epoch_after_restart);
+            assert_eq!(previous_frontier, "scoped");
+            assert_eq!(current_frontier, "scoped");
+            assert_eq!(earliest_available_seq, 0);
+            assert_eq!(latest_seq, 0);
+            assert_eq!(fresh_cursor.seq, 0);
+            assert!(fresh_cursor_token.starts_with("ket-cur-v2."));
+        }
+        other => panic!("expected redacted EpochRolledOver reset across restart, got {other:?}"),
+    }
+
+    server_evict_2
+        .disable_and_release(BoundedWaitPolicy::default())
+        .unwrap();
+}
+
+#[test]
+fn offline_proposal_and_verification_transitions_on_reload_emit_explicit_gap_reset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key_home = tmp.path().join("keys");
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("repo-offline-gap");
+
+    let (owner_key, store_id) = init_multi_module_repo(
+        &repo,
+        &key_home,
+        "owner",
+        &[("pricing.py", "def calcPrice(x):\n    return x + 1\n")],
+    );
+    let signer = CallerSigner::human(owner_key.clone()).unwrap();
+
+    let clock = Arc::new(ManualClock::new(real_now_unix()));
+    let mut cfg = UserServiceConfig::new(&state_dir);
+    cfg.clock = clock.clone();
+    cfg.open_options.key_home_override = Some(key_home.clone());
+    cfg.host_policy = HostEvictionPolicy::default();
+    cfg.host_policy.workspace.idle_unload_after = Duration::from_secs(30);
+    cfg.host_policy.workspace.min_residency_after_wake = Duration::from_secs(5);
+    let server = UserServiceServer::start(cfg).unwrap();
+    let client = connect_client(&state_dir, "offline-gap-cli", "owner", &clock);
+
+    let ws_ctx = client.workspace_context(&store_id, &signer, &*clock).unwrap();
+    let base_track = ws_ctx.default_landing_track;
+
+    let edit1 = sign_mcp_tool(
+        &client,
+        &store_id,
+        &signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "symbol": "pricing::calcPrice",
+            "code": "def calcPrice(x):\n    return x + 2\n",
+            "intent": "Seed patch for offline proposal/verification tests",
+        }),
+        "op-offline-seed-1",
+        &clock,
+    );
+    assert_eq!(edit1["ok"], true, "{edit1}");
+    let seed_patch_id = edit1["patchId"].as_str().unwrap().to_owned();
+
+    let mut prop_ver_consumer = ServiceEventConsumer::new(SubscriptionFilter {
+        categories: BTreeSet::from([
+            SemanticEventCategory::Proposal,
+            SemanticEventCategory::Verification,
+        ]),
+        ..SubscriptionFilter::default()
+    });
+    prop_ver_consumer
+        .subscribe(&client, &store_id, &signer, &*clock)
+        .unwrap();
+
+    let mcp_snap = client
+        .call_tool(
+            &store_id,
+            &signer,
+            None,
+            "ket_changes",
+            json!({ "actorId": "owner", "includeSnapshot": true }),
+            &*clock,
+        )
+        .unwrap();
+    let mcp_cursor_before_offline = mcp_snap["cursor"].as_str().unwrap().to_owned();
+
+    clock.advance(Duration::from_secs(60));
+    let sweep1 = server.sweep_idle();
+    assert!(!sweep1.unloaded_stores.is_empty());
+    assert_eq!(server.status_report().host.resident_count, 0);
+
+    {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &repo,
+            None,
+            McpProfile::Full,
+            Some(key_home.clone()),
+        )
+        .unwrap();
+        let mut args = json!({
+            "actorId": "owner",
+            "slug": "offline-created-proposal",
+            "baseTrack": base_track,
+            "patchIds": [seed_patch_id],
+            "complete": false,
+            "prepareOnly": true,
+        });
+        let prep = ws.call_tool("ket_proposal_create", &args).unwrap();
+        assert_eq!(prep["ok"], true, "{prep}");
+        let sig = ket_daemon::workspace::sign_rpc_action(
+            "ket_proposal_create",
+            prep["workspaceId"].as_str().unwrap(),
+            prep["frontier"].as_str().unwrap(),
+            &owner_key,
+            &prep["target"],
+            prep["nonce"].as_str().unwrap(),
+            prep["timestamp"].as_u64().unwrap(),
+        )
+        .unwrap();
+        args["prepareOnly"] = json!(false);
+        args["nonce"] = prep["nonce"].clone();
+        args["timestamp"] = prep["timestamp"].clone();
+        args["signature"] = json!(sig);
+        let created = ws.call_tool("ket_proposal_create", &args).unwrap();
+        assert_eq!(created["ok"], true, "{created}");
+    }
+
+    match prop_ver_consumer
+        .poll_batch(&client, &store_id, &signer, &*clock)
+        .unwrap()
+    {
+        ServiceEventBatch::ResetRequired {
+            reason: CursorResetReason::OfflineGap,
+            ..
+        } => {
+            assert!(matches!(
+                prop_ver_consumer.state(),
+                ServiceConsumerState::Stale {
+                    reason: CursorResetReason::OfflineGap
+                }
+            ));
+        }
+        other => panic!(
+            "offline proposal transition while unloaded must emit OfflineGap reset, got {other:?}"
+        ),
+    }
+    prop_ver_consumer.mark_reconciled();
+
+    let mcp_after_offline = client
+        .call_tool(
+            &store_id,
+            &signer,
+            None,
+            "ket_changes",
+            json!({
+                "actorId": "owner",
+                "sinceCursor": mcp_cursor_before_offline,
+            }),
+            &*clock,
+        )
+        .unwrap();
+    assert_eq!(mcp_after_offline["stale"], true, "{mcp_after_offline}");
+    assert_eq!(
+        mcp_after_offline["resetRequired"], true,
+        "{mcp_after_offline}"
+    );
+    assert_eq!(
+        mcp_after_offline["resetReason"], "stream_reset",
+        "{mcp_after_offline}"
+    );
+
+    clock.advance(Duration::from_secs(60));
+    let sweep2 = server.sweep_idle();
+    assert!(!sweep2.unloaded_stores.is_empty());
+    assert_eq!(server.status_report().host.resident_count, 0);
+
+    {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &repo,
+            None,
+            McpProfile::Full,
+            Some(key_home.clone()),
+        )
+        .unwrap();
+        ws.finality
+            .settle_with_reason(&seed_patch_id, "Offline verifier re-settled patch");
+        ws.persist_all().unwrap();
+    }
+
+    match prop_ver_consumer
+        .poll_batch(&client, &store_id, &signer, &*clock)
+        .unwrap()
+    {
+        ServiceEventBatch::ResetRequired {
+            reason: CursorResetReason::OfflineGap,
+            ..
+        } => {}
+        other => panic!(
+            "offline finality/verification transition while unloaded must emit OfflineGap reset, got {other:?}"
+        ),
+    }
+    prop_ver_consumer.mark_reconciled();
+
+    clock.advance(Duration::from_secs(600));
+    let sweep3 = server.sweep_idle();
+    assert!(!sweep3.unloaded_stores.is_empty());
+    assert_eq!(server.status_report().host.resident_count, 0);
+
+    {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &repo,
+            None,
+            McpProfile::Full,
+            Some(key_home),
+        )
+        .unwrap();
+        ws.quarantined_patches.push(ket_daemon::QuarantinedPatch {
+            patch_id: "p_offline_quarantined".to_owned(),
+            author: "owner".to_owned(),
+            reason: "offline verification quarantine".to_owned(),
+            quarantined_at: clock.now_unix_secs(),
+        });
+        ws.persist_all().unwrap();
+    }
+
+    match prop_ver_consumer
+        .poll_batch(&client, &store_id, &signer, &*clock)
+        .unwrap()
+    {
+        ServiceEventBatch::ResetRequired {
+            reason: CursorResetReason::OfflineGap,
+            ..
+        } => {}
+        other => panic!(
+            "offline quarantined patch while unloaded must emit OfflineGap reset, got {other:?}"
+        ),
+    }
+    prop_ver_consumer.mark_reconciled();
+
+    let edit_after_recovery = sign_mcp_tool(
+        &client,
+        &store_id,
+        &signer,
+        &owner_key,
+        "ket_land",
+        json!({
+            "actorId": "owner",
+            "symbol": "pricing::calcPrice",
+            "code": "def calcPrice(x):\n    return x + 99\n",
+            "intent": "Post-offline-gap online commit",
+        }),
+        "op-offline-after-recovery",
+        &clock,
+    );
+    assert_eq!(edit_after_recovery["ok"], true, "{edit_after_recovery}");
+
+    match prop_ver_consumer
+        .poll_batch(&client, &store_id, &signer, &*clock)
+        .unwrap()
+    {
+        ServiceEventBatch::Events { events, .. } => {
+            assert!(
+                events.iter().any(|ev| ev["type"] == "finality.settled"),
+                "consumer must resume cleanly after OfflineGap recovery: {events:?}"
+            );
+        }
+        other => panic!("expected online Replay after OfflineGap recovery, got {other:?}"),
     }
 
     server

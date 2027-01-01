@@ -424,6 +424,42 @@ fn serialize_node_item(
     Some(item)
 }
 
+fn goal_permitted_for_policy(
+    view: &Snapshot,
+    goal_id: &str,
+    pol: &CapabilityPolicy,
+) -> bool {
+    let Some(goal) = view
+        .goals
+        .as_array()
+        .and_then(|arr| arr.iter().find(|g| g["goalId"].as_str() == Some(goal_id)))
+    else {
+        return allows_pattern(&pol.allowed_read_modules, "*");
+    };
+    if let Some(pids) = goal["patchIds"].as_array() {
+        for pid in pids.iter().filter_map(Value::as_str) {
+            if let Some(targets) = view.patch_targets.get(pid) {
+                for nid in targets {
+                    if let Some(node) = view.graph.get_node(nid) {
+                        if classify_node_read_access(node, Some(pol)) == NodeReadAccess::Denied {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if allows_pattern(&pol.allowed_read_modules, "*") {
+        return true;
+    }
+    goal["affectedModules"].as_array().is_some_and(|mods| {
+        !mods.is_empty()
+            && mods
+                .iter()
+                .all(|m| m.as_str().is_some_and(|s| pol.allows_read_module(s)))
+    })
+}
+
 fn record_permitted_for_policy(
     record: &EventRecord,
     view: &Snapshot,
@@ -433,6 +469,20 @@ fn record_permitted_for_policy(
     let Some(pol) = policy else {
         return true;
     };
+    if record.event.event_type == event_types::GOAL_UPDATED {
+        let gids: Vec<&str> = record
+            .event
+            .payload
+            .get("goalIds")
+            .and_then(Value::as_array)
+            .map_or_else(
+                || record.scope.touched_goal_ids.iter().map(String::as_str).collect(),
+                |arr| arr.iter().filter_map(Value::as_str).collect(),
+            );
+        return gids
+            .iter()
+            .any(|gid| goal_permitted_for_policy(view, gid, pol));
+    }
     if record.event.event_type == event_types::LENS_DRIFT {
         if let (Some(owner), Some(caller)) = (record.event.actor_id.as_deref(), caller_actor_id) {
             if owner == caller {
@@ -488,8 +538,25 @@ fn sanitize_event_for_policy(
     policy: Option<&CapabilityPolicy>,
 ) -> Value {
     let mut payload = record.event.payload.clone();
+    let mut visible_goal_id = record.event.goal_id.clone();
     if let Some(pol) = policy {
+        if let Some(ref gid) = visible_goal_id {
+            if !goal_permitted_for_policy(view, gid, pol) {
+                visible_goal_id = None;
+            }
+        }
         if let Some(obj) = payload.as_object_mut() {
+            if let Some(raw_gid) = obj.get("goalId").and_then(Value::as_str).map(str::to_owned) {
+                if !goal_permitted_for_policy(view, &raw_gid, pol) {
+                    obj.remove("goalId");
+                }
+            }
+            if let Some(gids) = obj.get_mut("goalIds").and_then(Value::as_array_mut) {
+                gids.retain(|v| {
+                    v.as_str()
+                        .is_some_and(|gid| goal_permitted_for_policy(view, gid, pol))
+                });
+            }
             if let Some(syms) = obj.get_mut("affectedSymbols").and_then(Value::as_array_mut) {
                 syms.retain(|v| {
                     v.as_str().is_some_and(|nid| {
@@ -525,7 +592,7 @@ fn sanitize_event_for_policy(
         "type": record.event.event_type,
         "timestampUnixSecs": record.event.timestamp_unix_secs,
         "actorId": record.event.actor_id,
-        "goalId": record.event.goal_id,
+        "goalId": visible_goal_id,
         "frontier": record.scope.frontier,
         "payload": payload,
     })
@@ -688,6 +755,11 @@ fn build_scoped_status(
         .collect();
 
     let goal_view = scope.goal_id.as_deref().and_then(|gid| {
+        if let Some(pol) = policy {
+            if !goal_permitted_for_policy(view, gid, pol) {
+                return None;
+            }
+        }
         view.goals
             .as_array()
             .and_then(|arr| arr.iter().find(|g| g["goalId"].as_str() == Some(gid)))

@@ -4,8 +4,8 @@
 //! [`StoreRequestBinding`] resolution, `begin_or_reconcile_with_workspace`, and bound cursors).
 
 use super::events::{
-    capture_committed_workspace, enforce_subscription_filter_scope, resume_bounded_events,
-    StoreEventStream,
+    capture_committed_workspace, enforce_subscription_filter_scope, issue_subscription_response,
+    resume_bounded_events, StoreEventStream,
 };
 use super::legacy::transition_legacy_daemon;
 use super::mcp_scope::{
@@ -16,7 +16,7 @@ use super::mcp_scope::{
 };
 use super::operations::{
     classify_service_operation, operation_records_receipt, DryCheckRequest, LandSubmitRequest,
-    McpToolCallRequest, RegisterStoreResponse, SubscribeRequest, SubscribeResponse, OP_GOAL_POLICY,
+    McpToolCallRequest, RegisterStoreResponse, SubscribeRequest, OP_GOAL_POLICY,
     OP_LENS_CLOSE, OP_LENS_INSPECT, OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH,
     OP_LENS_LAND_PREPARE, OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LIST, OP_LENS_OPEN,
     OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
@@ -46,7 +46,7 @@ use crate::server::{
 use crate::service_ipc::{
     compute_payload_digest_sha512, compute_subscription_scope_digest_for_filter,
     AgentAccessRequest, AgentAuthorizer, AuthenticatedRequestContext, BeginMutationDecision,
-    BoundServiceRequest, BoundSubscriptionCursor, CallerCredential, CanonicalStoreIdentity,
+    BoundServiceRequest, CallerCredential, CanonicalStoreIdentity, DecodedCursorToken,
     DurableReceiptStore, MutationReceipt, MutationReceiptStatus, NonceReplayWindow,
     ReceiptLookupKey, ReconcileReceiptRequest, ReconciliationOutcome, ResumeSubscriptionRequest,
     ResumeSubscriptionResponse, ServerOperationPolicy, ServiceIpcHandler, StoreRequestBinding,
@@ -1352,25 +1352,40 @@ impl UserServiceHandler {
                     ctx.verified_caller.effective_policy_fingerprint(),
                     &effective_filter,
                 )?;
-                let (stream_epoch, earliest, latest, frontier) =
-                    self.sync_store_events_from_workspace(&ctx.store, ws)?;
-                let cursor = BoundSubscriptionCursor::issue(
-                    &mac_key,
-                    &ctx.store.workspace_id,
-                    ctx.service_epoch,
-                    &stream_epoch,
-                    verified_actor,
-                    scope_digest,
-                    latest,
-                    frontier.clone(),
-                )?;
-                let cursor_token = cursor.encode_token()?;
-                let resp = SubscribeResponse {
-                    cursor_token,
-                    cursor,
-                    current_frontier: frontier,
-                    earliest_available_seq: earliest,
-                    latest_seq: latest,
+                let capture = capture_committed_workspace(ws)?;
+                let frontier = capture.snapshot.frontier.clone();
+                let store_key =
+                    CanonicalStoreId::local(ctx.store.canonical_store_root.clone()).as_key();
+                let resp = {
+                    let mut streams = self
+                        .store_streams
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !streams.contains_key(&store_key) {
+                        let loaded = StoreEventStream::open_or_load(
+                            &ctx.store.canonical_store_root,
+                            &ctx.store.workspace_id,
+                            self.event_replay_capacity,
+                        )?;
+                        streams.insert(store_key.clone(), loaded);
+                    }
+                    let stream = streams.get_mut(&store_key).ok_or_else(|| {
+                        WorkspaceError::general("Store event stream missing after initialization")
+                    })?;
+                    let _ = stream.sync_committed_state(capture, self.clock.as_ref())?;
+                    let (stream_epoch, earliest, latest) = stream.cursor_window();
+                    issue_subscription_response(
+                        &mac_key,
+                        &ctx.store.workspace_id,
+                        ctx.service_epoch,
+                        &stream_epoch,
+                        &ctx.verified_caller,
+                        &scope_digest,
+                        earliest,
+                        latest,
+                        frontier,
+                        stream.last_snapshot(),
+                    )?
                 };
                 let val = serde_json::to_value(resp)
                     .map_err(|e| WorkspaceError::general(format!("Encode subscribe response: {e}")))?;
@@ -1698,7 +1713,7 @@ impl ServiceIpcHandler for UserServiceHandler {
         request: &ResumeSubscriptionRequest,
         cursor_mac_key: &[u8; 32],
     ) -> WorkspaceResult<ResumeSubscriptionResponse> {
-        let cursor = BoundSubscriptionCursor::decode_token(&request.cursor_token)?;
+        let cursor = DecodedCursorToken::parse(&request.cursor_token)?;
         let effective_filter = SubscriptionFilter::effective_with_legacy_module(
             request.filter.as_ref(),
             request.module_filter.as_deref(),

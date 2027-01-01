@@ -7,12 +7,15 @@
 //! `.ket/service-events.lock`) mirrored into the store's MCP [`EventHub`] with identical
 //! `streamEpoch`, monotonic `seq`, and stable `eventId` values.
 
+use super::operations::SubscribeResponse;
 use super::paths::refuse_symlink;
 use crate::server::{EventHub, EventRecord, EventScopeMetadata, LifecycleClock, Snapshot};
 use crate::service_ipc::{
-    compute_subscription_scope_digest_for_filter, plan_bound_cursor_resume, BoundSubscriptionCursor,
-    CursorResetReason, CursorResumeContext, CursorResumeDecision, ResumeSubscriptionResponse,
-    SemanticEventCategory, SubscriptionFilter, VerifiedCallerAuthority,
+    compute_subscription_scope_digest_for_filter, encode_sealed_cursor_token,
+    plan_bound_cursor_resume, validate_caller_id, validate_workspace_id, BoundSubscriptionCursor,
+    CursorResetReason, CursorResumeContext, CursorResumeDecision, DecodedCursorToken,
+    ResumeSubscriptionResponse, SealedCursorPayload, SemanticEventCategory, SubscriptionFilter,
+    VerifiedCallerAuthority,
 };
 use crate::workspace::{
     classify_node_read_access, compute_lens_drift, effective_file_path, finality_events,
@@ -21,8 +24,8 @@ use crate::workspace::{
 };
 use crate::{WorkspaceError, WorkspaceResult};
 use ket_core::{
-    event_types, EdgeKind, EventReplayBuffer, FrontierId, KetEvent, NodeId, SemanticGraph,
-    SemanticNode, KET_EVENT_SCHEMA_VERSION,
+    event_types, finality_event_type, EdgeKind, EventReplayBuffer, FrontierId, KetEvent, NodeId,
+    ReplayPlan, SemanticGraph, SemanticNode, KET_EVENT_SCHEMA_VERSION,
 };
 use ket_crypto::persistence::write_private;
 use ket_crypto::{allows_pattern, fast_sha256, CapabilityPolicy, CertScope};
@@ -53,6 +56,7 @@ pub const MAX_RESUME_MAX_BYTES: usize = 512_000;
 const SERVICE_EVENTS_FILE: &str = "service-events.json";
 const SERVICE_EVENTS_LOCK: &str = "service-events.lock";
 const LENS_MANIFEST_REL: &str = ".ket-lens/manifest.json";
+const SCOPED_FRONTIER_LABEL: &str = "scoped";
 
 /// Compute a stable opaque lens identifier (`lens_<16 hex>`) that never leaks host paths.
 pub fn opaque_lens_id(workspace_id: &str, canonical_lens_path: &Path) -> String {
@@ -164,6 +168,37 @@ pub struct StoredDependencyChange {
     pub manifest_name: Option<String>,
 }
 
+/// Per-goal access metadata stored on events so restricted subscribers never learn hidden
+/// `goalId` values or metadata for Goals touching restricted modules or opaque nodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredGoalAccess {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub affected_modules: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_access: Vec<StoredNodeAccess>,
+}
+
+impl StoredGoalAccess {
+    fn permitted_for(&self, policy: &CapabilityPolicy, cert_scope: Option<&CertScope>) -> bool {
+        let all_nodes_ok = self
+            .node_access
+            .iter()
+            .all(|na| na.permitted_for(policy, cert_scope));
+        if !all_nodes_ok {
+            return false;
+        }
+        if caller_has_wildcard_read(policy, cert_scope) {
+            return true;
+        }
+        !self.affected_modules.is_empty()
+            && self
+                .affected_modules
+                .iter()
+                .all(|m| module_readable_by_caller(policy, cert_scope, m))
+    }
+}
+
 /// Serializable per-event scope metadata persisted alongside each [`StoredSemanticEvent`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -182,6 +217,8 @@ pub struct StoredEventScope {
     pub touched_tracks: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub touched_goal_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub goal_access: BTreeMap<String, StoredGoalAccess>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub touched_proposals: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -204,6 +241,8 @@ pub struct StoredEventScope {
     pub history_rewritten: bool,
     #[serde(default)]
     pub access_changed: bool,
+    #[serde(default)]
+    pub offline_gap: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub confidentiality_touched_modules: BTreeSet<String>,
     #[serde(default)]
@@ -278,6 +317,103 @@ impl StoredSemanticEvent {
     }
 }
 
+/// Persisted committed-state watermarks checked on store reload.
+///
+/// Detects offline proposal, verification, finality, goal, superposition, track, or release
+/// transitions that cannot be losslessly reconstructed without an explicit gap reset.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedStateWatermarks {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposals_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracks_topology_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_journal_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finality_digests: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantined_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goals_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superpositions_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_patches_digest: Option<String>,
+}
+
+impl PersistedStateWatermarks {
+    fn from_snapshot(snap: &Snapshot) -> Self {
+        let proposals_val = json!({
+            "proposals": snap.tracks["proposals"],
+            "emittedEvents": snap.tracks["emittedEvents"],
+            "feedbackCount": snap.proposal_feedback_count,
+        });
+        let tracks_topology_val = json!({
+            "defaultLanding": snap.tracks["defaultLanding"],
+            "defaultProposalBase": snap.tracks["defaultProposalBase"],
+            "tracks": snap.tracks["tracks"].as_array().map(|arr| {
+                arr.iter()
+                    .map(|t| {
+                        json!({
+                            "name": t["name"],
+                            "requireApproval": t["requireApproval"],
+                            "integrateFrom": t["integrateFrom"],
+                            "downstreamTracks": t["downstreamTracks"],
+                            "minVerificationTier": t["minVerificationTier"],
+                            "allowedBuilderIds": t["allowedBuilderIds"],
+                            "secretScope": t["secretScope"],
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        });
+        let mut finality_digests = BTreeMap::new();
+        for (pid, rec) in &snap.finality.records {
+            finality_digests.insert(pid.clone(), digest_serializable(rec));
+        }
+        let superpositions_val = json!({
+            "activeSuperpositions": snap.active_superpositions,
+            "activeCausalConflicts": snap.active_causal_conflicts,
+            "escalations": snap.escalations,
+        });
+        Self {
+            proposals_digest: Some(digest_serializable(&proposals_val)),
+            tracks_topology_digest: Some(digest_serializable(&tracks_topology_val)),
+            proposal_journal_digest: Some(digest_serializable(&snap.proposal_journal_events)),
+            finality_digests: Some(finality_digests),
+            quarantined_digest: Some(digest_serializable(&snap.quarantined_patches)),
+            goals_digest: Some(digest_serializable(&snap.goals)),
+            superpositions_digest: Some(digest_serializable(&superpositions_val)),
+            releases_digest: Some(digest_serializable(&snap.releases)),
+            pending_patches_digest: Some(digest_serializable(&snap.pending_patch_ids)),
+        }
+    }
+
+    const fn is_complete(&self) -> bool {
+        self.proposals_digest.is_some()
+            && self.tracks_topology_digest.is_some()
+            && self.proposal_journal_digest.is_some()
+            && self.finality_digests.is_some()
+            && self.quarantined_digest.is_some()
+            && self.goals_digest.is_some()
+            && self.superpositions_digest.is_some()
+            && self.releases_digest.is_some()
+            && self.pending_patches_digest.is_some()
+    }
+}
+
+fn digest_serializable<T: Serialize>(value: &T) -> String {
+    let raw = serde_json::to_vec(value).unwrap_or_default();
+    hex::encode(fast_sha256(&raw))
+}
+
+fn parse_frontier_step(frontier: &str) -> Option<u64> {
+    frontier.strip_prefix('F')?.parse::<u64>().ok()
+}
+
 /// Durable on-disk bounded event log state persisted at `<store_root>/.ket/service-events.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -296,6 +432,8 @@ pub struct DurableEventLogState {
     pub last_authority_fingerprint: Option<String>,
     #[serde(default)]
     pub last_excised_count: usize,
+    #[serde(default)]
+    pub last_watermarks: PersistedStateWatermarks,
     #[serde(default)]
     pub last_lens_drifts: BTreeMap<String, LensDriftSnapshot>,
     pub capacity: usize,
@@ -396,6 +534,7 @@ pub(crate) struct StoreEventStream {
     last_observed_merkle_root: Option<String>,
     last_authority_fingerprint: Option<String>,
     last_excised_count: usize,
+    last_watermarks: PersistedStateWatermarks,
     last_lens_drifts: BTreeMap<String, LensDriftSnapshot>,
 }
 
@@ -449,6 +588,7 @@ impl StoreEventStream {
                         last_observed_merkle_root: state.last_observed_merkle_root,
                         last_authority_fingerprint: state.last_authority_fingerprint,
                         last_excised_count: state.last_excised_count,
+                        last_watermarks: state.last_watermarks,
                         last_lens_drifts: state.last_lens_drifts,
                     });
                 }
@@ -472,6 +612,7 @@ impl StoreEventStream {
             last_observed_merkle_root: None,
             last_authority_fingerprint: None,
             last_excised_count: 0,
+            last_watermarks: PersistedStateWatermarks::default(),
             last_lens_drifts: BTreeMap::new(),
         };
         stream.persist_locked()?;
@@ -525,6 +666,7 @@ impl StoreEventStream {
             last_observed_merkle_root: self.last_observed_merkle_root.clone(),
             last_authority_fingerprint: self.last_authority_fingerprint.clone(),
             last_excised_count: self.last_excised_count,
+            last_watermarks: self.last_watermarks.clone(),
             last_lens_drifts: self.last_lens_drifts.clone(),
             capacity: self.capacity,
             events,
@@ -575,6 +717,7 @@ impl StoreEventStream {
     ) -> WorkspaceResult<usize> {
         let now_unix = clock.now_unix_secs();
         let curr_merkle = capture.snapshot.graph.nodes.merkle_root_hex();
+        let curr_watermarks = PersistedStateWatermarks::from_snapshot(&capture.snapshot);
         let mut drafts: Vec<DraftSemanticEvent> = Vec::new();
         let mut state_changed = false;
 
@@ -584,22 +727,30 @@ impl StoreEventStream {
                 || prev_merkle != curr_merkle
                 || prev.authority_fingerprint != capture.snapshot.authority_fingerprint
                 || prev.excised != capture.snapshot.excised
+                || self.last_watermarks != curr_watermarks
             {
                 derive_snapshot_diff_events(prev, &capture.snapshot, &mut drafts);
                 state_changed = true;
             }
         } else if let Some(ref prev_rev) = self.last_observed_revision {
+            let watermarks_changed = self.last_watermarks != curr_watermarks;
             if prev_rev != &capture.snapshot.revision
+                || self.last_observed_frontier.as_deref()
+                    != Some(capture.snapshot.frontier.as_str())
                 || self.last_observed_merkle_root.as_deref() != Some(curr_merkle.as_str())
                 || self.last_authority_fingerprint.as_deref()
                     != Some(capture.snapshot.authority_fingerprint.as_str())
                 || self.last_excised_count != capture.snapshot.excised.len()
+                || watermarks_changed
             {
                 derive_reloaded_transition_events(
+                    prev_rev,
                     self.last_observed_frontier.as_deref(),
                     self.last_observed_merkle_root.as_deref(),
                     self.last_authority_fingerprint.as_deref(),
                     self.last_excised_count,
+                    &self.last_watermarks,
+                    &curr_watermarks,
                     &capture.snapshot,
                     &mut drafts,
                 );
@@ -631,6 +782,7 @@ impl StoreEventStream {
             self.last_observed_merkle_root = Some(curr_merkle);
             self.last_authority_fingerprint = Some(capture.snapshot.authority_fingerprint.clone());
             self.last_excised_count = capture.snapshot.excised.len();
+            self.last_watermarks = curr_watermarks;
             self.last_lens_drifts = capture.lens_drifts;
             self.persist_locked()?;
         }
@@ -740,6 +892,50 @@ fn index_nodes_into_scope(
     }
 }
 
+fn index_goal_into_scope(
+    curr: &Snapshot,
+    prev: Option<&Snapshot>,
+    goal_id: &str,
+    scope: &mut StoredEventScope,
+) {
+    scope.touched_goal_ids.insert(goal_id.to_owned());
+    let mut ga = scope.goal_access.remove(goal_id).unwrap_or_default();
+    let mut seen_nodes: BTreeSet<String> = ga.node_access.iter().map(|n| n.node_id.clone()).collect();
+    let mut snaps: Vec<&Snapshot> = vec![curr];
+    if let Some(p) = prev {
+        snaps.push(p);
+    }
+    for snap in snaps {
+        if let Some(goals) = snap.goals.as_array() {
+            for goal in goals {
+                if goal["goalId"].as_str() != Some(goal_id) {
+                    continue;
+                }
+                if let Some(mods) = goal["affectedModules"].as_array() {
+                    for m in mods.iter().filter_map(Value::as_str) {
+                        ga.affected_modules.insert(m.to_owned());
+                    }
+                }
+                if let Some(pids) = goal["patchIds"].as_array() {
+                    for pid in pids.iter().filter_map(Value::as_str) {
+                        if let Some(targets) = snap.patch_targets.get(pid) {
+                            for nid in targets {
+                                if let Some(node) = snap.graph.get_node(nid) {
+                                    ga.affected_modules.insert(node.module.to_string());
+                                    if seen_nodes.insert(node.id.clone()) {
+                                        ga.node_access.push(StoredNodeAccess::from_node(node));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    scope.goal_access.insert(goal_id.to_owned(), ga);
+}
+
 fn index_patch_into_scope(
     curr: &Snapshot,
     prev: Option<&Snapshot>,
@@ -747,14 +943,13 @@ fn index_patch_into_scope(
     scope: &mut StoredEventScope,
 ) {
     scope.touched_patch_ids.insert(patch_id.to_owned());
-    if let Some((_, tags)) = curr
+    let patch_goal_id = curr
         .patch_meta
         .get(patch_id)
         .or_else(|| prev.and_then(|p| p.patch_meta.get(patch_id)))
-    {
-        if let Some(ref gid) = tags.goal_id {
-            scope.touched_goal_ids.insert(gid.clone());
-        }
+        .and_then(|(_, tags)| tags.goal_id.clone());
+    if let Some(ref gid) = patch_goal_id {
+        index_goal_into_scope(curr, prev, gid, scope);
     }
     let targets: Vec<NodeId> = curr
         .patch_targets
@@ -764,6 +959,22 @@ fn index_patch_into_scope(
         .flatten()
         .cloned()
         .collect();
+    if let Some(ref gid) = patch_goal_id {
+        let ga = scope.goal_access.entry(gid.clone()).or_default();
+        let mut seen: BTreeSet<String> = ga.node_access.iter().map(|n| n.node_id.clone()).collect();
+        for nid in &targets {
+            if let Some(node) = curr
+                .graph
+                .get_node(nid)
+                .or_else(|| prev.and_then(|p| p.graph.get_node(nid)))
+            {
+                ga.affected_modules.insert(node.module.to_string());
+                if seen.insert(node.id.clone()) {
+                    ga.node_access.push(StoredNodeAccess::from_node(node));
+                }
+            }
+        }
+    }
     index_nodes_into_scope(curr, prev.map(|p| &p.graph), targets, scope);
     let mut snaps: Vec<&Snapshot> = vec![curr];
     if let Some(p) = prev {
@@ -835,7 +1046,7 @@ fn index_proposal_slug_into_scope(
                     .is_some_and(|slugs| slugs.iter().any(|s| s.as_str() == Some(slug)))
                 {
                     if let Some(gid) = goal["goalId"].as_str() {
-                        scope.touched_goal_ids.insert(gid.to_owned());
+                        index_goal_into_scope(curr, prev, gid, scope);
                     }
                 }
             }
@@ -1220,13 +1431,13 @@ fn derive_snapshot_diff_events(
             if let Some(nid) = bundle["nodeId"].as_str() {
                 index_nodes_into_scope(curr, Some(&prev.graph), [nid.to_owned()], &mut scope);
             }
-            if let Some(variants) = bundle["variants"].as_array() {
+                if let Some(variants) = bundle["variants"].as_array() {
                 for variant in variants {
                     if let Some(pid) = variant["patchId"].as_str() {
                         index_patch_into_scope(curr, Some(prev), pid, &mut scope);
                     }
                     if let Some(gid) = variant["goalId"].as_str() {
-                        scope.touched_goal_ids.insert(gid.to_owned());
+                        index_goal_into_scope(curr, Some(prev), gid, &mut scope);
                     }
                 }
             }
@@ -1255,14 +1466,19 @@ fn derive_snapshot_diff_events(
             &mut scope,
         );
         scope.touched_tracks.extend(changed_tracks.iter().cloned());
-        scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+        for gid in &changed_goals {
+            index_goal_into_scope(curr, Some(prev), gid, &mut scope);
+        }
         for (pid, (_, tags)) in &curr.patch_meta {
             if !prev.patch_meta.contains_key(pid) {
                 scope.touched_patch_ids.insert(pid.clone());
                 if let Some(ref gid) = tags.goal_id {
-                    scope.touched_goal_ids.insert(gid.clone());
+                    index_goal_into_scope(curr, Some(prev), gid, &mut scope);
                 }
             }
+        }
+        if let Some(ref gid) = latest_goal {
+            index_goal_into_scope(curr, Some(prev), gid, &mut scope);
         }
         if let Some(ref pid) = curr.latest_patch_id {
             index_patch_into_scope(curr, Some(prev), pid, &mut scope);
@@ -1308,6 +1524,7 @@ fn derive_snapshot_diff_events(
                 previous_frontier: Some(prev.frontier.clone()),
                 touched_tracks: scope.touched_tracks.clone(),
                 touched_goal_ids: scope.touched_goal_ids.clone(),
+                goal_access: scope.goal_access.clone(),
                 touched_patch_ids: scope.touched_patch_ids.clone(),
                 ..StoredEventScope::default()
             };
@@ -1364,7 +1581,7 @@ fn derive_snapshot_diff_events(
                 for variant in &sup.variants {
                     index_patch_into_scope(curr, Some(prev), &variant.patch_id, &mut scope);
                     if let Some(ref gid) = variant.goal_id {
-                        scope.touched_goal_ids.insert(gid.clone());
+                        index_goal_into_scope(curr, Some(prev), gid, &mut scope);
                     }
                 }
             }
@@ -1375,7 +1592,7 @@ fn derive_snapshot_diff_events(
                 for variant in &sup.variants {
                     index_patch_into_scope(curr, Some(prev), &variant.patch_id, &mut scope);
                     if let Some(ref gid) = variant.goal_id {
-                        scope.touched_goal_ids.insert(gid.clone());
+                        index_goal_into_scope(curr, Some(prev), gid, &mut scope);
                     }
                 }
             }
@@ -1466,7 +1683,7 @@ fn derive_snapshot_diff_events(
                     scope.touched_tracks.insert(track.to_owned());
                 }
                 if let Some(gid) = ev["goalId"].as_str() {
-                    scope.touched_goal_ids.insert(gid.to_owned());
+                    index_goal_into_scope(curr, Some(prev), gid, &mut scope);
                 }
                 scope.touched_tracks.extend(changed_tracks.iter().cloned());
                 out.push(DraftSemanticEvent {
@@ -1498,7 +1715,7 @@ fn derive_snapshot_diff_events(
                 };
                 index_proposal_slug_into_scope(curr, Some(prev), slug, &mut scope);
                 if let Some(ref gid) = ev.goal_id {
-                    scope.touched_goal_ids.insert(gid.clone());
+                    index_goal_into_scope(curr, Some(prev), gid, &mut scope);
                 }
                 if let Some(syms) = ev.payload["affectedSymbols"].as_array() {
                     let node_ids: Vec<NodeId> = syms
@@ -1541,7 +1758,26 @@ fn derive_snapshot_diff_events(
             ..StoredEventScope::default()
         };
         scope.touched_tracks.extend(changed_tracks.iter().cloned());
-        scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+        for gid in &changed_goals {
+            index_goal_into_scope(curr, Some(prev), gid, &mut scope);
+        }
+        let mut prev_props: BTreeMap<&str, &Value> = BTreeMap::new();
+        if let Some(arr) = prev.tracks["proposals"].as_array() {
+            for p in arr {
+                if let Some(slug) = p["slug"].as_str() {
+                    prev_props.insert(slug, p);
+                }
+            }
+        }
+        if let Some(arr) = curr.tracks["proposals"].as_array() {
+            for p in arr {
+                if let Some(slug) = p["slug"].as_str() {
+                    if prev_props.get(slug) != Some(&p) {
+                        index_proposal_slug_into_scope(curr, Some(prev), slug, &mut scope);
+                    }
+                }
+            }
+        }
         out.push(DraftSemanticEvent {
             event_type: event_types::PROPOSAL_UPDATED.to_owned(),
             category: SemanticEventCategory::Proposal,
@@ -1562,7 +1798,18 @@ fn derive_snapshot_diff_events(
             previous_frontier: Some(prev.frontier.clone()),
             ..StoredEventScope::default()
         };
-        scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+        for gid in &changed_goals {
+            index_goal_into_scope(curr, Some(prev), gid, &mut scope);
+            if let Some(ga) = scope.goal_access.get(gid).cloned() {
+                scope.touched_modules.extend(ga.affected_modules);
+                for na in ga.node_access {
+                    if !scope.node_access.iter().any(|existing| existing.node_id == na.node_id) {
+                        scope.changed_node_ids.insert(na.node_id.clone());
+                        scope.node_access.push(na);
+                    }
+                }
+            }
+        }
         out.push(DraftSemanticEvent {
             event_type: event_types::GOAL_UPDATED.to_owned(),
             category: SemanticEventCategory::Goal,
@@ -1724,11 +1971,15 @@ fn derive_snapshot_diff_events(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn derive_reloaded_transition_events(
+    prev_rev: &str,
     prev_frontier: Option<&str>,
     prev_merkle: Option<&str>,
     prev_authority_fp: Option<&str>,
     prev_excised_count: usize,
+    prev_watermarks: &PersistedStateWatermarks,
+    curr_watermarks: &PersistedStateWatermarks,
     curr: &Snapshot,
     out: &mut Vec<DraftSemanticEvent>,
 ) {
@@ -1755,9 +2006,123 @@ fn derive_reloaded_transition_events(
         });
     }
 
-    if prev_frontier.is_some_and(|pf| pf != curr.frontier)
-        || prev_merkle.is_some_and(|pm| pm != curr_merkle)
-    {
+    if prev_authority_fp.is_some_and(|fp| fp != curr.authority_fingerprint) {
+        out.push(DraftSemanticEvent {
+            event_type: event_types::SECURITY_ACCESS_CHANGED.to_owned(),
+            category: SemanticEventCategory::Security,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle.clone()),
+            actor_id: None,
+            goal_id: None,
+            payload: json!({
+                "frontier": curr.frontier,
+                "isGlobalReset": true,
+            }),
+            scope: StoredEventScope {
+                previous_frontier: prev_frontier.map(str::to_owned),
+                access_changed: true,
+                global_crl_or_policy_change: true,
+                ..StoredEventScope::default()
+            },
+        });
+    }
+
+    let frontier_changed = prev_frontier.is_some_and(|pf| pf != curr.frontier);
+    let merkle_changed = prev_merkle.is_some_and(|pm| pm != curr_merkle);
+    let single_frontier_step = prev_frontier
+        .and_then(parse_frontier_step)
+        .zip(parse_frontier_step(&curr.frontier))
+        .is_some_and(|(prev_step, curr_step)| curr_step == prev_step.saturating_add(1));
+
+    let missing_watermarks = !prev_watermarks.is_complete();
+    let proposals_changed = prev_watermarks.proposals_digest != curr_watermarks.proposals_digest;
+    let tracks_topology_changed =
+        prev_watermarks.tracks_topology_digest != curr_watermarks.tracks_topology_digest;
+    let proposal_journal_changed =
+        prev_watermarks.proposal_journal_digest != curr_watermarks.proposal_journal_digest;
+    let quarantined_changed =
+        prev_watermarks.quarantined_digest != curr_watermarks.quarantined_digest;
+    let goals_changed = prev_watermarks.goals_digest != curr_watermarks.goals_digest;
+    let superpositions_changed =
+        prev_watermarks.superpositions_digest != curr_watermarks.superpositions_digest;
+    let releases_changed = prev_watermarks.releases_digest != curr_watermarks.releases_digest;
+    let pending_changed =
+        prev_watermarks.pending_patches_digest != curr_watermarks.pending_patches_digest;
+
+    let mut reconstructable_finality_patch: Option<String> = None;
+    let finality_unreconstructable = match (
+        prev_watermarks.finality_digests.as_ref(),
+        curr_watermarks.finality_digests.as_ref(),
+    ) {
+        (Some(prev_fin), Some(curr_fin)) if prev_fin != curr_fin => {
+            let existing_mutated_or_removed = prev_fin
+                .iter()
+                .any(|(pid, digest)| curr_fin.get(pid) != Some(digest));
+            let added_patches: Vec<&String> = curr_fin
+                .keys()
+                .filter(|pid| !prev_fin.contains_key(*pid))
+                .collect();
+            if !existing_mutated_or_removed
+                && added_patches.len() == 1
+                && frontier_changed
+                && single_frontier_step
+                && curr.latest_patch_id.as_ref() == Some(added_patches[0])
+            {
+                reconstructable_finality_patch = Some(added_patches[0].clone());
+                false
+            } else {
+                true
+            }
+        }
+        (None, Some(_)) => true,
+        _ => false,
+    };
+
+    let graph_unreconstructable = (frontier_changed || merkle_changed)
+        && (prev_graph.is_none() || (frontier_changed && !single_frontier_step));
+
+    let revision_unexplained = prev_rev != curr.revision
+        && !frontier_changed
+        && !merkle_changed
+        && prev_authority_fp == Some(curr.authority_fingerprint.as_str())
+        && curr.excised.len() == prev_excised_count;
+
+    let needs_offline_gap = missing_watermarks
+        || proposals_changed
+        || tracks_topology_changed
+        || proposal_journal_changed
+        || quarantined_changed
+        || goals_changed
+        || superpositions_changed
+        || releases_changed
+        || pending_changed
+        || finality_unreconstructable
+        || graph_unreconstructable
+        || revision_unexplained;
+
+    if needs_offline_gap {
+        out.push(DraftSemanticEvent {
+            event_type: event_types::STREAM_RESET.to_owned(),
+            category: SemanticEventCategory::Frontier,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle),
+            actor_id: None,
+            goal_id: None,
+            payload: json!({
+                "frontier": curr.frontier,
+                "reason": "offline_gap",
+                "isGlobalReset": true,
+            }),
+            scope: StoredEventScope {
+                previous_frontier: prev_frontier.map(str::to_owned),
+                offline_gap: true,
+                ..StoredEventScope::default()
+            },
+        });
+        return;
+    }
+
+    if frontier_changed || merkle_changed {
         let diff_node_ids = prev_graph.map_or_else(BTreeSet::new, |bg| bg.diff_node_ids(&curr.graph));
         let mut scope = StoredEventScope {
             previous_frontier: prev_frontier.map(str::to_owned),
@@ -1772,8 +2137,11 @@ fn derive_reloaded_transition_events(
             .as_deref()
             .and_then(|pid| curr.patch_meta.get(pid))
             .map_or((None, None), |(a, t)| (Some(a.clone()), t.goal_id.clone()));
+        if let Some(ref gid) = goal_id {
+            index_goal_into_scope(curr, None, gid, &mut scope);
+        }
 
-        if prev_frontier.is_some_and(|pf| pf != curr.frontier) {
+        if frontier_changed {
             out.push(DraftSemanticEvent {
                 event_type: event_types::FRONTIER_ADVANCED.to_owned(),
                 category: SemanticEventCategory::Frontier,
@@ -1817,6 +2185,7 @@ fn derive_reloaded_transition_events(
                     previous_frontier: prev_frontier.map(str::to_owned),
                     touched_tracks: scope.touched_tracks.clone(),
                     touched_goal_ids: scope.touched_goal_ids.clone(),
+                    goal_access: scope.goal_access.clone(),
                     touched_patch_ids: scope.touched_patch_ids.clone(),
                     ..StoredEventScope::default()
                 };
@@ -1838,8 +2207,8 @@ fn derive_reloaded_transition_events(
                     category: SemanticEventCategory::Dependency,
                     frontier: curr.frontier.clone(),
                     merkle_root: Some(curr_merkle.clone()),
-                    actor_id,
-                    goal_id,
+                    actor_id: actor_id.clone(),
+                    goal_id: goal_id.clone(),
                     payload: json!({
                         "frontier": curr.frontier,
                         "previousFrontier": prev_frontier,
@@ -1849,26 +2218,25 @@ fn derive_reloaded_transition_events(
                 });
             }
         }
-    }
-
-    if prev_authority_fp.is_some_and(|fp| fp != curr.authority_fingerprint) {
-        out.push(DraftSemanticEvent {
-            event_type: event_types::SECURITY_ACCESS_CHANGED.to_owned(),
-            category: SemanticEventCategory::Security,
-            frontier: curr.frontier.clone(),
-            merkle_root: Some(curr_merkle),
-            actor_id: None,
-            goal_id: None,
-            payload: json!({
-                "frontier": curr.frontier,
-                "isGlobalReset": true,
-            }),
-            scope: StoredEventScope {
-                previous_frontier: prev_frontier.map(str::to_owned),
-                access_changed: true,
-                ..StoredEventScope::default()
-            },
-        });
+        if let Some(pid) = reconstructable_finality_patch {
+            if let Some(rec) = curr.finality.records.get(&pid) {
+                let mut fin_scope = StoredEventScope {
+                    previous_frontier: prev_frontier.map(str::to_owned),
+                    ..StoredEventScope::default()
+                };
+                index_patch_into_scope(curr, None, &pid, &mut fin_scope);
+                out.push(DraftSemanticEvent {
+                    event_type: finality_event_type(&rec.state).to_owned(),
+                    category: SemanticEventCategory::Verification,
+                    frontier: curr.frontier.clone(),
+                    merkle_root: Some(curr_merkle),
+                    actor_id,
+                    goal_id,
+                    payload: json!(rec),
+                    scope: fin_scope,
+                });
+            }
+        }
     }
 }
 
@@ -1905,8 +2273,16 @@ fn derive_lens_drift_events(
                 touched_tracks.insert(t.clone());
             }
             let mut touched_goal_ids = BTreeSet::new();
+            let mut goal_access = BTreeMap::new();
             if let Some(ref gid) = snap.goal_id {
                 touched_goal_ids.insert(gid.clone());
+                goal_access.insert(
+                    gid.clone(),
+                    StoredGoalAccess {
+                        affected_modules: touched_modules.clone(),
+                        node_access: Vec::new(),
+                    },
+                );
             }
             let state_str = match snap.report.state {
                 LensDriftState::UpToDate => "up_to_date",
@@ -1940,6 +2316,7 @@ fn derive_lens_drift_events(
                     touched_modules,
                     touched_tracks,
                     touched_goal_ids,
+                    goal_access,
                     lens_id: Some(lens_id.clone()),
                     lens_owner_actor_id: snap.actor_id.clone(),
                     lens_allowed_modules: snap.allowed_modules.clone(),
@@ -2003,6 +2380,185 @@ fn track_permitted_by_caller(cert_scope: Option<&CertScope>, track: &str) -> boo
 fn caller_has_wildcard_read(policy: &CapabilityPolicy, cert_scope: Option<&CertScope>) -> bool {
     allows_pattern(&policy.allowed_read_modules, "*")
         && cert_scope.is_none_or(|s| allows_pattern(&s.allowed_read_modules, "*"))
+}
+
+/// Return `true` when `verified` has restricted read visibility in `snapshot` (module-,
+/// track-, node-, or unheld-confidentiality-scope-restricted), requiring AEAD-sealed
+/// cursors, caller-local virtual sequences, and zero global count or frontier exposure.
+pub(crate) fn caller_has_restricted_visibility(
+    verified: &VerifiedCallerAuthority,
+    snapshot: Option<&Snapshot>,
+) -> bool {
+    let (policy, cert_scope) = caller_policy_and_scope(verified);
+    if !caller_has_wildcard_read(policy, cert_scope) {
+        return true;
+    }
+    if !allows_pattern(&policy.allowed_nodes, "*") {
+        return true;
+    }
+    if let Some(scope) = cert_scope {
+        if !allows_pattern(&scope.allowed_tracks, "*") {
+            return true;
+        }
+    }
+    if let Some(snap) = snapshot {
+        for node in snap.graph.nodes.values() {
+            if classify_node_read_access(node, Some(policy)) == NodeReadAccess::Denied {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scoped_event_id(workspace_id: &str, actor_id: &str, internal_event_id: &str) -> String {
+    let mut input = Vec::new();
+    input.extend_from_slice(b"ket-scoped-evt-v1:");
+    input.extend_from_slice(workspace_id.as_bytes());
+    input.push(0);
+    input.extend_from_slice(actor_id.as_bytes());
+    input.push(0);
+    input.extend_from_slice(internal_event_id.as_bytes());
+    let digest = fast_sha256(&input);
+    format!("evt_{}", hex::encode(&digest[..12]))
+}
+
+fn goal_visible_to_caller(
+    event: &StoredSemanticEvent,
+    goal_id: &str,
+    policy: &CapabilityPolicy,
+    cert_scope: Option<&CertScope>,
+    caller_id: &str,
+    wildcard_read: bool,
+) -> bool {
+    if event.event_type == event_types::LENS_DRIFT
+        && event.scope.lens_owner_actor_id.as_deref() == Some(caller_id)
+    {
+        return true;
+    }
+    if let Some(ga) = event.scope.goal_access.get(goal_id) {
+        return ga.permitted_for(policy, cert_scope);
+    }
+    if !wildcard_read {
+        return false;
+    }
+    event
+        .scope
+        .node_access
+        .iter()
+        .all(|na| na.permitted_for(policy, cert_scope))
+}
+
+fn project_wire_event_for_restricted_caller(
+    wire_ev: &mut Value,
+    workspace_id: &str,
+    actor_id: &str,
+    internal_event_id: &str,
+    visible_seq: u64,
+) {
+    let scoped_id = scoped_event_id(workspace_id, actor_id, internal_event_id);
+    if let Some(obj) = wire_ev.as_object_mut() {
+        obj.insert("seq".to_owned(), json!(visible_seq));
+        obj.insert("eventId".to_owned(), json!(scoped_id));
+        obj.insert("frontier".to_owned(), json!(SCOPED_FRONTIER_LABEL));
+        obj.remove("merkleRoot");
+        if let Some(payload) = obj.get_mut("payload").and_then(Value::as_object_mut) {
+            if payload.contains_key("frontier") {
+                payload.insert("frontier".to_owned(), json!(SCOPED_FRONTIER_LABEL));
+            }
+            for hidden_key in [
+                "previousFrontier",
+                "merkleRoot",
+                "previousMerkleRoot",
+                "tips",
+                "behindFrontiers",
+                "baselineFrontier",
+                "localFrontier",
+                "oldestPreservedBase",
+            ] {
+                payload.remove(hidden_key);
+            }
+        }
+    }
+}
+
+fn restricted_display_mac_key(mac_key: &[u8; 32]) -> [u8; 32] {
+    let mut input = Vec::with_capacity(28 + mac_key.len());
+    input.extend_from_slice(b"ket-ipc-cursor-display-v2:");
+    input.extend_from_slice(mac_key);
+    fast_sha256(&input)
+}
+
+/// Issue an initial [`SubscribeResponse`] for `verified`, returning an AEAD-sealed `ket-cur-v2.`
+/// cursor with caller-local sequence `0` and redacted frontier for restricted subscribers, or
+/// a standard `ket-cur-v1.` cursor for unrestricted subscribers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn issue_subscription_response(
+    mac_key: &[u8; 32],
+    workspace_id: &str,
+    service_epoch: u64,
+    stream_epoch: &str,
+    verified: &VerifiedCallerAuthority,
+    scope_digest: &str,
+    earliest_available_seq: u64,
+    latest_seq: u64,
+    current_frontier: FrontierId,
+    snapshot: Option<&Snapshot>,
+) -> WorkspaceResult<SubscribeResponse> {
+    let actor_id = verified.actor_id();
+    if caller_has_restricted_visibility(verified, snapshot) {
+        let public_frontier = SCOPED_FRONTIER_LABEL.to_owned();
+        let display_key = restricted_display_mac_key(mac_key);
+        let cursor = BoundSubscriptionCursor::issue(
+            &display_key,
+            workspace_id,
+            service_epoch,
+            stream_epoch,
+            actor_id,
+            scope_digest,
+            0,
+            public_frontier.clone(),
+        )?;
+        let cursor_token = encode_sealed_cursor_token(
+            mac_key,
+            workspace_id,
+            service_epoch,
+            actor_id,
+            &SealedCursorPayload {
+                stream_epoch: stream_epoch.to_owned(),
+                scope_digest_sha256: scope_digest.to_owned(),
+                store_seq: latest_seq,
+                visible_seq: 0,
+                frontier: public_frontier.clone(),
+            },
+        )?;
+        Ok(SubscribeResponse {
+            cursor_token,
+            cursor,
+            current_frontier: public_frontier,
+            earliest_available_seq: 0,
+            latest_seq: 0,
+        })
+    } else {
+        let cursor = BoundSubscriptionCursor::issue(
+            mac_key,
+            workspace_id,
+            service_epoch,
+            stream_epoch,
+            actor_id,
+            scope_digest,
+            latest_seq,
+            current_frontier.clone(),
+        )?;
+        let cursor_token = cursor.encode_token()?;
+        Ok(SubscribeResponse {
+            cursor_token,
+            cursor,
+            current_frontier,
+            earliest_available_seq,
+            latest_seq,
+        })
+    }
 }
 
 fn module_matches_filter(filter: &SubscriptionFilter, module: &str) -> bool {
@@ -2201,7 +2757,16 @@ pub(crate) fn filter_and_redact_semantic_event(
     if let Some(ref filter_goal) = filter.goal_id {
         let hit = event.goal_id.as_deref() == Some(filter_goal.as_str())
             || event.scope.touched_goal_ids.contains(filter_goal);
-        if !hit {
+        if !hit
+            || !goal_visible_to_caller(
+                event,
+                filter_goal,
+                policy,
+                cert_scope,
+                caller_id,
+                wildcard_read,
+            )
+        {
             return None;
         }
     }
@@ -2217,6 +2782,14 @@ pub(crate) fn filter_and_redact_semantic_event(
             return None;
         }
     }
+
+    let visible_goal = event
+        .goal_id
+        .as_deref()
+        .filter(|gid| {
+            goal_visible_to_caller(event, gid, policy, cert_scope, caller_id, wildcard_read)
+        })
+        .map(str::to_owned);
 
     if event.event_type == event_types::LENS_DRIFT {
         if !lens_event_permitted_for_caller(event, verified) {
@@ -2248,6 +2821,9 @@ pub(crate) fn filter_and_redact_semantic_event(
             if !wildcard_read && event.scope.lens_owner_actor_id.as_deref() != Some(caller_id) {
                 obj.remove("actorId");
             }
+            if visible_goal.is_none() {
+                obj.remove("goalId");
+            }
         }
         let visible_actor = if event.scope.lens_owner_actor_id.as_deref() == Some(caller_id)
             || wildcard_read
@@ -2260,6 +2836,68 @@ pub(crate) fn filter_and_redact_semantic_event(
             event,
             stream_epoch,
             visible_actor,
+            visible_goal,
+            &payload,
+        ));
+    }
+
+    if event.event_type == event_types::GOAL_UPDATED {
+        if !filter.symbols.is_empty() || !filter.node_ids.is_empty() {
+            return None;
+        }
+        let raw_goal_ids: Vec<String> = event
+            .payload
+            .get("goalIds")
+            .and_then(Value::as_array)
+            .map_or_else(
+                || event.scope.touched_goal_ids.iter().cloned().collect(),
+                |arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                },
+            );
+        let visible_goal_ids: Vec<String> = raw_goal_ids
+            .into_iter()
+            .filter(|gid| {
+                if let Some(ref fg) = filter.goal_id {
+                    if gid != fg {
+                        return false;
+                    }
+                }
+                if !goal_visible_to_caller(event, gid, policy, cert_scope, caller_id, wildcard_read)
+                {
+                    return false;
+                }
+                if !filter.all_module_patterns().is_empty() {
+                    let Some(ga) = event.scope.goal_access.get(gid) else {
+                        return false;
+                    };
+                    if !ga
+                        .affected_modules
+                        .iter()
+                        .any(|m| module_matches_filter(filter, m))
+                    {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        if visible_goal_ids.is_empty() {
+            return None;
+        }
+        let single_goal = (visible_goal_ids.len() == 1).then(|| visible_goal_ids[0].clone());
+        let payload = json!({
+            "frontier": event.frontier,
+            "goalIds": visible_goal_ids,
+        });
+        return Some(build_wire_event_envelope(
+            event,
+            stream_epoch,
+            None,
+            single_goal,
             &payload,
         ));
     }
@@ -2325,7 +2963,7 @@ pub(crate) fn filter_and_redact_semantic_event(
             "affectedNodes": affected_nodes.into_iter().collect::<Vec<_>>(),
             "affectedSymbols": affected_symbols.into_iter().collect::<Vec<_>>(),
         });
-        if let Some(ref gid) = event.goal_id {
+        if let Some(ref gid) = visible_goal {
             payload["goalId"] = json!(gid);
         }
         let visible_actor = visible_actor_for_event(event, caller_id, wildcard_read);
@@ -2333,6 +2971,7 @@ pub(crate) fn filter_and_redact_semantic_event(
             event,
             stream_epoch,
             visible_actor,
+            visible_goal,
             &payload,
         ));
     }
@@ -2409,7 +3048,7 @@ pub(crate) fn filter_and_redact_semantic_event(
             "affectedNodes": affected_nodes.into_iter().collect::<Vec<_>>(),
             "affectedSymbols": affected_symbols.into_iter().collect::<Vec<_>>(),
         });
-        if let Some(ref gid) = event.goal_id {
+        if let Some(ref gid) = visible_goal {
             payload["goalId"] = json!(gid);
         }
         let visible_actor = visible_actor_for_event(event, caller_id, wildcard_read);
@@ -2417,11 +3056,12 @@ pub(crate) fn filter_and_redact_semantic_event(
             event,
             stream_epoch,
             visible_actor,
+            visible_goal,
             &payload,
         ));
     }
 
-    if event.scope.history_rewritten || event.scope.access_changed {
+    if event.scope.history_rewritten || event.scope.access_changed || event.scope.offline_gap {
         if event.scope.access_changed && !event.scope.global_crl_or_policy_change {
             let touches_readable = event
                 .scope
@@ -2436,11 +3076,20 @@ pub(crate) fn filter_and_redact_semantic_event(
             event,
             stream_epoch,
             None,
+            None,
             &json!({
                 "frontier": event.frontier,
                 "isGlobalReset": true,
             }),
         ));
+    }
+
+    if event.event_type.starts_with("proposal.")
+        && event.scope.node_access.is_empty()
+        && event.scope.touched_modules.is_empty()
+        && !wildcard_read
+    {
+        return None;
     }
 
     if !event.scope.touched_tracks.is_empty()
@@ -2535,8 +3184,11 @@ pub(crate) fn filter_and_redact_semantic_event(
         &allowed_nodes,
         &allowed_symbols,
         &allowed_tracks,
+        policy,
+        cert_scope,
         wildcard_read,
         caller_id,
+        visible_goal.as_deref(),
     );
     let visible_actor = visible_actor_for_event(event, caller_id, wildcard_read);
 
@@ -2544,6 +3196,7 @@ pub(crate) fn filter_and_redact_semantic_event(
         event,
         stream_epoch,
         visible_actor,
+        visible_goal,
         &payload,
     ))
 }
@@ -2571,8 +3224,11 @@ fn sanitize_generic_payload(
     allowed_nodes: &[String],
     allowed_symbols: &[String],
     allowed_tracks: &[String],
+    policy: &CapabilityPolicy,
+    cert_scope: Option<&CertScope>,
     wildcard_read: bool,
     caller_id: &str,
+    visible_goal: Option<&str>,
 ) -> Value {
     let mut obj = event
         .payload
@@ -2602,6 +3258,37 @@ fn sanitize_generic_payload(
             && event.scope.node_access.iter().any(|na| na.is_opaque || na.is_secret)
         {
             obj.remove("actorId");
+        }
+    }
+
+    if let Some(raw_gid) = obj.get("goalId").and_then(Value::as_str).map(str::to_owned) {
+        if !goal_visible_to_caller(event, &raw_gid, policy, cert_scope, caller_id, wildcard_read) {
+            obj.remove("goalId");
+        }
+    }
+    if let Some(arr) = obj.get_mut("goalIds").and_then(Value::as_array_mut) {
+        arr.retain(|v| {
+            v.as_str().is_some_and(|gid| {
+                goal_visible_to_caller(event, gid, policy, cert_scope, caller_id, wildcard_read)
+            })
+        });
+    }
+    if let Some(variants) = obj.get_mut("variants").and_then(Value::as_array_mut) {
+        for variant in variants {
+            if let Some(v_obj) = variant.as_object_mut() {
+                if let Some(gid) = v_obj.get("goalId").and_then(Value::as_str).map(str::to_owned) {
+                    if !goal_visible_to_caller(
+                        event,
+                        &gid,
+                        policy,
+                        cert_scope,
+                        caller_id,
+                        wildcard_read,
+                    ) {
+                        v_obj.remove("goalId");
+                    }
+                }
+            }
         }
     }
 
@@ -2641,7 +3328,7 @@ fn sanitize_generic_payload(
     if !allowed_tracks.is_empty() {
         obj.insert("affectedTracks".to_owned(), json!(allowed_tracks));
     }
-    if let Some(ref gid) = event.goal_id {
+    if let Some(gid) = visible_goal {
         obj.entry("goalId".to_owned()).or_insert_with(|| json!(gid));
     }
     Value::Object(obj)
@@ -2651,6 +3338,7 @@ fn build_wire_event_envelope(
     event: &StoredSemanticEvent,
     stream_epoch: &str,
     visible_actor: Option<String>,
+    visible_goal: Option<String>,
     payload: &Value,
 ) -> Value {
     let mut envelope = json!({
@@ -2673,20 +3361,112 @@ fn build_wire_event_envelope(
         if let Some(actor) = visible_actor {
             obj.insert("actorId".to_owned(), json!(actor));
         }
-        if let Some(ref gid) = event.goal_id {
+        if let Some(gid) = visible_goal {
             obj.insert("goalId".to_owned(), json!(gid));
         }
     }
     envelope
 }
 
-/// Validate `cursor`, check excision/access resets, filter and redact events for `verified`
-/// and `effective_filter`, and apply bounded `max_events`/`max_bytes` backpressure with
-/// privacy-preserving look-ahead.
 #[allow(clippy::too_many_arguments)]
+fn build_reset_response(
+    reason: CursorResetReason,
+    restricted: bool,
+    cursor_mac_key: &[u8; 32],
+    workspace_id: &str,
+    service_epoch: u64,
+    stream_epoch: &str,
+    actor_id: &str,
+    current_scope_digest: &str,
+    earliest_available_seq: u64,
+    global_latest_seq: u64,
+    visible_seq: u64,
+    current_frontier: FrontierId,
+) -> WorkspaceResult<ResumeSubscriptionResponse> {
+    if restricted {
+        let public_frontier = SCOPED_FRONTIER_LABEL.to_owned();
+        let redacted_reason = match reason {
+            CursorResetReason::EpochRolledOver {
+                previous_service_epoch,
+                current_service_epoch,
+                ..
+            } => CursorResetReason::EpochRolledOver {
+                previous_service_epoch,
+                current_service_epoch,
+                previous_stream_epoch: String::new(),
+                current_stream_epoch: stream_epoch.to_owned(),
+                previous_frontier: public_frontier.clone(),
+            },
+            CursorResetReason::WindowEvicted { .. } => CursorResetReason::WindowEvicted {
+                requested_seq: visible_seq,
+                earliest_available_seq: visible_seq,
+                latest_seq: visible_seq,
+            },
+            other => other,
+        };
+        let display_key = restricted_display_mac_key(cursor_mac_key);
+        let fresh_cursor = BoundSubscriptionCursor::issue(
+            &display_key,
+            workspace_id,
+            service_epoch,
+            stream_epoch,
+            actor_id,
+            current_scope_digest,
+            visible_seq,
+            public_frontier.clone(),
+        )?;
+        let fresh_cursor_token = encode_sealed_cursor_token(
+            cursor_mac_key,
+            workspace_id,
+            service_epoch,
+            actor_id,
+            &SealedCursorPayload {
+                stream_epoch: stream_epoch.to_owned(),
+                scope_digest_sha256: current_scope_digest.to_owned(),
+                store_seq: global_latest_seq,
+                visible_seq,
+                frontier: public_frontier.clone(),
+            },
+        )?;
+        Ok(ResumeSubscriptionResponse::ResetRequired {
+            reason: redacted_reason,
+            current_frontier: public_frontier,
+            earliest_available_seq: 0,
+            latest_seq: visible_seq,
+            fresh_cursor_token,
+            fresh_cursor,
+        })
+    } else {
+        let fresh_cursor = BoundSubscriptionCursor::issue(
+            cursor_mac_key,
+            workspace_id,
+            service_epoch,
+            stream_epoch,
+            actor_id,
+            current_scope_digest,
+            global_latest_seq,
+            current_frontier.clone(),
+        )?;
+        let fresh_cursor_token = fresh_cursor.encode_token()?;
+        Ok(ResumeSubscriptionResponse::ResetRequired {
+            reason,
+            current_frontier,
+            earliest_available_seq,
+            latest_seq: global_latest_seq,
+            fresh_cursor_token,
+            fresh_cursor,
+        })
+    }
+}
+
+/// Validate `cursor_token`, check excision/access/offline-gap resets, filter and redact events
+/// for `verified` and `effective_filter`, enforce bounded `max_events`/`max_bytes` backpressure
+/// (including explicit recovery when the first single event exceeds `max_bytes`), and conceal
+/// global sequence numbers, frontiers, and hidden counts from restricted subscribers.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn resume_bounded_events(
     stream: &StoreEventStream,
-    cursor: &BoundSubscriptionCursor,
+    cursor_token: &DecodedCursorToken,
     cursor_mac_key: &[u8; 32],
     workspace_id: &str,
     service_epoch: u64,
@@ -2697,6 +3477,9 @@ pub(crate) fn resume_bounded_events(
     max_bytes: Option<usize>,
 ) -> WorkspaceResult<ResumeSubscriptionResponse> {
     let actor_id = verified.actor_id();
+    validate_workspace_id(workspace_id)?;
+    validate_caller_id(actor_id)?;
+
     let current_scope_digest = compute_subscription_scope_digest_for_filter(
         workspace_id,
         actor_id,
@@ -2704,165 +3487,391 @@ pub(crate) fn resume_bounded_events(
         effective_filter,
     )?;
 
-    let resume_ctx = CursorResumeContext {
-        mac_key: cursor_mac_key,
-        workspace_id,
-        service_epoch,
-        stream_epoch: stream.stream_epoch(),
-        authenticated_actor_id: actor_id,
-        current_scope_digest_sha256: &current_scope_digest,
-        current_frontier: current_frontier.clone(),
-    };
-
+    let restricted = caller_has_restricted_visibility(verified, stream.last_snapshot());
     let earliest_available_seq = stream.buffer().earliest_available_seq();
     let latest_seq = stream.buffer().latest_seq();
 
-    match plan_bound_cursor_resume(cursor, &resume_ctx, stream.buffer())? {
-        CursorResumeDecision::ResetRequired {
-            reason,
-            current_frontier,
-            earliest_available_seq,
-            latest_seq,
-            fresh_cursor,
-        } => {
-            let fresh_cursor_token = fresh_cursor.encode_token()?;
-            Ok(ResumeSubscriptionResponse::ResetRequired {
-                reason,
-                current_frontier,
-                earliest_available_seq,
-                latest_seq,
-                fresh_cursor_token,
-                fresh_cursor,
-            })
-        }
-        CursorResumeDecision::Replay { events, .. } => {
-            let (policy, cert_scope) = caller_policy_and_scope(verified);
-            for ev in &events {
-                if ev.scope.history_rewritten
-                    || ev.event_type == event_types::SECURITY_EXCISION
-                    || ev.event_type == event_types::FINALITY_EXCISED
-                {
-                    let fresh_cursor = BoundSubscriptionCursor::issue(
+    let (events, start_store_seq, prev_visible_seq) = match cursor_token {
+        DecodedCursorToken::Plain(cursor) => {
+            let resume_ctx = CursorResumeContext {
+                mac_key: cursor_mac_key,
+                workspace_id,
+                service_epoch,
+                stream_epoch: stream.stream_epoch(),
+                authenticated_actor_id: actor_id,
+                current_scope_digest_sha256: &current_scope_digest,
+                current_frontier: current_frontier.clone(),
+            };
+            match plan_bound_cursor_resume(cursor, &resume_ctx, stream.buffer())? {
+                CursorResumeDecision::ResetRequired { reason, .. } => {
+                    return build_reset_response(
+                        reason,
+                        restricted,
                         cursor_mac_key,
                         workspace_id,
                         service_epoch,
                         stream.stream_epoch(),
                         actor_id,
                         &current_scope_digest,
-                        latest_seq,
-                        current_frontier.clone(),
-                    )?;
-                    let fresh_cursor_token = fresh_cursor.encode_token()?;
-                    return Ok(ResumeSubscriptionResponse::ResetRequired {
-                        reason: CursorResetReason::HistoryExcised,
-                        current_frontier,
                         earliest_available_seq,
                         latest_seq,
-                        fresh_cursor_token,
-                        fresh_cursor,
-                    });
+                        0,
+                        current_frontier,
+                    );
                 }
-                if ev.scope.access_changed {
-                    let touches_caller = ev.scope.global_crl_or_policy_change
-                        || ev
-                            .scope
-                            .confidentiality_touched_modules
-                            .iter()
-                            .any(|m| module_readable_by_caller(policy, cert_scope, m));
-                    if touches_caller {
-                        let fresh_cursor = BoundSubscriptionCursor::issue(
+                CursorResumeDecision::Replay { events, .. } => {
+                    if restricted {
+                        return build_reset_response(
+                            CursorResetReason::ScopeChanged,
+                            true,
                             cursor_mac_key,
                             workspace_id,
                             service_epoch,
                             stream.stream_epoch(),
                             actor_id,
                             &current_scope_digest,
-                            latest_seq,
-                            current_frontier.clone(),
-                        )?;
-                        let fresh_cursor_token = fresh_cursor.encode_token()?;
-                        return Ok(ResumeSubscriptionResponse::ResetRequired {
-                            reason: CursorResetReason::ScopeChanged,
-                            current_frontier,
                             earliest_available_seq,
                             latest_seq,
-                            fresh_cursor_token,
-                            fresh_cursor,
-                        });
+                            0,
+                            current_frontier,
+                        );
                     }
+                    (events, cursor.seq, cursor.seq)
                 }
             }
-
-            let limit = max_events
-                .map_or(DEFAULT_RESUME_MAX_EVENTS, |v| v.clamp(1, MAX_RESUME_MAX_EVENTS));
-            let byte_budget = max_bytes
-                .map_or(DEFAULT_RESUME_MAX_BYTES, |v| v.clamp(MIN_RESUME_MAX_BYTES, MAX_RESUME_MAX_BYTES));
-
-            let mut delivered = Vec::new();
-            let mut delivered_bytes = 0usize;
-            let mut delivered_seq = cursor.seq;
-            let mut cap_reached = false;
-            let mut has_more = false;
-            let mut truncated = false;
-
-            for ev in &events {
-                let Some(wire_ev) = filter_and_redact_semantic_event(
-                    ev,
-                    verified,
-                    effective_filter,
+        }
+        DecodedCursorToken::Sealed(header) => {
+            if header.actor_id != actor_id {
+                return Err(WorkspaceError::permission_denied(format!(
+                    "Subscription cursor belongs to actor '{}', not authenticated actor '{actor_id}'",
+                    header.actor_id
+                ))
+                .with_details(json!({
+                    "kind": "cursor_actor_mismatch",
+                    "cursorActorId": header.actor_id,
+                    "authenticatedActorId": actor_id,
+                })));
+            }
+            if header.workspace_id != workspace_id {
+                return Err(WorkspaceError::permission_denied(format!(
+                    "Subscription cursor belongs to workspace '{}', not target workspace '{workspace_id}'",
+                    header.workspace_id
+                ))
+                .with_details(json!({
+                    "kind": "cursor_workspace_mismatch",
+                    "cursorWorkspaceId": header.workspace_id,
+                    "targetWorkspaceId": workspace_id,
+                })));
+            }
+            if header.service_epoch > service_epoch {
+                return Err(WorkspaceError::integrity_error(format!(
+                    "Subscription cursor claims future serviceEpoch {} (active epoch is {service_epoch})",
+                    header.service_epoch
+                ))
+                .with_details(json!({
+                    "kind": "cursor_future_epoch",
+                    "cursorEpoch": header.service_epoch,
+                    "activeEpoch": service_epoch,
+                })));
+            }
+            if header.service_epoch < service_epoch {
+                return build_reset_response(
+                    CursorResetReason::EpochRolledOver {
+                        previous_service_epoch: header.service_epoch,
+                        current_service_epoch: service_epoch,
+                        previous_stream_epoch: String::new(),
+                        current_stream_epoch: stream.stream_epoch().to_owned(),
+                        previous_frontier: SCOPED_FRONTIER_LABEL.to_owned(),
+                    },
+                    restricted,
+                    cursor_mac_key,
+                    workspace_id,
+                    service_epoch,
                     stream.stream_epoch(),
-                ) else {
-                    if !cap_reached {
-                        delivered_seq = ev.seq;
-                    }
-                    continue;
-                };
-
-                if cap_reached {
-                    has_more = true;
-                    truncated = true;
-                    break;
-                }
-
-                let ev_bytes = serde_json::to_vec(&wire_ev).map_or(0, |b| b.len());
-                if delivered.len() >= limit
-                    || (!delivered.is_empty() && delivered_bytes.saturating_add(ev_bytes) > byte_budget)
-                {
-                    has_more = true;
-                    truncated = true;
-                    break;
-                }
-
-                delivered_bytes = delivered_bytes.saturating_add(ev_bytes);
-                delivered_seq = ev.seq;
-                delivered.push(wire_ev);
-
-                if delivered.len() >= limit || delivered_bytes >= byte_budget {
-                    cap_reached = true;
-                }
+                    actor_id,
+                    &current_scope_digest,
+                    earliest_available_seq,
+                    latest_seq,
+                    0,
+                    current_frontier,
+                );
             }
 
-            let final_cursor_seq = if has_more { delivered_seq } else { latest_seq };
-            let next_cursor = BoundSubscriptionCursor::issue(
+            let sealed_payload = header.decrypt(cursor_mac_key)?;
+            if sealed_payload.stream_epoch != stream.stream_epoch() {
+                return build_reset_response(
+                    CursorResetReason::EpochRolledOver {
+                        previous_service_epoch: header.service_epoch,
+                        current_service_epoch: service_epoch,
+                        previous_stream_epoch: sealed_payload.stream_epoch,
+                        current_stream_epoch: stream.stream_epoch().to_owned(),
+                        previous_frontier: sealed_payload.frontier,
+                    },
+                    restricted,
+                    cursor_mac_key,
+                    workspace_id,
+                    service_epoch,
+                    stream.stream_epoch(),
+                    actor_id,
+                    &current_scope_digest,
+                    earliest_available_seq,
+                    latest_seq,
+                    sealed_payload.visible_seq,
+                    current_frontier,
+                );
+            }
+            if sealed_payload.scope_digest_sha256 != current_scope_digest {
+                return build_reset_response(
+                    CursorResetReason::ScopeChanged,
+                    restricted,
+                    cursor_mac_key,
+                    workspace_id,
+                    service_epoch,
+                    stream.stream_epoch(),
+                    actor_id,
+                    &current_scope_digest,
+                    earliest_available_seq,
+                    latest_seq,
+                    sealed_payload.visible_seq,
+                    current_frontier,
+                );
+            }
+
+            match stream.buffer().plan_replay(sealed_payload.store_seq) {
+                ReplayPlan::Replay { events, .. } => {
+                    (events, sealed_payload.store_seq, sealed_payload.visible_seq)
+                }
+                ReplayPlan::Reset(reset) => {
+                    return build_reset_response(
+                        CursorResetReason::WindowEvicted {
+                            requested_seq: sealed_payload.store_seq,
+                            earliest_available_seq: reset.earliest_available_seq,
+                            latest_seq: reset.latest_seq,
+                        },
+                        restricted,
+                        cursor_mac_key,
+                        workspace_id,
+                        service_epoch,
+                        stream.stream_epoch(),
+                        actor_id,
+                        &current_scope_digest,
+                        reset.earliest_available_seq,
+                        reset.latest_seq,
+                        sealed_payload.visible_seq,
+                        current_frontier,
+                    );
+                }
+            }
+        }
+    };
+
+    let (policy, cert_scope) = caller_policy_and_scope(verified);
+    for ev in &events {
+        if ev.scope.history_rewritten
+            || ev.event_type == event_types::SECURITY_EXCISION
+            || ev.event_type == event_types::FINALITY_EXCISED
+        {
+            return build_reset_response(
+                CursorResetReason::HistoryExcised,
+                restricted,
                 cursor_mac_key,
                 workspace_id,
                 service_epoch,
                 stream.stream_epoch(),
                 actor_id,
                 &current_scope_digest,
-                final_cursor_seq,
-                current_frontier,
-            )?;
-            let next_cursor_token = next_cursor.encode_token()?;
-            Ok(ResumeSubscriptionResponse::Replay {
-                events: delivered,
-                next_cursor_token,
-                next_cursor,
-                has_more,
-                truncated,
                 earliest_available_seq,
                 latest_seq,
-            })
+                prev_visible_seq,
+                current_frontier,
+            );
         }
+        if ev.scope.offline_gap || ev.event_type == event_types::STREAM_RESET {
+            return build_reset_response(
+                CursorResetReason::OfflineGap,
+                restricted,
+                cursor_mac_key,
+                workspace_id,
+                service_epoch,
+                stream.stream_epoch(),
+                actor_id,
+                &current_scope_digest,
+                earliest_available_seq,
+                latest_seq,
+                prev_visible_seq,
+                current_frontier,
+            );
+        }
+        if ev.scope.access_changed {
+            let touches_caller = ev.scope.global_crl_or_policy_change
+                || ev
+                    .scope
+                    .confidentiality_touched_modules
+                    .iter()
+                    .any(|m| module_readable_by_caller(policy, cert_scope, m));
+            if touches_caller {
+                return build_reset_response(
+                    CursorResetReason::ScopeChanged,
+                    restricted,
+                    cursor_mac_key,
+                    workspace_id,
+                    service_epoch,
+                    stream.stream_epoch(),
+                    actor_id,
+                    &current_scope_digest,
+                    earliest_available_seq,
+                    latest_seq,
+                    prev_visible_seq,
+                    current_frontier,
+                );
+            }
+        }
+    }
+
+    let limit = max_events
+        .map_or(DEFAULT_RESUME_MAX_EVENTS, |v| v.clamp(1, MAX_RESUME_MAX_EVENTS));
+    let byte_budget = max_bytes.map_or(DEFAULT_RESUME_MAX_BYTES, |v| {
+        v.clamp(MIN_RESUME_MAX_BYTES, MAX_RESUME_MAX_BYTES)
+    });
+
+    let mut delivered = Vec::new();
+    let mut delivered_bytes = 0usize;
+    let mut delivered_store_seq = start_store_seq;
+    let mut visible_seq = prev_visible_seq;
+    let mut cap_reached = false;
+    let mut has_more = false;
+    let mut truncated = false;
+
+    for ev in &events {
+        let Some(mut wire_ev) = filter_and_redact_semantic_event(
+            ev,
+            verified,
+            effective_filter,
+            stream.stream_epoch(),
+        ) else {
+            if !cap_reached {
+                delivered_store_seq = ev.seq;
+            }
+            continue;
+        };
+
+        if cap_reached {
+            has_more = true;
+            truncated = true;
+            break;
+        }
+
+        let next_visible_seq = if restricted {
+            visible_seq.saturating_add(1)
+        } else {
+            ev.seq
+        };
+        if restricted {
+            project_wire_event_for_restricted_caller(
+                &mut wire_ev,
+                workspace_id,
+                actor_id,
+                &ev.event_id,
+                next_visible_seq,
+            );
+        }
+
+        let ev_bytes = serde_json::to_vec(&wire_ev).map_or(0, |b| b.len());
+        if delivered.is_empty() && ev_bytes > byte_budget {
+            return build_reset_response(
+                CursorResetReason::EventExceedsByteBudget {
+                    required_bytes: ev_bytes,
+                    max_bytes: byte_budget,
+                },
+                restricted,
+                cursor_mac_key,
+                workspace_id,
+                service_epoch,
+                stream.stream_epoch(),
+                actor_id,
+                &current_scope_digest,
+                earliest_available_seq,
+                latest_seq,
+                visible_seq,
+                current_frontier,
+            );
+        }
+        if delivered.len() >= limit || delivered_bytes.saturating_add(ev_bytes) > byte_budget {
+            has_more = true;
+            truncated = true;
+            break;
+        }
+
+        delivered_bytes = delivered_bytes.saturating_add(ev_bytes);
+        delivered_store_seq = ev.seq;
+        visible_seq = next_visible_seq;
+        delivered.push(wire_ev);
+
+        if delivered.len() >= limit || delivered_bytes >= byte_budget {
+            cap_reached = true;
+        }
+    }
+
+    let final_store_seq = if has_more {
+        delivered_store_seq
+    } else {
+        latest_seq
+    };
+    if restricted {
+        let public_frontier = SCOPED_FRONTIER_LABEL.to_owned();
+        let display_key = restricted_display_mac_key(cursor_mac_key);
+        let next_cursor = BoundSubscriptionCursor::issue(
+            &display_key,
+            workspace_id,
+            service_epoch,
+            stream.stream_epoch(),
+            actor_id,
+            &current_scope_digest,
+            visible_seq,
+            public_frontier.clone(),
+        )?;
+        let next_cursor_token = encode_sealed_cursor_token(
+            cursor_mac_key,
+            workspace_id,
+            service_epoch,
+            actor_id,
+            &SealedCursorPayload {
+                stream_epoch: stream.stream_epoch().to_owned(),
+                scope_digest_sha256: current_scope_digest,
+                store_seq: final_store_seq,
+                visible_seq,
+                frontier: public_frontier,
+            },
+        )?;
+        Ok(ResumeSubscriptionResponse::Replay {
+            events: delivered,
+            next_cursor_token,
+            next_cursor,
+            has_more,
+            truncated,
+            earliest_available_seq: 0,
+            latest_seq: visible_seq,
+        })
+    } else {
+        let next_cursor = BoundSubscriptionCursor::issue(
+            cursor_mac_key,
+            workspace_id,
+            service_epoch,
+            stream.stream_epoch(),
+            actor_id,
+            &current_scope_digest,
+            final_store_seq,
+            current_frontier,
+        )?;
+        let next_cursor_token = next_cursor.encode_token()?;
+        Ok(ResumeSubscriptionResponse::Replay {
+            events: delivered,
+            next_cursor_token,
+            next_cursor,
+            has_more,
+            truncated,
+            earliest_available_seq,
+            latest_seq,
+        })
     }
 }

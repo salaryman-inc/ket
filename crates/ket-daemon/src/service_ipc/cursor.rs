@@ -14,6 +14,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
 use base64::Engine as _;
 use ket_core::{EventReplayBuffer, FrontierId, ReplayPlan};
 use ket_crypto::{canonical_domain_payload, fast_sha256};
+use rand_core::{OsRng, RngCore};
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -22,6 +24,9 @@ use std::collections::BTreeSet;
 /// Wire schema version for [`BoundSubscriptionCursor`].
 pub const SUBSCRIPTION_CURSOR_SCHEMA_VERSION: u32 = 1;
 
+/// Wire schema version for AEAD-sealed restricted subscription cursor tokens (`ket-cur-v2.`).
+pub const SEALED_CURSOR_SCHEMA_VERSION: u32 = 2;
+
 /// Maximum number of target entries permitted in any single [`SubscriptionFilter`] list.
 pub const MAX_SUBSCRIPTION_FILTER_ITEMS: usize = 64;
 
@@ -29,7 +34,11 @@ pub const MAX_SUBSCRIPTION_FILTER_ITEMS: usize = 64;
 pub const MAX_SUBSCRIPTION_FILTER_PATTERN_LEN: usize = 256;
 
 const CURSOR_TOKEN_PREFIX: &str = "ket-cur-v1.";
+const SEALED_CURSOR_TOKEN_PREFIX: &str = "ket-cur-v2.";
 const CURSOR_MAC_DOMAIN: &[u8] = b"ket-ipc-cursor-v1:";
+const SEALED_CURSOR_KEY_DOMAIN: &[u8] = b"ket-ipc-cursor-aead-v2:";
+const SEALED_CURSOR_AAD_DOMAIN: &[u8] = b"ket-ipc-cursor-aad-v2:";
+const SEALED_CURSOR_PADDED_LEN: usize = 256;
 
 /// High-level semantic event categories exposed through scoped local-service subscriptions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -476,6 +485,255 @@ impl BoundSubscriptionCursor {
     }
 }
 
+/// Authenticated plaintext payload encrypted inside a `ket-cur-v2.` sealed cursor token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedCursorPayload {
+    /// Per-store event stream epoch.
+    pub stream_epoch: String,
+    /// SHA-256 digest of the subscriber's authorized capability policy and filter scope.
+    pub scope_digest_sha256: String,
+    /// Internal monotonic store sequence number (never exposed to restricted callers).
+    pub store_seq: u64,
+    /// Caller-local monotonic visible sequence number exposed to this subscriber.
+    pub visible_seq: u64,
+    /// Opaque or scoped frontier tag associated with this cursor.
+    pub frontier: FrontierId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedCursorWireEnvelope {
+    v: u32,
+    e: u64,
+    w: String,
+    a: String,
+    n: String,
+    c: String,
+}
+
+/// Non-secret routing header parsed from a `ket-cur-v2.` sealed cursor token.
+///
+/// Carries only fields the caller already supplies in its request (`service_epoch`,
+/// `workspace_id`, `actor_id`) plus AEAD nonce and ciphertext; internal sequence numbers,
+/// stream epochs, and frontiers remain encrypted and fixed-length padded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedCursorHeader {
+    /// Service fencing epoch when this sealed cursor was issued.
+    pub service_epoch: u64,
+    /// Canonical workspace ID bound into AEAD AAD.
+    pub workspace_id: String,
+    /// Authenticated actor ID bound into AEAD AAD.
+    pub actor_id: String,
+    nonce: [u8; 12],
+    ciphertext: Vec<u8>,
+}
+
+fn derive_sealed_cursor_key(mac_key: &[u8; 32]) -> WorkspaceResult<LessSafeKey> {
+    let mut material = Vec::with_capacity(SEALED_CURSOR_KEY_DOMAIN.len() + mac_key.len());
+    material.extend_from_slice(SEALED_CURSOR_KEY_DOMAIN);
+    material.extend_from_slice(mac_key);
+    let key_bytes = fast_sha256(&material);
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| {
+        WorkspaceError::integrity_error("Failed to initialize sealed cursor AEAD key")
+    })?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+fn sealed_cursor_aad(service_epoch: u64, workspace_id: &str, actor_id: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        SEALED_CURSOR_AAD_DOMAIN.len() + 4 + 8 + 4 + workspace_id.len() + 4 + actor_id.len(),
+    );
+    aad.extend_from_slice(SEALED_CURSOR_AAD_DOMAIN);
+    aad.extend_from_slice(&SEALED_CURSOR_SCHEMA_VERSION.to_be_bytes());
+    aad.extend_from_slice(&service_epoch.to_be_bytes());
+    aad.extend_from_slice(&(workspace_id.len() as u32).to_be_bytes());
+    aad.extend_from_slice(workspace_id.as_bytes());
+    aad.extend_from_slice(&(actor_id.len() as u32).to_be_bytes());
+    aad.extend_from_slice(actor_id.as_bytes());
+    aad
+}
+
+/// Encode an authenticated, fixed-length-padded AEAD-sealed cursor token (`ket-cur-v2.`).
+///
+/// Conceals internal `store_seq`, `visible_seq`, `stream_epoch`, `scope_digest_sha256`, and
+/// `frontier` from restricted subscribers so decoding or comparing cursor tokens leaks zero
+/// information about hidden workspace activity.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sealed_cursor_token(
+    mac_key: &[u8; 32],
+    workspace_id: &str,
+    service_epoch: u64,
+    actor_id: &str,
+    payload: &SealedCursorPayload,
+) -> WorkspaceResult<String> {
+    validate_workspace_id(workspace_id)?;
+    validate_caller_id(actor_id)?;
+    if service_epoch == 0 || payload.stream_epoch.trim().is_empty() {
+        return Err(WorkspaceError::invalid_invocation(
+            "Sealed cursor serviceEpoch must be >= 1 and streamEpoch must be non-empty",
+        ));
+    }
+    let _ = validate_hex_token("scopeDigestSha256", &payload.scope_digest_sha256, 32)?;
+
+    let raw = serde_json::to_vec(payload)
+        .map_err(|e| WorkspaceError::general(format!("Encode sealed cursor payload: {e}")))?;
+    let raw_len = u16::try_from(raw.len()).map_err(|_| {
+        WorkspaceError::general("Sealed cursor payload exceeds maximum supported length")
+    })?;
+    let target_len = (2 + raw.len())
+        .div_ceil(SEALED_CURSOR_PADDED_LEN)
+        .saturating_mul(SEALED_CURSOR_PADDED_LEN);
+    let mut padded = vec![0u8; target_len];
+    padded[..2].copy_from_slice(&raw_len.to_be_bytes());
+    padded[2..2 + raw.len()].copy_from_slice(&raw);
+
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let key = derive_sealed_cursor_key(mac_key)?;
+    let aad_bytes = sealed_cursor_aad(service_epoch, workspace_id, actor_id);
+    key.seal_in_place_append_tag(nonce, Aad::from(&aad_bytes), &mut padded)
+        .map_err(|_| WorkspaceError::integrity_error("Failed to seal subscription cursor token"))?;
+
+    let envelope = SealedCursorWireEnvelope {
+        v: SEALED_CURSOR_SCHEMA_VERSION,
+        e: service_epoch,
+        w: workspace_id.to_owned(),
+        a: actor_id.to_owned(),
+        n: B64_URL.encode(nonce_bytes),
+        c: B64_URL.encode(padded),
+    };
+    let encoded_env = serde_json::to_vec(&envelope)
+        .map_err(|e| WorkspaceError::general(format!("Encode sealed cursor envelope: {e}")))?;
+    Ok(format!(
+        "{SEALED_CURSOR_TOKEN_PREFIX}{}",
+        B64_URL.encode(encoded_env)
+    ))
+}
+
+impl SealedCursorHeader {
+    /// Authenticate and decrypt the sealed cursor payload under the active service `mac_key`.
+    pub fn decrypt(&self, mac_key: &[u8; 32]) -> WorkspaceResult<SealedCursorPayload> {
+        let key = derive_sealed_cursor_key(mac_key)?;
+        let aad_bytes = sealed_cursor_aad(self.service_epoch, &self.workspace_id, &self.actor_id);
+        let mut buf = self.ciphertext.clone();
+        let plaintext = key
+            .open_in_place(
+                Nonce::assume_unique_for_key(self.nonce),
+                Aad::from(&aad_bytes),
+                &mut buf,
+            )
+            .map_err(|_| {
+                WorkspaceError::integrity_error(
+                    "Subscription cursor integrity verification failed; cursor was tampered or forged",
+                )
+                .with_details(json!({ "kind": "cursor_mac_invalid" }))
+            })?;
+        if plaintext.len() < 2 {
+            return Err(WorkspaceError::integrity_error(
+                "Corrupted sealed subscription cursor payload",
+            )
+            .with_details(json!({ "kind": "cursor_mac_invalid" })));
+        }
+        let raw_len = usize::from(u16::from_be_bytes([plaintext[0], plaintext[1]]));
+        if 2 + raw_len > plaintext.len() {
+            return Err(WorkspaceError::integrity_error(
+                "Corrupted sealed subscription cursor length prefix",
+            )
+            .with_details(json!({ "kind": "cursor_mac_invalid" })));
+        }
+        let payload: SealedCursorPayload =
+            serde_json::from_slice(&plaintext[2..2 + raw_len]).map_err(|_| {
+                WorkspaceError::integrity_error("Corrupted sealed subscription cursor JSON")
+                    .with_details(json!({ "kind": "cursor_mac_invalid" }))
+            })?;
+        if payload.stream_epoch.trim().is_empty() {
+            return Err(WorkspaceError::integrity_error(
+                "Sealed subscription cursor contains empty streamEpoch",
+            )
+            .with_details(json!({ "kind": "cursor_mac_invalid" })));
+        }
+        let _ = validate_hex_token("scopeDigestSha256", &payload.scope_digest_sha256, 32)?;
+        Ok(payload)
+    }
+}
+
+/// Parsed wire subscription cursor token supporting both legacy/unrestricted `ket-cur-v1.`
+/// tokens and AEAD-sealed `ket-cur-v2.` tokens for restricted subscribers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedCursorToken {
+    /// HMAC-authenticated plaintext cursor token (`ket-cur-v1.`).
+    Plain(BoundSubscriptionCursor),
+    /// AEAD-sealed opaque cursor token (`ket-cur-v2.`).
+    Sealed(SealedCursorHeader),
+}
+
+impl DecodedCursorToken {
+    /// Parse a wire cursor token (`ket-cur-v1.` or `ket-cur-v2.`) and validate structural fields.
+    pub fn parse(token: &str) -> WorkspaceResult<Self> {
+        let trimmed = token.trim();
+        if trimmed.starts_with(CURSOR_TOKEN_PREFIX) {
+            return Ok(Self::Plain(BoundSubscriptionCursor::decode_token(trimmed)?));
+        }
+        if let Some(encoded) = trimmed.strip_prefix(SEALED_CURSOR_TOKEN_PREFIX) {
+            let bytes = B64_URL.decode(encoded).map_err(|e| {
+                WorkspaceError::invalid_invocation(format!(
+                    "Malformed sealed subscription cursor base64: {e}"
+                ))
+            })?;
+            let env: SealedCursorWireEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
+                WorkspaceError::invalid_invocation(format!(
+                    "Malformed sealed subscription cursor JSON: {e}"
+                ))
+            })?;
+            if env.v != SEALED_CURSOR_SCHEMA_VERSION {
+                return Err(WorkspaceError::invalid_invocation(format!(
+                    "Unsupported sealed subscription cursor version {}",
+                    env.v
+                )));
+            }
+            validate_workspace_id(&env.w)?;
+            validate_caller_id(&env.a)?;
+            if env.e == 0 {
+                return Err(WorkspaceError::invalid_invocation(
+                    "Invalid sealed subscription cursor serviceEpoch",
+                ));
+            }
+            let nonce_vec = B64_URL.decode(&env.n).map_err(|e| {
+                WorkspaceError::invalid_invocation(format!(
+                    "Malformed sealed subscription cursor nonce: {e}"
+                ))
+            })?;
+            let nonce: [u8; 12] = nonce_vec.try_into().map_err(|_| {
+                WorkspaceError::invalid_invocation(
+                    "Invalid sealed subscription cursor nonce length",
+                )
+            })?;
+            let ciphertext = B64_URL.decode(&env.c).map_err(|e| {
+                WorkspaceError::invalid_invocation(format!(
+                    "Malformed sealed subscription cursor ciphertext: {e}"
+                ))
+            })?;
+            if ciphertext.len() < aead::AES_256_GCM.tag_len() + 2 {
+                return Err(WorkspaceError::invalid_invocation(
+                    "Truncated sealed subscription cursor ciphertext",
+                ));
+            }
+            return Ok(Self::Sealed(SealedCursorHeader {
+                service_epoch: env.e,
+                workspace_id: env.w,
+                actor_id: env.a,
+                nonce,
+                ciphertext,
+            }));
+        }
+        Err(WorkspaceError::invalid_invocation(
+            "Malformed subscription cursor token: expected 'ket-cur-v1.' or 'ket-cur-v2.' prefix",
+        ))
+    }
+}
+
 /// Reason why a resumed subscription requires a clean snapshot reset instead of incremental replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -506,6 +764,17 @@ pub enum CursorResetReason {
     ScopeChanged,
     /// Workspace history was rewritten by actor or probe excision; subscriber must reconcile cleanly.
     HistoryExcised,
+    /// Next single authorized event exceeds the caller's `maxBytes` budget; subscriber must either
+    /// retry with a larger `maxBytes` (up to `MAX_RESUME_MAX_BYTES`) or reconcile via snapshot.
+    EventExceedsByteBudget {
+        #[serde(rename = "requiredBytes")]
+        required_bytes: usize,
+        #[serde(rename = "maxBytes")]
+        max_bytes: usize,
+    },
+    /// Store mutated offline while unloaded and one or more committed transitions (for example
+    /// proposal or verification updates) could not be losslessly reconstructed on reload.
+    OfflineGap,
 }
 
 /// Result of validating a [`BoundSubscriptionCursor`] and planning resumption against a replay buffer.

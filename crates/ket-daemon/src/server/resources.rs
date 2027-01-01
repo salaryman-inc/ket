@@ -244,6 +244,20 @@ fn read_goal_payload(
         .goals
         .as_array()
         .and_then(|arr| arr.iter().find(|g| g["goalId"].as_str() == Some(goal_id)))
+        .filter(|g| {
+            let Some(pol) = policy else {
+                return true;
+            };
+            if pol.allowed_read_modules.iter().any(|m| m == "*") {
+                return true;
+            }
+            g["affectedModules"].as_array().is_some_and(|mods| {
+                !mods.is_empty()
+                    && mods
+                        .iter()
+                        .all(|m| m.as_str().is_some_and(|s| pol.allows_read_module(s)))
+            })
+        })
         .cloned();
     let patch_ids: BTreeSet<String> = goal
         .as_ref()

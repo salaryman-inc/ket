@@ -62,9 +62,11 @@ pub use auth::{
 };
 pub use cursor::{
     compute_subscription_scope_digest, compute_subscription_scope_digest_for_filter,
-    plan_bound_cursor_resume, BoundSubscriptionCursor, CursorResetReason, CursorResumeContext,
-    CursorResumeDecision, SemanticEventCategory, SubscriptionFilter, MAX_SUBSCRIPTION_FILTER_ITEMS,
-    MAX_SUBSCRIPTION_FILTER_PATTERN_LEN, SUBSCRIPTION_CURSOR_SCHEMA_VERSION,
+    encode_sealed_cursor_token, plan_bound_cursor_resume, BoundSubscriptionCursor,
+    CursorResetReason, CursorResumeContext, CursorResumeDecision, DecodedCursorToken,
+    SealedCursorHeader, SealedCursorPayload, SemanticEventCategory, SubscriptionFilter,
+    MAX_SUBSCRIPTION_FILTER_ITEMS, MAX_SUBSCRIPTION_FILTER_PATTERN_LEN,
+    SEALED_CURSOR_SCHEMA_VERSION, SUBSCRIPTION_CURSOR_SCHEMA_VERSION,
 };
 pub use fencing::{
     wait_until_ready, BackendSelection, BoundedWaitPolicy, DrainReason, OwnershipCoordinator,
