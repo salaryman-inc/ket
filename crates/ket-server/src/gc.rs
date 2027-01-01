@@ -1304,7 +1304,7 @@ impl TenantManager {
                 ));
             }
 
-            repo.expire_submissions(now_unix);
+            let expired_intake = repo.expire_submissions(now_unix);
             let prepared = if sorted_shred_scopes.is_empty() {
                 PreparedKeyringShred {
                     encoded_keyring: None,
@@ -1370,6 +1370,7 @@ impl TenantManager {
                 }
                 Err(err) => return Err(map_storage_error(err)),
             };
+            self.notify_intake_slugs(&ns, &expired_intake);
 
             if let Some(ref encoded) = encoded_keyring {
                 commit_shredded_keyring(self.objects.as_ref(), &ns, encoded)?;

@@ -352,6 +352,7 @@ impl TenantManager {
         let mut response = json!({"ok":true,"protocol":"ket.verifier/v1"});
         let mut event = None;
         let mut integrated = None;
+        let mut invalidated_intake = Vec::new();
         match action {
             "register" | "heartbeat" => {
                 if action == "heartbeat" && !repo.verifier.workers.contains_key(actor) {
@@ -423,8 +424,11 @@ impl TenantManager {
                 repo.verifier.jobs.get_mut(id).unwrap().proof = Some(a);
                 if let Some(slug) = slug {
                     repo.intake.feedback(&slug, status);
-                    if self.finish_verified_proposal(&mut repo, &slug)? {
+                    let (did_integrate, invalidated) =
+                        self.finish_verified_proposal(&mut repo, &slug)?;
+                    if did_integrate {
                         integrated = Some(slug);
+                        invalidated_intake = invalidated;
                     }
                 }
             }
@@ -463,7 +467,7 @@ impl TenantManager {
         }
         if let Some(slug) = integrated {
             staged_events.push(crate::outbox::PendingRepoEvent::public(
-                ns,
+                ns.clone(),
                 ket_core::event_types::PROPOSAL_INTEGRATED,
                 None,
                 None,
@@ -480,6 +484,7 @@ impl TenantManager {
             )
             .map_err(map_storage_error)?;
         self.notify_committed_events(&committed_events);
+        self.notify_intake_slugs(&ns, &invalidated_intake);
         Ok(response)
     }
 
@@ -881,32 +886,32 @@ impl TenantManager {
         &self,
         repo: &mut RepoRecord,
         slug: &str,
-    ) -> Result<bool, TenantError> {
+    ) -> Result<(bool, Vec<String>), TenantError> {
         let Some(p) = repo.track_state.proposals.get(slug) else {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         };
         let track = &repo.track_state.tracks[&p.base_track];
         if p.approvals.is_empty()
             || repo.verifier.jobs.is_empty()
             || (track.min_verification_tier.is_none() && !repo.intake.items.contains_key(slug))
         {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         let Ok(job) = self.proposal_job(repo, slug) else {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         };
         if let Some(item) = repo.intake.items.get(slug) {
             if !item.admission_authorized(self, repo, &job.base)? {
-                return Ok(false);
+                return Ok((false, Vec::new()));
             }
         }
         if self.proposal_evidence(repo, slug, &job).is_none() {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         let ns = format!("{}/{}", repo.org, repo.repo);
         let genesis = self.load_repo_genesis_graph(&ns, repo)?;
         let Some(inv) = &repo.inventory else {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         };
         let mixed_entries = self.load_repo_mixed_audit_entries(&ns, repo)?;
         let owned_patches: Vec<CausalPatch> = mixed_entries
@@ -919,7 +924,7 @@ impl TenantManager {
             .guard_selection(&p.patch_ids, &p.base_track, &patches, &genesis)
             .is_err()
         {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         let org = self.metadata.get_org(&repo.org)?.ok_or_else(denied)?;
         let (policy, _) = org
@@ -1013,7 +1018,7 @@ impl TenantManager {
             break;
         }
         let Some((base_track, who)) = approved_by else {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         };
         let excised = std::mem::take(&mut repo.track_state.excised_patch_ids);
         let mut mgr = TrackManager::new(genesis);
@@ -1028,7 +1033,7 @@ impl TenantManager {
         repo.track_state = mgr.into_persisted_state();
         repo.track_state.excised_patch_ids = excised;
         repo.intake.feedback(slug, "integrated");
-        repo.invalidate_changed_submissions();
-        Ok(true)
+        let invalidated = repo.invalidate_changed_submissions();
+        Ok((true, invalidated))
     }
 }

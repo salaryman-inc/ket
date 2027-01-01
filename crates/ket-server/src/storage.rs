@@ -2082,6 +2082,11 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
     fn coordination(&self) -> Option<&dyn crate::coordination::Coordination> {
         None
     }
+    /// Whether `read_repo_events_after` uses an indexed query suitable for cross-replica
+    /// background outbox polling when only intake streams are active.
+    fn supports_fast_outbox_poll(&self) -> bool {
+        false
+    }
 
     fn upsert_org(&self, org: OrgRecord) -> Result<(), StorageError>;
     fn upsert_org_with_events(
@@ -3103,6 +3108,11 @@ pub trait SqlTableBackend: Send + Sync + fmt::Debug {
     fn coordination(&self) -> Option<&dyn crate::coordination::Coordination> {
         None
     }
+    /// Whether `read_repo_events_after` uses an indexed query suitable for cross-replica
+    /// background outbox polling when only intake streams are active.
+    fn supports_fast_outbox_poll(&self) -> bool {
+        false
+    }
 
     /// Upsert a JSON-serialized row into `table` keyed by primary key `pk`.
     fn upsert_row(&self, table: &str, pk: &str, payload_json: &str) -> Result<(), StorageError>;
@@ -3519,6 +3529,10 @@ impl<B: SqlTableBackend> StructuredSqlMetadataStore<B> {
 impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
     fn coordination(&self) -> Option<&dyn crate::coordination::Coordination> {
         self.backend.coordination()
+    }
+
+    fn supports_fast_outbox_poll(&self) -> bool {
+        true
     }
 
     fn upsert_org(&self, org: OrgRecord) -> Result<(), StorageError> {

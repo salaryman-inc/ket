@@ -1020,7 +1020,7 @@ impl TenantManager {
             track_mgr.excise_patches(&verified_excised);
         }
         repo.track_state = track_mgr.into_persisted_state();
-        repo.invalidate_changed_submissions();
+        let invalidated_intake = repo.invalidate_changed_submissions();
 
         let new_index_rows: Vec<AuditIndexEntry> = new_entries
             .iter()
@@ -1178,6 +1178,7 @@ impl TenantManager {
         if let Err(e) = self.repo_event_hub(ns).relay_pending(false) {
             tracing::error!(%e, tenant = %ns, "outbox relay failed after v2 sync push");
         }
+        self.notify_intake_slugs(ns, &invalidated_intake);
 
         Ok(SyncPushResponse {
             ok: true,

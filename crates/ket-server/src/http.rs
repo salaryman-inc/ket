@@ -2897,8 +2897,22 @@ async fn list_proposals(
     }
 }
 
-/// A submission has a separate replay cursor and a redacted event log. Revalidate
-/// both the transport identity and the repository grant before each new batch.
+struct IntakeStreamState {
+    identity: Arc<StreamIdentity>,
+    wake: crate::tenant::IntakeWakeSubscription,
+    slug: String,
+    batch: crate::tenant::intake::IntakeEventsBatch,
+    index: usize,
+    last_seq: u64,
+    needs_auth_recheck: bool,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// A submission has a separate replay cursor and a redacted event log. Subscribe to
+/// scoped commit wakes before reading the initial snapshot to avoid lost wakes,
+/// revalidate transport identity and repository authorization before delivery and
+/// after reconnect, and fall back to a bounded reconciliation interval for
+/// cross-replica or missed notifications.
 async fn intake_events(
     State(state): State<AppState>,
     method: Method,
@@ -2913,58 +2927,98 @@ async fn intake_events(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
     let current = state.clone();
-    let (identity, first, permit) = match run_blocking(&state, move || {
+    let slug_for_init = slug.clone();
+    let (identity, wake, first, permit) = match run_blocking(&state, move || {
         let caller = authenticate_repo(&current, &org, &repo, &method, &uri, &headers, &[], false)?;
+        let ns = format!("{org}/{repo}");
+        let wake = current.manager.subscribe_intake_wake(&ns, &slug_for_init);
         let first =
             current
                 .manager
-                .intake_rpc(&caller, "events", &json!({"slug":slug,"after":after}))?;
-        let permit = current.manager.intake_stream(&format!("{org}/{repo}"))?;
+                .intake_events_snapshot(&caller, &slug_for_init, after)?;
+        let permit = current.manager.intake_stream(&ns)?;
         let identity = StreamIdentity {
             state: current,
             caller,
             token_digest: extract_bearer(&headers).map(crate::storage::hash_bearer_token),
         };
-        Ok((Arc::new(identity), first, permit))
+        Ok((Arc::new(identity), wake, first, permit))
     })
     .await
     {
-        Ok(Ok(pair)) => pair,
+        Ok(Ok(quad)) => quad,
         Ok(Err(err)) | Err(err) => return error_response(&err),
     };
-    let updates = stream::unfold(
-        (identity, first, 0usize, permit),
-        |(identity, mut batch, mut index, permit)| async move {
-            loop {
-                if let Some(event) = batch["events"].get(index) {
-                    let sse = Event::default()
-                        .id(event["seq"].to_string())
-                        .event(event["type"].as_str()?)
-                        .data(event.to_string());
-                    return Some((
-                        Ok::<_, Infallible>(sse),
-                        (identity, batch, index + 1, permit),
-                    ));
+    let initial = IntakeStreamState {
+        identity,
+        wake,
+        slug,
+        batch: first,
+        index: 0,
+        last_seq: after,
+        needs_auth_recheck: false,
+        _permit: permit,
+    };
+    let updates = stream::unfold(initial, |mut state| async move {
+        loop {
+            if let Some(event) = state.batch.events.get(state.index).cloned() {
+                if state.needs_auth_recheck {
+                    let auth = state.identity.clone();
+                    let slug = state.slug.clone();
+                    let still_allowed = run_blocking(&state.identity.state, move || {
+                        let policy = auth.policy()?;
+                        auth.state
+                            .manager
+                            .authorize_intake_read(&auth.caller, &policy, &slug)
+                            .ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                    if !still_allowed {
+                        return None;
+                    }
                 }
-                if matches!(batch["status"].as_str(), Some("integrated" | "rejected")) {
-                    return None;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                let args = json!({"slug":batch["slug"],"after":batch["cursor"]});
-                let auth = identity.clone();
-                batch = run_blocking(&identity.state, move || {
-                    auth.policy()?;
-                    auth.state
-                        .manager
-                        .intake_rpc(&auth.caller, "events", &args)
-                        .ok()
-                })
-                .await
-                .ok()??;
-                index = 0;
+                state.index += 1;
+                state.last_seq = event.seq;
+                state.needs_auth_recheck = true;
+                let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+                let sse = Event::default()
+                    .id(event.seq.to_string())
+                    .event(event.event_type)
+                    .data(data);
+                return Some((Ok::<_, Infallible>(sse), state));
             }
-        },
-    );
+            if matches!(state.batch.status.as_str(), "integrated" | "rejected") {
+                return None;
+            }
+            let fallback = state.identity.state.manager.intake_fallback_interval();
+            tokio::select! {
+                changed = state.wake.wait() => {
+                    if !changed {
+                        return None;
+                    }
+                }
+                () = tokio::time::sleep(fallback) => {}
+            }
+            state.wake.mark_seen();
+            let next_after = state.batch.cursor.unwrap_or(state.last_seq);
+            let auth = state.identity.clone();
+            let slug = state.slug.clone();
+            state.batch = run_blocking(&state.identity.state, move || {
+                let policy = auth.policy()?;
+                auth.state
+                    .manager
+                    .intake_events_snapshot_with_policy(&auth.caller, &policy, &slug, next_after)
+                    .ok()
+            })
+            .await
+            .ok()??;
+            state.index = 0;
+            state.needs_auth_recheck = false;
+        }
+    });
     Sse::new(updates)
         .keep_alive(KeepAlive::default())
         .into_response()
