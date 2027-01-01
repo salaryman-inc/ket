@@ -1059,7 +1059,12 @@ impl LanguageRegistry {
             loaded_adapters.push((lang_id, adapter, paths));
         }
 
-        let gate = ket_core::ByteBudgetGate::new(budget.max_inflight_bytes);
+        let input_budget = (budget.max_inflight_bytes / 3).max(64 * 1024);
+        let output_budget = budget
+            .max_inflight_bytes
+            .saturating_sub(input_budget)
+            .max(64 * 1024);
+        let gate = ket_core::ByteBudgetGate::with_lane_budgets(input_budget, output_budget);
         let mut represented_files: HashSet<String> = HashSet::with_capacity(lang_files_all.len());
         let mut languages_detected = Vec::with_capacity(loaded_adapters.len());
         let mut files_ingested = 0usize;

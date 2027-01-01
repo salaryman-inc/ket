@@ -19,7 +19,9 @@ import hashlib
 import json
 import os
 import platform
+import select
 import shutil
+import signal
 import statistics
 import subprocess as sp
 import sys
@@ -319,7 +321,23 @@ def generate_synthetic_skewed_corpus(dest: Path, modules: int) -> dict:
     }
 
 
-def rpc(proc, req_id: int, tool: str, **kwargs):
+def kill_process_tree(proc: sp.Popen):
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=10)
+    except sp.TimeoutExpired:
+        pass
+
+
+def rpc(proc, req_id: int, tool: str, timeout_secs: float = 300.0, **kwargs):
     t0 = time.perf_counter()
     msg = json.dumps({
         "jsonrpc": "2.0",
@@ -329,6 +347,10 @@ def rpc(proc, req_id: int, tool: str, **kwargs):
     })
     proc.stdin.write(msg + "\n")
     proc.stdin.flush()
+    ready, _, _ = select.select([proc.stdout], [], [], timeout_secs)
+    if not ready:
+        kill_process_tree(proc)
+        raise TimeoutError(f"RPC {tool} exceeded deadline of {timeout_secs}s")
     line = proc.stdout.readline()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if not line:
@@ -350,6 +372,7 @@ def run_fresh_serve(
     idle_secs: float,
     extra_env: dict,
     file_count: int,
+    timeout_secs: float = 300.0,
 ) -> dict:
     ket_dir = workspace_dir / ".ket"
     if ket_dir.exists():
@@ -372,6 +395,7 @@ def run_fresh_serve(
         stderr=sp.PIPE,
         text=True,
         env=env,
+        start_new_session=True,
     )
 
     def monitor():
@@ -391,7 +415,9 @@ def run_fresh_serve(
     t = threading.Thread(target=monitor, daemon=True)
     t.start()
     try:
-        search_res, _ = rpc(proc, 1, "ket_search", query=query, limit=5)
+        search_res, _ = rpc(
+            proc, 1, "ket_search", timeout_secs=timeout_secs, query=query, limit=5
+        )
         first_search_ms = round((time.perf_counter() - start) * 1000.0, 2)
         if not search_res.get("matches"):
             raise RuntimeError(f"No matches for query={query}")
@@ -465,12 +491,15 @@ def run_fresh_serve(
         }
     finally:
         stop.set()
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
+        kill_process_tree(proc)
 
 
-def run_standalone_ingest(binary: Path, workspace_dir: Path, extra_env: dict) -> dict:
+def run_standalone_ingest(
+    binary: Path,
+    workspace_dir: Path,
+    extra_env: dict,
+    timeout_secs: float = 300.0,
+) -> dict:
     env = os.environ.copy()
     env.update(extra_env)
     stop = threading.Event()
@@ -484,6 +513,7 @@ def run_standalone_ingest(binary: Path, workspace_dir: Path, extra_env: dict) ->
         stderr=sp.PIPE,
         text=True,
         env=env,
+        start_new_session=True,
     )
 
     def monitor():
@@ -497,7 +527,11 @@ def run_standalone_ingest(binary: Path, workspace_dir: Path, extra_env: dict) ->
     t = threading.Thread(target=monitor, daemon=True)
     t.start()
     try:
-        stdout, stderr = proc.communicate(timeout=600)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_secs)
+        except sp.TimeoutExpired as exc:
+            kill_process_tree(proc)
+            raise TimeoutError(f"ket ingest exceeded deadline of {timeout_secs}s") from exc
         elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
         stop.set()
         t.join(timeout=5.0)
@@ -523,9 +557,7 @@ def run_standalone_ingest(binary: Path, workspace_dir: Path, extra_env: dict) ->
         }
     finally:
         stop.set()
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=10)
+        kill_process_tree(proc)
 
 
 def aggregate_samples(runs: list[dict], numeric_keys: tuple[str, ...]) -> dict:
@@ -556,6 +588,7 @@ def main():
     parser.add_argument("--modules", type=int, default=1200)
     parser.add_argument("--idle-secs", type=float, default=15.0)
     parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--timeout-secs", type=float, default=300.0)
     parser.add_argument("--hardlink-copy", action="store_true")
     parser.add_argument("--skip-ingest", action="store_true")
     parser.add_argument("--profiles", nargs="+", default=["8gib", "16gib", "32gib"])
@@ -607,6 +640,7 @@ def main():
                 args.idle_secs if s == args.samples - 1 else 0.2,
                 {},
                 corpus_info["files"],
+                timeout_secs=args.timeout_secs,
             )
             for s in range(args.samples)
         ]
@@ -617,7 +651,9 @@ def main():
         before_ingest = None
         if not args.skip_ingest:
             before_ingest_runs = [
-                run_standalone_ingest(args.before_bin, corpus_dir, {})
+                run_standalone_ingest(
+                    args.before_bin, corpus_dir, {}, timeout_secs=args.timeout_secs
+                )
                 for _ in range(args.samples)
             ]
             before_ingest = aggregate_samples(before_ingest_runs, ingest_keys)
@@ -649,6 +685,7 @@ def main():
                     args.idle_secs if s == args.samples - 1 else 0.2,
                     env,
                     corpus_info["files"],
+                    timeout_secs=args.timeout_secs,
                 )
                 for s in range(args.samples)
             ]
@@ -666,7 +703,9 @@ def main():
             results["after_serve_by_profile"][prof] = serve_res
             if not args.skip_ingest:
                 ingest_runs = [
-                    run_standalone_ingest(args.after_bin, corpus_dir, env)
+                    run_standalone_ingest(
+                        args.after_bin, corpus_dir, env, timeout_secs=args.timeout_secs
+                    )
                     for _ in range(args.samples)
                 ]
                 results["after_ingest_by_profile"][prof] = aggregate_samples(

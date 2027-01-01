@@ -319,23 +319,25 @@ struct GateState {
 }
 
 #[derive(Debug)]
-struct GateInner {
+struct GateLane {
     max_bytes: usize,
     state: Mutex<GateState>,
     cv: Condvar,
 }
 
-/// Thread-safe byte-bounded backpressure gate with deadlock-free exclusive admission for
-/// single oversized items and immediate wakeup on cancellation.
+/// Thread-safe byte-bounded backpressure gate with deadlock-free split input/output lanes,
+/// exclusive admission for single oversized items, and immediate wakeup on cancellation or abort.
 #[derive(Debug, Clone)]
 pub struct ByteBudgetGate {
-    inner: Arc<GateInner>,
+    input: Arc<GateLane>,
+    output: Arc<GateLane>,
+    total_max_bytes: usize,
 }
 
 /// RAII byte reservation returned by [`ByteBudgetGate::acquire`].
 #[derive(Debug)]
 pub struct ByteBudgetPermit {
-    inner: Arc<GateInner>,
+    lane: Arc<GateLane>,
     reserved_bytes: usize,
     exclusive: bool,
 }
@@ -355,7 +357,7 @@ impl ByteBudgetPermit {
 impl Drop for ByteBudgetPermit {
     fn drop(&mut self) {
         let mut guard = self
-            .inner
+            .lane
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -363,74 +365,43 @@ impl Drop for ByteBudgetPermit {
         if self.exclusive {
             guard.exclusive_active = false;
         }
-        self.inner.cv.notify_all();
+        self.lane.cv.notify_all();
     }
 }
 
-impl ByteBudgetGate {
-    /// Create a new byte gate enforcing `max_bytes` of concurrent in-flight reservations.
-    pub fn new(max_bytes: usize) -> Self {
-        Self {
-            inner: Arc::new(GateInner {
-                max_bytes: max_bytes.max(1),
-                state: Mutex::new(GateState {
-                    in_flight_bytes: 0,
-                    exclusive_active: false,
-                    peak_in_flight_bytes: 0,
-                    total_acquisitions: 0,
-                    backpressure_waits: 0,
-                    oversized_exclusive_acquisitions: 0,
-                }),
-                cv: Condvar::new(),
+impl GateLane {
+    fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_bytes: max_bytes.max(1),
+            state: Mutex::new(GateState {
+                in_flight_bytes: 0,
+                exclusive_active: false,
+                peak_in_flight_bytes: 0,
+                total_acquisitions: 0,
+                backpressure_waits: 0,
+                oversized_exclusive_acquisitions: 0,
             }),
-        }
+            cv: Condvar::new(),
+        })
     }
 
-    /// Configured concurrency byte ceiling.
-    pub fn max_bytes(&self) -> usize {
-        self.inner.max_bytes
-    }
-
-    /// Wake all blocked waiters (for example, right after setting a cancellation flag).
-    pub fn notify_all(&self) {
+    fn notify_all(&self) {
         let _guard = self
-            .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.inner.cv.notify_all();
+        self.cv.notify_all();
     }
 
-    /// Capture a structural metrics snapshot of current and peak in-flight usage.
-    pub fn metrics(&self) -> ByteBudgetMetrics {
-        let guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ByteBudgetMetrics {
-            max_bytes: self.inner.max_bytes,
-            current_in_flight_bytes: guard.in_flight_bytes,
-            peak_in_flight_bytes: guard.peak_in_flight_bytes,
-            total_acquisitions: guard.total_acquisitions,
-            backpressure_waits: guard.backpressure_waits,
-            oversized_exclusive_acquisitions: guard.oversized_exclusive_acquisitions,
-        }
-    }
-
-    /// Acquire a byte permit for `bytes`, applying backpressure until capacity is available.
-    ///
-    /// If `bytes > max_bytes`, waits until all other in-flight work drains (`in_flight == 0`)
-    /// and acquires exclusive admission so oversized individual files never deadlock or overlap.
-    pub fn acquire(
-        &self,
+    fn acquire(
+        lane: &Arc<Self>,
         bytes: usize,
         cancel: Option<&AtomicBool>,
+        abort: Option<&AtomicBool>,
     ) -> Result<ByteBudgetPermit, String> {
         let reserve = bytes.max(1);
-        let oversized = reserve > self.inner.max_bytes;
-        let mut guard = self
-            .inner
+        let oversized = reserve > lane.max_bytes;
+        let mut guard = lane
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -440,11 +411,14 @@ impl ByteBudgetGate {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err("Ingestion cancelled while waiting for byte budget".into());
             }
+            if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                return Err("Ingestion aborted while waiting for byte budget".into());
+            }
             let can_proceed = if oversized {
                 !guard.exclusive_active && guard.in_flight_bytes == 0
             } else {
                 !guard.exclusive_active
-                    && guard.in_flight_bytes.saturating_add(reserve) <= self.inner.max_bytes
+                    && guard.in_flight_bytes.saturating_add(reserve) <= lane.max_bytes
             };
             if can_proceed {
                 guard.in_flight_bytes = guard.in_flight_bytes.saturating_add(reserve);
@@ -458,7 +432,7 @@ impl ByteBudgetGate {
                 }
                 guard.total_acquisitions = guard.total_acquisitions.saturating_add(1);
                 return Ok(ByteBudgetPermit {
-                    inner: Arc::clone(&self.inner),
+                    lane: Arc::clone(lane),
                     reserved_bytes: reserve,
                     exclusive: oversized,
                 });
@@ -467,21 +441,112 @@ impl ByteBudgetGate {
                 guard.backpressure_waits = guard.backpressure_waits.saturating_add(1);
                 counted_wait = true;
             }
-            if cancel.is_some() {
-                let (next_guard, _) = self
-                    .inner
+            if cancel.is_some() || abort.is_some() {
+                let (next_guard, _) = lane
                     .cv
                     .wait_timeout(guard, Duration::from_millis(20))
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard = next_guard;
             } else {
-                guard = self
-                    .inner
+                guard = lane
                     .cv
                     .wait(guard)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
+    }
+}
+
+impl ByteBudgetGate {
+    /// Create a new byte gate enforcing `max_bytes` of concurrent in-flight reservations.
+    pub fn new(max_bytes: usize) -> Self {
+        let cap = max_bytes.max(1);
+        Self {
+            input: GateLane::new(cap),
+            output: GateLane::new(cap),
+            total_max_bytes: cap,
+        }
+    }
+
+    /// Create a two-lane byte gate whose input and output ceilings sum to total bounded budget,
+    /// guaranteeing acyclic deadlock-free backpressure between upstream loaders and downstream
+    /// output stages.
+    pub fn with_lane_budgets(input_max_bytes: usize, output_max_bytes: usize) -> Self {
+        let in_cap = input_max_bytes.max(1);
+        let out_cap = output_max_bytes.max(1);
+        Self {
+            input: GateLane::new(in_cap),
+            output: GateLane::new(out_cap),
+            total_max_bytes: in_cap.saturating_add(out_cap),
+        }
+    }
+
+    /// Configured concurrency byte ceiling.
+    pub const fn max_bytes(&self) -> usize {
+        self.total_max_bytes
+    }
+
+    /// Wake all blocked waiters across both input and output lanes.
+    pub fn notify_all(&self) {
+        self.input.notify_all();
+        self.output.notify_all();
+    }
+
+    /// Capture a structural metrics snapshot of current and peak in-flight usage across lanes.
+    pub fn metrics(&self) -> ByteBudgetMetrics {
+        let ig = self
+            .input
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let og = self
+            .output
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ByteBudgetMetrics {
+            max_bytes: self.total_max_bytes,
+            current_in_flight_bytes: ig.in_flight_bytes.saturating_add(og.in_flight_bytes),
+            peak_in_flight_bytes: ig
+                .peak_in_flight_bytes
+                .saturating_add(og.peak_in_flight_bytes),
+            total_acquisitions: ig.total_acquisitions.saturating_add(og.total_acquisitions),
+            backpressure_waits: ig.backpressure_waits.saturating_add(og.backpressure_waits),
+            oversized_exclusive_acquisitions: ig
+                .oversized_exclusive_acquisitions
+                .saturating_add(og.oversized_exclusive_acquisitions),
+        }
+    }
+
+    /// Acquire a byte permit from the input lane, applying backpressure until capacity is ready.
+    pub fn acquire(
+        &self,
+        bytes: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ByteBudgetPermit, String> {
+        GateLane::acquire(&self.input, bytes, cancel, None)
+    }
+
+    /// Acquire a byte permit from the input lane with both external cancellation and local
+    /// pipeline abort wakeup.
+    pub fn acquire_with_abort(
+        &self,
+        bytes: usize,
+        cancel: Option<&AtomicBool>,
+        abort: Option<&AtomicBool>,
+    ) -> Result<ByteBudgetPermit, String> {
+        GateLane::acquire(&self.input, bytes, cancel, abort)
+    }
+
+    /// Acquire a byte permit from the output lane with both external cancellation and local
+    /// pipeline abort wakeup.
+    pub fn acquire_output_with_abort(
+        &self,
+        bytes: usize,
+        cancel: Option<&AtomicBool>,
+        abort: Option<&AtomicBool>,
+    ) -> Result<ByteBudgetPermit, String> {
+        GateLane::acquire(&self.output, bytes, cancel, abort)
     }
 }
 
@@ -543,5 +608,31 @@ mod tests {
         gate.notify_all();
         let err = handle.join().unwrap().unwrap_err();
         assert!(err.contains("cancelled"));
+    }
+
+    #[test]
+    fn split_input_output_lanes_prevent_pipeline_deadlock_and_wake_on_abort() {
+        let gate = ByteBudgetGate::with_lane_budgets(512, 1024);
+        let held_input = gate.acquire_with_abort(512, None, None).unwrap();
+        let oversized_output = gate
+            .acquire_output_with_abort(4096, None, None)
+            .expect("oversized output lane must not deadlock while input lane is full");
+        assert!(oversized_output.is_exclusive());
+        assert_eq!(gate.metrics().max_bytes, 1536);
+        assert_eq!(gate.metrics().current_in_flight_bytes, 512 + 4096);
+
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_bg = Arc::clone(&abort);
+        let gate_bg = gate.clone();
+        let waiter = thread::spawn(move || gate_bg.acquire_with_abort(256, None, Some(&abort_bg)));
+        thread::sleep(Duration::from_millis(25));
+        abort.store(true, Ordering::Relaxed);
+        gate.notify_all();
+        let err = waiter.join().unwrap().unwrap_err();
+        assert!(err.contains("aborted"));
+
+        drop(oversized_output);
+        drop(held_input);
+        assert_eq!(gate.metrics().current_in_flight_bytes, 0);
     }
 }

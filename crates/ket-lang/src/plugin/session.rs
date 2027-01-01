@@ -878,7 +878,7 @@ impl Session {
                         break;
                     }
                     let est = chunk_byte_estimates.get(idx).copied().unwrap_or(4096).max(1);
-                    let permit = match gate.acquire(est, cancel) {
+                    let permit = match gate.acquire_with_abort(est, cancel, Some(abort_ref)) {
                         Ok(p) => p,
                         Err(e) => {
                             let _ = tx.send(Err(e));
@@ -984,7 +984,7 @@ impl Session {
                         })
                     } else {
                         let est = chunk_byte_estimates.get(idx).copied().unwrap_or(4096).max(1);
-                        match gate.acquire(est, cancel) {
+                        match gate.acquire_with_abort(est, cancel, Some(abort_loader)) {
                             Ok(permit) => load_ref(idx).map(|(paths, params_json)| {
                                 EmitInput::Inline {
                                     idx,
@@ -1005,6 +1005,24 @@ impl Session {
             let worker_ref = &mut *worker;
             let abort_worker = &abort_emit;
             scope.spawn(move || {
+                struct WorkerAbortGuard<'a> {
+                    flag: &'a AtomicBool,
+                    gate: &'a ByteBudgetGate,
+                    completed: bool,
+                }
+                impl Drop for WorkerAbortGuard<'_> {
+                    fn drop(&mut self) {
+                        if !self.completed {
+                            self.flag.store(true, Ordering::Relaxed);
+                            self.gate.notify_all();
+                        }
+                    }
+                }
+                let mut abort_guard = WorkerAbortGuard {
+                    flag: abort_worker,
+                    gate,
+                    completed: false,
+                };
                 for _ in 0..chunk_count {
                     if abort_worker.load(Ordering::Relaxed)
                         || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -1139,7 +1157,11 @@ impl Session {
                             .exchange_raw_line(next, policy, Instant::now())
                             .map_err(|err| annotate_file_error(err, &paths));
                     }
-                    let out_permit = match gate.acquire(raw_bytes_acc.max(1), cancel) {
+                    let out_permit = match gate.acquire_output_with_abort(
+                        raw_bytes_acc.max(1),
+                        cancel,
+                        Some(abort_worker),
+                    ) {
                         Ok(p) => Some(p),
                         Err(e) => {
                             let _ = raw_tx.send(Err(e));
@@ -1158,6 +1180,7 @@ impl Session {
                         return;
                     }
                 }
+                abort_guard.completed = true;
             });
 
             for _ in 0..chunk_count {

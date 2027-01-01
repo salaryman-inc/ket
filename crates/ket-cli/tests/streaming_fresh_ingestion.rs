@@ -815,3 +815,100 @@ fn stale_streaming_staging_artifacts_are_swept_and_shared_host_matches_standalon
         "standalone and hosted shared workspace open must yield identical node counts"
     );
 }
+
+#[test]
+fn low_budget_multi_chunk_inline_emit_never_deadlocks_and_aborts_cleanly_on_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("tight_budget_repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    for i in 0..24usize {
+        let mut src = String::with_capacity(12_000);
+        for f in 0..24usize {
+            let _ = writeln!(
+                src,
+                "pub fn tight_rs_{i:02}_{f:02}(x: i64) -> i64 {{ let s = \"padding_ast_expansion_payload_{i:02}_{f:02}\"; x + (s.len() as i64) + {f} }}"
+            );
+        }
+        write_file(&repo_dir, &format!("src/mod_{i:02}.rs"), src.as_bytes());
+    }
+    for i in 0..16usize {
+        let mut src = String::with_capacity(10_000);
+        for f in 0..20usize {
+            let _ = writeln!(
+                src,
+                "export function tightTs_{i:02}_{f:02}(x: number): number {{ const s = 'padding_ts_expansion_{i:02}_{f:02}'; return x + s.length + {f}; }}"
+            );
+        }
+        write_file(&repo_dir, &format!("web/mod_{i:02}.ts"), src.as_bytes());
+    }
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let repo_clone = repo_dir.clone();
+    let worker = std::thread::spawn(move || {
+        let reg = create_default_language_registry();
+        let budget = IngestBudgetConfig {
+            max_inflight_bytes: 64 * 1024,
+            max_chunk_source_bytes: 24 * 1024,
+            max_chunk_files: 3,
+            worker_source_cache_bytes: 0,
+            max_workers: 2,
+            max_concurrent_languages: 2,
+            spool_node_threshold: 1,
+            ..IngestBudgetConfig::for_profile(ket_core::IngestHostProfile::Budget8Gib)
+        };
+        let res = reg.ingest_polyglot_streaming_summary(&repo_clone, &budget, None);
+        let _ = reg.retire_idle_workers();
+        let _ = done_tx.send(res);
+    });
+
+    let summary = done_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("low-budget multi-chunk inline emit must never deadlock (timed out after 30s)")
+        .expect("low-budget streaming ingestion must succeed");
+    worker.join().unwrap();
+    assert_eq!(summary.files_ingested, 40);
+    assert!(summary.nodes_extracted >= 800);
+    assert_eq!(summary.gate_metrics.current_in_flight_bytes, 0);
+    assert!(
+        summary.gate_metrics.oversized_exclusive_acquisitions >= 1
+            || summary.gate_metrics.backpressure_waits >= 1,
+        "expected tight budget to exercise backpressure or oversized exclusive lane: {:?}",
+        summary.gate_metrics
+    );
+
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    let repo_err = repo_dir;
+    let err_worker = std::thread::spawn(move || {
+        let reg = create_default_language_registry();
+        let codecs = StorageCodecRegistry::default();
+        let budget = IngestBudgetConfig {
+            max_inflight_bytes: 64 * 1024,
+            max_chunk_source_bytes: 24 * 1024,
+            max_chunk_files: 3,
+            worker_source_cache_bytes: 0,
+            max_workers: 2,
+            max_concurrent_languages: 2,
+            ..IngestBudgetConfig::for_profile(ket_core::IngestHostProfile::Budget8Gib)
+        };
+        let mut seen = 0usize;
+        let res = reg.ingest_polyglot_streaming(&repo_err, None, &codecs, &budget, None, |_| {
+            seen += 1;
+            if seen >= 5 {
+                return Err("injected consumer abort".into());
+            }
+            Ok(())
+        });
+        let _ = reg.retire_idle_workers();
+        let _ = err_tx.send(res);
+    });
+
+    let early_err = err_rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("early consumer error under tight budget must wake upstream loader without stalling")
+        .unwrap_err();
+    err_worker.join().unwrap();
+    assert!(
+        early_err.contains("injected consumer abort") || early_err.contains("aborted"),
+        "unexpected early abort error: {early_err}"
+    );
+}
