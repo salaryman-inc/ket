@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub use audit_log::{
-    inspect_audit_log_schema_version, mixed_log_tip_hash, parse_audit_log_jsonl_slice,
-    parse_audit_log_line, read_audit_log_jsonl_locked, sign_mixed_log_tip,
-    verify_mixed_audit_log_integrity, verify_mixed_log_tip, AuditLogEntry, ShreddedLogEntryV2,
-    AUDIT_LOG_SCHEMA_VERSION_V2,
+    encode_audit_log_object, inspect_audit_log_schema_version, mixed_log_tip_hash,
+    parse_audit_log_jsonl_slice, parse_audit_log_line, parse_audit_log_object,
+    read_audit_log_jsonl_locked, sign_mixed_log_tip, verify_mixed_audit_log_integrity,
+    verify_mixed_log_tip, AuditLogEntry, ShreddedLogEntryV2, AUDIT_LOG_SCHEMA_VERSION_V2,
 };
 
 pub use canonical::{
@@ -46,10 +46,10 @@ pub use types::{
     ApplicationConstraints, AuthorizationContext, AuthorizedPartialReadBundle,
     CandidateContentBinding, ChangeSetCosignPayload, ChangeSetCosignature, ChangeSetEnvelope,
     ChangeSetHeader, ExcisedLeafTombstone, FormatActivationPayload, FormatActivationRecord,
-    LogEntryV2, LogEntryV2Body, MemberInclusionProof, MemberPatchPayload, MerkleSibling,
-    MerkleSide, PersistentInvariant, PersistentInvariantKind, ProposalApprovalV3,
-    ProposalApprovalV3Payload, ProposalSelection, ProposalSelectionMember, RepositoryBinding,
-    RetainedMember, SignatureBlock, SignedChangeSet,
+    IntendedMemberOperation, LogEntryV2, LogEntryV2Body, MemberInclusionProof, MemberPatchPayload,
+    MerkleSibling, MerkleSide, PersistentInvariant, PersistentInvariantKind,
+    PreparedChangeSetCandidate, ProposalApprovalV3, ProposalApprovalV3Payload, ProposalSelection,
+    ProposalSelectionMember, RepositoryBinding, RetainedMember, SignatureBlock, SignedChangeSet,
 };
 pub use verify::{
     generate_authorized_partial_read, verify_atomic_change_set_crypto,

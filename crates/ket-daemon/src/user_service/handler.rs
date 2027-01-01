@@ -17,6 +17,7 @@ use super::operations::{
     SubscribeRequest, SubscribeResponse, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
     OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
     OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LIST, OP_LENS_OPEN,
+    LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, OP_LENS_LAND_SUBMIT_CHANGE_SET,
     OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
     OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
     OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
@@ -522,6 +523,7 @@ impl UserServiceHandler {
                     enrolled_actors,
                     active_certs,
                     remote_freshness,
+                    change_set_protocol_active: ws.change_set_publication_active(),
                 };
                 let val = serde_json::to_value(payload)
                     .map_err(|e| WorkspaceError::general(format!("Encode workspace context: {e}")))?;
@@ -693,6 +695,74 @@ impl UserServiceHandler {
             "affectedTracks": track.into_iter().collect::<Vec<_>>(),
         });
         Ok((val, Some(receipt_status), Some(event)))
+            }
+            OP_LENS_LAND_SUBMIT_CHANGE_SET => {
+                let req: LandChangeSetSubmitRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid change-set land submit request: {e}"
+                        ))
+                    })?;
+                if req.signed_change_set.envelope.header.author != verified_actor {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Change set author '{}' does not match authenticated caller '{verified_actor}'",
+                        req.signed_change_set.envelope.header.author
+                    )));
+                }
+                if let Some(op_id) = req
+                    .signed_change_set
+                    .envelope
+                    .header
+                    .metadata
+                    .get(OPERATION_ID_METADATA_KEY)
+                {
+                    if op_id != &request.request_id {
+                        return Err(WorkspaceError::invalid_invocation(format!(
+                            "Change set {OPERATION_ID_METADATA_KEY} '{op_id}' does not match IPC requestId '{}'",
+                            request.request_id
+                        )));
+                    }
+                }
+                let mut affected_modules = std::collections::BTreeSet::new();
+                let mut affected_nodes = std::collections::BTreeSet::new();
+                for member in &req.signed_change_set.members {
+                    let (mods, nodes) =
+                        extract_patch_scope_metadata(ws, &member.to_causal_patch());
+                    affected_modules.extend(mods);
+                    affected_nodes.extend(nodes);
+                }
+                let goal_id = req.signed_change_set.envelope.header.goal_id.clone();
+                let track = req
+                    .signed_change_set
+                    .envelope
+                    .header
+                    .authorization_context
+                    .target_track
+                    .clone();
+                let resp = execute_land_change_set_on_workspace(ws, &req, true)?;
+                let receipt_status = receipt_status_from_change_set_response(&resp, ws);
+                let val = serde_json::to_value(&resp).map_err(|e| {
+                    WorkspaceError::general(format!("Encode change-set land outcome: {e}"))
+                })?;
+                let event_kind = if resp.status == crate::workspace::LensLandStatus::Superposition {
+                    "superposition.opened"
+                } else {
+                    "frontier.advanced"
+                };
+                let event = json!({
+                    "operation": OP_LENS_LAND_SUBMIT_CHANGE_SET,
+                    "eventKind": event_kind,
+                    "frontier": resp.frontier,
+                    "changeSetId": resp.change_set_id,
+                    "memberPatchIds": resp.member_patch_ids,
+                    "requestId": request.request_id,
+                    "actorId": verified_actor,
+                    "goalId": goal_id,
+                    "affectedModules": affected_modules.into_iter().collect::<Vec<_>>(),
+                    "affectedNodes": affected_nodes.into_iter().collect::<Vec<_>>(),
+                    "affectedTracks": vec![track],
+                });
+                Ok((val, Some(receipt_status), Some(event)))
             }
             OP_LENS_LAND_RECONCILE => {
                 let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
@@ -1934,6 +2004,22 @@ fn preflight_mutating_request_scope(
             }
             Ok(())
         }
+        OP_LENS_LAND_SUBMIT_CHANGE_SET => {
+            let req: LandChangeSetSubmitRequest =
+                serde_json::from_value(request.payload.clone()).map_err(|e| {
+                    WorkspaceError::invalid_invocation(format!(
+                        "Invalid change-set land submit request: {e}"
+                    ))
+                })?;
+            if req.signed_change_set.envelope.header.author != ctx.verified_caller.actor_id() {
+                return Err(WorkspaceError::permission_denied(format!(
+                    "Change set author '{}' does not match authenticated caller '{}'",
+                    req.signed_change_set.envelope.header.author,
+                    ctx.verified_caller.actor_id()
+                )));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1952,6 +2038,9 @@ fn inject_operation_id(tool: &str, args: &mut Value, request_id: &str) {
         .get("clientSignature")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty())
+        || obj
+            .get("signedChangeSet")
+            .is_some_and(|v| !v.is_null())
     {
         return;
     }
@@ -1965,12 +2054,310 @@ fn inject_operation_id(tool: &str, args: &mut Value, request_id: &str) {
 }
 
 fn extract_expected_patch_digest(operation: &str, payload: &Value) -> Option<String> {
+    if operation == OP_LENS_LAND_SUBMIT_CHANGE_SET {
+        return payload
+            .pointer("/signedChangeSet/envelope/changeSetId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
     if operation != OP_LENS_LAND_SUBMIT {
         return None;
     }
     let patch_val = payload.get("patch")?;
     let patch: ket_core::CausalPatch = serde_json::from_value(patch_val.clone()).ok()?;
     ket_crypto::patch_digest_sha512(&patch).ok()
+}
+
+pub(crate) fn execute_land_change_set_on_workspace(
+    ws: &mut KetWorkspaceServer,
+    req: &LandChangeSetSubmitRequest,
+    remote: bool,
+) -> WorkspaceResult<LandChangeSetOutcomeResponse> {
+    let mut pub_opts = crate::workspace::ChangeSetPublicationOptions::new(&req.cosigner_certs);
+    pub_opts.verify.author_cert = req.cert.as_ref();
+    pub_opts.verify.expected_candidate_binding = req.candidate_binding.as_ref();
+    pub_opts.verify.expected_target_track = Some(
+        &req.signed_change_set
+            .envelope
+            .header
+            .authorization_context
+            .target_track,
+    );
+    pub_opts.bypass_verification_cache = req.fresh;
+    pub_opts.require_can_land_lens = true;
+    pub_opts.remote = remote;
+
+    let outcome = ws
+        .land_signed_change_set_for_publication(&req.signed_change_set, &pub_opts)
+        .map_err(|err| {
+            let msg = err.to_string();
+            match err.code {
+                ket_crypto::change_set::ChangeSetErrorCode::PolicyViolation
+                | ket_crypto::change_set::ChangeSetErrorCode::CredentialRejected
+                | ket_crypto::change_set::ChangeSetErrorCode::CrossAuthorMember
+                | ket_crypto::change_set::ChangeSetErrorCode::SelfCosignForbidden
+                | ket_crypto::change_set::ChangeSetErrorCode::CosignerKeyAliasForbidden
+                | ket_crypto::change_set::ChangeSetErrorCode::WriteGated
+                | ket_crypto::change_set::ChangeSetErrorCode::ProtocolDowngradeForbidden => {
+                    WorkspaceError::permission_denied(msg)
+                }
+                ket_crypto::change_set::ChangeSetErrorCode::ReplayRejected => {
+                    WorkspaceError::conflict(msg)
+                }
+                _ => WorkspaceError::from_legacy_message(msg),
+            }
+        })?;
+
+    match outcome {
+        crate::workspace::ChangeSetPublicationOutcome::Landed {
+            report,
+            goal_id,
+            finality,
+            evidence,
+            ..
+        } => {
+            let outcomes: Vec<LensPatchOutcome> = report
+                .member_patch_ids
+                .iter()
+                .map(|pid| LensPatchOutcome::Landed {
+                    patch_id: pid.clone(),
+                    frontier: report.frontier.clone(),
+                })
+                .collect();
+            Ok(LandChangeSetOutcomeResponse {
+                ok: true,
+                status: crate::workspace::LensLandStatus::Landed,
+                change_set_id: report.change_set_id,
+                member_patch_ids: report.member_patch_ids,
+                goal_id,
+                frontier: report.frontier,
+                finality,
+                outcomes,
+                superpositions: Vec::new(),
+                causal_conflicts: Vec::new(),
+                structural_conflicts: Vec::new(),
+                verification_failures: Vec::new(),
+                contention: None,
+                evidence,
+                reconciled: report.deduplicated,
+                attempts: report.attempts,
+            })
+        }
+        crate::workspace::ChangeSetPublicationOutcome::Superposition {
+            change_set_id,
+            member_patch_ids,
+            goal_id,
+            frontier,
+            superpositions,
+            deduplicated,
+            ..
+        } => {
+            let sup_details: Vec<crate::workspace::SuperpositionDetail> = superpositions
+                .iter()
+                .map(crate::workspace::SuperpositionDetail::from_node)
+                .collect();
+            let primary_pid = member_patch_ids.first().cloned().unwrap_or_default();
+            Ok(LandChangeSetOutcomeResponse {
+                ok: false,
+                status: crate::workspace::LensLandStatus::Superposition,
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                frontier: frontier.clone(),
+                finality: std::collections::BTreeMap::new(),
+                outcomes: vec![LensPatchOutcome::Superposition {
+                    patch_id: primary_pid,
+                    frontier,
+                    superpositions: sup_details.clone(),
+                }],
+                superpositions: sup_details,
+                causal_conflicts: Vec::new(),
+                structural_conflicts: Vec::new(),
+                verification_failures: Vec::new(),
+                contention: None,
+                evidence: None,
+                reconciled: deduplicated,
+                attempts: 1,
+            })
+        }
+        crate::workspace::ChangeSetPublicationOutcome::CausalConflict {
+            change_set_id,
+            member_patch_ids,
+            goal_id,
+            frontier,
+            causal_conflicts,
+        } => {
+            let details: Vec<crate::workspace::CausalConflictDetail> = causal_conflicts
+                .iter()
+                .map(|c| crate::workspace::CausalConflictDetail::from_conflict(c, &ws.repo.graph))
+                .collect();
+            let primary_pid = member_patch_ids.first().cloned().unwrap_or_default();
+            Ok(LandChangeSetOutcomeResponse {
+                ok: false,
+                status: crate::workspace::LensLandStatus::CausalConflict,
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                frontier: frontier.clone(),
+                finality: std::collections::BTreeMap::new(),
+                outcomes: vec![LensPatchOutcome::CausalConflict {
+                    patch_id: primary_pid,
+                    frontier,
+                    causal_conflicts: details.clone(),
+                }],
+                superpositions: Vec::new(),
+                causal_conflicts: details,
+                structural_conflicts: Vec::new(),
+                verification_failures: Vec::new(),
+                contention: None,
+                evidence: None,
+                reconciled: false,
+                attempts: 1,
+            })
+        }
+        crate::workspace::ChangeSetPublicationOutcome::StructuralConflict {
+            change_set_id,
+            member_patch_ids,
+            goal_id,
+            frontier,
+            structural_conflicts,
+        } => {
+            let details: Vec<crate::workspace::StructuralConflictDetail> = structural_conflicts
+                .iter()
+                .map(|c| {
+                    crate::workspace::StructuralConflictDetail::from_conflict(c, &ws.repo.graph)
+                })
+                .collect();
+            let primary_pid = member_patch_ids.first().cloned().unwrap_or_default();
+            Ok(LandChangeSetOutcomeResponse {
+                ok: false,
+                status: crate::workspace::LensLandStatus::StructuralConflict,
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                frontier: frontier.clone(),
+                finality: std::collections::BTreeMap::new(),
+                outcomes: vec![LensPatchOutcome::StructuralConflict {
+                    patch_id: primary_pid,
+                    frontier,
+                    structural_conflicts: details.clone(),
+                }],
+                superpositions: Vec::new(),
+                causal_conflicts: Vec::new(),
+                structural_conflicts: details,
+                verification_failures: Vec::new(),
+                contention: None,
+                evidence: None,
+                reconciled: false,
+                attempts: 1,
+            })
+        }
+        crate::workspace::ChangeSetPublicationOutcome::VerificationFailed {
+            change_set_id,
+            member_patch_ids,
+            goal_id,
+            frontier,
+            verification,
+            is_deps_changed,
+        } => {
+            let vf = crate::workspace::VerificationFailureDetail::from_result(&verification);
+            let primary_pid = member_patch_ids.first().cloned().unwrap_or_default();
+            Ok(LandChangeSetOutcomeResponse {
+                ok: false,
+                status: if is_deps_changed {
+                    crate::workspace::LensLandStatus::DepsChanged
+                } else {
+                    crate::workspace::LensLandStatus::VerificationFailed
+                },
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                frontier: frontier.clone(),
+                finality: std::collections::BTreeMap::new(),
+                outcomes: vec![LensPatchOutcome::VerificationFailed {
+                    patch_id: primary_pid,
+                    frontier,
+                    type_errors: vf.type_errors.clone(),
+                    witness_results: vf.witness_results.clone(),
+                    detail: vf.detail.clone(),
+                }],
+                superpositions: Vec::new(),
+                causal_conflicts: Vec::new(),
+                structural_conflicts: Vec::new(),
+                verification_failures: vec![vf],
+                contention: None,
+                evidence: None,
+                reconciled: false,
+                attempts: 1,
+            })
+        }
+        crate::workspace::ChangeSetPublicationOutcome::Cancelled { reason, .. } => {
+            Err(WorkspaceError::from_legacy_message(reason))
+        }
+        crate::workspace::ChangeSetPublicationOutcome::Contention {
+            change_set_id,
+            member_patch_ids,
+            goal_id,
+            contention,
+        } => Ok(LandChangeSetOutcomeResponse {
+            ok: false,
+            status: crate::workspace::LensLandStatus::Contention,
+            change_set_id,
+            member_patch_ids,
+            goal_id,
+            frontier: contention.latest_frontier.clone(),
+            finality: std::collections::BTreeMap::new(),
+            outcomes: Vec::new(),
+            superpositions: Vec::new(),
+            causal_conflicts: Vec::new(),
+            structural_conflicts: Vec::new(),
+            verification_failures: Vec::new(),
+            attempts: contention.attempts,
+            contention: Some(contention),
+            evidence: None,
+            reconciled: false,
+        }),
+        crate::workspace::ChangeSetPublicationOutcome::Queued { .. } => {
+            Err(WorkspaceError::general(
+                "Unexpected queued outcome for immediate lens change-set landing",
+            ))
+        }
+    }
+}
+
+fn receipt_status_from_change_set_response(
+    resp: &LandChangeSetOutcomeResponse,
+    ws: &KetWorkspaceServer,
+) -> MutationReceiptStatus {
+    let first_patch = resp.member_patch_ids.first().cloned();
+    if resp.ok {
+        let log_index = ws
+            .lookup_change_set(&resp.change_set_id)
+            .ok()
+            .flatten()
+            .map(|e| e.index());
+        return MutationReceiptStatus::Committed {
+            patch_id: first_patch,
+            frontier: resp.frontier.clone(),
+            log_index,
+            patch_digest_sha512: Some(resp.change_set_id.clone()),
+        };
+    }
+    if resp.status == crate::workspace::LensLandStatus::Superposition {
+        return MutationReceiptStatus::Superposition {
+            patch_id: first_patch.unwrap_or_default(),
+            node_id: resp
+                .superpositions
+                .first()
+                .map_or_else(String::new, |s| s.node_id.clone()),
+            frontier: resp.frontier.clone(),
+        };
+    }
+    MutationReceiptStatus::Failed {
+        error_code: WorkspaceErrorCode::Conflict,
+        message: "Lens change-set landing did not commit cleanly".to_owned(),
+        retryable: resp.status == crate::workspace::LensLandStatus::Contention,
+    }
 }
 
 fn receipt_status_from_lens_outcome(

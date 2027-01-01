@@ -829,7 +829,7 @@ impl EffectivePolicy {
 }
 
 impl KetWorkspaceServer {
-    pub(super) fn protected_spec_patterns(&self) -> Vec<String> {
+    pub(crate) fn protected_spec_patterns(&self) -> Vec<String> {
         self.tests.configured_spec_files()
     }
 

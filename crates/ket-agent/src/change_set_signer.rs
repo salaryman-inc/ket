@@ -9,127 +9,18 @@
 //!   candidate content bindings BEFORE signing.
 //! - Single-patch (`N = 1`) and multi-patch (`N > 1`) landings use one unified signer contract.
 
-use ket_core::{
-    ActorId, Assumption, CausalPatch, FrontierId, GraphOp, NodeId, PatchId, Principal, Witness,
-};
+use ket_core::ActorId;
 use ket_crypto::change_set::{
-    build_change_set_header, cosign_change_set, sign_change_set, validate_patch_id,
-    verify_pre_cosign_manifest, ApplicationConstraints, AuthorizationContext,
+    cosign_change_set, sign_change_set, verify_pre_cosign_manifest, AuthorizationContext,
     CandidateContentBinding, ChangeSetBuildParams, ChangeSetCosignature, ChangeSetError,
     ChangeSetErrorCode, MemberPatchPayload, RepositoryBinding, SignedChangeSet,
-    MAX_CHANGE_SET_MEMBERS,
 };
 use ket_crypto::{allows_pattern, cert_digest_sha256, ActorKeyPair, KeyRegistry, ShortLivedCert};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-/// Client-side intended operation specification for a single member patch prior to signing.
-///
-/// Compared field-for-field against a daemon/workspace-prepared [`MemberPatchPayload`] so
-/// an intermediary can never inject, drop, reorder, or alter intended mutations or witnesses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IntendedMemberOperation {
-    pub author: ActorId,
-    pub principal: Option<Principal>,
-    pub intent: String,
-    pub goal_id: Option<String>,
-    pub parents: Vec<PatchId>,
-    pub assumes: Vec<Assumption>,
-    pub mutates: Vec<GraphOp>,
-    pub witnesses: Vec<Witness>,
-    pub read_deps: Vec<NodeId>,
-    pub removed_witnesses: Vec<String>,
-    pub co_signed: bool,
-    pub metadata: BTreeMap<String, String>,
-}
-
-impl IntendedMemberOperation {
-    /// Build an intended member specification from a locally constructed [`CausalPatch`].
-    pub fn from_causal_patch(patch: &CausalPatch) -> Self {
-        Self {
-            author: patch.author.clone(),
-            principal: patch.principal.clone(),
-            intent: patch.intent.clone(),
-            goal_id: patch.goal_id.clone(),
-            parents: patch.parents.clone(),
-            assumes: patch.assumes.clone(),
-            mutates: patch.mutates.clone(),
-            witnesses: patch.witnesses.clone(),
-            read_deps: patch.read_deps.clone(),
-            removed_witnesses: patch.removed_witnesses.clone(),
-            co_signed: patch.co_signed,
-            metadata: patch.metadata.clone(),
-        }
-    }
-}
-
-/// Unsigned change-set candidate returned by local or daemon preparation prior to client signing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedChangeSetCandidate {
-    pub repository: RepositoryBinding,
-    pub base_frontier: FrontierId,
-    pub parents: Vec<PatchId>,
-    pub intent: String,
-    pub goal_id: Option<String>,
-    pub metadata: BTreeMap<String, String>,
-    pub authorization_context: AuthorizationContext,
-    pub application_constraints: ApplicationConstraints,
-    pub members: Vec<MemberPatchPayload>,
-    pub candidate_binding: CandidateContentBinding,
-}
-
-impl PreparedChangeSetCandidate {
-    /// Construct a self-consistent unsigned candidate with computed [`CandidateContentBinding`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn build(
-        repository: RepositoryBinding,
-        author: ActorId,
-        principal: Option<Principal>,
-        base_frontier: FrontierId,
-        parents: Vec<PatchId>,
-        intent: String,
-        goal_id: Option<String>,
-        metadata: BTreeMap<String, String>,
-        authorization_context: AuthorizationContext,
-        application_constraints: ApplicationConstraints,
-        members: Vec<MemberPatchPayload>,
-    ) -> Result<Self, ChangeSetError> {
-        let params = ChangeSetBuildParams {
-            repository: repository.clone(),
-            author: author.clone(),
-            principal,
-            base_frontier: base_frontier.clone(),
-            parents: parents.clone(),
-            intent: intent.clone(),
-            goal_id: goal_id.clone(),
-            metadata: metadata.clone(),
-            authorization_context: authorization_context.clone(),
-            application_constraints: application_constraints.clone(),
-        };
-        let (header, digests) = build_change_set_header(&params, &members)?;
-        let candidate_binding = CandidateContentBinding::compute(
-            repository.workspace_id.clone(),
-            base_frontier.clone(),
-            authorization_context.target_track.clone(),
-            author,
-            header.members_root_sha512,
-            digests,
-        )?;
-        Ok(Self {
-            repository,
-            base_frontier,
-            parents,
-            intent,
-            goal_id,
-            metadata,
-            authorization_context,
-            application_constraints,
-            members,
-            candidate_binding,
-        })
-    }
-}
+pub use ket_crypto::change_set::{IntendedMemberOperation, PreparedChangeSetCandidate};
 
 /// Shared zero-trust client-side signer for `ket-change-set-v1` across `#406` and `#411`.
 ///
@@ -306,155 +197,14 @@ impl ClientChangeSetSigner {
         candidate: &PreparedChangeSetCandidate,
         now_unix: u64,
     ) -> Result<(SignedChangeSet, CandidateContentBinding), ChangeSetError> {
-        expected_repository.validate()?;
-        candidate.repository.validate()?;
-        if &candidate.repository != expected_repository {
-            return Err(ChangeSetError::new(
-                ChangeSetErrorCode::RepositoryMismatch,
-                "Prepared candidate repository disagrees with expected repository",
-            ));
-        }
-        if candidate.authorization_context.target_track != expected_target_track {
-            return Err(ChangeSetError::new(
-                ChangeSetErrorCode::ConstraintViolation,
-                format!(
-                    "Prepared candidate targetTrack '{}' disagrees with expected '{expected_target_track}'",
-                    candidate.authorization_context.target_track
-                ),
-            ));
-        }
-        self.check_local_cert_binding(
-            &candidate.authorization_context,
-            candidate.goal_id.as_deref(),
-            now_unix,
-        )?;
-
-        if intended_members.is_empty() || candidate.members.is_empty() {
-            return Err(ChangeSetError::new(
-                ChangeSetErrorCode::EmptyChangeSet,
-                "Change set candidate must contain at least one member",
-            ));
-        }
-        if intended_members.len() > MAX_CHANGE_SET_MEMBERS
-            || candidate.members.len() > MAX_CHANGE_SET_MEMBERS
-        {
-            return Err(ChangeSetError::new(
-                ChangeSetErrorCode::MemberCountExceeded,
-                "Prepared candidate exceeds MAX_CHANGE_SET_MEMBERS",
-            ));
-        }
-        if intended_members.len() != candidate.members.len() {
-            return Err(ChangeSetError::new(
-                ChangeSetErrorCode::AtomicLandingIncomplete,
-                format!(
-                    "Prepared candidate member count ({}) disagrees with intended count ({})",
-                    candidate.members.len(),
-                    intended_members.len()
-                ),
-            ));
-        }
-
-        let mut seen_patch_ids = BTreeSet::new();
-        let expected_principal = intended_members[0].principal.clone();
-        for (idx, (intended, member)) in intended_members
-            .iter()
-            .zip(candidate.members.iter())
-            .enumerate()
-        {
-            validate_patch_id(&member.patch_id)?;
-            if !seen_patch_ids.insert(member.patch_id.as_str()) {
-                return Err(ChangeSetError::new(
-                    ChangeSetErrorCode::DuplicatePatchId,
-                    format!("Prepared candidate duplicates patchId '{}'", member.patch_id),
-                ));
-            }
-            if intended.author != self.key.actor_id || member.author != self.key.actor_id {
-                return Err(ChangeSetError::new(
-                    ChangeSetErrorCode::CrossAuthorMember,
-                    format!("Member {idx} author does not match local client signer"),
-                ));
-            }
-            if member.principal != intended.principal || member.principal != expected_principal {
-                return Err(ChangeSetError::new(
-                    ChangeSetErrorCode::PrincipalMismatch,
-                    format!("Member {idx} principal disagrees with intended principal"),
-                ));
-            }
-            if member.base_frontier != candidate.base_frontier {
-                return Err(ChangeSetError::new(
-                    ChangeSetErrorCode::MemberBaseFrontierMismatch,
-                    format!("Member {idx} baseFrontier disagrees with candidate baseFrontier"),
-                ));
-            }
-            let matches_intended = member.intent == intended.intent
-                && member.goal_id == intended.goal_id
-                && member.parents == intended.parents
-                && member.assumes == intended.assumes
-                && member.mutates == intended.mutates
-                && member.witnesses == intended.witnesses
-                && member.read_deps == intended.read_deps
-                && member.removed_witnesses == intended.removed_witnesses
-                && member.co_signed == intended.co_signed
-                && member.metadata == intended.metadata;
-            if !matches_intended {
-                return Err(ChangeSetError::new(
-                    ChangeSetErrorCode::CandidateBindingMismatch,
-                    format!(
-                        "Prepared member {idx} ('{}') diverged from locally reconstructed intended operations",
-                        member.patch_id
-                    ),
-                ));
-            }
-        }
-
-        let params = ChangeSetBuildParams {
-            repository: candidate.repository.clone(),
-            author: self.key.actor_id.clone(),
-            principal: expected_principal,
-            base_frontier: candidate.base_frontier.clone(),
-            parents: candidate.parents.clone(),
-            intent: candidate.intent.clone(),
-            goal_id: candidate.goal_id.clone(),
-            metadata: candidate.metadata.clone(),
-            authorization_context: candidate.authorization_context.clone(),
-            application_constraints: candidate.application_constraints.clone(),
-        };
-        let (reconstructed_header, digests) = build_change_set_header(&params, &candidate.members)?;
-        let recomputed_binding = CandidateContentBinding::compute(
-            candidate.repository.workspace_id.clone(),
-            candidate.base_frontier.clone(),
-            candidate.authorization_context.target_track.clone(),
-            self.key.actor_id.clone(),
-            reconstructed_header.members_root_sha512,
-            digests,
-        )?;
-        candidate.candidate_binding.verify_self()?;
-        if recomputed_binding != candidate.candidate_binding {
-            return Err(ChangeSetError::new(
-                ChangeSetErrorCode::CandidateBindingMismatch,
-                "Prepared candidate content binding disagrees with reconstructed member manifest",
-            ));
-        }
-
-        let signed = sign_change_set(&self.key, &params, candidate.members.clone())?;
-        let mut local_keys = KeyRegistry::default();
-        local_keys.register_public_key(&self.key.actor_id, &self.key.public_key_b64);
-        let empty_cosig_certs = BTreeMap::new();
-        let verified = verify_pre_cosign_manifest(
-            &signed,
-            expected_repository,
-            &local_keys,
+        candidate.review_and_sign_with_key(
+            &self.key,
             self.cert.as_ref(),
-            &empty_cosig_certs,
-            true,
-        )?;
-        if verified.candidate_binding != recomputed_binding {
-            return Err(ChangeSetError::new(
-                ChangeSetErrorCode::CandidateBindingMismatch,
-                "Signed change set binding disagrees with verified candidate binding",
-            ));
-        }
-        Ok((signed, recomputed_binding))
+            expected_repository,
+            expected_target_track,
+            intended_members,
+            now_unix,
+        )
     }
 
     /// Sign locally constructed members directly (for standalone local clients) and return

@@ -4,10 +4,11 @@ pub(crate) mod bundles;
 pub use bundles::ReviewedOffer;
 mod candidate;
 pub use candidate::{BlockedLandingRecord, CandidateFingerprint, CandidateScopeMode, LensCheckOptions};
-mod change_set;
+pub(crate) mod change_set;
 pub use change_set::{
-    HistoricalChangeSetEvidence, PublishedChangeSetReport, VerifiedFrontierCheckout,
-    WorkspaceChangeSetPublishOptions, WorkspaceChangeSetVerifyOptions,
+    ChangeSetPublicationOptions, ChangeSetPublicationOutcome, HistoricalChangeSetEvidence,
+    PublishedChangeSetReport, VerifiedFrontierCheckout, WorkspaceChangeSetPublishOptions,
+    WorkspaceChangeSetVerifyOptions,
 };
 mod check;
 pub mod commit;
@@ -484,6 +485,8 @@ pub(crate) struct WorkspaceState {
     pub(crate) pending: Vec<CausalPatch>,
     pub(crate) pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     pub(crate) pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
+    pub(crate) pending_change_sets: BTreeMap<String, ket_crypto::change_set::SignedChangeSet>,
+    pub(crate) superposition_change_sets: BTreeMap<String, ket_crypto::change_set::SignedChangeSet>,
     pub(crate) restrictions: Restrictions,
     pub(crate) quarantined_patches: Vec<QuarantinedPatch>,
     pub(crate) superpositions: Vec<ket_core::SuperpositionNode>,
@@ -518,7 +521,7 @@ struct WorkspaceStateWire {
     #[serde(default)]
     default_proposal_base: Option<String>,
     #[serde(default)]
-    patch_counter: usize,
+    pub(crate) patch_counter: usize,
     #[serde(default)]
     log_entry_count: usize,
     #[serde(default)]
@@ -533,6 +536,10 @@ struct WorkspaceStateWire {
     pending_certs: BTreeMap<String, (ShortLivedCert, String)>,
     #[serde(default)]
     pending_cosigner_certs: BTreeMap<String, ShortLivedCert>,
+    #[serde(default)]
+    pending_change_sets: BTreeMap<String, ket_crypto::change_set::SignedChangeSet>,
+    #[serde(default)]
+    superposition_change_sets: BTreeMap<String, ket_crypto::change_set::SignedChangeSet>,
     #[serde(default)]
     restrictions: Restrictions,
     #[serde(default)]
@@ -560,7 +567,7 @@ struct WorkspaceStateWire {
 }
 
 /// Last cryptographically verified remote audit history anchored for a given remote target,
-/// preventing silent unauthorized history rewrites on subsequent pulls.
+/// preventing silent unauthorized history rewrites and protocol downgrades on subsequent pulls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteSyncAnchor {
@@ -571,6 +578,10 @@ pub struct RemoteSyncAnchor {
     pub frontier: Option<FrontierId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
 }
 
 const MAX_QUARANTINED_PATCHES: usize = 512;
@@ -614,7 +625,7 @@ struct WorkspaceStateRef<'a> {
     default_landing: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default_proposal_base: &'a Option<String>,
-    patch_counter: usize,
+    pub(crate) patch_counter: usize,
     log_entry_count: usize,
     log_tip: &'a Option<String>,
     frontier_tips: &'a BTreeMap<FrontierId, Vec<String>>,
@@ -624,6 +635,10 @@ struct WorkspaceStateRef<'a> {
     pending_certs: &'a BTreeMap<String, (ShortLivedCert, String)>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pending_cosigner_certs: &'a BTreeMap<String, ShortLivedCert>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pending_change_sets: &'a BTreeMap<String, ket_crypto::change_set::SignedChangeSet>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    superposition_change_sets: &'a BTreeMap<String, ket_crypto::change_set::SignedChangeSet>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     quarantined_patches: &'a Vec<QuarantinedPatch>,
     restrictions: &'a Restrictions,
@@ -660,6 +675,8 @@ impl Serialize for WorkspaceState {
             pending: &self.pending,
             pending_certs: &self.pending_certs,
             pending_cosigner_certs: &self.pending_cosigner_certs,
+            pending_change_sets: &self.pending_change_sets,
+            superposition_change_sets: &self.superposition_change_sets,
             quarantined_patches: &self.quarantined_patches,
             restrictions: &self.restrictions,
             superpositions: &self.superpositions,
@@ -697,6 +714,8 @@ impl<'de> Deserialize<'de> for WorkspaceState {
             pending: wire.pending,
             pending_certs: wire.pending_certs,
             pending_cosigner_certs: wire.pending_cosigner_certs,
+            pending_change_sets: wire.pending_change_sets,
+            superposition_change_sets: wire.superposition_change_sets,
             quarantined_patches: wire.quarantined_patches,
             restrictions: wire.restrictions,
             superpositions: wire.superpositions,
@@ -2574,6 +2593,11 @@ pub struct KetWorkspaceServer {
     pub(crate) mixed_audit_entries: Vec<ket_crypto::change_set::AuditLogEntry>,
     pub(crate) mixed_sealed_len: usize,
     pub(crate) change_set_index: crate::change_set_index::ChangeSetIndex,
+    pub(crate) pending_change_sets: BTreeMap<String, ket_crypto::change_set::SignedChangeSet>,
+    pub(crate) superposition_change_sets: BTreeMap<String, ket_crypto::change_set::SignedChangeSet>,
+    pub(crate) change_set_replay_guard: ket_crypto::change_set::ChangeSetReplayGuard,
+    pub(crate) change_set_verification_cache:
+        ket_crypto::change_set::BoundedChangeSetVerificationCache,
     pub format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
     pub object_store: ContentObjectStore,
     pub checkpoint_replayed_from: usize,
@@ -2618,7 +2642,7 @@ pub struct KetWorkspaceServer {
     pub(crate) restrictions: Restrictions,
     pub security: Forwarder,
     disk_revision: Cell<Option<[u8; 64]>>,
-    patch_counter: usize,
+    pub(crate) patch_counter: usize,
     commit_retry_policy: CommitRetryPolicy,
     pub(crate) verified_certs: access::VerifiedCertCache,
     recent_submissions: std::collections::VecDeque<RecordedSubmission>,
@@ -3568,6 +3592,11 @@ impl KetWorkspaceServer {
             mixed_audit_entries: initial_mixed_entries,
             mixed_sealed_len: initial_mixed_sealed_len,
             change_set_index: initial_change_set_index,
+            pending_change_sets: BTreeMap::new(),
+            superposition_change_sets: BTreeMap::new(),
+            change_set_replay_guard: ket_crypto::change_set::ChangeSetReplayGuard::default(),
+            change_set_verification_cache:
+                ket_crypto::change_set::BoundedChangeSetVerificationCache::default(),
             format_activation: None,
             object_store,
             checkpoint_replayed_from: 0,
@@ -6181,7 +6210,7 @@ impl KetWorkspaceServer {
         })
     }
 
-    fn validate_patch_paths(&self, patch: &CausalPatch) -> Result<(), String> {
+    pub(crate) fn validate_patch_paths(&self, patch: &CausalPatch) -> Result<(), String> {
         validate_patch_paths_on_graph(&self.repo.graph, patch)
     }
 
@@ -7048,7 +7077,10 @@ impl KetWorkspaceServer {
                     GraphOp::ResolveSuperposition { supersedes, .. }
                         if supersedes.iter().any(|sid| sid == parent)
                 )
-            }) && self.tracks.patch_catalog.contains_key(parent)
+            }) && (self.tracks.patch_catalog.contains_key(parent)
+                || self.superposition_change_sets.values().any(|cs| {
+                    cs.members.iter().any(|m| m.patch_id == *parent)
+                }))
                 && self.repo.active_superpositions.iter().any(|sup| {
                     sup.variants.iter().any(|variant| variant.patch_id == *parent)
                 });
@@ -7877,7 +7909,7 @@ impl KetWorkspaceServer {
         self.persist_metadata_with_lock(Some(lock.encode()?))
     }
 
-    fn persist_metadata(&self) -> Result<(), String> {
+    pub(crate) fn persist_metadata(&self) -> Result<(), String> {
         self.persist_metadata_with_lock(None)
     }
 
@@ -7974,6 +8006,8 @@ impl KetWorkspaceServer {
             pending: self.repo.pending_patches.clone(),
             pending_certs: self.pending_certs.clone(),
             pending_cosigner_certs: self.pending_cosigner_certs.clone(),
+            pending_change_sets: self.pending_change_sets.clone(),
+            superposition_change_sets: self.superposition_change_sets.clone(),
             quarantined_patches: self.quarantined_patches.clone(),
             restrictions: self.restrictions.clone(),
             superpositions: self.repo.active_superpositions.clone(),
@@ -8484,6 +8518,8 @@ impl KetWorkspaceServer {
             self.format_activation = Some(act);
         }
         self.excised_patch_ids.clone_from(&st.track.excised_patch_ids);
+        self.pending_change_sets = st.pending_change_sets;
+        self.superposition_change_sets = st.superposition_change_sets;
         self.excision_records = st.excision_records;
         self.releases = st.releases;
         self.remote_sync_anchors = st.remote_sync_anchors;
@@ -8580,10 +8616,150 @@ impl KetWorkspaceServer {
         self.writer_patch_indices.replace(indices);
         self.tracks.set_lazy_patch_loader(None);
         self.patch_catalog_needs_log_hydration.set(false);
+        self.mixed_audit_entries.clear();
+        self.mixed_sealed_len = 0;
         self.log = log;
         let old = std::mem::replace(&mut self.repo, repo);
         self.refresh_ownership(Some(&old.active_superpositions), true);
     }
+
+    pub(crate) fn install_synced_mixed_history(
+        &mut self,
+        entries: Vec<ket_crypto::change_set::AuditLogEntry>,
+        format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
+        repo: KetRepo,
+    ) -> Result<(), String> {
+        let total_patches: usize = entries
+            .iter()
+            .map(ket_crypto::change_set::AuditLogEntry::member_count)
+            .sum();
+        self.patch_counter = self.patch_counter.max(total_patches);
+        self.last_persisted_log.replace(None);
+        self.log_append_state.replace(None);
+        self.sealed_log_sha512.replace(None);
+
+        let mut indices = BTreeMap::new();
+        for entry in &entries {
+            for pid in entry.patch_ids() {
+                indices.insert(pid, entry.index());
+            }
+            for patch in entry.causal_patches() {
+                if !self.excised_patch_ids.contains(&patch.id) {
+                    self.finality.settle_with_reason(
+                        &patch.id,
+                        "Verified signed change-set history synced from authenticated remote",
+                    );
+                }
+            }
+        }
+        self.writer_patch_indices.replace(indices);
+        self.tracks.set_lazy_patch_loader(None);
+        self.patch_catalog_needs_log_hydration.set(false);
+
+        let has_shredded = entries
+            .iter()
+            .any(ket_crypto::change_set::AuditLogEntry::is_shredded);
+        let ket_dir = self.store_root.join(".ket");
+        let pack_path = crate::log_pack::log_pack_path(&ket_dir);
+        let sealed_opt = if has_shredded {
+            let _ = crate::log_pack_v2::write_log_pack_v2(&pack_path, &entries)?;
+            self.mixed_sealed_len = entries.len();
+            crate::log_pack::open_optional_audit_log_pack(&ket_dir)?
+        } else {
+            if pack_path.exists() {
+                fs::remove_file(&pack_path).map_err(|e| e.to_string())?;
+            }
+            self.mixed_sealed_len = 0;
+            None
+        };
+
+        self.change_set_index =
+            crate::change_set_index::ChangeSetIndex::rebuild_from_entries(&entries, sealed_opt.as_ref());
+        self.change_set_index.save(&self.store_root)?;
+        self.mixed_audit_entries = entries;
+        if let Some(act) = format_activation {
+            self.format_activation = Some(act);
+        }
+        let old = std::mem::replace(&mut self.repo, repo);
+        self.refresh_ownership(Some(&old.active_superpositions), true);
+        Ok(())
+    }
+
+    pub(crate) const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(crate) fn has_consumed_action_nonce(&self, nonce: &str) -> bool {
+        self.consumed_action_nonces
+            .iter()
+            .any(|rec| rec.nonce == nonce)
+    }
+}
+
+pub(crate) struct CommitRollbackSnapshot {
+    repo: KetRepo,
+    track_state: PersistedTrackState,
+    finality: FinalityController,
+    mixed_audit_entries: Vec<ket_crypto::change_set::AuditLogEntry>,
+    mixed_sealed_len: usize,
+    change_set_index: crate::change_set_index::ChangeSetIndex,
+    patch_counter: usize,
+    format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
+    consumed_action_nonces: Vec<ConsumedActionNonce>,
+    writer_patch_indices: BTreeMap<PatchId, usize>,
+    last_persisted_log: Option<PersistedLogDigest>,
+    log_append_state: Option<AppendFileState>,
+    sealed_log_sha512: Option<String>,
+    patch_catalog_needs_log_hydration: bool,
+}
+
+impl KetWorkspaceServer {
+    pub(crate) fn snapshot_for_commit_rollback(&self) -> CommitRollbackSnapshot {
+        CommitRollbackSnapshot {
+            repo: self.repo.clone(),
+            track_state: self.tracks.export_persisted_state(),
+            finality: self.finality.clone(),
+            mixed_audit_entries: self.mixed_audit_entries.clone(),
+            mixed_sealed_len: self.mixed_sealed_len,
+            change_set_index: self.change_set_index.clone(),
+            patch_counter: self.patch_counter,
+            format_activation: self.format_activation.clone(),
+            consumed_action_nonces: self.consumed_action_nonces.clone(),
+            writer_patch_indices: self.writer_patch_indices.borrow().clone(),
+            last_persisted_log: self.last_persisted_log.borrow().clone(),
+            log_append_state: self.log_append_state.borrow().clone(),
+            sealed_log_sha512: self.sealed_log_sha512.borrow().clone(),
+            patch_catalog_needs_log_hydration: self.patch_catalog_needs_log_hydration.get(),
+        }
+    }
+
+    pub(crate) fn restore_from_commit_rollback(&mut self, snap: CommitRollbackSnapshot) {
+        self.repo = snap.repo;
+        self.tracks.restore_persisted_state(snap.track_state);
+        self.finality = snap.finality;
+        self.mixed_audit_entries = snap.mixed_audit_entries;
+        self.mixed_sealed_len = snap.mixed_sealed_len;
+        self.change_set_index = snap.change_set_index;
+        self.patch_counter = snap.patch_counter;
+        self.format_activation = snap.format_activation;
+        self.consumed_action_nonces = snap.consumed_action_nonces;
+        self.writer_patch_indices
+            .replace(snap.writer_patch_indices);
+        self.last_persisted_log.replace(snap.last_persisted_log);
+        self.log_append_state.replace(snap.log_append_state);
+        self.sealed_log_sha512.replace(snap.sealed_log_sha512);
+        self.patch_catalog_needs_log_hydration
+            .set(snap.patch_catalog_needs_log_hydration);
+        self.refresh_ownership(None, true);
+    }
+
+    pub(crate) fn refresh_disk_revision_after_commit(&self) {
+        let ket_dir = self.store_root.join(".ket");
+        self.disk_revision.set(revision(&ket_dir).ok());
+    }
+}
+
+impl KetWorkspaceServer {
 
     pub(crate) fn refresh_after_compaction_locked(
         &mut self,
@@ -8701,6 +8877,7 @@ impl KetWorkspaceServer {
         Ok(report)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_remote_sync_anchor(
         &mut self,
         remote_key: &str,
@@ -8709,6 +8886,8 @@ impl KetWorkspaceServer {
         latest: String,
         frontier: Option<FrontierId>,
         synced_at_unix: Option<u64>,
+        protocol_version: Option<u32>,
+        format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
     ) {
         self.remote_sync_anchors.insert(
             remote_key.to_string(),
@@ -8718,6 +8897,8 @@ impl KetWorkspaceServer {
                 latest,
                 frontier,
                 synced_at_unix,
+                protocol_version,
+                format_activation,
             },
         );
     }
@@ -8730,6 +8911,31 @@ impl KetWorkspaceServer {
         let Some(anchor) = self.remote_sync_anchors.get(remote_key) else {
             return Ok(());
         };
+        if let Some(prev_ver) = anchor.protocol_version {
+            if inventory.version < prev_ver {
+                return Err(format!(
+                    "PROTOCOL_DOWNGRADE_FORBIDDEN: remote sync protocol downgraded from v{prev_ver} to v{}",
+                    inventory.version
+                ));
+            }
+        }
+        if let Some(ref prev_act) = anchor.format_activation {
+            let Some(ref new_act) = inventory.format_activation else {
+                return Err(
+                    "PROTOCOL_DOWNGRADE_FORBIDDEN: remote inventory omitted previously anchored FormatActivationRecord"
+                        .into(),
+                );
+            };
+            if new_act.payload.min_write_protocol_version
+                < prev_act.payload.min_write_protocol_version
+                || new_act.payload.activation_log_index > prev_act.payload.activation_log_index
+            {
+                return Err(
+                    "PROTOCOL_DOWNGRADE_FORBIDDEN: remote inventory weakened previously anchored FormatActivationRecord"
+                        .into(),
+                );
+            }
+        }
         let authorized_excision = inventory.excision_epoch > anchor.excision_epoch
             && inventory
                 .excision_records
@@ -9540,7 +9746,7 @@ impl KetWorkspaceServer {
         kp.verify_bytes(&payload, &rec.signature)
     }
 
-    fn record_consumed_action_nonce(&mut self, nonce: &str, timestamp: u64, now_unix: u64) {
+    pub(crate) fn record_consumed_action_nonce(&mut self, nonce: &str, timestamp: u64, now_unix: u64) {
         let prune_before = now_unix.saturating_sub(DEFAULT_ACTION_MAX_AGE_SECS.saturating_mul(2));
         self.consumed_action_nonces
             .retain(|rec| rec.timestamp >= prune_before);
@@ -9813,6 +10019,22 @@ impl KetWorkspaceServer {
     /// under lock with bounded retries and structured contention reporting.
     fn call_tool_optimistic_commit(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         self.ensure_legacy_tentative_resolved_before_land()?;
+        if matches!(
+            name,
+            "ket_edit" | "ket_land" | "ket_resolve" | "ket_resolve_superposition"
+        ) && args["prepareOnly"].as_bool() != Some(true)
+            && args["reconcileOnly"].as_bool() != Some(true)
+            && !args["signedChangeSet"].is_null()
+        {
+            return self.handle_mcp_signed_change_set_tool(name, args);
+        }
+        if name == "ket_solve"
+            && args["prepareOnly"].as_bool() != Some(true)
+            && self.change_set_publication_active()
+            && !self.pending_change_sets.is_empty()
+        {
+            return self.handle_mcp_solve_queued_change_sets(args);
+        }
         let policy = self.commit_retry_policy;
         let max_attempts = policy.max_attempts();
         let mut initial_frontier: Option<FrontierId> = None;
@@ -9966,6 +10188,596 @@ impl KetWorkspaceServer {
         Ok(idx)
     }
 
+    fn handle_mcp_solve_queued_change_sets(&mut self, args: &Value) -> Result<Value, String> {
+        let Some(actor_id) = args["actorId"]
+            .as_str()
+            .or_else(|| args["requesterId"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return Ok(self.reject("", "actorId is required for ket_solve"));
+        };
+        let (kp, _) = match self.actor_credentials(&actor_id, args) {
+            Ok(ok) => ok,
+            Err(rej) => return Ok(rej),
+        };
+        let target = json!({});
+        let sig = args["signature"]
+            .as_str()
+            .or_else(|| args["clientSignature"].as_str());
+        {
+            let _lock = self.lock_current()?;
+            if let Some(prep) = match self.prepare_or_verify_rpc_action(
+                "ket_solve",
+                &actor_id,
+                &kp,
+                &target,
+                args,
+                sig,
+            ) {
+                Ok(v) => v,
+                Err(rej) => return Ok(rej),
+            } {
+                return Ok(prep);
+            }
+        }
+        let cosigner_certs = BTreeMap::new();
+        let outcomes = self
+            .solve_queued_change_sets(&cosigner_certs)
+            .map_err(|e| e.to_string())?;
+        let mut change_set_ids = Vec::new();
+        let mut landed_patch_ids = Vec::new();
+        for outcome in outcomes {
+            if let ChangeSetPublicationOutcome::Landed { report, .. } = outcome {
+                change_set_ids.push(report.change_set_id);
+                landed_patch_ids.extend(report.member_patch_ids);
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+            "changeSetIds": change_set_ids,
+            "memberPatchIds": landed_patch_ids,
+            "frontier": self.repo.frontier_id(),
+            "quarantinedPatches": [],
+        }))
+    }
+
+    fn handle_mcp_signed_change_set_tool(
+        &mut self,
+        name: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let is_resolve = matches!(name, "ket_resolve" | "ket_resolve_superposition");
+        let Some(actor_id) = args["actorId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(String::from)
+        else {
+            return Ok(self.reject("", "actorId is required"));
+        };
+        let operation_id = args["operationId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected_cs_id = args["expectedChangeSetId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected_patch_id = args["expectedPatchId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected_patch_digest = args["expectedPatchDigest"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (effective_policy, actor_policy, active_v2, existing_reconciled, stale_prep) = {
+            let _lock = self.lock_current()?;
+            let access_start = Instant::now();
+            let (_key, effective_policy) = match self.actor_credentials(&actor_id, args) {
+                Ok(credentials) => credentials,
+                Err(rejection) => {
+                    self.last_phase_timings.access_check_us +=
+                        ket_core::PhaseTimings::elapsed_us(access_start);
+                    return Ok(rejection);
+                }
+            };
+            self.last_phase_timings.access_check_us +=
+                ket_core::PhaseTimings::elapsed_us(access_start);
+            let active_v2 = self.change_set_publication_active();
+            let existing_reconciled = self.reconcile_submission_locked(
+                &actor_id,
+                expected_patch_id,
+                expected_patch_digest,
+                None,
+                operation_id,
+                expected_cs_id,
+                is_resolve,
+            );
+            let stale_prep = if let Ok(signed) = serde_json::from_value::<
+                ket_crypto::change_set::SignedChangeSet,
+            >(args["signedChangeSet"].clone())
+            {
+                let already_committed_cs = self
+                    .change_set_index
+                    .lookup_change_set(&signed.envelope.change_set_id)
+                    .is_some();
+                if already_committed_cs {
+                    false
+                } else {
+                    signed
+                        .members
+                        .iter()
+                        .any(|m| self.has_committed_patch(&m.patch_id))
+                }
+            } else {
+                false
+            };
+            let actor_policy = effective_policy.policy.clone();
+            (
+                effective_policy,
+                actor_policy,
+                active_v2,
+                existing_reconciled,
+                stale_prep,
+            )
+        };
+
+        match existing_reconciled {
+            Ok(Some(reconciled)) => return Ok(reconciled),
+            Ok(None) => {}
+            Err(conflict) => return Ok(conflict),
+        }
+
+        if !active_v2 {
+            let mut rejection = self.reject(
+                &actor_id,
+                "ket-change-set-v1 writes are gated on this repository until signed format activation",
+            );
+            rejection["errorCode"] = json!(ket_crypto::change_set::ChangeSetErrorCode::WriteGated.as_code());
+            return Ok(rejection);
+        }
+
+        let signed: ket_crypto::change_set::SignedChangeSet =
+            match serde_json::from_value(args["signedChangeSet"].clone()) {
+                Ok(cs) => cs,
+                Err(err) => {
+                    let mut rejection =
+                        self.reject(&actor_id, &format!("Invalid signedChangeSet: {err}"));
+                    rejection["errorCode"] = json!(
+                        ket_crypto::change_set::ChangeSetErrorCode::NonCanonicalEncoding.as_code()
+                    );
+                    return Ok(rejection);
+                }
+            };
+
+        if signed.envelope.header.author != actor_id {
+            let mut rejection = self.reject(
+                &actor_id,
+                "signedChangeSet author does not match authenticated actorId",
+            );
+            rejection["errorCode"] = json!(
+                ket_crypto::change_set::ChangeSetErrorCode::CrossAuthorMember.as_code()
+            );
+            return Ok(rejection);
+        }
+
+        if let Some(exp_cs) = expected_cs_id {
+            if signed.envelope.change_set_id != exp_cs {
+                let mut rejection = self.reject(
+                    &actor_id,
+                    "signedChangeSet changeSetId does not match expectedChangeSetId",
+                );
+                rejection["errorCode"] = json!(
+                    ket_crypto::change_set::ChangeSetErrorCode::ChangeSetIdMismatch.as_code()
+                );
+                return Ok(rejection);
+            }
+        }
+
+        if stale_prep {
+            let mut rejection = self.reject(
+                &actor_id,
+                "Stale change-set preparation (member patchId already allocated); retry with prepareOnly: true",
+            );
+            rejection["retryPreparation"] = json!(true);
+            return Ok(rejection);
+        }
+
+        let expected_binding: Option<ket_crypto::change_set::CandidateContentBinding> =
+            if args["expectedCandidateBinding"].is_null() {
+                None
+            } else {
+                match serde_json::from_value(args["expectedCandidateBinding"].clone()) {
+                    Ok(b) => Some(b),
+                    Err(err) => {
+                        return Ok(self.reject(
+                            &actor_id,
+                            &format!("Invalid expectedCandidateBinding: {err}"),
+                        ));
+                    }
+                }
+            };
+
+        let mut cosigner_certs: BTreeMap<String, ShortLivedCert> = BTreeMap::new();
+        if let Some(cert_val) = args.get("cosignerCert").filter(|v| !v.is_null()) {
+            if let Ok(cert) = serde_json::from_value::<ShortLivedCert>(cert_val.clone()) {
+                cosigner_certs.insert(cert.actor_id.clone(), cert);
+            }
+        }
+        if let Some(map_val) = args.get("cosignerCerts").and_then(Value::as_object) {
+            for (cid, cert_val) in map_val {
+                if let Ok(cert) = serde_json::from_value::<ShortLivedCert>(cert_val.clone()) {
+                    cosigner_certs.insert(cid.clone(), cert);
+                }
+            }
+        }
+
+        let expected_track = args["targetTrack"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&signed.envelope.header.authorization_context.target_track)
+            .to_owned();
+        let fresh = args["fresh"].as_bool().unwrap_or(false);
+
+        let mut pub_opts = ChangeSetPublicationOptions::new(&cosigner_certs);
+        pub_opts.verify.expected_target_track = Some(&expected_track);
+        pub_opts.verify.author_cert = effective_policy.cert.as_ref();
+        pub_opts.verify.expected_candidate_binding = expected_binding.as_ref();
+        pub_opts.retry_policy = self.commit_retry_policy;
+        pub_opts.bypass_verification_cache = fresh;
+        pub_opts.require_can_land_lens = false;
+
+        let outcome = match self.land_signed_change_set_for_publication(&signed, &pub_opts) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let mut rejection = self.reject(&actor_id, &err.detail);
+                rejection["errorCode"] = json!(err.code.as_code());
+                if matches!(
+                    err.code,
+                    ket_crypto::change_set::ChangeSetErrorCode::DuplicatePatchId
+                        | ket_crypto::change_set::ChangeSetErrorCode::MemberBaseFrontierMismatch
+                        | ket_crypto::change_set::ChangeSetErrorCode::CandidateBindingMismatch
+                ) {
+                    rejection["retryPreparation"] = json!(true);
+                }
+                return Ok(rejection);
+            }
+        };
+
+        let raw_superpositions = args["raw"].as_bool().unwrap_or(false);
+        let response = match outcome {
+            ChangeSetPublicationOutcome::Landed {
+                report,
+                goal_id,
+                finality,
+                verification,
+                ..
+            } => {
+                let primary_patch_id = report
+                    .member_patch_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_default();
+                let primary_finality = finality.get(&primary_patch_id).cloned();
+                let raw_summary = diagnostics::format_verification_summary(
+                    true,
+                    verification.as_ref(),
+                    &[],
+                    &[],
+                    &[],
+                    diagnostics::SummaryOptions::default(),
+                );
+                let summary = self.redaction_snapshot().redact_text(&raw_summary);
+                let resp = if is_resolve {
+                    let supersedes: Vec<String> = signed
+                        .members
+                        .first()
+                        .map_or_else(Vec::new, |m| m.parents.clone());
+                    json!({
+                        "ok": true,
+                        "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                        "changeSetId": report.change_set_id,
+                        "memberPatchIds": report.member_patch_ids,
+                        "resolutionPatchId": primary_patch_id,
+                        "resolverActorId": actor_id,
+                        "goalId": goal_id,
+                        "status": "resolved",
+                        "supersedes": supersedes,
+                        "frontier": report.frontier,
+                        "merkleRoot": report.merkle_root_hex,
+                        "finality": primary_finality,
+                        "memberFinality": finality,
+                        "remainingSuperpositions": self.repo.active_superpositions.len(),
+                        "verification": verification,
+                        "summary": summary,
+                        "reconciled": report.deduplicated,
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                        "changeSetId": report.change_set_id,
+                        "memberPatchIds": report.member_patch_ids,
+                        "patchId": primary_patch_id,
+                        "goalId": goal_id,
+                        "sessionId": args["sessionId"],
+                        "metadata": signed.envelope.header.metadata,
+                        "status": "collapsed",
+                        "frontier": report.frontier,
+                        "merkleRoot": report.merkle_root_hex,
+                        "finality": primary_finality,
+                        "memberFinality": finality,
+                        "verification": verification,
+                        "summary": summary,
+                        "activeSuperpositions": [],
+                        "activeCausalConflicts": [],
+                        "quarantinedPatches": [],
+                        "reconciled": report.deduplicated,
+                    })
+                };
+                self.record_submission_outcome(
+                    &actor_id,
+                    &primary_patch_id,
+                    &signed.envelope.change_set_id,
+                    Some(&signed.envelope.author_signature.signature_b64),
+                    operation_id,
+                    &resp,
+                );
+                resp
+            }
+            ChangeSetPublicationOutcome::Queued {
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                frontier,
+                deduplicated,
+            } => {
+                let primary_patch_id = member_patch_ids.first().cloned().unwrap_or_default();
+                let resp = json!({
+                    "ok": true,
+                    "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                    "changeSetId": change_set_id,
+                    "memberPatchIds": member_patch_ids,
+                    "patchId": primary_patch_id,
+                    "goalId": goal_id,
+                    "sessionId": args["sessionId"],
+                    "metadata": signed.envelope.header.metadata,
+                    "status": "queued",
+                    "frontier": frontier,
+                    "finality": Value::Null,
+                    "memberFinality": {},
+                    "reconciled": deduplicated,
+                });
+                self.record_submission_outcome(
+                    &actor_id,
+                    &primary_patch_id,
+                    &signed.envelope.change_set_id,
+                    Some(&signed.envelope.author_signature.signature_b64),
+                    operation_id,
+                    &resp,
+                );
+                resp
+            }
+            ChangeSetPublicationOutcome::Superposition {
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                frontier,
+                superpositions,
+                resolution_owner,
+                can_self_resolve,
+                deduplicated,
+            } => {
+                let primary_patch_id = member_patch_ids.first().cloned().unwrap_or_default();
+                let rendered_superpositions = superposition::format_superpositions_for_mcp(
+                    &superpositions,
+                    &self.repo.graph,
+                    Some(&actor_policy),
+                    None,
+                    Some(&self.finality),
+                    raw_superpositions,
+                );
+                let raw_summary = diagnostics::format_verification_summary(
+                    false,
+                    None,
+                    &[],
+                    &superpositions,
+                    &[],
+                    diagnostics::SummaryOptions::default(),
+                );
+                let summary = self.redaction_snapshot().redact_text(&raw_summary);
+                let mut resp = json!({
+                    "ok": false,
+                    "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                    "changeSetId": change_set_id,
+                    "memberPatchIds": member_patch_ids,
+                    "patchId": primary_patch_id,
+                    "goalId": goal_id,
+                    "status": "superposition",
+                    "frontier": frontier,
+                    "finality": Value::Null,
+                    "memberFinality": {},
+                    "summary": summary,
+                    "activeSuperpositions": rendered_superpositions,
+                    "activeCausalConflicts": [],
+                    "quarantinedPatches": [],
+                    "reconciled": deduplicated,
+                });
+                if let Some(owner) = resolution_owner {
+                    resp["resolutionOwner"] = json!(owner);
+                }
+                if let Some(can_self) = can_self_resolve {
+                    resp["canSelfResolve"] = json!(can_self);
+                }
+                self.record_submission_outcome(
+                    &actor_id,
+                    &primary_patch_id,
+                    &signed.envelope.change_set_id,
+                    Some(&signed.envelope.author_signature.signature_b64),
+                    operation_id,
+                    &resp,
+                );
+                resp
+            }
+            ChangeSetPublicationOutcome::CausalConflict {
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                frontier,
+                causal_conflicts,
+            } => {
+                let primary_patch_id = member_patch_ids.first().cloned().unwrap_or_default();
+                let raw_summary = diagnostics::format_verification_summary(
+                    false,
+                    None,
+                    &[],
+                    &[],
+                    &causal_conflicts,
+                    diagnostics::SummaryOptions::default(),
+                );
+                let summary = self.redaction_snapshot().redact_text(&raw_summary);
+                json!({
+                    "ok": false,
+                    "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                    "changeSetId": change_set_id,
+                    "memberPatchIds": member_patch_ids,
+                    "patchId": primary_patch_id,
+                    "goalId": goal_id,
+                    "status": "held",
+                    "frontier": frontier,
+                    "finality": Value::Null,
+                    "memberFinality": {},
+                    "summary": summary,
+                    "activeSuperpositions": [],
+                    "activeCausalConflicts": causal_conflicts,
+                    "quarantinedPatches": [],
+                })
+            }
+            ChangeSetPublicationOutcome::StructuralConflict {
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                frontier,
+                structural_conflicts,
+            } => {
+                let primary_patch_id = member_patch_ids.first().cloned().unwrap_or_default();
+                let raw_summary = diagnostics::format_verification_summary(
+                    false,
+                    None,
+                    &structural_conflicts,
+                    &[],
+                    &[],
+                    diagnostics::SummaryOptions::default(),
+                );
+                let summary = self.redaction_snapshot().redact_text(&raw_summary);
+                json!({
+                    "ok": false,
+                    "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                    "changeSetId": change_set_id,
+                    "memberPatchIds": member_patch_ids,
+                    "patchId": primary_patch_id,
+                    "goalId": goal_id,
+                    "status": "held",
+                    "frontier": frontier,
+                    "finality": Value::Null,
+                    "memberFinality": {},
+                    "summary": summary,
+                    "structuralConflicts": structural_conflicts,
+                    "activeSuperpositions": [],
+                    "activeCausalConflicts": [],
+                    "quarantinedPatches": [],
+                })
+            }
+            ChangeSetPublicationOutcome::VerificationFailed {
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                frontier,
+                verification,
+                ..
+            } => {
+                let primary_patch_id = member_patch_ids.first().cloned().unwrap_or_default();
+                let raw_summary = diagnostics::format_verification_summary(
+                    false,
+                    Some(&verification),
+                    &[],
+                    &[],
+                    &[],
+                    diagnostics::SummaryOptions::default(),
+                );
+                let summary = self.redaction_snapshot().redact_text(&raw_summary);
+                json!({
+                    "ok": false,
+                    "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                    "changeSetId": change_set_id,
+                    "memberPatchIds": member_patch_ids,
+                    "patchId": primary_patch_id,
+                    "goalId": goal_id,
+                    "status": "held",
+                    "frontier": frontier,
+                    "finality": Value::Null,
+                    "memberFinality": {},
+                    "verification": verification,
+                    "summary": summary,
+                    "activeSuperpositions": [],
+                    "activeCausalConflicts": [],
+                    "quarantinedPatches": [],
+                })
+            }
+            ChangeSetPublicationOutcome::Cancelled {
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                reason,
+            } => {
+                let primary_patch_id = member_patch_ids.first().cloned().unwrap_or_default();
+                json!({
+                    "ok": false,
+                    "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                    "changeSetId": change_set_id,
+                    "memberPatchIds": member_patch_ids,
+                    "patchId": primary_patch_id,
+                    "goalId": goal_id,
+                    "status": "cancelled",
+                    "reason": reason,
+                    "frontier": self.repo.frontier_id(),
+                    "finality": Value::Null,
+                    "memberFinality": {},
+                })
+            }
+            ChangeSetPublicationOutcome::Contention {
+                change_set_id,
+                member_patch_ids,
+                goal_id,
+                contention,
+            } => {
+                let primary_patch_id = member_patch_ids.first().cloned().unwrap_or_default();
+                json!({
+                    "ok": false,
+                    "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                    "changeSetId": change_set_id,
+                    "memberPatchIds": member_patch_ids,
+                    "patchId": primary_patch_id,
+                    "goalId": goal_id,
+                    "status": "contention",
+                    "reason": contention.to_string(),
+                    "contention": contention,
+                    "frontier": self.repo.frontier_id(),
+                    "finality": Value::Null,
+                    "memberFinality": {},
+                    "retryPreparation": true,
+                })
+            }
+        };
+
+        Ok(response)
+    }
+
     fn record_submission_outcome(
         &mut self,
         actor_id: &str,
@@ -10032,6 +10844,58 @@ impl KetWorkspaceServer {
         validate_operation_id(operation_id)?;
         let frontier = self.repo.frontier_id();
 
+        if let Some(loc) = self
+            .change_set_index
+            .find_by_operation_id(actor_id, operation_id)
+        {
+            let first_patch_id = loc
+                .member_patch_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| loc.change_set_id.clone());
+            if let Ok(Some(entry)) = self.lookup_change_set(&loc.change_set_id) {
+                let patches = entry.causal_patches();
+                if let Some(expected) = expected_patch_digest {
+                    let any_match = patches.iter().any(|p| {
+                        patch_digest_sha512(p).ok().as_deref() == Some(expected)
+                    }) || loc.change_set_id == expected;
+                    if !any_match {
+                        return Ok(SubmissionState::Conflict {
+                            operation_id: operation_id.to_owned(),
+                            existing_patch_id: Some(first_patch_id),
+                            reason: format!(
+                                "operationId '{operation_id}' already committed as change set '{}' with a different digest",
+                                loc.change_set_id
+                            ),
+                        });
+                    }
+                }
+                if let Some(expected_sem) = expected_semantic_digest {
+                    let any_sem_match = patches.iter().any(|p| {
+                        semantic_patch_payload_digest(p).ok().as_deref() == Some(expected_sem)
+                    });
+                    if !any_sem_match {
+                        return Ok(SubmissionState::Conflict {
+                            operation_id: operation_id.to_owned(),
+                            existing_patch_id: Some(first_patch_id),
+                            reason: format!(
+                                "operationId '{operation_id}' already committed as change set '{}' with a different semantic payload",
+                                loc.change_set_id
+                            ),
+                        });
+                    }
+                }
+            }
+            return Ok(SubmissionState::Committed {
+                patch_id: first_patch_id,
+                frontier,
+                log_index: loc.log_index,
+                patch_digest_sha512: Some(loc.members_root_sha512.clone()),
+                change_set_id: Some(loc.change_set_id.clone()),
+                member_patch_ids: loc.member_patch_ids.clone(),
+            });
+        }
+
         if let Some(entry) = self.find_committed_log_entry(|e| {
             e.patch.author == actor_id
                 && e.patch
@@ -10069,6 +10933,8 @@ impl KetWorkspaceServer {
                 frontier,
                 log_index: entry.index,
                 patch_digest_sha512: recorded_digest,
+                change_set_id: None,
+                member_patch_ids: Vec::new(),
             });
         }
 
@@ -10175,6 +11041,7 @@ impl KetWorkspaceServer {
         Ok(SubmissionState::NotFound { frontier })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn reconcile_submission_locked(
         &self,
         actor_id: &str,
@@ -10182,8 +11049,78 @@ impl KetWorkspaceServer {
         expected_patch_digest: Option<&str>,
         client_sig: Option<&str>,
         operation_id: Option<&str>,
+        expected_change_set_id: Option<&str>,
         resolve: bool,
     ) -> Result<Option<Value>, Value> {
+        if let Some(cs_id) = expected_change_set_id {
+            if let Some(loc) = self.change_set_index.lookup_change_set(cs_id) {
+                if loc.author == actor_id {
+                    let primary_patch_id = loc
+                        .member_patch_ids
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                    let member_finality: BTreeMap<String, ket_core::FinalityRecord> = loc
+                        .member_patch_ids
+                        .iter()
+                        .filter_map(|pid| {
+                            self.finality
+                                .records
+                                .get(pid)
+                                .map(|rec| (pid.clone(), rec.clone()))
+                        })
+                        .collect();
+                    let goal_id = self
+                        .lookup_change_set(cs_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|e| e.envelope().and_then(|env| env.header.goal_id.clone()));
+                    let frontier = self.repo.frontier_id();
+                    let mut out = if resolve {
+                        let supersedes = self
+                            .lookup_change_set(cs_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|e| e.causal_patches().into_iter().next())
+                            .map_or_else(Vec::new, |p| p.parents);
+                        json!({
+                            "ok": true,
+                            "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                            "changeSetId": loc.change_set_id,
+                            "memberPatchIds": loc.member_patch_ids,
+                            "resolutionPatchId": primary_patch_id,
+                            "resolverActorId": actor_id,
+                            "status": "resolved",
+                            "supersedes": supersedes,
+                            "frontier": frontier,
+                            "finality": member_finality.get(&primary_patch_id),
+                            "memberFinality": member_finality,
+                            "remainingSuperpositions": self.repo.active_superpositions.len(),
+                            "reconciled": true,
+                            "reconciledFrom": "authoritative_log",
+                        })
+                    } else {
+                        json!({
+                            "ok": true,
+                            "protocolFormat": ket_crypto::change_set::PROTOCOL_ID,
+                            "changeSetId": loc.change_set_id,
+                            "memberPatchIds": loc.member_patch_ids,
+                            "patchId": primary_patch_id,
+                            "status": "collapsed",
+                            "frontier": frontier,
+                            "finality": member_finality.get(&primary_patch_id),
+                            "memberFinality": member_finality,
+                            "reconciled": true,
+                            "reconciledFrom": "authoritative_log",
+                        })
+                    };
+                    if let Some(gid) = goal_id {
+                        out["goalId"] = json!(gid);
+                    }
+                    return Ok(Some(out));
+                }
+            }
+        }
         if let Some(op_id) = operation_id {
             if let Some(rec) = self
                 .recent_submissions
@@ -10191,7 +11128,11 @@ impl KetWorkspaceServer {
                 .rev()
                 .find(|r| r.actor_id == actor_id && r.operation_id.as_deref() == Some(op_id))
             {
-                if expected_patch_digest.is_some_and(|d| d != rec.patch_digest_sha512) {
+                let matches_expected = match expected_change_set_id {
+                    Some(cs) => cs == rec.patch_digest_sha512,
+                    None => expected_patch_digest.is_none_or(|d| d == rec.patch_digest_sha512),
+                };
+                if !matches_expected {
                     return Err(json!({
                         "ok": false,
                         "status": "security_rejected",
@@ -10293,19 +11234,44 @@ impl KetWorkspaceServer {
             if let Ok(state) = self.inspect_submission_locked(
                 actor_id,
                 op_id,
-                expected_patch_digest,
+                expected_change_set_id.or(expected_patch_digest),
                 None,
             ) {
                 match state {
                     SubmissionState::Committed {
-                        patch_id, frontier, ..
+                        patch_id,
+                        frontier,
+                        change_set_id,
+                        member_patch_ids,
+                        ..
                     } => {
-                        let out = if resolve {
-                            let supersedes = self
-                                .find_committed_log_entry(|e| e.patch.id == patch_id)
-                                .ok()
-                                .flatten()
-                                .map_or_else(Vec::new, |e| e.patch.parents);
+                        let member_finality: BTreeMap<String, ket_core::FinalityRecord> =
+                            member_patch_ids
+                                .iter()
+                                .filter_map(|pid| {
+                                    self.finality
+                                        .records
+                                        .get(pid)
+                                        .map(|rec| (pid.clone(), rec.clone()))
+                                })
+                                .collect();
+                        let goal_id = change_set_id
+                            .as_deref()
+                            .and_then(|cs_id| self.lookup_change_set(cs_id).ok().flatten())
+                            .and_then(|e| e.envelope().and_then(|env| env.header.goal_id.clone()));
+                        let mut out = if resolve {
+                            let supersedes = if let Some(ref cs_id) = change_set_id {
+                                self.lookup_change_set(cs_id)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|e| e.causal_patches().into_iter().next())
+                                    .map_or_else(Vec::new, |p| p.parents)
+                            } else {
+                                self.find_committed_log_entry(|e| e.patch.id == patch_id)
+                                    .ok()
+                                    .flatten()
+                                    .map_or_else(Vec::new, |e| e.patch.parents)
+                            };
                             json!({
                                 "ok": true,
                                 "resolutionPatchId": patch_id,
@@ -10327,6 +11293,19 @@ impl KetWorkspaceServer {
                                 "reconciledFrom": "authoritative_log",
                             })
                         };
+                        if let Some(cs_id) = change_set_id {
+                            out["protocolFormat"] = json!(ket_crypto::change_set::PROTOCOL_ID);
+                            out["changeSetId"] = json!(cs_id);
+                            out["memberPatchIds"] = json!(member_patch_ids);
+                            out["memberFinality"] = json!(member_finality);
+                            if resolve {
+                                out["status"] = json!("resolved");
+                                out["finality"] = json!(self.finality.records.get(&patch_id));
+                            }
+                        }
+                        if let Some(gid) = goal_id {
+                            out["goalId"] = json!(gid);
+                        }
                         return Ok(Some(out));
                     }
                     SubmissionState::Superposition {
@@ -10851,6 +11830,10 @@ impl KetWorkspaceServer {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let expected_change_set_id = args["expectedChangeSetId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let operation_id = args["operationId"]
                     .as_str()
                     .map(str::trim)
@@ -10864,6 +11847,7 @@ impl KetWorkspaceServer {
                 if args["reconcileOnly"].as_bool() == Some(true)
                     || (!prepare_only
                         && (operation_id.is_some()
+                            || expected_change_set_id.is_some()
                             || (expected_patch_id.is_some()
                                 && expected_patch_digest.is_some()
                                 && client_sig.is_some())))
@@ -10891,6 +11875,7 @@ impl KetWorkspaceServer {
                             expected_patch_digest,
                             client_sig,
                             operation_id,
+                            expected_change_set_id,
                             false,
                         ) {
                             Ok(Some(reconciled)) => Ok(reconciled),
@@ -10910,6 +11895,7 @@ impl KetWorkspaceServer {
                         expected_patch_digest,
                         client_sig,
                         operation_id,
+                        expected_change_set_id,
                         false,
                     ) {
                         Ok(Some(reconciled)) => return Ok(reconciled),
@@ -10946,6 +11932,32 @@ impl KetWorkspaceServer {
                 if prepare_only {
                     patch.signature = None;
                     let workspace_id = self.workspace_id();
+                    let unsigned_change_set = if self.change_set_publication_active() {
+                        let mut header_meta = patch.metadata.clone();
+                        if let Some(op_id) = operation_id {
+                            header_meta.insert(
+                                OPERATION_ID_METADATA_KEY.to_owned(),
+                                op_id.to_owned(),
+                            );
+                        }
+                        Some(
+                            self.build_change_set_candidate(
+                                &actor_id,
+                                &patch.intent,
+                                patch.goal_id.clone(),
+                                header_meta,
+                                &patch.base_frontier,
+                                &target_track,
+                                &solve_mode,
+                                effective_policy.cert.as_ref(),
+                                std::slice::from_ref(&patch),
+                                patch.co_signed,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )
+                    } else {
+                        None
+                    };
                     if args["includeBindingContext"] == true {
                         let ctx_start = Instant::now();
                         let binding_context = binding::build_binding_context(
@@ -10979,7 +11991,7 @@ impl KetWorkspaceServer {
                             );
                         self.last_phase_timings.preparation_us +=
                             ket_core::PhaseTimings::elapsed_us(ctx_start);
-                        return Ok(json!({
+                        let mut resp = json!({
                             "ok": true,
                             "unsignedPatch": patch,
                             "bindingContext": binding_context,
@@ -10989,15 +12001,37 @@ impl KetWorkspaceServer {
                             "workspaceId": workspace_id,
                             "targetTrack": target_track,
                             "authorization": auth,
-                        }));
+                        });
+                        if let Some(cs_cand) = unsigned_change_set {
+                            resp["protocolFormat"] = json!(ket_crypto::change_set::PROTOCOL_ID);
+                            resp["unsignedChangeSet"] = json!(cs_cand);
+                        }
+                        return Ok(resp);
                     }
-                    return Ok(json!({
+                    let mut resp = json!({
                         "ok": true,
                         "unsignedPatch": patch,
                         "workspaceId": workspace_id,
                         "targetTrack": target_track,
                         "authorization": auth,
-                    }));
+                    });
+                    if let Some(cs_cand) = unsigned_change_set {
+                        resp["protocolFormat"] = json!(ket_crypto::change_set::PROTOCOL_ID);
+                        resp["unsignedChangeSet"] = json!(cs_cand);
+                    }
+                    return Ok(resp);
+                }
+                if self.change_set_publication_active() {
+                    let mut rejection = self.reject(
+                        &actor_id,
+                        "Repository has activated ket-change-set-v1; signedChangeSet is required (PROTOCOL_DOWNGRADE_FORBIDDEN)",
+                    );
+                    rejection["errorCode"] = json!(
+                        ket_crypto::change_set::ChangeSetErrorCode::ProtocolDowngradeForbidden
+                            .as_code()
+                    );
+                    rejection["retryPreparation"] = json!(true);
+                    return Ok(rejection);
                 }
                 let sig_verify_start = Instant::now();
                 let sig_ok = verify_patch_signature(&patch, &key);
@@ -11222,6 +12256,10 @@ impl KetWorkspaceServer {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                let expected_change_set_id = args["expectedChangeSetId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let operation_id = args["operationId"]
                     .as_str()
                     .map(str::trim)
@@ -11237,6 +12275,7 @@ impl KetWorkspaceServer {
                         expected_patch_digest,
                         client_sig,
                         operation_id,
+                        expected_change_set_id,
                         true,
                     ) {
                         Ok(Some(reconciled)) => Ok(reconciled),
@@ -11252,6 +12291,7 @@ impl KetWorkspaceServer {
                 }
                 if args["prepareOnly"].as_bool() != Some(true)
                     && (operation_id.is_some()
+                        || expected_change_set_id.is_some()
                         || (expected_patch_id.is_some()
                             && expected_patch_digest.is_some()
                             && client_sig.is_some()))
@@ -11262,6 +12302,7 @@ impl KetWorkspaceServer {
                         expected_patch_digest,
                         client_sig,
                         operation_id,
+                        expected_change_set_id,
                         true,
                     ) {
                         Ok(Some(reconciled)) => return Ok(reconciled),
@@ -11554,6 +12595,32 @@ impl KetWorkspaceServer {
                 if prepare_only {
                     synth_patch.signature = None;
                     let workspace_id = self.workspace_id();
+                    let unsigned_change_set = if self.change_set_publication_active() {
+                        let mut header_meta = synth_patch.metadata.clone();
+                        if let Some(op_id) = operation_id {
+                            header_meta.insert(
+                                OPERATION_ID_METADATA_KEY.to_owned(),
+                                op_id.to_owned(),
+                            );
+                        }
+                        Some(
+                            self.build_change_set_candidate(
+                                synth_actor,
+                                &synth_patch.intent,
+                                synth_patch.goal_id.clone(),
+                                header_meta,
+                                &synth_patch.base_frontier,
+                                &default_track,
+                                "immediate",
+                                policy.cert.as_ref(),
+                                std::slice::from_ref(&synth_patch),
+                                synth_patch.co_signed,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )
+                    } else {
+                        None
+                    };
                     if args["includeBindingContext"] == true {
                         let frontier = self.repo.frontier_id();
                         let mut target_set = BTreeSet::new();
@@ -11582,7 +12649,7 @@ impl KetWorkspaceServer {
                             args,
                             extra_stubs.as_ref(),
                         )?;
-                        return Ok(json!({
+                        let mut resp = json!({
                             "ok": true,
                             "unsignedPatch": synth_patch,
                             "bindingContext": binding_context,
@@ -11591,15 +12658,37 @@ impl KetWorkspaceServer {
                             "workspaceId": workspace_id,
                             "targetTrack": default_track,
                             "authorization": auth,
-                        }));
+                        });
+                        if let Some(cs_cand) = unsigned_change_set {
+                            resp["protocolFormat"] = json!(ket_crypto::change_set::PROTOCOL_ID);
+                            resp["unsignedChangeSet"] = json!(cs_cand);
+                        }
+                        return Ok(resp);
                     }
-                    return Ok(json!({
+                    let mut resp = json!({
                         "ok": true,
                         "unsignedPatch": synth_patch,
                         "workspaceId": workspace_id,
                         "targetTrack": default_track,
                         "authorization": auth,
-                    }));
+                    });
+                    if let Some(cs_cand) = unsigned_change_set {
+                        resp["protocolFormat"] = json!(ket_crypto::change_set::PROTOCOL_ID);
+                        resp["unsignedChangeSet"] = json!(cs_cand);
+                    }
+                    return Ok(resp);
+                }
+                if self.change_set_publication_active() {
+                    let mut rejection = self.reject(
+                        synth_actor,
+                        "Repository has activated ket-change-set-v1; signedChangeSet is required (PROTOCOL_DOWNGRADE_FORBIDDEN)",
+                    );
+                    rejection["errorCode"] = json!(
+                        ket_crypto::change_set::ChangeSetErrorCode::ProtocolDowngradeForbidden
+                            .as_code()
+                    );
+                    rejection["retryPreparation"] = json!(true);
+                    return Ok(rejection);
                 }
                 if !verify_patch_signature(&synth_patch, &key) {
                     let mut rejection = self.reject(
@@ -14659,7 +15748,9 @@ pub use lens::{
     reconcile_lens_land_snapshot, reconcile_lens_submission, record_lens_file_read,
     refresh_lens_after_resolve, refresh_lens_conflicts_sidecar, register_lens, save_lens_reads,
     sync_human_lens, sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
-    validate_external_key_path, verify_and_sign_clean_resolution, CausalConflictDetail,
+    validate_external_key_path, verify_and_sign_clean_resolution,
+    verify_and_sign_clean_resolution_with_trust, verify_and_sign_prepared_lens_change_set,
+    verify_pre_reconciled_lens_change_set, CausalConflictDetail, LocalLensLandTrust,
     ConcurrentChangeKind, ConcurrentModificationWarning, ContractDriftWarning,
     DaemonCleanResolutionCandidate, DaemonCleanResolutionRequest, DaemonCleanResolutionResponse,
     DaemonLandPatchRequest, DaemonLandPrepareRequest, DaemonLandPrepareResponse,
