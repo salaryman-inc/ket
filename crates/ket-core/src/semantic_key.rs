@@ -211,7 +211,6 @@ pub fn compute_semantic_source_digest(
     h.update(b"ket-semantic-source-v1:");
     feed_len_str(&mut h, language);
     h.update([kind.rank()]);
-    // Extension matters for TS vs TSX parsing rules (`<T>(x: T) => x` vs JSX).
     let ext = file_path.and_then(|fp| fp.rsplit_once('.').map(|(_, e)| e));
     feed_opt_len_str(&mut h, ext);
     feed_len_str(&mut h, body);
@@ -275,6 +274,9 @@ pub fn nodes_have_same_semantic_surface(a: &SemanticNode, b: &SemanticNode) -> b
         return false;
     }
     a.language == b.language
+        && a.file_path == b.file_path
+        && a.order_rank == b.order_rank
+        && (a.body != b.body || a.contract == b.contract)
         && a.kind == b.kind
         && a.name == b.name
         && a.module == b.module
@@ -319,15 +321,9 @@ pub fn text_depends_on_source_bytes_or_locations(
         "@ts-ignore",
         "sourceMappingURL",
     ];
-    if MARKERS.iter().any(|m| code.contains(m)) {
-        return true;
-    }
-    for name in edited_symbol_names {
-        if !name.is_empty() && code.contains(&format!("{name}.toString(")) {
-            return true;
-        }
-    }
-    false
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    MARKERS.iter().any(|m| compact.contains(m))
+        || (!edited_symbol_names.is_empty() && compact.contains("toString"))
 }
 
 /// Conservatively check whether a [`SemanticNode`] depends on source bytes or locations

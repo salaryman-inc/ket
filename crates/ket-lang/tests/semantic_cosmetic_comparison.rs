@@ -175,7 +175,6 @@ fn rust_negative_and_conservative_cases_are_never_treated_as_cosmetic() {
         );
     }
 
-    // Location-sensitive constructs must fail closed to Conservative!
     let location_sensitive = [
         ("line!()", "pub fn loc() -> u32 { line!() }\n", "pub fn loc() -> u32 {\n    line!()\n}\n"),
         (
@@ -226,7 +225,6 @@ fn rust_negative_and_conservative_cases_are_never_treated_as_cosmetic() {
         );
     }
 
-    // Parse error must fail closed to Conservative!
     let (_, mut broken) = ingest_rust_single("pub fn ok() -> i32 { 1 }\n");
     broken.body = "pub fn ok( -> i32 { ???".to_owned();
     assert!(matches!(
@@ -374,7 +372,6 @@ fn ts_negative_asi_and_conservative_cases_are_never_treated_as_cosmetic() {
         );
     }
 
-    // Location-sensitive constructs & line-bound tooling directives must fail closed to Conservative!
     let conservative_cases = [
         (
             "@ts-expect-error directive",
@@ -429,7 +426,6 @@ fn ts_negative_asi_and_conservative_cases_are_never_treated_as_cosmetic() {
         );
     }
 
-    // Parse error must fail closed to Conservative!
     let (_, mut broken) = ingest_ts_single("broken.ts", "export function ok() { return 1; }\n");
     broken.body = "export function ok( { return ;;;".to_owned();
     assert!(matches!(
@@ -445,7 +441,6 @@ fn parser_version_and_source_digest_prevent_stale_or_tampered_matches() {
     let (_, node) = ingest_rust_single("pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
     let source_digest = compute_node_semantic_source_digest(&node);
 
-    // Pre-seed cache with an older parser version `rs-syn-v0`.
     let old_key = SemanticComparisonKey {
         language: SharedStr::new("rs"),
         parser_version: SharedStr::new("rs-syn-v0"),
@@ -464,8 +459,6 @@ fn parser_version_and_source_digest_prevent_stale_or_tampered_matches() {
     );
     seeded_cache.flush().unwrap();
 
-    // Reopen cache and attach to registry: lookup under current parser version `rs-syn-v1`
-    // MUST miss `rs-syn-v0` and recompute a fresh `rs-syn-v1` key.
     let mut reg = create_default_language_registry();
     reg.set_semantic_key_cache(Arc::new(SemanticKeyCache::open(cache_path.clone(), false)));
     let current = derive_node_semantic_key(&reg, &node);
@@ -476,15 +469,24 @@ fn parser_version_and_source_digest_prevent_stale_or_tampered_matches() {
     );
     assert!(!old_key.semantically_matches(current_key));
 
-    // Reopen again: `rs-syn-v1` entry is now persisted and hits cache!
     let mut reg2 = create_default_language_registry();
+    let mut forged = current_key.clone();
+    forged.semantic_digest = "ff".repeat(64);
+    assert_ne!(&forged, current_key);
+    reg.semantic_key_cache().put(
+        "rs", RUST_SEMANTIC_PARSER_VERSION, &source_digest,
+        SemanticKeyOutcome::Normalized { key: forged },
+    );
+    reg.semantic_key_cache().flush().unwrap();
     let reopened_cache = Arc::new(SemanticKeyCache::open(cache_path, false));
     reg2.set_semantic_key_cache(Arc::clone(&reopened_cache));
+    let refreshed = derive_node_semantic_key(&reg2, &node);
+    assert_eq!(refreshed.key(), Some(current_key));
+    assert_eq!(reopened_cache.stats().misses, 1);
     let hit = derive_node_semantic_key(&reg2, &node);
     assert_eq!(hit.key(), Some(current_key));
     assert_eq!(reopened_cache.stats().hits, 1);
 
-    // Altering stored bytes invalidates `source_digest` so a cached key never masks tampering!
     let mut altered = node.clone();
     altered.body = altered.body.replace("a + b", "a - b");
     let altered_digest = compute_node_semantic_source_digest(&altered);
@@ -510,7 +512,6 @@ fn direct_edits_allow_preserved_source_fidelity_and_block_personal_noop_overwrit
         payload: EditPayload::Code(cosmetic_code.into()),
     };
 
-    // Preserved mode allows explicit source-fidelity update, emitting MutateBody (not ChangeContract).
     let preserved =
         compile_change_specs_with_mode(&reg, &rs_graph, std::slice::from_ref(&spec), None, true)
             .unwrap();
@@ -521,7 +522,6 @@ fn direct_edits_allow_preserved_source_fidelity_and_block_personal_noop_overwrit
         preserved.ops[0]
     );
 
-    // Personal mode rejects formatting-only save as a no-op so shared source is never overwritten.
     let personal_err =
         compile_change_specs_with_mode(&reg, &rs_graph, &[spec], None, false).unwrap_err();
     assert!(
@@ -529,8 +529,6 @@ fn direct_edits_allow_preserved_source_fidelity_and_block_personal_noop_overwrit
         "expected semantic no-op, got: {personal_err}"
     );
 
-    // TypeScript: formatting-only signature + body edit emits MutateBody (not ChangeContract)
-    // and is rejected as a no-op in personal mode.
     let (ts_graph, ts_node) = ingest_ts_single(
         "calc.ts",
         "export function calc(a: number, b: number): number { return a+b; }\n",
@@ -557,7 +555,6 @@ fn direct_edits_allow_preserved_source_fidelity_and_block_personal_noop_overwrit
     assert!(matches!(&ts_preserved.ops[0], GraphOp::MutateBody { .. }));
     assert!(compile_change_specs_with_mode(&reg, &ts_graph, &[ts_spec], None, false).is_err());
 
-    // Direct node bind_edit check: node_matches_op_semantically distinguishes cosmetic vs semantic.
     let bound = TypeScriptLanguageAdapter
         .bind_edit(
             &ts_graph,
@@ -643,7 +640,6 @@ fn semantic_witness_selection_skips_cosmetic_edits_but_invalidates_byte_sensitiv
         "cosmetic edit must skip pure semantic witness while keeping byte-sensitive witness"
     );
 
-    // Now apply a meaningful edit: pure semantic witness MUST be selected!
     let mut meaningful_candidate = base.clone();
     let meaningful_bound = RustLanguageAdapter
         .bind_edit(
@@ -670,4 +666,28 @@ fn semantic_witness_selection_skips_cosmetic_edits_but_invalidates_byte_sensitiv
     );
     let mselected_ids: Vec<&str> = mselected.iter().map(|w| w.id.as_str()).collect();
     assert_eq!(mselected_ids, vec!["w_semantic_add", "w_source_bytes"]);
+}
+
+#[test]
+fn unchanged_body_does_not_hide_direct_contract_edits_or_file_moves() {
+    let reg = create_default_language_registry();
+    let (_, node) = ingest_ts_single("math.ts", "export function add(): number { return 1; }");
+    let mut changed = node.clone();
+    changed.contract.signature = "export function add(): string".into();
+    assert!(!nodes_semantically_equal(&reg, &node, &changed));
+    assert!(!ket_lang::nodes_signatures_semantically_equal(&reg, &node, &changed));
+    assert!(!node_matches_op_semantically(
+        &reg, &node, &node.body, &node.edges, Some(&node.symbol_spans),
+        Some(&changed.contract), None,
+    ));
+    let mut moved = node.clone();
+    moved.file_path = Some("different.ts".into());
+    assert!(!nodes_semantically_equal(&reg, &node, &moved));
+}
+
+#[test]
+fn spaced_source_inspection_still_invalidates_consumers() {
+    for code in ["add .toString ()", "line ! ()", "fs :: read (path)", "add['toString']()"] {
+        assert!(ket_core::text_depends_on_source_bytes_or_locations(code, &["add"]), "{code}");
+    }
 }

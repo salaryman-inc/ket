@@ -291,8 +291,6 @@ pub(super) fn delta_with_registry(
             let cosmetic_only_from_base =
                 registry.is_some_and(|reg| ket_lang::nodes_semantically_equal(reg, old, new));
             if cosmetic_only_from_base && !body_equal(old, cur) {
-                // Incoming Git change is proven cosmetic-only while local Ket holds a substantive
-                // edit: do not create a spurious formatting superposition conflict.
                 continue;
             }
             let sig_unchanged = old.contract == new.contract

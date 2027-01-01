@@ -60,6 +60,7 @@ pub struct SemanticKeyCacheStats {
 struct CacheState {
     map: BTreeMap<CacheEntryKey, SemanticKeyOutcome>,
     order: VecDeque<CacheEntryKey>,
+    pending_validation: BTreeSet<CacheEntryKey>,
     hits: u64,
     misses: u64,
     dirty: bool,
@@ -67,7 +68,11 @@ struct CacheState {
 
 impl CacheState {
     fn insert(&mut self, key: CacheEntryKey, outcome: SemanticKeyOutcome) {
+        self.pending_validation.remove(&key);
         if let Some(existing) = self.map.get_mut(&key) {
+            if *existing == outcome {
+                return;
+            }
             *existing = outcome;
             self.dirty = true;
             return;
@@ -76,6 +81,7 @@ impl CacheState {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
+            self.pending_validation.remove(&oldest);
             self.map.remove(&oldest);
         }
         self.order.push_back(key.clone());
@@ -122,7 +128,6 @@ impl SemanticKeyCache {
             if let Ok(persisted) = serde_json::from_slice::<PersistedSemanticKeyCache>(&bytes) {
                 if persisted.schema_version == SEMANTIC_KEY_CACHE_SCHEMA_VERSION {
                     for entry in persisted.entries {
-                        // Validate internal consistency so tampered cache entries never mask bytes.
                         let valid = match &entry.outcome {
                             SemanticKeyOutcome::Normalized { key } => {
                                 key.language.as_str() == entry.language
@@ -148,6 +153,7 @@ impl SemanticKeyCache {
                             );
                         }
                     }
+                    state.pending_validation = state.map.keys().cloned().collect();
                     state.dirty = false;
                 }
             }
@@ -172,6 +178,10 @@ impl SemanticKeyCache {
             source_digest: source_digest.to_owned(),
         };
         let mut guard = self.state.lock().unwrap();
+        if guard.pending_validation.contains(&lookup) {
+            guard.misses = guard.misses.saturating_add(1);
+            return None;
+        }
         if let Some(found) = guard.map.get(&lookup).cloned() {
             guard.hits = guard.hits.saturating_add(1);
             Some(found)
@@ -363,7 +373,6 @@ pub fn derive_inputs_semantic_keys(
         let req_inputs: Vec<SemanticKeyInput> = batch.iter().map(|(_, inp)| inp.clone()).collect();
         let derived = derive_inputs_uncached(registry, lang, &req_inputs);
         for ((idx, inp), outcome) in batch.into_iter().zip(derived) {
-            // Do not poison the disk cache on transient worker unavailability.
             let should_cache = !matches!(
                 &outcome,
                 SemanticKeyOutcome::Conservative { reason, .. }
@@ -466,6 +475,8 @@ pub fn nodes_semantically_equal(
     b: &SemanticNode,
 ) -> bool {
     if a.body == b.body
+        && a.file_path == b.file_path
+        && a.order_rank == b.order_rank
         && a.leading_trivia == b.leading_trivia
         && a.edges == b.edges
         && a.contract == b.contract
@@ -519,7 +530,8 @@ pub fn nodes_signatures_semantically_equal(
     if a.contract == b.contract {
         return true;
     }
-    if a.language != b.language
+    if a.body == b.body
+        || a.language != b.language
         || a.is_confidential()
         || b.is_confidential()
         || a.kind.is_secret()
@@ -565,7 +577,9 @@ pub fn node_matches_op_semantically(
         return false;
     }
     if let Some(contract) = new_contract {
-        if existing.contract.behavior_tags != contract.behavior_tags {
+        if existing.contract.behavior_tags != contract.behavior_tags
+            || (existing.body == new_body && &existing.contract != contract)
+        {
             return false;
         }
     }
@@ -769,7 +783,6 @@ pub fn filter_witnesses_for_semantic_diff(
             {
                 return true;
             }
-            // Keep witnesses that actually depend on source bytes or locations.
             let witness_is_byte_sensitive =
                 text_depends_on_source_bytes_or_locations(&w.code, &edited_names)
                     || edited_file_tokens.iter().any(|tok| w.code.contains(tok.as_str()));

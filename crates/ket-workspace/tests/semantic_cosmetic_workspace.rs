@@ -90,7 +90,6 @@ fn git_cmd(dir: &Path, args: &[&str]) -> String {
 fn persistence_reopen_byte_exact_export_and_tamper_detection() {
     let (dir, src, store, ws) = setup_polyglot_workspace();
 
-    // 1. Byte-exact unchanged export for both Rust (CRLF) and TypeScript (LF) with zero formatters.
     let export_dir = dir.path().join("export");
     RustLanguageAdapter
         .export_to_dir(&ws.repo.graph, &export_dir)
@@ -107,7 +106,6 @@ fn persistence_reopen_byte_exact_export_and_tamper_detection() {
         INITIAL_TS
     );
 
-    // 2. Derive and persist semantic keys to `.ket/cache/semantic-keys.json`.
     let rs_node = ws
         .repo
         .graph
@@ -136,7 +134,6 @@ fn persistence_reopen_byte_exact_export_and_tamper_detection() {
     let original_root = ws.repo.graph.merkle_root_hex();
     drop(ws);
 
-    // 3. Reopen workspace from disk: cached semantic keys hit without recomputing and export stays byte-exact.
     let reopened = KetWorkspaceServer::new_with_key_home(
         &src,
         Some(store.clone()),
@@ -155,24 +152,23 @@ fn persistence_reopen_byte_exact_export_and_tamper_detection() {
         .graph
         .find_by_module_and_name("calc", "mul")
         .unwrap();
+    assert_eq!(derive_node_semantic_key(&reopened.registry, reopened_rust).key(), Some(&rs_key));
+    assert_eq!(derive_node_semantic_key(&reopened.registry, reopened_typescript).key(), Some(&ts_key));
     let rs_hit = derive_node_semantic_key(&reopened.registry, reopened_rust);
     let ts_hit = derive_node_semantic_key(&reopened.registry, reopened_typescript);
     assert_eq!(rs_hit.key(), Some(&rs_key));
     assert_eq!(ts_hit.key(), Some(&ts_key));
     assert!(
         reopened.registry.semantic_key_cache().stats().hits >= 2,
-        "reopened workspace must hit persisted semantic key cache"
+        "reopened workspace must reuse validated semantic keys"
     );
 
-    // 4. Semantic comparison must never mask altered stored bytes (in-memory AND on-disk fsck).
     let mut tampered = reopened_rust.clone();
     tampered.body = tampered.body.replace("a+b", "a + b");
     assert_ne!(tampered.merkle_digest(), reopened_rust.merkle_digest());
     let tampered_source_digest = compute_node_semantic_source_digest(&tampered);
     assert!(!rs_key.is_valid_for(rs_key.parser_version.as_str(), &tampered_source_digest));
 
-    // Verify clean fsck before tampering, then corrupt a stored object/pack byte on disk and verify
-    // byte-sensitive integrity fails closed even with cached semantic keys present.
     fsck(&store, false, None).expect("clean store must pass fsck");
     let mut corrupted = false;
     let objects_dir = store.join(".ket/objects");
@@ -261,7 +257,6 @@ fn direct_node_edits_preserve_contracts_skip_semantic_tests_and_trigger_on_meani
         .unwrap()
         .clone();
 
-    // Register both semantic witnesses and byte-sensitive witnesses.
     ws.repo.register_witness(Witness {
         id: "w_rs_semantic".into(),
         description: "Rust semantic add check".into(),
@@ -287,7 +282,6 @@ fn direct_node_edits_preserve_contracts_skip_semantic_tests_and_trigger_on_meani
         target_nodes: vec![ts_mul.id.clone()],
     });
 
-    // Install a recording verifier to observe the exact witness set selected per landing.
     let recorded_witnesses: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&recorded_witnesses);
     ws.set_custom_verifier(Some(Arc::new(move |_graph, witnesses| {
@@ -339,7 +333,6 @@ fn direct_node_edits_preserve_contracts_skip_semantic_tests_and_trigger_on_meani
         ws.call_tool("ket_land", &args)
     };
 
-    // 1. Personal-mode formatting-only direct edit is rejected as a no-op and never mutates shared source.
     let personal_res = signed_land(
         &mut ws,
         json!({
@@ -357,8 +350,6 @@ fn direct_node_edits_preserve_contracts_skip_semantic_tests_and_trigger_on_meani
     );
     assert_eq!(ws.repo.graph.merkle_root_hex(), root_before);
 
-    // 2. Preserved-mode explicit formatting-only edit succeeds, updates bytes & Merkle root,
-    //    preserves contract, skips pure semantic witness, and STILL runs byte-sensitive witness!
     let preserved_rust = signed_land(
         &mut ws,
         json!({
@@ -386,7 +377,6 @@ fn direct_node_edits_preserve_contracts_skip_semantic_tests_and_trigger_on_meani
         "cosmetic Rust edit must skip w_rs_semantic and still run w_rs_source_bytes"
     );
 
-    // 3. Meaningful Rust edit (changing macro token spacing or arithmetic) MUST trigger w_rs_semantic!
     let meaningful_rs = signed_land(
         &mut ws,
         json!({
@@ -404,7 +394,6 @@ fn direct_node_edits_preserve_contracts_skip_semantic_tests_and_trigger_on_meani
         "meaningful Rust change must trigger semantic witness"
     );
 
-    // 4. Preserved-mode formatting-only TS edit skips w_ts_semantic and keeps w_ts_source_bytes!
     let preserved_typescript = signed_land(
         &mut ws,
         json!({
@@ -426,7 +415,6 @@ fn direct_node_edits_preserve_contracts_skip_semantic_tests_and_trigger_on_meani
         "cosmetic TS edit must skip w_ts_semantic and still run w_ts_source_bytes"
     );
 
-    // 5. Meaningful TS ASI newline change (`return\n  a * b`) MUST trigger w_ts_semantic!
     let asi_ts = signed_land(
         &mut ws,
         json!({
@@ -466,7 +454,6 @@ fn personal_lens_noop_save_never_overwrites_shared_source_while_preserved_lens_a
         sandbox: None,
     })));
 
-    // 1. Open personal lens, reformat BOTH Rust and TypeScript files in personal style, and save/land.
     let personal_dir = dir.path().join("personal_lens");
     let mut manifest = open_human_lens(
         &ws.registry,
@@ -514,8 +501,6 @@ export function square(n: number): number { return mul(n,n) }\n";
         "no-op save from personal view must never overwrite shared source"
     );
 
-    // 2. Edit ONE function substantively in the personal-reformatted file: only that function lands;
-    //    the untouched reformatted sibling keeps its original shared source bytes!
     let orig_add_body = ws
         .repo
         .graph
@@ -541,7 +526,6 @@ export function square(n: number): number { return mul(n,n) }\n";
         "reformatted sibling in personal view must not overwrite shared source"
     );
 
-    // 3. Open a preserved lens and make an explicit source-fidelity formatting edit: MUST land!
     let preserved_dir = dir.path().join("preserved_lens");
     let preserved_manifest = open_human_lens(
         &ws.registry,
@@ -601,7 +585,6 @@ fn git_reingestion_preserves_identity_and_emits_mutate_body_for_cosmetic_commits
     let git_dir = dir.path().join("git_repo");
     git::export_with_options(&ws, &git_dir, &GitExportOptions::default()).unwrap();
 
-    // Unchanged export in Git matches original source bytes verbatim.
     assert_eq!(
         fs::read_to_string(git_dir.join("src/math.rs")).unwrap(),
         INITIAL_RS
@@ -626,7 +609,6 @@ fn git_reingestion_preserves_identity_and_emits_mutate_body_for_cosmetic_commits
         .id
         .clone();
 
-    // Commit 1 in Git: purely reformat `add` in Rust and rename+reformat `mul` -> `multiply` in TS.
     fs::write(
         git_dir.join("src/math.rs"),
         INITIAL_RS.replace(
@@ -651,7 +633,6 @@ fn git_reingestion_preserves_identity_and_emits_mutate_body_for_cosmetic_commits
     let log_len_before = ws.log.entries.len();
     git::import(&mut ws, &git_dir, None, "HEAD").unwrap();
 
-    // Both nodes retain their exact stable semantic NodeIds!
     assert_eq!(
         ws.repo
             .graph
@@ -670,7 +651,6 @@ fn git_reingestion_preserves_identity_and_emits_mutate_body_for_cosmetic_commits
         "rename + reformat in Git must preserve stable semantic NodeId via SemanticComparisonKey"
     );
 
-    // Inspect landed Git import patch: `add` emitted MutateBody (NOT ChangeContract)!
     let git_patch = &ws.log.entries[log_len_before].patch;
     let add_ops: Vec<&GraphOp> = git_patch
         .mutates
