@@ -195,6 +195,32 @@ python3 -B benchmarks/search-partition/run.py \
   --out target/bench-380/results.json
 ```
 
+## Suite Index Compaction (Derived Graph, Search & Witness Index Compaction, `#383`)
+
+[Derived index compaction study and component benchmarks](docs/index-compaction-benchmark.md) and [index-compaction runner docs](benchmarks/index-compaction/README.md) compare before/after logical and allocated bytes total, authoritative (`.ket/objects/`, `.ket/checkpoints/`, `.ket/log*` vs matching single-snapshot packed Git), and derived (`.kgraph` v3 -> v4, search `seg-*.v4.bin` -> `seg-*.v5.bin`, `witness-index.bin` v3 -> v4) alongside per-section breakdowns, independent rebuild time and peak RSS, reopen latency, and 100-sample cold/warm reads with strict result parity on disposable copies of pinned `rust-lang/rust` and `elastic/kibana` corpora:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-lang --lib suites::index
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib graph_store
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib search_index
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test derived_index_compaction
+python3 -B -m unittest discover -s benchmarks/index-compaction
+
+# Manual / nightly before/after component benchmark on pinned Rust and Kibana workspaces
+python3 -B benchmarks/index-compaction/run.py \
+  --before-bin /path/to/before/ket \
+  --after-bin target/release/ket \
+  --rust-ws /path/to/disposable-rust-ws \
+  --kibana-ws /path/to/disposable-kibana-ws \
+  --samples 100 \
+  --out target/bench-383/results.json
+```
+
 ## Suite Managed Lifecycle (Managed Daemon Idle Release & On-Demand Wake, `#351`)
 
 [Managed workspace idle release and wake study](docs/managed-workspace-lifecycle.md) and [managed-lifecycle runner docs](benchmarks/managed-lifecycle/README.md) evaluate exit/restart vs in-process workspace unloading behind a lightweight listener and measure actual managed-daemon (`ket daemon start`) idle release, `#349` memory-pressure acceleration, language-worker retirement (`ket-lang-rust`), first-response wake latency, warm search median (`< 1 ms` goal) and p95, and concurrent multi-repository behavior on disposable APFS clones of `rust-lang/rust`, `elastic/kibana`, `rs0`, and `ts0`:

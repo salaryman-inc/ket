@@ -403,8 +403,8 @@ fn compact_checkpoint_and_compressed_search_index_fail_closed_and_stay_backward_
         index_bytes[11],
     ]);
     assert_eq!(
-        index_ver, 4,
-        "persisted search index should use file-backed partitioned compressed v4 format"
+        index_ver, 5,
+        "persisted search index should use file-backed compacted partitioned compressed v5 format"
     );
     let uncompressed_len = u64::from_le_bytes([
         index_bytes[16],
