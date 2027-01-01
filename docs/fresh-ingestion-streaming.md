@@ -97,7 +97,7 @@ python3 benchmarks/fresh-streaming/run.py \
 1. **External pinned corpora (`rust-lang/rust@4b4d4d66`, `elastic/kibana@ad7284e4`) not present on this host:**
    - The pinned Rust and Kibana source archives used in `#378` are not installed on this execution machine, so direct before/after validation on those two external repositories could not be measured here. Use `benchmarks/fresh-streaming/run.py --corpus custom --fixture-dir <path>` in nightly/manual runs on hosts carrying those fixtures to verify exact compliance against the `1.5 / 3 / 6 GiB` ceilings at 260k–442k+ node scale.
 2. **Dev-profile measurements on a 16-CPU Linux host:**
-   - All timings above are unoptimized `dev` builds (`opt-level=0`, `debug=0` for workspace crates). Release builds (`--release`) will reduce both fresh-to-search latency and the static binary `RssFile` baseline (`~42 MiB` in dev vs `~15–20 MiB` in release).
+   - All timings above are unoptimized `dev` builds (`opt-level=0`, `debug=0` for workspace crates). Release latency and memory use have not yet been measured.
 3. **Throughput / fresh-to-search latency tradeoff:**
    - Serializing language workers and persistence stages (`.kpack` -> `.kgraph` -> streaming 16-partition search -> streaming witness) and performing single-threaded sequential `.kpack` + trigram streaming traded `~2.4×–3.2×` slower fresh-to-search wall time in dev builds in exchange for `-27%` to `-40%` fresh `ket serve` peak RSS and `-38%` to `-59%` standalone `ket ingest` peak RSS. Warm search latency (`0.77–1.74 ms` p50) and reopened startup are unaffected.
 4. **Temporary storage target (`0.5×` target vs `1.0×` ceiling) on dense-code repos:**

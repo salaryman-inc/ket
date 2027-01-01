@@ -102,15 +102,13 @@ impl GenesisStagingDir {
         let seq = GENESIS_STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = ket_dir.join(format!(".staging-genesis-{pid}-{seq}"));
-        if path.exists() {
-            let _ = fs::remove_dir_all(&path);
-        }
-        fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
+        builder.create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self { path })
     }
 
@@ -173,6 +171,9 @@ fn is_stale_genesis_temp_name(name: &str) -> bool {
 }
 
 fn sweep_temp_files_in_dir(dir: &Path) {
+    if !fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -453,11 +454,14 @@ fn cleanup_aborted_fresh_genesis(
         let _ = fs::remove_file(&witness_path);
     }
     let search_dir = ket_dir.join("search");
-    if let Ok(entries) = fs::read_dir(&search_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if is_regular_non_symlink(&p) {
-                let _ = fs::remove_file(p);
+    if fs::symlink_metadata(&search_dir).is_ok_and(|meta| meta.is_dir()) {
+        for entry in fs::read_dir(&search_dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if (name == "index.v1.bin" || super::search_index_v3::is_search_segment_filename(name))
+                && is_regular_non_symlink(&entry.path())
+            {
+                let _ = fs::remove_file(entry.path());
             }
         }
     }
@@ -484,6 +488,9 @@ pub(crate) fn publish_streaming_genesis_locked(
 ) -> Result<PublishedGenesis, String> {
     let ket_dir = store_root.join(".ket");
     let budget = ket_core::IngestBudgetConfig::from_env();
+    if fs::symlink_metadata(ket_dir.join("search")).is_ok_and(|meta| meta.is_symlink()) {
+        return Err("Refusing to publish genesis through a symlinked search directory".into());
+    }
     let staging = GenesisStagingDir::create(&ket_dir)?;
 
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {

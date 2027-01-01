@@ -626,6 +626,8 @@ fn fault_disk_full_or_unwritable_companion_cleans_up_and_recovers_cleanly() {
 
     let blocking_dir = repo_dir.join(".ket/search/index.v1.bin");
     fs::create_dir_all(&blocking_dir).unwrap();
+    let unrelated = repo_dir.join(".ket/search/keep.bin");
+    fs::write(&unrelated, b"unrelated").unwrap();
 
     let failed = Command::new(env!("CARGO_BIN_EXE_ket"))
         .args([
@@ -644,6 +646,7 @@ fn fault_disk_full_or_unwritable_companion_cleans_up_and_recovers_cleanly() {
     );
     assert_no_partial_published_state(&repo_dir);
 
+    assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
     fs::remove_dir_all(&blocking_dir).unwrap();
 
     let recovered = Command::new(env!("CARGO_BIN_EXE_ket"))
