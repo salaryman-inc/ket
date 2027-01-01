@@ -16,7 +16,7 @@ python3 -B benchmarks/cache-sharing/run.py \
   --rust-src /path/to/rust-src --rust-store /path/to/disposable-rust-store \
   --kibana-src /path/to/kibana-src --kibana-store /path/to/disposable-kibana-store \
   --budgets 4MiB,16MiB,64MiB,80MiB,default \
-  --samples 100 --read-samples 24 \
+  --samples 100 --read-samples 24 --repeats 3 \
   --pooled-aggregate-caps 128MiB,32MiB --pooled-samples 30 \
   --out target/bench-381/results.json
 ```
