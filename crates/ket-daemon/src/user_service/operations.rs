@@ -86,8 +86,12 @@ pub const OP_LENS_CLOSE: &str = "lens.close";
 pub const OP_SUPERPOSITION_INSPECT: &str = "superposition.inspect";
 /// Refresh a local lens manifest after a superposition resolves.
 pub const OP_LENS_REFRESH_AFTER_RESOLVE: &str = "lens.refresh_after_resolve";
-/// Prepare a verified unsigned inverse patch (`ket revert <patch>`).
+/// Preview a frontier-pinned selective patch or whole-change-set revert (`ket revert --dry-run`).
+pub const OP_REVERT_PREVIEW: &str = "workspace.revert.preview";
+/// Prepare a verified unsigned inverse patch or change set (`ket revert <targets>`).
 pub const OP_REVERT_PREPARE: &str = "workspace.revert.prepare";
+/// Submit a client-signed inverse change set or v1 inverse patch (`ket revert` execution).
+pub const OP_REVERT_SUBMIT: &str = "workspace.revert.submit";
 /// Execute proposal bundle export/import/review/reject/admit/submit preflight.
 pub const OP_PROPOSAL_BUNDLE: &str = "proposal.bundle";
 /// Inspect or synchronize local dependency environments (`ket deps`).
@@ -317,6 +321,7 @@ pub fn classify_service_operation(
         | OP_WORKSPACE_GOALS
         | OP_LENS_LIST
         | OP_SUPERPOSITION_INSPECT
+        | OP_REVERT_PREVIEW
         | OP_WORKSPACE_PLAN_STATE => Ok(ServerOperationPolicy {
             mutates_state: false,
             required_operation: AgentOperation::ReadStatus,
@@ -327,6 +332,7 @@ pub fn classify_service_operation(
         | OP_LENS_REFRESH_AFTER_RESOLVE
         | OP_LENS_LAND_SUBMIT
         | OP_LENS_LAND_SUBMIT_CHANGE_SET
+        | OP_REVERT_SUBMIT
         | OP_LENS_LAND_RECONCILE
         | OP_LENS_SYNC_WORKTREE => Ok(ServerOperationPolicy {
             mutates_state: true,
@@ -580,6 +586,7 @@ pub fn operation_records_receipt(operation: &str, payload: &Value) -> bool {
     match operation {
         OP_LENS_LAND_SUBMIT
         | OP_LENS_LAND_SUBMIT_CHANGE_SET
+        | OP_REVERT_SUBMIT
         | OP_LENS_SPAWN
         | OP_REMOTE_SYNC
         | OP_GOAL_POLICY => true,

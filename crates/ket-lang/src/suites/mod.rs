@@ -122,6 +122,36 @@ impl TestPolicy {
         !(any_applicable && self.non_determinism_policy == crate::NonDeterminismPolicy::DisallowAll)
     }
 
+    /// Return deterministic names of configured test suite runners.
+    pub fn configured_suite_names(&self) -> Vec<String> {
+        self.runners
+            .keys()
+            .map(|r| format!("{r:?}").to_ascii_lowercase())
+            .collect()
+    }
+
+    /// Return deterministic names/IDs of all raw and behavioral probes that execute for `target_track`.
+    pub fn landing_probe_names(&self, target_track: Option<&str>) -> Vec<String> {
+        let mut names = Vec::new();
+        for (idx, cmd) in self.probes.iter().enumerate() {
+            let label = cmd
+                .first()
+                .map_or_else(|| format!("probe_{idx}"), |bin| format!("probe:{bin}"));
+            if !names.contains(&label) {
+                names.push(label);
+            }
+        }
+        for probe in &self.behavioral_probes {
+            if (probe.run_as_background_probe
+                || target_track.is_some_and(|track| probe.requires_on_integrate(track)))
+                && !names.contains(&probe.id)
+            {
+                names.push(probe.id.clone());
+            }
+        }
+        names
+    }
+
     /// Collect all configured model-checking and property-based spec file patterns.
     pub fn configured_spec_files(&self) -> Vec<String> {
         let mut files = BTreeSet::new();
