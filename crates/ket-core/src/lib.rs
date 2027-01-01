@@ -1,6 +1,8 @@
 pub mod algebra;
+pub mod asset_context;
 pub mod binding;
 pub mod cache;
+pub mod config;
 pub mod events;
 pub mod finality;
 pub mod diff;
@@ -21,6 +23,16 @@ pub mod types;
 pub mod witness;
 
 pub use algebra::{apply_patch_set, classify_op_pair, ApplyPatchSetResult};
+pub use asset_context::{
+    build_asset_context, is_asset_or_resource_meta, is_image_asset_path, AllowAllAssetVisibility,
+    AssetAccessLevel, AssetContextCounters, AssetContextEntry, AssetContextLimits,
+    AssetContextResult, AssetContextTruncationReason, AssetNodeView, AssetVisibilityPolicy,
+    FallbackAssetRelationshipProvider, ResourceRelationCandidate, ResourceRelationDirection,
+    ResourceRelationKind, ResourceRelationshipProvider, DEFAULT_ASSET_CONTEXT_MAX_BYTES,
+    DEFAULT_ASSET_CONTEXT_MAX_DEPTH, DEFAULT_ASSET_CONTEXT_MAX_METADATA_BLOCKS,
+    DEFAULT_ASSET_CONTEXT_MAX_REFS, MAX_ASSET_CONTEXT_BYTES, MAX_ASSET_CONTEXT_DEPTH,
+    MAX_ASSET_CONTEXT_METADATA_BLOCKS, MAX_ASSET_CONTEXT_REFS,
+};
 pub use binding::{
     binding_node_digest, binding_stub_digest, BindingContext, BindingContextCacheHint,
     BindingSymbolStub, BINDING_CONTEXT_VERSION,
@@ -28,6 +40,20 @@ pub use binding::{
 pub use cache::{
     parse_byte_size_str, BaselineMemoryBreakdown, BoundedArcLru, CacheMetricsSnapshot,
     HostedCacheBudgets, TenantBoundedArcLru, WorkspaceCacheBudgets, WorkspaceMemoryReport,
+};
+pub use config::{
+    default_machine_config_path, default_user_settings_path, default_value as config_default_value,
+    effective_values_map, find_descriptor as find_config_descriptor, format_byte_size,
+    is_forbidden_secret_key, load_all_layers, load_settings_file, looks_like_restricted_path,
+    parse_json_value as parse_config_json_value, parse_str_value as parse_config_str_value,
+    parse_strict_bool, resolve_config, resolve_config_strict, resolve_config_strict_with,
+    resolve_config_with, resolve_layers, resolve_layers_strict, sanitize_config_value,
+    sanitize_diagnostic_message, sanitize_display_string, save_settings_file,
+    set_scoped_config_with, unknown_key_diagnostic, unset_scoped_config_with, ActiveConstraint,
+    ConfigPaths, ConfigScope, ConfigValue, ConfigViolation, ConstraintRule, EffectiveConfigReport,
+    LayerStatus, LayerTrace, LoadedLayers, PolicyAuthority, ScopeEntry, SettingDescriptor,
+    SettingExplanation, ValueKind, CATALOG as CONFIG_CATALOG, CONFIG_FILE_SCHEMA_VERSION,
+    REDACTED_RESTRICTED_PATH_MARKER,
 };
 pub use tracks::{
     proposal_patch_ids_digest, validate_track_name, ComposedProposalResult,
@@ -73,8 +99,8 @@ pub use intern::{
 };
 pub use merkle::{
     compute_root_from_shard_summaries, compute_shard_summary_from_leaves, default_sha512,
-    GraphReadTelemetry, MerkleBacking, MerkleNodeMap, MerkleShardLeaf, MerkleShardSummary,
-    MerkleValue, PersistentMap, PrehashedMerkleEntry, Sha512Fn,
+    GraphReadTelemetry, MerkleBacking, MerkleInclusionProof, MerkleNodeMap, MerkleShardLeaf,
+    MerkleShardSummary, MerkleValue, PersistentMap, PrehashedMerkleEntry, Sha512Fn,
 };
 pub use migration::{
     BilingualMigrationTracker, BilingualNode, DataWitness, EquivalenceEvidence, LivePairState,
@@ -97,9 +123,10 @@ pub use secrets::{
 };
 pub use solver::{CausalDag, KetRepo};
 pub use telemetry::{
-    startup_profile_enabled, startup_profile_mark_epoch, startup_profile_span, KetTelemetryLayer,
-    OtlpSpanRecord, PhaseTimings, SecurityDenialEvent, TelemetryCollector, TelemetrySnapshot,
-    TenantGcMetrics, TenantStorageMetrics, PHASE_TIMINGS_HEADER,
+    startup_profile_enabled, startup_profile_guard, startup_profile_mark_epoch,
+    startup_profile_span, KetTelemetryLayer, OtlpSpanRecord, PhaseTimings, SecurityDenialEvent,
+    StartupProfileSpan, TelemetryCollector, TelemetrySnapshot, TenantGcMetrics,
+    TenantStorageMetrics, PHASE_TIMINGS_HEADER,
 };
 pub use types::*;
 pub use witness::{WitnessIndex, WitnessSelection};
@@ -855,6 +882,22 @@ mod tests {
                 .to_string(),
         );
         rust_answers.push("p0|p3".to_string());
+        batch_lines.push("finality-local-land|p0||p1|passed|true|true".to_string());
+        rust_answers.push("p0,p1|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|w_fail|true|true".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|timed_out|true|true".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|cancelled|true|true".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|missing_runner|true|true".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|passed|false|true".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0||p1|passed|true|false".to_string());
+        rust_answers.push("p0|".to_string());
+        batch_lines.push("finality-local-land|p0|p_legacy|p1|passed|true|true".to_string());
+        rust_answers.push("p0|p_legacy".to_string());
 
         let mut child = Command::new(&oracle)
             .arg("batch-oracle")
@@ -1416,6 +1459,61 @@ mod tests {
         let first = graph.allocate_unique_id("fn", "m", "g");
         let second = graph.allocate_unique_id("fn", "m", "g");
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn evict_node_and_tombstone_sync_helpers_preserve_exact_snapshot_state() {
+        let mut a = make_fn("fn_a", "m", "a", "1");
+        a.file_path = Some("m.ts".into());
+        a.source_layout = Some(Box::new(SourceLayout {
+            module: Some("m".into()),
+            file_path: Some("m.ts".into()),
+            file_header: Some("import x from 'y';".into()),
+            module_node_ids: vec!["fn_a".into(), "fn_b".into()],
+            ..SourceLayout::default()
+        }));
+        let mut b = make_fn("fn_b", "m", "b", "2");
+        b.file_path = Some("m.ts".into());
+        b.source_layout = Some(Box::new(SourceLayout::default()));
+        let mut graph = SemanticGraph::new([a, b]);
+        let det_id = graph.allocate_deterministic_id("fn", "m", "g");
+        graph.upsert_node(make_fn(&det_id, "m", "g", "3"));
+        assert_ne!(graph.allocate_deterministic_id("fn", "m", "g"), det_id);
+
+        assert!(graph.evict_node(&det_id));
+        assert!(!graph.is_tombstoned(&det_id));
+        assert!(!graph.has_tombstones());
+        assert_eq!(graph.allocate_deterministic_id("fn", "m", "g"), det_id);
+
+        assert!(graph.evict_node("fn_a"));
+        assert!(!graph.is_tombstoned("fn_a"));
+        assert!(graph
+            .get_node("fn_b")
+            .unwrap()
+            .source_layout
+            .as_ref()
+            .unwrap()
+            .file_header
+            .is_none());
+
+        let base = graph.clone();
+        assert_eq!(base.diff_tombstones(&graph), (vec![], vec![]));
+        graph.mark_tombstone(&det_id);
+        assert!(graph.has_tombstones());
+        assert!(graph.is_tombstoned(&det_id));
+        assert_ne!(graph.allocate_deterministic_id("fn", "m", "g"), det_id);
+        assert_eq!(base.diff_tombstones(&graph), (vec![det_id.clone()], vec![]));
+        assert_eq!(graph.diff_tombstones(&base), (vec![], vec![det_id.clone()]));
+
+        let mut copied = SemanticGraph::default();
+        copied.copy_tombstones_from(&graph);
+        assert_eq!(graph.diff_tombstones(&copied), (vec![], vec![]));
+        assert!(copied.is_tombstoned(&det_id));
+
+        graph.clear_tombstone(&det_id);
+        assert!(!graph.is_tombstoned(&det_id));
+        assert!(!graph.has_tombstones());
+        assert_eq!(graph.allocate_deterministic_id("fn", "m", "g"), det_id);
     }
 
     #[test]
@@ -2088,6 +2186,108 @@ mod tests {
             .filter(|l| !l.is_empty())
             .collect();
         assert_eq!(lean_ans, vec!["true", "false", "true"]);
+    }
+
+    #[test]
+    fn causal_heads_at_tracks_branched_dag_and_restores_identically() {
+        let graph = SemanticGraph::new([
+            make_fn("fn_a", "m0", "a", "return 0;"),
+            make_fn("fn_b", "m1", "b", "return 0;"),
+        ]);
+        let mut repo = KetRepo::new(graph, vec![]);
+        assert!(repo.causal_heads_at("F0").is_empty());
+
+        let mut p1 = make_patch(
+            "p1",
+            "alice",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "return 1;".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        p1.base_frontier = "F0".to_string();
+        p1.parents = repo.causal_heads_at("F0");
+        repo.submit_patch(p1);
+        let r1 = repo.solve(None);
+        assert_eq!(r1.new_frontier, "F1");
+        assert_eq!(repo.causal_heads_at("F1"), vec!["p1".to_string()]);
+
+        let mut p2 = make_patch(
+            "p2",
+            "bob",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "return 2;".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        p2.base_frontier = "F1".to_string();
+        p2.parents = repo.causal_heads_at("F1");
+        repo.submit_patch(p2);
+        let r2 = repo.solve(None);
+        assert_eq!(r2.new_frontier, "F2");
+        assert_eq!(repo.causal_heads_at("F2"), vec!["p2".to_string()]);
+
+        let mut p3 = make_patch(
+            "p3",
+            "alice",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_a".to_string(),
+                new_body: "return 3;".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        p3.base_frontier = "F1".to_string();
+        p3.parents = repo.causal_heads_at("F1");
+        repo.submit_patch(p3);
+        let r3 = repo.solve(None);
+        assert_eq!(r3.new_frontier, "F3");
+        assert_eq!(repo.tip_patch_ids_at("F3"), vec!["p3".to_string()]);
+        assert_eq!(
+            repo.causal_heads_at("F3"),
+            vec!["p2".to_string(), "p3".to_string()]
+        );
+        assert_eq!(repo.causal_heads_at("F1"), vec!["p1".to_string()]);
+        assert_eq!(repo.causal_heads_at("F2"), vec!["p2".to_string()]);
+
+        let restored = CausalDag::from_restored(
+            repo.dag.parents_by_patch.clone(),
+            repo.dag.last_body_writer_by_node.clone(),
+            repo.dag.last_name_writer_by_node.clone(),
+            repo.dag.last_module_writer_by_node.clone(),
+        );
+        assert_eq!(restored, repo.dag);
+        assert_eq!(restored.heads(), vec!["p2".to_string(), "p3".to_string()]);
+
+        let mut p4 = make_patch(
+            "p4",
+            "bob",
+            vec![GraphOp::MutateBody {
+                node_id: "fn_b".to_string(),
+                new_body: "return 4;".to_string(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+        );
+        p4.base_frontier = "F3".to_string();
+        p4.parents = repo.causal_heads_at("F3");
+        repo.submit_patch(p4);
+        let r4 = repo.solve(None);
+        assert_eq!(r4.new_frontier, "F4");
+        assert!(r4.active_superpositions.is_empty());
+        assert_eq!(repo.causal_heads_at("F4"), vec!["p4".to_string()]);
+        assert_eq!(
+            repo.causal_heads_at("F3"),
+            vec!["p2".to_string(), "p3".to_string()]
+        );
     }
 
     #[test]
@@ -2937,6 +3137,13 @@ mod tests {
             nonce: "n-1".to_string(),
             timestamp: 100,
             signature: "sig".to_string(),
+            approval_version: None,
+            revision: None,
+            genesis_merkle_root_sha512: None,
+            selection_digest_sha512: None,
+            approver_cert_digest_sha256: None,
+            approver_public_key_sha512: None,
+            integration_context_digest_sha512: None,
         };
         let approved = mgr.record_proposal_approval("feat-1", rec).unwrap();
         assert!(approved.has_approval_for("staging"));
@@ -2954,6 +3161,13 @@ mod tests {
             nonce: "n-2".to_string(),
             timestamp: 101,
             signature: "sig2".to_string(),
+            approval_version: None,
+            revision: None,
+            genesis_merkle_root_sha512: None,
+            selection_digest_sha512: None,
+            approver_cert_digest_sha256: None,
+            approver_public_key_sha512: None,
+            integration_context_digest_sha512: None,
         };
         let approved_prod = mgr.record_proposal_approval("feat-1", prod_rec).unwrap();
         assert!(approved_prod.has_approval_for("prod"));
@@ -2978,6 +3192,13 @@ mod tests {
             nonce: "n-3".to_string(),
             timestamp: 102,
             signature: "sig3".to_string(),
+            approval_version: None,
+            revision: None,
+            genesis_merkle_root_sha512: None,
+            selection_digest_sha512: None,
+            approver_cert_digest_sha256: None,
+            approver_public_key_sha512: None,
+            integration_context_digest_sha512: None,
         };
         mgr.record_proposal_approval("feat-1", prod_rec_after).unwrap();
         assert_eq!(mgr.proposals["feat-1"].approvals.len(), 1);
@@ -3126,6 +3347,13 @@ mod tests {
                 nonce: "n-prod".to_string(),
                 timestamp: 200,
                 signature: "sig".to_string(),
+                approval_version: None,
+                revision: None,
+                genesis_merkle_root_sha512: None,
+                selection_digest_sha512: None,
+                approver_cert_digest_sha256: None,
+                approver_public_key_sha512: None,
+                integration_context_digest_sha512: None,
             },
         )
         .unwrap();
@@ -3149,6 +3377,13 @@ mod tests {
                 nonce: "n-bp".to_string(),
                 timestamp: 201,
                 signature: "sig".to_string(),
+                approval_version: None,
+                revision: None,
+                genesis_merkle_root_sha512: None,
+                selection_digest_sha512: None,
+                approver_cert_digest_sha256: None,
+                approver_public_key_sha512: None,
+                integration_context_digest_sha512: None,
             },
         )
         .unwrap();

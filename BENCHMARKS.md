@@ -1,6 +1,6 @@
 # Running and interpreting ket benchmarks
 
-See the [locked v1 resource budgets and measurement protocol](benchmarks/resources/README.md) and [reference report](benchmarks/resources/BASELINE.md).
+See the [locked v1 resource budgets and measurement protocol](benchmarks/resources/README.md), [reference report](benchmarks/resources/BASELINE.md), [proposed per-user service resource budgets (#423)](benchmarks/service-budgets/README.md) ([contract](benchmarks/service-budgets/service-v1.json), [local observational report](benchmarks/service-budgets/BASELINE.md)), and [CLI startup, workspace open & process lifetime baseline (#397)](benchmarks/startup-baseline/README.md) ([current](benchmarks/startup-baseline/BASELINE.md), [pre-change](benchmarks/startup-baseline/PRE-CHANGE-c57dd8f.md)).
 
 Use a release build, Git 2.38+ and a working Rust toolchain with a linker on PATH. Fixtures live in disposable directories. No project sources or existing branches are used.
 
@@ -105,6 +105,26 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
 target/release/ket bench --suite history --edits 20,100,1000 --out target/history-bench --check-regressions
 ```
 
+## Suite Change-Set Signing (`#388`)
+
+[Change-set signing savings study and `#387` alignment notes](docs/change-set-signing-benchmark.md) and [change-set signing harness docs](benchmarks/change-set-signing/README.md) compare identical retained histories under current per-patch `ML-DSA-87` signing vs `#387` (`ket-change-set-v1`, `d6848f3`) single-author signed change sets — accounting for Base64 wire/JSONL vs compacted raw-signature `KETL2` storage — across `1, 5, 10, 20, 100` patch landings, five separate agent workflows (`pure-mcp-batched`, `pure-mcp-fine-grained`, `filesystem-lens`, `mixed-agent-handoff`, `review-correction`), and `standalone`/`foreground_mcp`/`service` execution modes with `#402` evidence reuse isolated independently and `benchmarks/resources/v1.json` preserved untouched:
+
+```sh
+# Fast deterministic PR CI accounting and invariant checks
+python3 -B -m unittest discover -s benchmarks/change-set-signing
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 TMPDIR=/var/tmp \
+  cargo test --locked -p ket-cli --test bench_change_set_signing
+
+# Manual / nightly isolated release run (idle host, pinned workers)
+python3 -B benchmarks/change-set-signing/run.py \
+  --ket-bin target/release/ket \
+  --patch-counts 1,5,10,20,100 \
+  --landings 10 \
+  --workflow-rounds 5 \
+  --require-release-pinned \
+  --out target/bench-388-release
+```
+
 ## Suite Cache Memory (Bounded Workspace Caches & Concurrent Churn, `#349`)
 
 [Workspace cache bounds and concurrent memory benchmark study](docs/cache-bounds-and-memory-benchmark.md) and [cache-memory runner docs](benchmarks/cache-memory/README.md) measure baseline-vs-evictable cache attribution, separate main-process vs language-worker RSS, peak/idle RSS vs live attributed allocations, warm search latency (`< 1 ms` median goal), and multi-workspace concurrent hot/cold churn plateaus across configurable byte budgets (`KET_WORKSPACE_CACHE_BUDGET_BYTES` / `--cache-budget-bytes`) on pinned release workers (`rust-lang/rust`, `elastic/kibana`, `rs0`, `ts0`):
@@ -128,6 +148,29 @@ python3 benchmarks/cache-memory/run.py \
   --out target/bench-349/after-sweep.json
 ```
 
+## Suite Asset Context (Bounded Asset Context Reads, `#379`)
+
+[Bounded asset context read study](docs/asset-context-benchmark.md) and [asset-context runner docs](benchmarks/asset-context/README.md) repeat the `rustdoc.md` (`rust-lang/rust`) and `button_links.md` (`elastic/kibana`) `ket_read` probes at default workspace cache budgets across plain reads, cold context reads, and 100-sample warm context reads while comparing returned relationships, peak RSS, and `graph_meta_blocks` cache evictions:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-core asset_context
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-lang --test asset_context_plugins
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test asset_context_bounds
+
+# Manual / nightly before/after probes on pinned Rust and Kibana workspaces
+python3 benchmarks/asset-context/run.py \
+  --before-bin /path/to/before/ket \
+  --after-bin target/release/ket \
+  --rust-ws /path/to/rust-workspace \
+  --kibana-ws /path/to/kibana-workspace \
+  --samples 100 \
+  --out target/bench-379/results.json
+```
+
 ## Suite Managed Lifecycle (Managed Daemon Idle Release & On-Demand Wake, `#351`)
 
 [Managed workspace idle release and wake study](docs/managed-workspace-lifecycle.md) and [managed-lifecycle runner docs](benchmarks/managed-lifecycle/README.md) evaluate exit/restart vs in-process workspace unloading behind a lightweight listener and measure actual managed-daemon (`ket daemon start`) idle release, `#349` memory-pressure acceleration, language-worker retirement (`ket-lang-rust`), first-response wake latency, warm search median (`< 1 ms` goal) and p95, and concurrent multi-repository behavior on disposable APFS clones of `rust-lang/rust`, `elastic/kibana`, `rs0`, and `ts0`:
@@ -149,6 +192,27 @@ python3 benchmarks/managed-lifecycle/run.py \
   --ts0-ws target/bench-351/ts0-ws \
   --idle-secs 15 \
   --out target/bench-351/results.json
+```
+
+## Suite Fresh Retention (Foreground MCP & Persistent Host Fresh Ingestion Isolation, `#378`)
+
+[Fresh ingestion memory release study](docs/fresh-ingestion-retention.md) and [fresh-retention runner docs](benchmarks/fresh-retention/README.md) measure fresh vs. reopened foreground MCP (`ket serve`) retention after 15 s idle (main RSS, Linux PSS/Private_Dirty/Anonymous, live attributed allocations, process-tree peak) alongside standalone CLI natural exit (`ket ingest`) on disposable disk-backed copies of pinned `rust-lang/rust` and `elastic/kibana` archives:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib workspace::genesis_worker::tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-cli --test fresh_ingestion_isolation
+
+# Manual / nightly fresh vs. reopened foreground MCP benchmark
+python3 benchmarks/fresh-retention/run.py \
+  --binary target/release/ket \
+  --scratch-dir target/scratch-378 \
+  --rust-src /path/to/rust-archive \
+  --kibana-src /path/to/kibana-archive \
+  --profile full --idle-secs 15 \
+  --out target/fresh-retention-after.json
 ```
 
 ## Suite A

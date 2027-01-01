@@ -4,6 +4,7 @@
 //! MCP Streamable HTTP dispatch, live SSE fanout, and SLSA v1.0 provenance export.
 
 mod advisory;
+mod change_set;
 pub(crate) mod intake;
 pub mod verifier;
 use crate::oidc::{CaError, CaService};
@@ -12,6 +13,11 @@ pub use crate::outbox::RepoSseEvent;
 use crate::outbox::{
     DurableReplayPlan, EventOutboxMetricsSnapshot, OutboxRetention, PendingRepoEvent,
     RepoEventScope, DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
+};
+use crate::plan::{
+    compute_server_plan_digest, sha256_canonical_json, verify_server_plan,
+    ConfirmationRequiredError, ServerActorRevokePreview, ServerReleaseRootRevokePreview,
+    ServerTokenRevokePreview, ServerTokenRevokeResult, StalePlanError,
 };
 use crate::storage::{
     hash_bearer_token, validate_identifier, AuditIndexEntry, MetadataStore, ObjectStore, OrgRecord,
@@ -35,12 +41,12 @@ use ket_crypto::{
     PatchLogStore, ProvenanceBuildInput, ReleaseTrustRoot, ReleaseTrustRootStatus,
     RepoCapabilityOverride, ShortLivedCert, SignedCrl, SlsaProvenanceBundle,
 };
-use ket_daemon::object_store::FrontierCheckpoint;
-use ket_daemon::remote::{
+use ket_workspace::object_store::FrontierCheckpoint;
+use ket_workspace::remote::{
     verify_excision_sync_records, MissingChunksRequest, MissingChunksResponse, SyncPushRequest,
     SyncPushResponse, SyncRefsResponse,
 };
-use ket_daemon::workspace::private_lens::PrivateLens;
+use ket_workspace::workspace::private_lens::PrivateLens;
 use ket_lang::{
     encode_legacy_binary_asset_body, legacy_binary_asset_digest, sha512_hex, validate_sha512_hex,
     ChunkManifest, ChunkResolver, StorageCodecRegistry, DEFAULT_MAX_DELTA_CHAIN_DEPTH,
@@ -77,6 +83,10 @@ pub enum TenantError {
     BadRequest(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("{0}")]
+    StalePlan(StalePlanError),
+    #[error("{0}")]
+    ConfirmationRequired(ConfirmationRequiredError),
     #[error("quota exceeded: {0}")]
     QuotaExceeded(String),
     #[error("storage error: {0}")]
@@ -129,7 +139,7 @@ pub struct IssuedTenantToken {
 
 /// Canonical workspace identifier bound into hosted proposal approval payloads for `<org>/<repo>`.
 pub fn hosted_workspace_id(org: &str, repo: &str) -> String {
-    format!("ket-tenant-v1:{org}/{repo}")
+    ket_workspace_host::hosted_store_id_string(org, repo)
 }
 
 /// Request to create a shared proposal inside a hosted repository.
@@ -215,15 +225,15 @@ struct CollectingSecuritySink {
     events: Mutex<Vec<PendingRepoEvent>>,
 }
 
-impl ket_daemon::security::SecuritySink for CollectingSecuritySink {
+impl ket_workspace::security::SecuritySink for CollectingSecuritySink {
     fn emit(
         &self,
-        kind: ket_daemon::security::Kind,
+        kind: ket_workspace::security::Kind,
         actor: Option<String>,
-        context: &ket_daemon::security::Context,
+        context: &ket_workspace::security::Context,
         detail: &'static str,
     ) {
-        let (name, payload) = ket_daemon::security::signal(kind, context, detail);
+        let (name, payload) = ket_workspace::security::signal(kind, context, detail);
         self.events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -426,7 +436,7 @@ impl RepoEventHub {
             for item in batch {
                 guard.last_relayed_seq = item.event.seq;
                 let _ = guard.tx.send(item.clone());
-                ket_daemon::security::export(&item.event);
+                ket_workspace::security::export(&item.event);
                 relayed += 1;
             }
             let reached_head = guard.last_relayed_seq >= window.latest_seq;
@@ -974,6 +984,15 @@ impl TenantManager {
             .invalidate_tenant(&ns)
     }
 
+    pub(crate) fn repo_active_subscriber_count(&self, org: &str, repo: &str) -> usize {
+        let ns = format!("{org}/{repo}");
+        self.repo_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ns)
+            .map_or(0, |hub| hub.active_subscriber_count())
+    }
+
     /// Check whether a raw bearer token matches the server admin token.
     pub fn is_admin_token(&self, bearer_token: &str) -> bool {
         use subtle::ConstantTimeEq;
@@ -1132,7 +1151,7 @@ impl TenantManager {
             intake: crate::tenant::intake::Intake::default(),
             private_lenses: BTreeMap::new(),
             retired_lenses: std::collections::BTreeSet::new(),
-            restrictions: ket_daemon::security::Restrictions::default(),
+            restrictions: ket_workspace::security::Restrictions::default(),
             org: org_id.to_string(),
             repo: repo_name.to_string(),
             version: 0,
@@ -1152,6 +1171,8 @@ impl TenantManager {
             github_repository_id: None,
             enrolled_keys: BTreeMap::new(),
             enrolled_policies: BTreeMap::new(),
+            format_activation: None,
+            partial_sync_policy: ket_workspace::remote::change_set::PartialSyncDisclosurePolicy::default(),
             verifier: crate::tenant::verifier::Queue::default(),
             created_at: unix_now(),
         };
@@ -1385,14 +1406,79 @@ impl TenantManager {
         self.metadata.list_repos(org_id).map_err(map_storage_error)
     }
 
-    /// Remove an enrolled actor's public key and per-actor policy from `<org>/<repo>`
-    /// (preventing future sync pushes/co-signs by that enrolled key).
-    pub fn revoke_repo_actor(
+    fn compute_actor_revoke_state(
         &self,
         org_id: &str,
         repo_name: &str,
         actor_id: &str,
-    ) -> Result<RepoRecord, TenantError> {
+    ) -> Result<(RepoRecord, ServerActorRevokePreview), TenantError> {
+        let ns = format!("{org_id}/{repo_name}");
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let mut active_token_ids: Vec<String> = self
+            .metadata
+            .list_tenant_tokens(org_id, repo_name)?
+            .into_iter()
+            .filter(|t| t.actor_id == actor_id && !t.revoked)
+            .map(|t| {
+                if t.token_id.is_empty() {
+                    format!("sha256:{}", &t.token_sha256[..t.token_sha256.len().min(12)])
+                } else {
+                    t.token_id
+                }
+            })
+            .collect();
+        active_token_ids.sort();
+        let has_public_key = repo.enrolled_keys.contains_key(actor_id);
+        let has_policy = repo.enrolled_policies.contains_key(actor_id);
+        let enrolled = has_public_key || has_policy;
+        let canonical = json!({
+            "org": org_id,
+            "repo": repo_name,
+            "actorId": actor_id,
+            "repoVersion": repo.version,
+            "orgPolicyDigest": sha256_canonical_json(&org.policy),
+            "repoOverrideDigest": sha256_canonical_json(&repo.repo_override),
+            "enrolled": enrolled,
+            "enrolledPublicKeyB64": repo.enrolled_keys.get(actor_id),
+            "enrolledPolicyDigest": repo
+                .enrolled_policies
+                .get(actor_id)
+                .map(sha256_canonical_json),
+            "activeTokenIds": active_token_ids,
+        });
+        let plan_id = compute_server_plan_digest("server-actor-revoke", &canonical);
+        let preview = ServerActorRevokePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            repo: repo_name.to_owned(),
+            actor_id: actor_id.to_owned(),
+            repo_version: repo.version,
+            enrolled,
+            has_public_key,
+            has_policy,
+            active_token_count: active_token_ids.len(),
+            active_token_ids,
+        };
+        Ok((repo, preview))
+    }
+
+    /// Preview removing an enrolled actor's public key and per-actor policy from `<org>/<repo>`,
+    /// returning a deterministic server-side `planId` without mutating state.
+    pub fn preview_revoke_repo_actor(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        actor_id: &str,
+    ) -> Result<ServerActorRevokePreview, TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
         if actor_id.trim().is_empty() {
@@ -1401,10 +1487,48 @@ impl TenantManager {
         let ns = format!("{org_id}/{repo_name}");
         let repo_lock = self.write_lock(&ns)?;
         let _repo_guard = repo_lock.enter();
-        let mut repo = self
-            .metadata
-            .get_repo(org_id, repo_name)?
-            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let (_, preview) = self.compute_actor_revoke_state(org_id, repo_name, actor_id)?;
+        if !preview.enrolled {
+            return Err(TenantError::NotFound(format!(
+                "actor '{actor_id}' is not enrolled in '{ns}'"
+            )));
+        }
+        Ok(preview)
+    }
+
+    /// Remove an enrolled actor's public key and per-actor policy from `<org>/<repo>`
+    /// (preventing future sync pushes/co-signs by that enrolled key).
+    pub fn revoke_repo_actor(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        actor_id: &str,
+    ) -> Result<RepoRecord, TenantError> {
+        self.revoke_repo_actor_with_plan(org_id, repo_name, actor_id, None)
+            .map(|(record, _)| record)
+    }
+
+    /// Remove an enrolled actor's public key and per-actor policy from `<org>/<repo>`, atomically
+    /// verifying `expected_plan_id` against live repository/policy state when supplied.
+    pub fn revoke_repo_actor_with_plan(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        actor_id: &str,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(RepoRecord, String), TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        if actor_id.trim().is_empty() {
+            return Err(TenantError::BadRequest("actorId must not be empty".into()));
+        }
+        let ns = format!("{org_id}/{repo_name}");
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (mut repo, preview) = self.compute_actor_revoke_state(org_id, repo_name, actor_id)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server actor revoke", supplied, &preview.plan_id)?;
+        }
         let expected_version = repo.version;
         let removed_key = repo.enrolled_keys.remove(actor_id).is_some();
         let removed_policy = repo.enrolled_policies.remove(actor_id).is_some();
@@ -1414,7 +1538,7 @@ impl TenantManager {
             )));
         }
         let staged = vec![PendingRepoEvent::public(
-            ns,
+            ns.clone(),
             event_types::SECURITY_ACCESS_CHANGED,
             Some("admin".to_string()),
             None,
@@ -1423,22 +1547,34 @@ impl TenantManager {
                 "actorId": actor_id,
             }),
         )];
-        let ns_for_inval = format!("{org_id}/{repo_name}");
-        let (updated, committed) = self
-            .metadata
-            .compare_and_swap_repo_with_events(
-                expected_version,
-                repo,
-                staged,
-                self.outbox_retention(),
-            )
-            .map_err(map_storage_error)?;
+        let (updated, committed) = match self.metadata.compare_and_swap_repo_with_events(
+            expected_version,
+            repo,
+            staged,
+            self.outbox_retention(),
+        ) {
+            Ok(res) => res,
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let fresh_plan = self
+                    .compute_actor_revoke_state(org_id, repo_name, actor_id)
+                    .map_or_else(|_| "unknown".to_owned(), |(_, p)| p.plan_id);
+                verify_server_plan(
+                    "server actor revoke",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh_plan,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent metadata update on '{ns}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        };
         self.tip_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidate_tenant(&ns_for_inval);
+            .invalidate_tenant(&ns);
         self.notify_committed_events(&committed);
-        Ok(updated)
+        Ok((updated, preview.plan_id))
     }
 
     /// Issue a repo-scoped bearer token strictly bound to `(org, repo)` with the default 24h TTL.
@@ -1470,6 +1606,11 @@ impl TenantManager {
         can_manage_policy: bool,
         ttl_secs: u64,
     ) -> Result<IssuedTenantToken, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
         if self.metadata.get_repo(org_id, repo_name)?.is_none() {
             return Err(TenantError::NotFound(format!(
                 "repo '{org_id}/{repo_name}' not found"
@@ -1490,7 +1631,6 @@ impl TenantManager {
         let token_id = format!("tok_{}", hex::encode(id_bytes));
         let now = unix_now();
         let expires_at = now.saturating_add(ttl_secs);
-        let ns = format!("{org_id}/{repo_name}");
         let staged = vec![PendingRepoEvent::public(
             ns,
             event_types::SECURITY_ACCESS_CHANGED,
@@ -1534,6 +1674,86 @@ impl TenantManager {
         })
     }
 
+    fn compute_token_revoke_state(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        token_id_or_raw: &str,
+    ) -> Result<(String, TenantTokenRecord, ServerTokenRevokePreview), TenantError> {
+        let ns = format!("{org_id}/{repo_name}");
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let lookup = if token_id_or_raw.starts_with("ket_tok_") {
+            hash_bearer_token(token_id_or_raw)
+        } else {
+            token_id_or_raw.to_string()
+        };
+        let matched = self
+            .metadata
+            .list_tenant_tokens(org_id, repo_name)?
+            .into_iter()
+            .find(|t| t.token_sha256 == lookup || (!t.token_id.is_empty() && t.token_id == lookup))
+            .ok_or_else(|| {
+                TenantError::NotFound(format!("tenant token not found in '{org_id}/{repo_name}'"))
+            })?;
+        let canonical = json!({
+            "org": org_id,
+            "repo": repo_name,
+            "repoVersion": repo.version,
+            "orgPolicyDigest": sha256_canonical_json(&org.policy),
+            "repoOverrideDigest": sha256_canonical_json(&repo.repo_override),
+            "tokenId": matched.token_id,
+            "tokenSha256": matched.token_sha256,
+            "actorId": matched.actor_id,
+            "canWrite": matched.can_write,
+            "canManagePolicy": matched.can_manage_policy,
+            "createdAt": matched.created_at,
+            "expiresAt": matched.expires_at,
+            "revoked": matched.revoked,
+            "revokedAt": matched.revoked_at,
+        });
+        let plan_id = compute_server_plan_digest("server-token-revoke", &canonical);
+        let preview = ServerTokenRevokePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            repo: repo_name.to_owned(),
+            token_id: matched.token_id.clone(),
+            actor_id: matched.actor_id.clone(),
+            can_write: matched.can_write,
+            can_manage_policy: matched.can_manage_policy,
+            expires_at: matched.expires_at,
+            already_revoked: matched.revoked,
+            revoked_at: matched.revoked_at,
+            repo_version: repo.version,
+        };
+        Ok((lookup, matched, preview))
+    }
+
+    /// Preview revoking a repo-scoped bearer token without mutating state or echoing secret values.
+    pub fn preview_revoke_tenant_token(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        token_id_or_raw: &str,
+    ) -> Result<ServerTokenRevokePreview, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (_, _, preview) =
+            self.compute_token_revoke_state(org_id, repo_name, token_id_or_raw)?;
+        Ok(preview)
+    }
+
     /// Revoke a previously issued repo-scoped bearer token by `token_id`, raw token, or SHA-256 digest.
     pub fn revoke_tenant_token(
         &self,
@@ -1541,45 +1761,78 @@ impl TenantManager {
         repo_name: &str,
         token_id_or_raw: &str,
     ) -> Result<(), TenantError> {
+        self.revoke_tenant_token_with_plan(org_id, repo_name, token_id_or_raw, None)
+            .map(|_| ())
+    }
+
+    /// Revoke a previously issued repo-scoped bearer token, atomically verifying `expected_plan_id`
+    /// against live repository, policy, and token state when supplied.
+    pub fn revoke_tenant_token_with_plan(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        token_id_or_raw: &str,
+        expected_plan_id: Option<&str>,
+    ) -> Result<ServerTokenRevokeResult, TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
-        let lookup = if token_id_or_raw.starts_with("ket_tok_") {
-            hash_bearer_token(token_id_or_raw)
-        } else {
-            token_id_or_raw.to_string()
-        };
         let ns = format!("{org_id}/{repo_name}");
-        let matched = self
-            .metadata
-            .list_tenant_tokens(org_id, repo_name)?
-            .into_iter()
-            .find(|t| t.token_sha256 == lookup || (!t.token_id.is_empty() && t.token_id == lookup));
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (lookup, matched, preview) =
+            self.compute_token_revoke_state(org_id, repo_name, token_id_or_raw)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server token revoke", supplied, &preview.plan_id)?;
+        }
         let staged = vec![PendingRepoEvent::public(
-            ns,
+            ns.clone(),
             event_types::SECURITY_ACCESS_CHANGED,
             Some("admin".to_string()),
             None,
             json!({
                 "action": "token_revoked",
-                "tokenId": matched.as_ref().map_or("", |t| t.token_id.as_str()),
-                "actorId": matched.as_ref().map_or("", |t| t.actor_id.as_str()),
+                "tokenId": matched.token_id,
+                "actorId": matched.actor_id,
             }),
         )];
-        let (found, committed) = self.metadata.revoke_tenant_token_with_events(
+        let (found, committed) = match self.metadata.revoke_tenant_token_if_current(
             org_id,
             repo_name,
             &lookup,
+            expected_plan_id.map(|_| &matched),
             unix_now(),
             staged,
             self.outbox_retention(),
-        )?;
+        ) {
+            Ok(res) => res,
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let fresh_plan = self
+                    .compute_token_revoke_state(org_id, repo_name, token_id_or_raw)
+                    .map_or_else(|_| "unknown".to_owned(), |(_, _, p)| p.plan_id);
+                verify_server_plan(
+                    "server token revoke",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh_plan,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent token update on '{ns}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        };
         if !found {
             return Err(TenantError::NotFound(format!(
                 "tenant token not found in '{org_id}/{repo_name}'"
             )));
         }
         self.notify_committed_events(&committed);
-        Ok(())
+        Ok(ServerTokenRevokeResult {
+            ok: true,
+            revoked: true,
+            token_id: preview.token_id,
+            actor_id: preview.actor_id,
+            plan_id: preview.plan_id,
+        })
     }
 
     /// Authenticate a request targeting `<org>/<repo>` via either a CA-signed ML-DSA-87
@@ -1943,7 +2196,7 @@ impl TenantManager {
             )));
         }
         if ext == "json" && !policy_is_unrestricted_for_reads(&policy) {
-            if serde_json::from_slice::<ket_daemon::remote::SyncInventory>(&bytes)
+            if serde_json::from_slice::<ket_workspace::remote::SyncInventory>(&bytes)
                 .is_ok_and(|inv| !inv.releases.is_empty())
             {
                 return Err(TenantError::Forbidden(
@@ -1960,6 +2213,26 @@ impl TenantManager {
                     );
                     return Err(TenantError::Forbidden(format!(
                         "read access denied for restricted node object '{hash}'"
+                    )));
+                }
+            } else if ket_crypto::change_set::inspect_audit_log_schema_version(&bytes)
+                .is_ok_and(|v| v == 2)
+            {
+                let entry = ket_crypto::change_set::parse_audit_log_object(&bytes)
+                    .map_err(TenantError::Internal)?;
+                let repo = self.metadata.get_repo(&caller.org, &caller.repo)?;
+                let allowed = repo.as_ref().is_some_and(|r| {
+                    self.v2_audit_entry_fully_permitted_for_policy(&ns, r, &entry, &policy)
+                });
+                if !allowed {
+                    self.record_security_denial(
+                        "read_access_denied",
+                        &caller.actor_id,
+                        &format!("restricted v2 change-set audit entry '{hash}' denied"),
+                        Some(ns),
+                    );
+                    return Err(TenantError::Forbidden(format!(
+                        "read access denied for restricted change-set audit entry '{hash}'; use authenticated /sync/partial"
                     )));
                 }
             } else if let Ok(entry) = serde_json::from_slice::<LogEntry>(&bytes) {
@@ -1997,11 +2270,11 @@ impl TenantManager {
         }
         if ext == "json"
             && serde_json::from_slice::<SemanticNode>(&bytes)
-                .is_ok_and(|node| ket_daemon::security::sensitive_read(&node))
+                .is_ok_and(|node| ket_workspace::security::sensitive_read(&node))
         {
-            let ctx = ket_daemon::security::Context::default().certificate(caller.cert.as_ref());
+            let ctx = ket_workspace::security::Context::default().certificate(caller.cert.as_ref());
             self.security_forwarder(caller).send(
-                ket_daemon::security::Kind::ReadProbe,
+                ket_workspace::security::Kind::ReadProbe,
                 &caller.actor_id,
                 &ctx,
                 "sensitive_read",
@@ -2336,15 +2609,66 @@ impl TenantManager {
             }
         }
 
-        let filtered_inventory = repo.inventory.map(|mut inv| {
+        let filtered_inventory = repo.inventory.clone().map(|mut inv| {
             inv.goals.clear();
             inv.releases.clear();
+            let mut visible_patch_ids = BTreeSet::new();
+            let mut restricted_patch_ids = BTreeSet::new();
             inv.audit.retain(|hash| {
-                self.load_verified_json_object::<LogEntry>(&ns, hash)
-                    .is_ok_and(|entry| {
-                        Self::log_entry_is_permitted_for_policy(&entry, &latest_graph, &policy)
-                    })
+                let key = format!("{hash}.json");
+                let Ok(Some(raw)) = self.objects.get_object(&ns, &key) else {
+                    return false;
+                };
+                if sha384_hex(&raw) != *hash {
+                    return false;
+                }
+                match ket_crypto::change_set::parse_audit_log_object(&raw) {
+                    Ok(ket_crypto::change_set::AuditLogEntry::V1(entry)) => {
+                        if Self::log_entry_is_permitted_for_policy(&entry, &latest_graph, &policy) {
+                            visible_patch_ids.insert(entry.patch.id);
+                            true
+                        } else {
+                            restricted_patch_ids.insert(entry.patch.id);
+                            false
+                        }
+                    }
+                    Ok(v2_entry) => {
+                        if self.v2_audit_entry_fully_permitted_for_policy(
+                            &ns,
+                            &repo,
+                            &v2_entry,
+                            &policy,
+                        ) {
+                            visible_patch_ids.extend(v2_entry.patch_ids());
+                            true
+                        } else {
+                            restricted_patch_ids.extend(v2_entry.patch_ids());
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                }
             });
+            for tips in inv.frontier_tips.values_mut() {
+                tips.retain(|pid| visible_patch_ids.contains(pid));
+            }
+            inv.frontier_tips.retain(|_, tips| !tips.is_empty());
+            for heads in inv.track_heads.values_mut() {
+                heads.retain(|pid| visible_patch_ids.contains(pid));
+            }
+            inv.track_heads.retain(|_, heads| !heads.is_empty());
+            if let Ok(filtered_excisions) =
+                ket_workspace::remote::change_set::filter_excision_records_for_partial(
+                    &inv.excision_records,
+                    &visible_patch_ids,
+                    &restricted_patch_ids,
+                    &repo.partial_sync_policy,
+                )
+            {
+                inv.excision_records = filtered_excisions;
+            } else {
+                inv.excision_records.clear();
+            }
             inv
         });
 
@@ -2581,10 +2905,25 @@ impl TenantManager {
             return Err(TenantError::Unauthorized(msg));
         }
 
-        if req.inventory.version != 1 {
-            return Err(TenantError::BadRequest(
-                "unsupported Ket sync inventory version".into(),
-            ));
+        if !matches!(req.inventory.version, 1 | 2) {
+            return Err(TenantError::BadRequest(format!(
+                "UNSUPPORTED_PROTOCOL_VERSION: unsupported Ket sync inventory version {}",
+                req.inventory.version
+            )));
+        }
+        if let Err(err) = ket_workspace::remote::verify_format_activation_ratchet(
+            repo.inventory.as_ref().map(|inv| inv.version),
+            repo.format_activation.as_ref(),
+            req.inventory.version,
+            req.inventory.format_activation.as_ref(),
+        ) {
+            self.record_security_denial(
+                "protocol_downgrade",
+                &req.head.signer,
+                &err,
+                Some(ns),
+            );
+            return Err(TenantError::Forbidden(err));
         }
         let inv_bytes =
             serde_json::to_vec(&req.inventory).map_err(|e| TenantError::Internal(e.to_string()))?;
@@ -2688,25 +3027,27 @@ impl TenantManager {
             self.record_security_denial("capability_escalation", &req.head.signer, &msg, Some(ns));
             return Err(TenantError::Forbidden(msg));
         }
-        if !signer_key.verify_bytes(
-            format!("ket-sync-v1:{}", req.head.manifest).as_bytes(),
-            &req.head.signature,
-        ) {
+        let head_payload = ket_workspace::remote::sync_head_signing_payload(
+            req.inventory.version,
+            &req.head.manifest,
+        )
+        .map_err(TenantError::BadRequest)?;
+        if !signer_key.verify_bytes(&head_payload, &req.head.signature) {
             let msg = format!("invalid ML-DSA-87 HEAD signature for '{}'", req.head.signer);
             self.record_security_denial("invalid_signature", &req.head.signer, &msg, Some(ns));
             return Err(TenantError::Unauthorized(msg));
         }
 
-        let empty_releases = ket_daemon::releases::Releases::new();
+        let empty_releases = ket_workspace::releases::Releases::new();
         let old_releases = repo
             .inventory
             .as_ref()
             .map_or(&empty_releases, |inv| &inv.releases);
-        ket_daemon::releases::ensure_extension(old_releases, &req.inventory.releases)
+        ket_workspace::releases::ensure_extension(old_releases, &req.inventory.releases)
             .map_err(TenantError::BadRequest)?;
         let mut release_events = Vec::new();
         for (kind, label, proof) in
-            ket_daemon::releases::additions(old_releases, &req.inventory.releases)
+            ket_workspace::releases::additions(old_releases, &req.inventory.releases)
         {
             let actor = &proof.issuer;
             if trusted_keys.get(actor).is_none()
@@ -2794,6 +3135,34 @@ impl TenantManager {
             return Err(TenantError::BadRequest(
                 "inconsistent latest checkpoint metadata".into(),
             ));
+        }
+
+        if req.inventory.version == 2
+            || req.inventory.format_activation.is_some()
+            || repo.format_activation.is_some()
+        {
+            return self.commit_mixed_v2_sync_push(
+                caller,
+                &ns,
+                &org.policy,
+                repo,
+                expected_version,
+                expected_head_manifest,
+                &repo_policy,
+                repo_require_approval,
+                &allowed_tracks,
+                &allowed_modules,
+                &default_landing,
+                &crl,
+                &trusted_keys,
+                &historical_keys,
+                &verified_certs,
+                &all_certs_by_id,
+                req,
+                &inv_bytes,
+                prev_audit_len,
+                latest_cp,
+            );
         }
 
         let gated = |t: &ket_core::TrackState| {
@@ -2913,7 +3282,7 @@ impl TenantManager {
                 let mut ids: HashSet<String> =
                     prev_inv.frontier_tips.values().flatten().cloned().collect();
                 for rec in &prev_inv.excision_records {
-                    ids.extend(rec.excised_patch_ids.iter().cloned());
+                    ids.extend(rec.all_removed_patch_ids());
                 }
                 let reload_bytes = hydrated_prev.baseline_memory_bytes().1;
                 let elapsed_us = t_reload.elapsed().as_micros() as u64;
@@ -2969,7 +3338,7 @@ impl TenantManager {
                 .inventory
                 .excision_records
                 .iter()
-                .flat_map(|r| r.excised_patch_ids.iter().cloned())
+                .flat_map(ket_workspace::remote::ExcisionSyncRecord::all_removed_patch_ids)
                 .collect();
 
             let mut iter = new_entries
@@ -3168,7 +3537,7 @@ impl TenantManager {
                             .inventory
                             .excision_records
                             .iter()
-                            .any(|r| r.excised_patch_ids.contains(&entry.patch.id));
+                            .any(|r| r.removes_patch(&entry.patch.id));
                         if crl_entry.excise_history && !covered_by_excision {
                             let msg = format!(
                                 "Historical patch '{}' involving excised actor '{revoked}' requires excision",
@@ -3287,7 +3656,7 @@ impl TenantManager {
 
             if !release_events.is_empty() {
                 let tracks = TrackManager::new(genesis_graph.clone());
-                let history = ket_daemon::range::History {
+                let history = ket_workspace::range::History {
                     registry: &self.registry,
                     tracks: &tracks,
                     genesis: &genesis_graph,
@@ -3538,7 +3907,7 @@ impl TenantManager {
             if previous != Some(g) {
                 changes.push((id.clone(), g.status));
                 for p in track_mgr.proposals.values_mut().filter(|p| {
-                    (g.status != ket_daemon::workspace::GoalStatus::Complete
+                    (g.status != ket_workspace::workspace::GoalStatus::Complete
                         || previous.is_some_and(|old| old.patch_ids != g.patch_ids))
                         && p.patch_ids.iter().any(|pid| g.patch_ids.contains(pid))
                 }) {
@@ -3730,7 +4099,7 @@ impl TenantManager {
             let mut red = self.telemetry.redaction_snapshot();
             red.register_graph_opaque_nodes(&previous);
             red.register_graph_opaque_nodes(&new_tip_graph);
-            let ctx = ket_daemon::security::Context {
+            let ctx = ket_workspace::security::Context {
                 frontier_id: Some(frontier.clone()),
                 patch_id: patch.map(|p| red.redact_text(&p.id)),
                 ..Default::default()
@@ -3745,7 +4114,7 @@ impl TenantManager {
                 tenant: ns.clone(),
                 events: Mutex::new(Vec::new()),
             });
-            ket_daemon::security::Forwarder(Some(collector.clone())).graph_change(
+            ket_workspace::security::Forwarder(Some(collector.clone())).graph_change(
                 &previous,
                 &new_tip_graph,
                 actor,
@@ -4084,9 +4453,9 @@ impl TenantManager {
             repo,
             now_unix,
             |cert| {
-                let (name, payload) = ket_daemon::security::signal(
-                    ket_daemon::security::Kind::CertLifecycle,
-                    &ket_daemon::security::Context::default().certificate(Some(cert)),
+                let (name, payload) = ket_workspace::security::signal(
+                    ket_workspace::security::Kind::CertLifecycle,
+                    &ket_workspace::security::Context::default().certificate(Some(cert)),
                     "issued",
                 );
                 vec![PendingRepoEvent::public(
@@ -4117,9 +4486,9 @@ impl TenantManager {
             .flat_map(|s| &s.allowed_repos)
             .filter(|s| s.contains('/') && !s.contains('*'))
             .map(|ns| {
-                let (name, payload) = ket_daemon::security::signal(
-                    ket_daemon::security::Kind::CertLifecycle,
-                    &ket_daemon::security::Context::default().certificate(Some(&req.child_cert)),
+                let (name, payload) = ket_workspace::security::signal(
+                    ket_workspace::security::Kind::CertLifecycle,
+                    &ket_workspace::security::Context::default().certificate(Some(&req.child_cert)),
                     "delegated",
                 );
                 PendingRepoEvent::public(
@@ -4181,9 +4550,9 @@ impl TenantManager {
                     }
                 }
                 if let Some(ref cert) = cert {
-                    let (name, payload) = ket_daemon::security::signal(
-                        ket_daemon::security::Kind::CertLifecycle,
-                        &ket_daemon::security::Context::default().certificate(Some(cert)),
+                    let (name, payload) = ket_workspace::security::signal(
+                        ket_workspace::security::Kind::CertLifecycle,
+                        &ket_workspace::security::Context::default().certificate(Some(cert)),
                         "revoked",
                     );
                     for ns in cert
@@ -4277,7 +4646,7 @@ impl TenantManager {
         &self,
         caller: &TenantCaller,
         query: &ket_core::diff::DiffQuery,
-    ) -> Result<ket_daemon::range::RangeDiff, TenantError> {
+    ) -> Result<ket_workspace::range::RangeDiff, TenantError> {
         self.with_history(caller, false, |history, records, policy, opaque, _, ns| {
             let resolver = ObjectStoreChunkResolver {
                 objects: &self.objects,
@@ -4296,7 +4665,7 @@ impl TenantManager {
                         if opaque.contains(&sha512_hex(path.as_bytes())) {
                             return Err("opaque");
                         }
-                        ket_daemon::range::read_text(&self.registry, &resolver, node)
+                        ket_workspace::range::read_text(&self.registry, &resolver, node)
                     },
                 )
                 .map_err(TenantError::BadRequest)
@@ -4306,9 +4675,9 @@ impl TenantManager {
     pub fn dependency_inventory(
         &self,
         caller: &TenantCaller,
-        query: &ket_daemon::range::inventory::Query,
-    ) -> Result<ket_daemon::range::inventory::Page, TenantError> {
-        use ket_daemon::range::inventory::{Access, UNAVAILABLE};
+        query: &ket_workspace::range::inventory::Query,
+    ) -> Result<ket_workspace::range::inventory::Page, TenantError> {
+        use ket_workspace::range::inventory::{Access, UNAVAILABLE};
         use rand_core::RngCore;
         static KEY: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
             let mut key = [0; 32];
@@ -4343,8 +4712,8 @@ impl TenantManager {
         caller: &TenantCaller,
         inventory: bool,
         read: impl FnOnce(
-            &ket_daemon::range::History<'_>,
-            &ket_daemon::releases::Releases,
+            &ket_workspace::range::History<'_>,
+            &ket_workspace::releases::Releases,
             &CapabilityPolicy,
             &BTreeSet<String>,
             &SemanticGraph,
@@ -4363,7 +4732,7 @@ impl TenantManager {
         let mut tracks = TrackManager::new(genesis.clone());
         tracks.restore_persisted_state(repo.track_state);
         let mut excised = BTreeSet::new();
-        let mut records = ket_daemon::releases::Releases::new();
+        let mut records = ket_workspace::releases::Releases::new();
         let (latest, tips, opaque) = if let Some(inv) = repo.inventory {
             if policy_is_unrestricted_for_reads(&policy) {
                 records = inv.releases;
@@ -4373,13 +4742,13 @@ impl TenantManager {
                 latest_graph = self.hydrate_checkpoint_graph(&ns, &cp)?;
             }
             for record in &inv.excision_records {
-                excised.extend(record.excised_patch_ids.iter().cloned());
+                excised.extend(record.all_removed_patch_ids());
             }
             (cp.frontier_index, inv.frontier_tips, inv.opaque_path_hashes)
         } else {
             (0, BTreeMap::new(), BTreeSet::new())
         };
-        let history = ket_daemon::range::History {
+        let history = ket_workspace::range::History {
             registry: &self.registry,
             tracks: &tracks,
             genesis: &genesis,
@@ -4618,19 +4987,21 @@ impl TenantManager {
             )));
         }
         let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
+        let genesis_root_hex = base_graph.merkle_root_hex();
         let excised = std::mem::take(&mut repo.track_state.excised_patch_ids);
         let mut mgr = TrackManager::new(base_graph);
         mgr.restore_persisted_state(std::mem::take(&mut repo.track_state));
         let base_track = mgr.default_proposal_base(req.base_track.as_deref());
+        let mixed_entries = self.load_repo_mixed_audit_entries(&ns, &repo)?;
         if let Some(inv) = repo.inventory.as_ref().filter(|i| {
             !i.goals.is_empty() || mgr.patch_catalog.values().any(|p| p.goal_id.is_some())
         }) {
-            let entries = self.load_repo_audit_entries(&ns, &repo)?;
-            let patches: Vec<_> = entries
+            let owned_patches: Vec<CausalPatch> = mixed_entries
                 .iter()
-                .filter(|e| !excised.contains(&e.patch.id))
-                .map(|e| &e.patch)
+                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                .filter(|p| !excised.contains(&p.id))
                 .collect();
+            let patches: Vec<&CausalPatch> = owned_patches.iter().collect();
             inv.guard_selection(&req.patch_ids, &base_track, &patches, &mgr.base_graph)
                 .map_err(TenantError::BadRequest)?;
         }
@@ -4649,6 +5020,15 @@ impl TenantManager {
                 key_registry.register_public_key(actor, pk);
             }
         }
+        for (actor, pk) in &repo.enrolled_keys {
+            if key_registry.get(actor).is_none() {
+                key_registry.register_public_key(actor, pk);
+            }
+        }
+        let repo_binding = ket_crypto::change_set::RepositoryBinding::from_genesis_root(
+            genesis_root_hex,
+        )
+        .map_err(|e| TenantError::Internal(e.to_string()))?;
         let mut derived_authors = BTreeSet::new();
         for pid in &req.patch_ids {
             if repo.restrictions.held.contains_key(pid) {
@@ -4671,15 +5051,62 @@ impl TenantManager {
                     "Signer and author disagree for patch '{pid}'"
                 )));
             }
-            let key = key_registry.get(signer_id).ok_or_else(|| {
-                TenantError::Unauthorized(format!(
-                    "Missing public key for patch signer '{signer_id}' of '{pid}'"
-                ))
-            })?;
-            if !verify_patch_signature(patch, key) {
-                return Err(TenantError::Unauthorized(format!(
-                    "Invalid ML-DSA-87 signature on patch '{pid}'"
-                )));
+            let v2_entry = mixed_entries
+                .iter()
+                .find(|entry| entry.is_v2() && entry.find_member(pid).is_some());
+            if let Some(entry) = v2_entry {
+                match entry {
+                    ket_crypto::change_set::AuditLogEntry::V2(v2) => {
+                        let signed = ket_crypto::change_set::SignedChangeSet {
+                            envelope: v2.envelope.clone(),
+                            members: v2.members.clone(),
+                        };
+                        let empty_cosigners = BTreeMap::new();
+                        ket_crypto::change_set::verify_atomic_change_set_crypto(
+                            &signed,
+                            &repo_binding,
+                            &key_registry,
+                            None,
+                            &empty_cosigners,
+                            false,
+                            None,
+                        )
+                        .map_err(|e| {
+                            TenantError::Unauthorized(format!(
+                                "Invalid ML-DSA-87 change-set envelope for patch '{pid}': {e}"
+                            ))
+                        })?;
+                    }
+                    ket_crypto::change_set::AuditLogEntry::V2Shredded(shredded) => {
+                        let empty_cosigners = BTreeMap::new();
+                        ket_crypto::change_set::verify_envelope_crypto(
+                            &shredded.envelope,
+                            &repo_binding,
+                            &key_registry,
+                            None,
+                            &empty_cosigners,
+                            false,
+                            None,
+                        )
+                        .map_err(|e| {
+                            TenantError::Unauthorized(format!(
+                                "Invalid ML-DSA-87 shredded change-set envelope for patch '{pid}': {e}"
+                            ))
+                        })?;
+                    }
+                    ket_crypto::change_set::AuditLogEntry::V1(_) => {}
+                }
+            } else {
+                let key = key_registry.get(signer_id).ok_or_else(|| {
+                    TenantError::Unauthorized(format!(
+                        "Missing public key for patch signer '{signer_id}' of '{pid}'"
+                    ))
+                })?;
+                if !verify_patch_signature(patch, key) {
+                    return Err(TenantError::Unauthorized(format!(
+                        "Invalid ML-DSA-87 signature on patch '{pid}'"
+                    )));
+                }
             }
             derived_authors.insert(patch.author.clone());
         }
@@ -4791,6 +5218,7 @@ impl TenantManager {
             )));
         }
 
+        let mixed_entries = self.load_repo_mixed_audit_entries(&ns, &repo)?;
         if let Some(inv) = repo.inventory.as_ref().filter(|i| {
             !i.goals.is_empty()
                 || repo
@@ -4799,12 +5227,12 @@ impl TenantManager {
                     .values()
                     .any(|p| p.goal_id.is_some())
         }) {
-            let entries = self.load_repo_audit_entries(&ns, &repo)?;
-            let patches: Vec<_> = entries
+            let owned_patches: Vec<CausalPatch> = mixed_entries
                 .iter()
-                .filter(|e| !repo.track_state.excised_patch_ids.contains(&e.patch.id))
-                .map(|e| &e.patch)
+                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                .filter(|p| !repo.track_state.excised_patch_ids.contains(&p.id))
                 .collect();
+            let patches: Vec<&CausalPatch> = owned_patches.iter().collect();
             inv.guard_selection(
                 &proposal.patch_ids,
                 &target_track,
@@ -5005,30 +5433,109 @@ impl TenantManager {
             format!("proposal-approve:{ns}:{}", req.approver_id),
             req.nonce.clone(),
         );
+        let key_alias_conflict = all_authors.iter().any(|author| {
+            repo.enrolled_keys
+                .get(author)
+                .or_else(|| {
+                    repo.inventory
+                        .as_ref()
+                        .and_then(|inv| inv.public_keys.get(author))
+                })
+                .is_some_and(|pk| pk == &approver_key.public_key_b64)
+        });
+        if key_alias_conflict {
+            let msg = format!(
+                "COSIGNER_KEY_ALIAS_FORBIDDEN: Approver '{}' shares signing key with a proposal author",
+                req.approver_id
+            );
+            self.record_security_denial("capability_escalation", &req.approver_id, &msg, Some(ns));
+            return Err(TenantError::Forbidden(msg));
+        }
+
+        let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
+        let genesis_root_hex = base_graph.merkle_root_hex();
         let workspace_id = hosted_workspace_id(&caller.org, &caller.repo);
         let patch_ids_digest = proposal.patch_ids_digest();
-        let payload = canonical_proposal_approval_payload(
-            &workspace_id,
-            slug,
-            &target_track,
-            &proposal.base_frontier,
-            &patch_ids_digest,
-            &req.approver_id,
-            cert_id.as_deref(),
-            &req.nonce,
-            req.timestamp,
-        )
-        .map_err(TenantError::Internal)?;
-        if !approver_key.verify_bytes(&payload, &req.approver_signature) {
-            self.record_security_denial(
-                "invalid_signature",
+
+        let (v3_selection_opt, has_v2) =
+            build_hosted_proposal_selection(&proposal.patch_ids, &mixed_entries, &repo.track_state.patch_catalog);
+        let mut verified_v3_meta: Option<(String, String, Option<String>, String)> = None;
+        if let Some(ref selection) = v3_selection_opt {
+            if let Ok(sel_digest) = ket_crypto::change_set::proposal_selection_digest(selection) {
+                if let Ok(repo_binding) =
+                    ket_crypto::change_set::RepositoryBinding::from_genesis_root(
+                        genesis_root_hex.clone(),
+                    )
+                {
+                    let cert_digest = effective_cert.map(ket_crypto::cert_digest_sha256);
+                    let v3_payload = ket_crypto::change_set::ProposalApprovalV3Payload {
+                        approver_cert_digest_sha256: cert_digest.clone(),
+                        approver_cert_id: cert_id.clone(),
+                        approver_id: req.approver_id.clone(),
+                        base_frontier: proposal.base_frontier.clone(),
+                        genesis_merkle_root_sha512: repo_binding.genesis_merkle_root_sha512.clone(),
+                        nonce: req.nonce.clone(),
+                        protocol_version: ket_crypto::change_set::PROPOSAL_APPROVAL_V3_VERSION,
+                        revision: proposal.revision.unwrap_or(1),
+                        selection_digest_sha512: sel_digest.clone(),
+                        slug: slug.to_string(),
+                        target_track: target_track.clone(),
+                        timestamp: req.timestamp,
+                        workspace_id: repo_binding.workspace_id.clone(),
+                    };
+                    if let Ok(v3_bytes) =
+                        ket_crypto::change_set::proposal_approval_v3_signing_payload(&v3_payload)
+                    {
+                        if approver_key.verify_bytes(&v3_bytes, &req.approver_signature) {
+                            let pk_sha512 =
+                                ket_crypto::change_set::public_key_sha512_hex(&approver_key)
+                                    .map_err(|e| TenantError::Internal(e.to_string()))?;
+                            verified_v3_meta = Some((
+                                repo_binding.workspace_id,
+                                sel_digest,
+                                cert_digest,
+                                pk_sha512,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if verified_v3_meta.is_none() {
+            if has_v2 {
+                self.record_security_denial(
+                    "invalid_signature",
+                    &req.approver_id,
+                    "invalid proposal approval v3 ML-DSA-87 signature",
+                    Some(ns),
+                );
+                return Err(TenantError::Unauthorized(
+                    "invalid proposal approval v3 ML-DSA-87 signature".into(),
+                ));
+            }
+            let payload = canonical_proposal_approval_payload(
+                &workspace_id,
+                slug,
+                &target_track,
+                &proposal.base_frontier,
+                &patch_ids_digest,
                 &req.approver_id,
-                "invalid proposal approval ML-DSA-87 signature",
-                Some(ns),
-            );
-            return Err(TenantError::Unauthorized(
-                "invalid proposal approval ML-DSA-87 signature".into(),
-            ));
+                cert_id.as_deref(),
+                &req.nonce,
+                req.timestamp,
+            )
+            .map_err(TenantError::Internal)?;
+            if !approver_key.verify_bytes(&payload, &req.approver_signature) {
+                self.record_security_denial(
+                    "invalid_signature",
+                    &req.approver_id,
+                    "invalid proposal approval ML-DSA-87 signature",
+                    Some(ns),
+                );
+                return Err(TenantError::Unauthorized(
+                    "invalid proposal approval ML-DSA-87 signature".into(),
+                ));
+            }
         }
 
         if !self.claim_nonce(nonce_key, req.timestamp, now)? {
@@ -5039,20 +5546,49 @@ impl TenantManager {
             self.record_security_denial("replay_attack", &req.approver_id, &msg, Some(ns));
             return Err(TenantError::Unauthorized(msg));
         }
-        let record = ProposalApprovalRecord {
-            workspace_id,
-            slug: slug.to_string(),
-            target_track: target_track.clone(),
-            base_frontier: proposal.base_frontier,
-            patch_ids_digest,
-            approver_id: req.approver_id.clone(),
-            cert_id,
-            nonce: req.nonce.clone(),
-            timestamp: req.timestamp,
-            signature: req.approver_signature.clone(),
+        let record = if let Some((v3_ws_id, sel_digest, cert_digest, pk_sha512)) = verified_v3_meta
+        {
+            ProposalApprovalRecord {
+                workspace_id: v3_ws_id,
+                slug: slug.to_string(),
+                target_track: target_track.clone(),
+                base_frontier: proposal.base_frontier,
+                patch_ids_digest,
+                approver_id: req.approver_id.clone(),
+                cert_id,
+                nonce: req.nonce.clone(),
+                timestamp: req.timestamp,
+                signature: req.approver_signature.clone(),
+                approval_version: Some(3),
+                revision: Some(proposal.revision.unwrap_or(1)),
+                genesis_merkle_root_sha512: Some(genesis_root_hex),
+                selection_digest_sha512: Some(sel_digest),
+                approver_cert_digest_sha256: cert_digest,
+                approver_public_key_sha512: Some(pk_sha512),
+                integration_context_digest_sha512: None,
+            }
+        } else {
+            ProposalApprovalRecord {
+                workspace_id,
+                slug: slug.to_string(),
+                target_track: target_track.clone(),
+                base_frontier: proposal.base_frontier,
+                patch_ids_digest,
+                approver_id: req.approver_id.clone(),
+                cert_id,
+                nonce: req.nonce.clone(),
+                timestamp: req.timestamp,
+                signature: req.approver_signature.clone(),
+                approval_version: Some(2),
+                revision: proposal.revision,
+                genesis_merkle_root_sha512: None,
+                selection_digest_sha512: None,
+                approver_cert_digest_sha256: None,
+                approver_public_key_sha512: None,
+                integration_context_digest_sha512: None,
+            }
         };
 
-        let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
         let excised = std::mem::take(&mut repo.track_state.excised_patch_ids);
         let mut mgr = TrackManager::new(base_graph);
         mgr.restore_persisted_state(std::mem::take(&mut repo.track_state));
@@ -5157,6 +5693,78 @@ impl TenantManager {
         Ok(root)
     }
 
+    fn compute_release_root_revoke_state(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        key_id: &str,
+    ) -> Result<(RepoRecord, ServerReleaseRootRevokePreview), TenantError> {
+        let ns = format!("{org_id}/{repo_name}");
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let root = repo
+            .release_trust_roots
+            .iter()
+            .find(|r| r.key_id == key_id)
+            .ok_or_else(|| {
+                TenantError::NotFound(format!("Release trust root '{key_id}' not found on '{ns}'"))
+            })?;
+        let attestation_count = repo
+            .release_attestations
+            .iter()
+            .filter(|a| a.key_id == key_id)
+            .count();
+        let canonical = json!({
+            "org": org_id,
+            "repo": repo_name,
+            "keyId": key_id,
+            "repoVersion": repo.version,
+            "orgPolicyDigest": sha256_canonical_json(&org.policy),
+            "repoOverrideDigest": sha256_canonical_json(&repo.repo_override),
+            "rootDigest": sha256_canonical_json(root),
+            "status": root.status,
+            "attestationCount": attestation_count,
+            "totalAttestations": repo.release_attestations.len(),
+        });
+        let plan_id = compute_server_plan_digest("server-release-root-revoke", &canonical);
+        let preview = ServerReleaseRootRevokePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            repo: repo_name.to_owned(),
+            key_id: key_id.to_owned(),
+            status: root.status,
+            algorithm: root.algorithm.clone(),
+            already_revoked: root.status == ReleaseTrustRootStatus::Revoked,
+            attestation_count,
+            repo_version: repo.version,
+        };
+        Ok((repo, preview))
+    }
+
+    /// Preview revoking a pinned [`ReleaseTrustRoot`] on `<org>/<repo>` without mutating state.
+    pub fn preview_revoke_release_trust_root(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        key_id: &str,
+    ) -> Result<ServerReleaseRootRevokePreview, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let lock = self.write_lock(&ns)?;
+        let _guard = lock.enter();
+        let (_, preview) = self.compute_release_root_revoke_state(org_id, repo_name, key_id)?;
+        Ok(preview)
+    }
+
     /// Revoke a pinned [`ReleaseTrustRoot`] on `<org>/<repo>`.
     pub fn revoke_release_trust_root(
         &self,
@@ -5164,15 +5772,29 @@ impl TenantManager {
         repo_name: &str,
         key_id: &str,
     ) -> Result<ReleaseTrustRoot, TenantError> {
+        self.revoke_release_trust_root_with_plan(org_id, repo_name, key_id, None)
+            .map(|(root, _)| root)
+    }
+
+    /// Revoke a pinned [`ReleaseTrustRoot`] on `<org>/<repo>`, atomically verifying
+    /// `expected_plan_id` against live repository and trust-root state when supplied.
+    pub fn revoke_release_trust_root_with_plan(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        key_id: &str,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(ReleaseTrustRoot, String), TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
         let ns = format!("{org_id}/{repo_name}");
         let lock = self.write_lock(&ns)?;
         let _guard = lock.enter();
-        let mut repo = self
-            .metadata
-            .get_repo(org_id, repo_name)?
-            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let (mut repo, preview) =
+            self.compute_release_root_revoke_state(org_id, repo_name, key_id)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server release-root revoke", supplied, &preview.plan_id)?;
+        }
         let expected_version = repo.version;
         let target = repo
             .release_trust_roots
@@ -5184,7 +5806,7 @@ impl TenantManager {
         target.status = ReleaseTrustRootStatus::Revoked;
         let updated = target.clone();
         let staged = vec![PendingRepoEvent::public(
-            ns,
+            ns.clone(),
             event_types::SECURITY_ACCESS_CHANGED,
             Some("admin".to_string()),
             None,
@@ -5193,17 +5815,30 @@ impl TenantManager {
                 "keyId": key_id,
             }),
         )];
-        let (_, committed) = self
-            .metadata
-            .compare_and_swap_repo_with_events(
-                expected_version,
-                repo,
-                staged,
-                self.outbox_retention(),
-            )
-            .map_err(map_storage_error)?;
+        let (_, committed) = match self.metadata.compare_and_swap_repo_with_events(
+            expected_version,
+            repo,
+            staged,
+            self.outbox_retention(),
+        ) {
+            Ok(res) => res,
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let fresh_plan = self
+                    .compute_release_root_revoke_state(org_id, repo_name, key_id)
+                    .map_or_else(|_| "unknown".to_owned(), |(_, p)| p.plan_id);
+                verify_server_plan(
+                    "server release-root revoke",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh_plan,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent metadata update on '{ns}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        };
         self.notify_committed_events(&committed);
-        Ok(updated)
+        Ok((updated, preview.plan_id))
     }
 
     /// Attach and verify an RFC 8554 / NIST SP 800-208 LMS/HSS release attestation to `<org>/<repo>`.
@@ -5947,7 +6582,7 @@ impl TenantManager {
             .split_once('/')
             .is_some_and(|(org, repo)| !org.is_empty() && !repo.is_empty())
         {
-            use ket_daemon::security::{signal, Context, Kind};
+            use ket_workspace::security::{signal, Context, Kind};
             let kind = match category {
                 "capability_escalation" if reason.contains("DeniedProtectedWitness") => {
                     Kind::ProtectedWitnessAttempt
@@ -6190,6 +6825,95 @@ impl TenantManager {
         }
         Ok(out)
     }
+
+    pub(super) fn load_repo_mixed_audit_entries(
+        &self,
+        ns: &str,
+        repo: &RepoRecord,
+    ) -> Result<Vec<ket_crypto::change_set::AuditLogEntry>, TenantError> {
+        let Some(ref inv) = repo.inventory else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(inv.audit.len());
+        for hash in &inv.audit {
+            let key = format!("{hash}.json");
+            let bytes = self.objects.get_object(ns, &key)?.ok_or_else(|| {
+                TenantError::Internal(format!("Missing audit object '{hash}' in '{ns}'"))
+            })?;
+            let entry = ket_crypto::change_set::parse_audit_log_object(&bytes)
+                .map_err(TenantError::Internal)?;
+            out.push(entry);
+        }
+        Ok(out)
+    }
+}
+
+pub(super) fn build_hosted_proposal_selection(
+    patch_ids: &[String],
+    mixed_entries: &[ket_crypto::change_set::AuditLogEntry],
+    catalog: &BTreeMap<String, CausalPatch>,
+) -> (Option<ket_crypto::change_set::ProposalSelection>, bool) {
+    if patch_ids.is_empty() {
+        return (None, false);
+    }
+    let mut v2_meta: BTreeMap<String, (String, u32, String)> = BTreeMap::new();
+    for entry in mixed_entries {
+        match entry {
+            ket_crypto::change_set::AuditLogEntry::V2(v2) => {
+                for (idx, m) in v2.members.iter().enumerate() {
+                    if let Ok(d) = ket_crypto::change_set::member_patch_digest_hex(m) {
+                        v2_meta.insert(
+                            m.patch_id.clone(),
+                            (v2.envelope.change_set_id.clone(), idx as u32, d),
+                        );
+                    }
+                }
+            }
+            ket_crypto::change_set::AuditLogEntry::V2Shredded(shredded) => {
+                for (idx, m) in &shredded.retained_members {
+                    if let Ok(d) = ket_crypto::change_set::member_patch_digest_hex(m) {
+                        v2_meta.insert(
+                            m.patch_id.clone(),
+                            (shredded.envelope.change_set_id.clone(), *idx, d),
+                        );
+                    }
+                }
+            }
+            ket_crypto::change_set::AuditLogEntry::V1(_) => {}
+        }
+    }
+    let mut has_v2 = false;
+    let mut members = Vec::with_capacity(patch_ids.len());
+    for pid in patch_ids {
+        if let Some((cs_id, member_index, patch_digest_sha512)) = v2_meta.get(pid) {
+            has_v2 = true;
+            members.push(ket_crypto::change_set::ProposalSelectionMember {
+                change_set_id: cs_id.clone(),
+                member_index: *member_index,
+                patch_digest_sha512: patch_digest_sha512.clone(),
+                patch_id: pid.clone(),
+            });
+        } else if let Some(patch) = catalog.get(pid) {
+            let Ok(patch_digest_sha512) = ket_crypto::patch_digest_sha512(patch) else {
+                return (None, has_v2);
+            };
+            members.push(ket_crypto::change_set::ProposalSelectionMember {
+                change_set_id: format!("v1:{pid}"),
+                member_index: 0,
+                patch_digest_sha512,
+                patch_id: pid.clone(),
+            });
+        } else {
+            return (None, has_v2);
+        }
+    }
+    (
+        Some(ket_crypto::change_set::ProposalSelection {
+            members,
+            protocol_version: ket_crypto::change_set::PROTOCOL_VERSION,
+        }),
+        has_v2,
+    )
 }
 
 fn map_storage_error(err: StorageError) -> TenantError {
@@ -6677,22 +7401,22 @@ impl ChunkResolver for ObjectStoreChunkResolver<'_> {
     }
 }
 
-impl ket_daemon::security::SecuritySink for RepoEventHub {
+impl ket_workspace::security::SecuritySink for RepoEventHub {
     fn emit(
         &self,
-        kind: ket_daemon::security::Kind,
+        kind: ket_workspace::security::Kind,
         actor: Option<String>,
-        context: &ket_daemon::security::Context,
+        context: &ket_workspace::security::Context,
         detail: &'static str,
     ) {
-        let (name, payload) = ket_daemon::security::signal(kind, context, detail);
+        let (name, payload) = ket_workspace::security::signal(kind, context, detail);
         self.publish_scoped(name, actor, None, payload, RepoEventScope::default());
     }
 }
 
 impl TenantManager {
-    pub fn security_forwarder(&self, caller: &TenantCaller) -> ket_daemon::security::Forwarder {
-        ket_daemon::security::Forwarder(Some(
+    pub fn security_forwarder(&self, caller: &TenantCaller) -> ket_workspace::security::Forwarder {
+        ket_workspace::security::Forwarder(Some(
             self.repo_event_hub(&format!("{}/{}", caller.org, caller.repo)),
         ))
     }
@@ -6815,7 +7539,7 @@ impl TenantManager {
         let prepare = args["prepareOnly"] == true;
         let (nonce, timestamp) = if prepare {
             (
-                ket_daemon::workspace::generate_action_nonce().map_err(TenantError::Internal)?,
+                ket_workspace::workspace::generate_action_nonce().map_err(TenantError::Internal)?,
                 now,
             )
         } else {
@@ -6888,7 +7612,7 @@ impl TenantManager {
             let genesis = self.load_repo_genesis_graph(&ns, &repo)?;
             let entries = self.load_repo_audit_entries(&ns, &repo)?;
             let part = ket_crypto::partition_entries_for_excision(Some(&genesis), &entries, id);
-            ket_daemon::security::preview(
+            ket_workspace::security::preview(
                 &part,
                 &repo.track_state.tracks,
                 &repo.track_state.proposals,
@@ -6910,9 +7634,9 @@ impl TenantManager {
             json!({"ok":true,"target":target})
         };
         if !preview {
-            let (name, payload) = ket_daemon::security::signal(
-                ket_daemon::security::Kind::Response,
-                &ket_daemon::security::Context {
+            let (name, payload) = ket_workspace::security::signal(
+                ket_workspace::security::Kind::Response,
+                &ket_workspace::security::Context {
                     frontier_id: Some(frontier),
                     ..Default::default()
                 },

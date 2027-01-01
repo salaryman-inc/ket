@@ -830,8 +830,24 @@ fn protects_in_flight_edit_and_shutdown_while_dormant_does_not_wake() {
         serde_json::from_str(edit_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(payload["ok"], true);
 
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let report = daemon.lifecycle_report();
+        if report.active_requests == 0 && report.active_writes == 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{report:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
     clock.advance(Duration::from_secs(15));
-    assert!(daemon.poll_lifecycle().unloaded);
+    loop {
+        let evaluation = daemon.poll_lifecycle();
+        if evaluation.unloaded || daemon.residency_state() == WorkspaceResidencyState::Dormant {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{evaluation:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(daemon.residency_state(), WorkspaceResidencyState::Dormant);
 
     assert_eq!(post_stop(&daemon), 204);

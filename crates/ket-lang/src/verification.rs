@@ -160,7 +160,9 @@ pub(crate) fn resolve_project_dir(source: &Path, markers: &[&str]) -> PathBuf {
     source
         .ancestors()
         .find(|dir| {
-            markers.iter().any(|marker| dir.join(marker).exists()) || dir.join(".git").exists()
+            markers.iter().any(|marker| dir.join(marker).exists())
+                || dir.join(".git").exists()
+                || dir.join(".ket").exists()
         })
         .filter(|dir| markers.iter().any(|marker| dir.join(marker).exists()))
         .unwrap_or(source)

@@ -362,6 +362,40 @@ fn atomic_outbox_rollback_publishes_nothing_across_all_backends() {
         assert!(!revoked, "{label}");
         assert!(rev_events.is_empty(), "{label}");
 
+        let snapshot = ket_server::TenantTokenRecord {
+            token_sha256: "a".repeat(64),
+            token_id: "token1".into(),
+            org: "acme".into(),
+            repo: "svc".into(),
+            actor_id: "alice".into(),
+            can_write: true,
+            can_manage_policy: false,
+            created_at: 1,
+            expires_at: None,
+            revoked: false,
+            revoked_at: None,
+        };
+        store.register_tenant_token(snapshot.clone()).unwrap();
+        assert!(store.revoke_tenant_token("acme", "svc", "token1", 2).unwrap());
+        let stale = store.revoke_tenant_token_if_current(
+            "acme",
+            "svc",
+            "token1",
+            Some(&snapshot),
+            3,
+            vec![PendingRepoEvent::public(
+                "acme/svc",
+                event_types::SECURITY_ACCESS_CHANGED,
+                Some("admin".into()),
+                None,
+                json!({"action": "token_revoked"}),
+            )],
+            OutboxRetention::default(),
+        );
+        assert!(matches!(stale, Err(StorageError::Conflict(_))), "{label}");
+        let current = store.find_tenant_token(&snapshot.token_sha256).unwrap().unwrap();
+        assert_eq!(current.revoked_at, Some(2), "{label}");
+
         let (window, events) = store.read_repo_events_after("acme", "svc", 0, 64).unwrap();
         assert_eq!(window.latest_seq, 1, "{label}");
         assert_eq!(events.len(), 1, "{label}");

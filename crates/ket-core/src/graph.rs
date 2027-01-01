@@ -1227,6 +1227,11 @@ pub trait GraphIndexBacking: std::fmt::Debug + Send + Sync {
     fn all_modules(&self) -> Result<Vec<ModuleName>, String>;
     /// Return lightweight node metadata without decoding the full node body.
     fn get_node_meta(&self, node_id: &str) -> Result<Option<Arc<SemanticNodeMeta>>, String>;
+    /// Optionally return the backing metadata block index containing `node_id` without decoding
+    /// the block, enabling pre-load metadata-block traversal budgets.
+    fn meta_block_id(&self, _node_id: &str) -> Option<usize> {
+        None
+    }
     /// Return all base node IDs whose normalized effective file path equals `file_path`.
     fn file_node_ids(&self, file_path: &str) -> Result<Vec<NodeId>, String>;
     /// Return all normalized effective file paths in the immutable base graph.
@@ -2042,6 +2047,11 @@ impl SemanticGraph {
         self.nodes.merkle_root_hex()
     }
 
+    /// Build a bounded `O(log_16 N)` cryptographic Merkle inclusion proof for `node_id`.
+    pub fn prove_node_inclusion(&self, node_id: &str) -> Option<crate::merkle::MerkleInclusionProof> {
+        self.nodes.prove_key(node_id)
+    }
+
     /// Insert or replace a node while maintaining persistent module, symbol-name,
     /// and reverse-edge indexes in `O(deg(v) log_16 N)`.
     pub fn upsert_node(&mut self, node: SemanticNode) {
@@ -2115,9 +2125,71 @@ impl SemanticGraph {
         removed
     }
 
+    /// Remove a node from this graph snapshot without recording a tombstone or transferring
+    /// module source layout to siblings, for mirror synchronization across snapshots.
+    pub fn evict_node(&mut self, id: &str) -> bool {
+        let kh = MerkleNodeMap::<SemanticNode>::key_hash(id);
+        let Some(old) = self.nodes.get_arc_with_hash(id, &kh) else {
+            return false;
+        };
+        self.unindex_node(&old);
+        self.nodes.remove_with_hash(id, &kh)
+    }
+
     /// Returns `true` if `id` was previously removed and reserved as a tombstone.
     pub fn is_tombstoned(&self, id: &str) -> bool {
         self.tombstones.get(id).is_some()
+    }
+
+    /// Returns `true` when this graph snapshot contains at least one tombstoned node ID.
+    pub const fn has_tombstones(&self) -> bool {
+        !self.tombstones.is_empty()
+    }
+
+    /// Collect all tombstoned node IDs in sorted order.
+    pub fn tombstone_ids(&self) -> BTreeSet<String> {
+        self.tombstones.keys_sorted()
+    }
+
+    /// Record a tombstone for `id` in this graph snapshot without mutating live nodes.
+    pub fn mark_tombstone(&mut self, id: &str) {
+        self.tombstones.mutate_entry(id, |slot| {
+            if slot.is_none() {
+                *slot = Some(Arc::new(None));
+            }
+        });
+    }
+
+    /// Remove any tombstone entry for `id` from this graph snapshot.
+    pub fn clear_tombstone(&mut self, id: &str) {
+        self.tombstones.mutate_entry(id, |slot| *slot = None);
+    }
+
+    /// Share the tombstone set from `other` into this graph snapshot in `O(1)`.
+    pub fn copy_tombstones_from(&mut self, other: &Self) {
+        self.tombstones = other.tombstones.clone();
+    }
+
+    /// Compute sorted `(added, removed)` tombstone IDs when transitioning from `self` to `other`.
+    pub fn diff_tombstones(&self, other: &Self) -> (Vec<String>, Vec<String>) {
+        if self.tombstones.same_root(&other.tombstones) {
+            return (Vec::new(), Vec::new());
+        }
+        let mut added = Vec::new();
+        other.tombstones.visit_keys(|id| {
+            if self.tombstones.get(id).is_none() {
+                added.push(id.to_owned());
+            }
+        });
+        let mut removed = Vec::new();
+        self.tombstones.visit_keys(|id| {
+            if other.tombstones.get(id).is_none() {
+                removed.push(id.to_owned());
+            }
+        });
+        added.sort();
+        removed.sort();
+        (added, removed)
     }
 
     pub(crate) fn reserve_migration_id(&mut self, id: &str, digest: &str) {
@@ -2154,21 +2226,31 @@ impl SemanticGraph {
         }
     }
 
+    /// Compute the deterministic candidate `NodeId` for `(prefix, module, name, attempt)`.
+    pub fn deterministic_id_candidate(
+        prefix: &str,
+        module: &str,
+        name: &str,
+        attempt: u64,
+    ) -> NodeId {
+        let mut hasher = Sha384::new();
+        hasher.update(prefix.as_bytes());
+        hasher.update(b"::");
+        hasher.update(module.as_bytes());
+        hasher.update(b"::");
+        hasher.update(name.as_bytes());
+        hasher.update(b"::");
+        hasher.update(attempt.to_be_bytes());
+        let digest = hex::encode(hasher.finalize());
+        format!("{prefix}_{}", &digest[..12])
+    }
+
     /// Deterministically derive the first unused, non-tombstoned node ID for `(prefix, module, name)`
     /// against this graph snapshot so `prepareOnly` and signed submission produce identical new IDs.
     pub fn allocate_deterministic_id(&self, prefix: &str, module: &str, name: &str) -> NodeId {
         let mut attempt: u64 = 0;
         loop {
-            let mut hasher = Sha384::new();
-            hasher.update(prefix.as_bytes());
-            hasher.update(b"::");
-            hasher.update(module.as_bytes());
-            hasher.update(b"::");
-            hasher.update(name.as_bytes());
-            hasher.update(b"::");
-            hasher.update(attempt.to_be_bytes());
-            let digest = hex::encode(hasher.finalize());
-            let candidate = format!("{prefix}_{}", &digest[..12]);
+            let candidate = Self::deterministic_id_candidate(prefix, module, name, attempt);
             if !self.nodes.contains_key(&candidate) && !self.is_tombstoned(&candidate) {
                 return candidate;
             }
@@ -2857,6 +2939,32 @@ impl SemanticGraph {
         files.into_iter().collect()
     }
 
+    /// Return sorted node IDs belonging to `module` without decoding metadata blocks when
+    /// file-backed.
+    pub fn get_node_ids_by_module(&self, module: &str) -> Vec<NodeId> {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.module_ids(module) {
+                return ids.into_iter().collect();
+            }
+        }
+        self.by_module_index()
+            .get(module)
+            .map_or_else(Vec::new, |ids| ids.keys_sorted().into_iter().collect())
+    }
+
+    /// Return the number of live nodes belonging to `module` without decoding metadata blocks
+    /// when file-backed.
+    pub fn module_node_count(&self, module: &str) -> usize {
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.module_ids(module) {
+                return ids.len();
+            }
+        }
+        self.by_module_index()
+            .get(module)
+            .map_or(0, PersistentSet::len)
+    }
+
     /// Return lightweight metadata for all nodes belonging to `module` in sorted ID order
     /// without decoding heavy node bodies when file-backed.
     pub fn get_node_metas_by_module(&self, module: &str) -> Vec<Arc<SemanticNodeMeta>> {
@@ -2880,6 +2988,48 @@ impl SemanticGraph {
                 out.push(m);
             }
         });
+        out
+    }
+
+    /// Return the backing metadata block index containing `id` when file-backed and not
+    /// overridden by an in-memory overlay entry, without decoding the block.
+    pub fn meta_block_id(&self, id: &str) -> Option<usize> {
+        if self.nodes.get_overlay_entry(id).is_some() {
+            return None;
+        }
+        self.index_backing
+            .as_ref()
+            .and_then(|backed| backed.backing.meta_block_id(id))
+    }
+
+    /// Return sorted node IDs whose normalized effective file path equals `file_path` without
+    /// decoding metadata blocks when file-backed.
+    pub fn get_node_ids_by_file(&self, file_path: &str) -> Vec<NodeId> {
+        let norm = crate::types::normalize_rel_path_str(file_path);
+        if let Some(ref backed) = self.index_backing {
+            if let Ok(ids) = backed.file_ids(&norm) {
+                return ids.into_iter().collect();
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(name_ids) = self.by_name_index().get(&norm) {
+            name_ids.visit_keys_sorted(|id| {
+                if let Some(node) = self.nodes.get(id) {
+                    if effective_file_path_for_node(node).as_deref() == Some(norm.as_str()) {
+                        out.push(node.id.clone());
+                    }
+                }
+            });
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        for node in self.nodes.values() {
+            if effective_file_path_for_node(node).as_deref() == Some(norm.as_str()) {
+                out.push(node.id.clone());
+            }
+        }
+        out.sort();
         out
     }
 
@@ -3012,6 +3162,18 @@ impl SemanticGraph {
         name: &str,
     ) -> Option<Arc<SemanticNodeMeta>> {
         if let Some(ref backed) = self.index_backing {
+            if module == "__assets__" {
+                if let Ok(name_ids) = backed.name_ids(name) {
+                    for id in name_ids {
+                        if let Some(m) = self.get_node_meta(&id) {
+                            if m.module == module && m.name == name {
+                                return Some(m);
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
             if let Ok(mod_ids) = backed.module_ids(module) {
                 if mod_ids.len() <= 64 {
                     for id in mod_ids {
