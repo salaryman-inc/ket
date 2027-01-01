@@ -3282,7 +3282,7 @@ impl TenantManager {
                 let mut ids: HashSet<String> =
                     prev_inv.frontier_tips.values().flatten().cloned().collect();
                 for rec in &prev_inv.excision_records {
-                    ids.extend(rec.excised_patch_ids.iter().cloned());
+                    ids.extend(rec.all_removed_patch_ids());
                 }
                 let reload_bytes = hydrated_prev.baseline_memory_bytes().1;
                 let elapsed_us = t_reload.elapsed().as_micros() as u64;
@@ -3338,7 +3338,7 @@ impl TenantManager {
                 .inventory
                 .excision_records
                 .iter()
-                .flat_map(|r| r.excised_patch_ids.iter().cloned())
+                .flat_map(ket_workspace::remote::ExcisionSyncRecord::all_removed_patch_ids)
                 .collect();
 
             let mut iter = new_entries
@@ -3537,7 +3537,7 @@ impl TenantManager {
                             .inventory
                             .excision_records
                             .iter()
-                            .any(|r| r.excised_patch_ids.contains(&entry.patch.id));
+                            .any(|r| r.removes_patch(&entry.patch.id));
                         if crl_entry.excise_history && !covered_by_excision {
                             let msg = format!(
                                 "Historical patch '{}' involving excised actor '{revoked}' requires excision",
@@ -4742,7 +4742,7 @@ impl TenantManager {
                 latest_graph = self.hydrate_checkpoint_graph(&ns, &cp)?;
             }
             for record in &inv.excision_records {
-                excised.extend(record.excised_patch_ids.iter().cloned());
+                excised.extend(record.all_removed_patch_ids());
             }
             (cp.frontier_index, inv.frontier_tips, inv.opaque_path_hashes)
         } else {

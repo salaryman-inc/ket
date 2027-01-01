@@ -1389,6 +1389,7 @@ fn ketkeep_preserves_signed_excision_across_full_and_partial_replicas() {
         nonce: "exc-mallory-1".into(),
         timestamp: now,
         signature: exc_sig,
+        ..Default::default()
     };
 
     let mut rebuilt = ket_core::KetRepo::new(ws.genesis_graph.clone(), vec![]);

@@ -288,13 +288,24 @@ impl KetWorkspaceServer {
         }
         let mut rebuilt = KetRepo::new(self.genesis_graph.clone(), vec![]);
         let mut removed = vec![id.to_owned()];
-        let entries: std::collections::BTreeMap<_, _> = self
-            .log
-            .entries
+        let all_audit = self.audit_entries()?;
+        let ordered_patches: Vec<(usize, ket_core::CausalPatch)> = all_audit
             .iter()
-            .map(|entry| (entry.patch.id.as_str(), entry))
+            .flat_map(|entry| {
+                let idx = entry.index();
+                entry
+                    .causal_patches()
+                    .into_iter()
+                    .map(move |patch| (idx, patch))
+            })
             .collect();
-        let target = entries.get(id).ok_or("Missing probe target")?.index;
+        let total_patches = ordered_patches.len();
+        let entries: std::collections::BTreeMap<&str, (usize, &ket_core::CausalPatch)> =
+            ordered_patches
+                .iter()
+                .map(|(idx, patch)| (patch.id.as_str(), (*idx, patch)))
+                .collect();
+        let target = entries.get(id).ok_or("Missing probe target")?.0;
         for index in 1..=self.repo.frontier_index {
             let tips = self.repo.tip_patch_ids_at(&format!("F{index}"));
             let mut kept_patches = vec![];
@@ -303,18 +314,18 @@ impl KetWorkspaceServer {
                 if pid == id || self.excised_patch_ids.contains(&pid) {
                     continue;
                 }
-                let entry = entries
+                let &(entry_index, patch) = entries
                     .get(pid.as_str())
                     .ok_or_else(|| format!("Unknown patch {pid} in frontier history"))?;
-                let trial = apply_patch_set(&trial_graph, std::slice::from_ref(&entry.patch));
+                let trial = apply_patch_set(&trial_graph, std::slice::from_ref(patch));
                 if !trial.structural_conflicts.is_empty()
                     || !trial.superpositions.is_empty()
                     || !trial.causal_conflicts.is_empty()
                 {
-                    if !self.tentative(&pid) || entry.index < target {
+                    if !self.tentative(&pid) || entry_index < target {
                         return Err(format!(
                             "Failed to replay committed patch {}: {} structural, {} superpositions, {} causal conflicts",
-                            entry.patch.id,
+                            patch.id,
                             trial.structural_conflicts.len(),
                             trial.superpositions.len(),
                             trial.causal_conflicts.len()
@@ -323,7 +334,7 @@ impl KetWorkspaceServer {
                     removed.push(pid);
                 } else {
                     trial_graph = trial.graph;
-                    kept_patches.push(entry.patch.clone());
+                    kept_patches.push(patch.clone());
                 }
             }
             if !kept_patches.is_empty() {
@@ -331,7 +342,7 @@ impl KetWorkspaceServer {
             }
         }
         if rebuilt.landed_patches.len() + removed.len() + self.excised_patch_ids.len()
-            != self.log.entries.len()
+            != total_patches
         {
             return Err("Incomplete frontier history, refusing Loop-2 rollback".into());
         }
