@@ -1328,7 +1328,7 @@ fn ketkeep_preserves_signed_excision_across_full_and_partial_replicas() {
             &ws.repo.frontier_id(),
             vec![],
             &other_id,
-            "export function otherFn(): number { return 666; }",
+            "export function otherFn(): number { return 666120497318562; }",
             false,
         )],
         None,
@@ -1436,7 +1436,7 @@ fn ketkeep_preserves_signed_excision_across_full_and_partial_replicas() {
         .get_node(&other_id)
         .unwrap()
         .body
-        .contains("666"));
+        .contains("666120497318562"));
 
     let trusted_keys = BTreeMap::from([("alice".into(), alice.public_key_b64.clone())]);
     let trusted_cas = BTreeMap::from([(ca_kp.actor_id.clone(), ca_kp.public_only())]);
@@ -1457,7 +1457,7 @@ fn ketkeep_preserves_signed_excision_across_full_and_partial_replicas() {
     let raw = serde_json::to_string(&partial_resp).unwrap();
     assert!(raw.contains("p_alice_clean"));
     assert!(!raw.contains("p_mallory_bad"));
-    assert!(!raw.contains("666"));
+    assert!(!raw.contains("666120497318562"));
     assert_eq!(verified.excision_epoch, 1);
 
     drop(server);

@@ -382,9 +382,8 @@ async fn check_edit(
 }
 
 async fn sync(State(state): State<Shared>) -> Response {
-    let result: Result<Option<String>, String> = state
-        .write(|ws| ws.with_snapshot(|ws| ws.revision_id().map(Some)))
-        .await;
+    let result: Result<Option<String>, String> =
+        state.query(|ws| ws.revision_id().map(Some)).await;
     ipc_result_response(result)
 }
 
@@ -392,10 +391,7 @@ async fn range_diff(
     State(state): State<Shared>,
     Query(query): Query<ket_core::diff::DiffQuery>,
 ) -> Response {
-    match state
-        .write(move |ws| ws.with_snapshot(|ws| ws.range_diff(&query)))
-        .await
-    {
+    match state.query(move |ws| ws.range_diff(&query)).await {
         Ok(diff) => Json(diff).into_response(),
         Err(err) => {
             let typed = WorkspaceError::from_legacy_message(err);

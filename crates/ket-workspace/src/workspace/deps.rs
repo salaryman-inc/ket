@@ -446,28 +446,97 @@ impl KetWorkspaceServer {
             .is_some_and(|(_, p)| p.policy.allow_new_network_effect)
     }
 
+    /// Capture an immutable, revision-consistent snapshot for dependency inspection/sync
+    /// under a brief `.ket/lock`, releasing the lock before slow working-copy ingestion or
+    /// package-manager installation runs.
+    pub fn prepare_dependencies_snapshot(&mut self) -> Result<DependenciesSnapshot, String> {
+        let _lock = if self.read_only {
+            None
+        } else {
+            Some(self.lock_current()?)
+        };
+        Ok(DependenciesSnapshot {
+            registry: std::sync::Arc::clone(&self.registry),
+            graph: self.repo.graph.clone(),
+            store_root: self.store_root.clone(),
+            deps: self.deps.clone(),
+            local_deps_allowed: self.local_deps_allowed(None),
+        })
+    }
+
+    /// Inspect the current Frontier and working copy (optionally installing dependencies)
+    /// without holding `.ket/lock` across working-tree ingestion or package managers.
+    pub fn dependencies_detached(
+        &mut self,
+        dir: &Path,
+        sync: bool,
+        frontier: bool,
+    ) -> Result<Value, String> {
+        let snapshot = self.prepare_dependencies_snapshot()?;
+        snapshot.execute(dir, sync, frontier)
+    }
+
     /// Inspect the current Frontier and working copy, optionally installing the selected snapshot.
     pub fn dependencies(&self, dir: &Path, sync: bool, frontier: bool) -> Result<Value, String> {
+        DependenciesSnapshot {
+            registry: std::sync::Arc::clone(&self.registry),
+            graph: self.repo.graph.clone(),
+            store_root: self.store_root.clone(),
+            deps: self.deps.clone(),
+            local_deps_allowed: self.local_deps_allowed(None),
+        }
+        .execute(dir, sync, frontier)
+    }
+}
+
+/// Immutable, revision-consistent snapshot used to inspect or sync local dependencies
+/// completely outside `.ket/lock` and workspace mutexes.
+#[derive(Clone)]
+pub struct DependenciesSnapshot {
+    registry: std::sync::Arc<ket_lang::LanguageRegistry>,
+    graph: SemanticGraph,
+    store_root: PathBuf,
+    deps: Dependencies,
+    local_deps_allowed: bool,
+}
+
+impl std::fmt::Debug for DependenciesSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DependenciesSnapshot")
+            .field("store_root", &self.store_root)
+            .field("local_deps_allowed", &self.local_deps_allowed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DependenciesSnapshot {
+    /// Run dependency inspection and optional installation without holding `.ket/lock`.
+    pub fn execute(self, dir: &Path, sync: bool, frontier: bool) -> Result<Value, String> {
+        let chunk_store = if sync {
+            Some(ket_lang::ChunkStore::open(&self.store_root)?)
+        } else {
+            None
+        };
         let working = self
             .registry
             .ingest_polyglot_repo_with_store(
                 dir,
-                sync.then(|| self.object_store.chunk_store()),
+                chunk_store.as_ref(),
                 &ket_lang::StorageCodecRegistry::default(),
             )?
             .graph
             .with_store_root(&self.store_root);
-        let current = self.deps.wanted(&self.repo.graph);
+        let current = self.deps.wanted(&self.graph);
         let local = self.deps.wanted(&working);
         let (graph, wanted) = if frontier {
-            (&self.repo.graph, &current)
+            (&self.graph, &current)
         } else {
             (&working, &local)
         };
         let previous = self.deps.state()?;
         let state = if sync {
             self.deps
-                .sync(graph, wanted, true, self.local_deps_allowed(None))?
+                .sync(graph, wanted, true, self.local_deps_allowed)?
         } else {
             previous
         };
