@@ -161,58 +161,61 @@ enum Action {
     },
 }
 
+#[derive(clap::Args)]
+struct SyncEnrollArgs {
+    /// Configured HTTP(S) remote name (for example `origin`)
+    remote: String,
+    /// Explicit opt-in to automatic submission of queued signed proposals (default off)
+    #[arg(long)]
+    auto_publish: bool,
+    /// Explicit opt-in to updating untouched working files in `--lens-dir` after clean pulls (default off)
+    #[arg(long)]
+    update_working_files: bool,
+    /// Lens working directory updated only when `--update-working-files` is set
+    #[arg(long)]
+    lens_dir: Option<PathBuf>,
+    /// Resolve bearer token from named environment variable (for example `KET_REMOTE_TOKEN`)
+    #[arg(long)]
+    token_env: Option<String>,
+    /// Resolve bearer token (or JSON with `expiresAtUnix`) from a private `0600` file
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+    /// Resolve short-lived ML-DSA-87 certificate JSON file for remote authentication
+    #[arg(long)]
+    cert: Option<PathBuf>,
+    /// Resolve ML-DSA-87 subject key JSON file paired with `--cert`
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// Optional delegation certificate chain JSON array file paired with `--cert`
+    #[arg(long)]
+    cert_chain: Option<PathBuf>,
+    /// Use no remote credentials (anonymous local/test endpoint only)
+    #[arg(long)]
+    no_auth: bool,
+    /// Maximum consecutive retry attempts before entering bounded pause
+    #[arg(long)]
+    max_retries: Option<u32>,
+    /// Initial exponential retry backoff in milliseconds
+    #[arg(long)]
+    initial_backoff_ms: Option<u64>,
+    /// Maximum exponential retry backoff in milliseconds
+    #[arg(long)]
+    max_backoff_ms: Option<u64>,
+    /// Periodic freshness reconciliation interval in milliseconds
+    #[arg(long)]
+    poll_interval_ms: Option<u64>,
+    /// Disable SSE `/events` subscription and rely only on periodic `/sync/refs` reconciliation
+    #[arg(long)]
+    no_sse: bool,
+    /// Allow plaintext `http://` for non-loopback remotes (dev/test only)
+    #[arg(long)]
+    allow_insecure_http: bool,
+}
+
 #[derive(clap::Subcommand)]
 enum SyncAction {
     /// Explicitly enroll one repository and `KetKeep` remote pair for background synchronization
-    Enroll {
-        /// Configured HTTP(S) remote name (for example `origin`)
-        remote: String,
-        /// Explicit opt-in to automatic submission of queued signed proposals (default off)
-        #[arg(long)]
-        auto_publish: bool,
-        /// Explicit opt-in to updating untouched working files in `--lens-dir` after clean pulls (default off)
-        #[arg(long)]
-        update_working_files: bool,
-        /// Lens working directory updated only when `--update-working-files` is set
-        #[arg(long)]
-        lens_dir: Option<PathBuf>,
-        /// Resolve bearer token from named environment variable (for example `KET_REMOTE_TOKEN`)
-        #[arg(long)]
-        token_env: Option<String>,
-        /// Resolve bearer token (or JSON with `expiresAtUnix`) from a private `0600` file
-        #[arg(long)]
-        token_file: Option<PathBuf>,
-        /// Resolve short-lived ML-DSA-87 certificate JSON file for remote authentication
-        #[arg(long)]
-        cert: Option<PathBuf>,
-        /// Resolve ML-DSA-87 subject key JSON file paired with `--cert`
-        #[arg(long)]
-        key: Option<PathBuf>,
-        /// Optional delegation certificate chain JSON array file paired with `--cert`
-        #[arg(long)]
-        cert_chain: Option<PathBuf>,
-        /// Use no remote credentials (anonymous local/test endpoint only)
-        #[arg(long)]
-        no_auth: bool,
-        /// Maximum consecutive retry attempts before entering bounded pause
-        #[arg(long)]
-        max_retries: Option<u32>,
-        /// Initial exponential retry backoff in milliseconds
-        #[arg(long)]
-        initial_backoff_ms: Option<u64>,
-        /// Maximum exponential retry backoff in milliseconds
-        #[arg(long)]
-        max_backoff_ms: Option<u64>,
-        /// Periodic freshness reconciliation interval in milliseconds
-        #[arg(long)]
-        poll_interval_ms: Option<u64>,
-        /// Disable SSE `/events` subscription and rely only on periodic `/sync/refs` reconciliation
-        #[arg(long)]
-        no_sse: bool,
-        /// Allow plaintext `http://` for non-loopback remotes (dev/test only)
-        #[arg(long)]
-        allow_insecure_http: bool,
-    },
+    Enroll(Box<SyncEnrollArgs>),
     /// Disable background synchronization for a repository remote and stop active connections
     Disable {
         /// Configured remote name to unenroll/disable
@@ -2306,24 +2309,25 @@ fn require_per_user_service_for_sync(
 
 fn run_sync_action(action: SyncAction) -> Result<(), String> {
     match action {
-        SyncAction::Enroll {
-            remote,
-            auto_publish,
-            update_working_files,
-            lens_dir,
-            token_env,
-            token_file,
-            cert,
-            key,
-            cert_chain,
-            no_auth,
-            max_retries,
-            initial_backoff_ms,
-            max_backoff_ms,
-            poll_interval_ms,
-            no_sse,
-            allow_insecure_http,
-        } => {
+        SyncAction::Enroll(args) => {
+            let SyncEnrollArgs {
+                remote,
+                auto_publish,
+                update_working_files,
+                lens_dir,
+                token_env,
+                token_file,
+                cert,
+                key,
+                cert_chain,
+                no_auth,
+                max_retries,
+                initial_backoff_ms,
+                max_backoff_ms,
+                poll_interval_ms,
+                no_sse,
+                allow_insecure_http,
+            } = *args;
             let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
             let store_root = store.as_deref().unwrap_or(&src);
             let (client, canonical_store, signer) = require_per_user_service_for_sync(store_root)?;
