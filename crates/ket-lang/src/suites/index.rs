@@ -389,6 +389,13 @@ impl WitnessIndex {
         }
     }
 
+    /// Attach a shared workspace cache pool to file-backed witness block caches.
+    pub fn attach_cache_pool(&self, pool: &Arc<ket_core::WorkspaceCachePool>) {
+        if let Some(ref backed) = self.backed {
+            backed.attach_cache_pool(pool);
+        }
+    }
+
     /// Invalidate all evictable block caches owned by a file-backed witness index.
     pub fn invalidate_caches(&self) {
         if let Some(ref backed) = self.backed {

@@ -917,31 +917,99 @@ impl SemanticNodeMeta {
         )
     }
 
-    /// Approximate heap byte cost for bounded cache accounting.
+    /// Approximate heap byte cost for bounded cache accounting (includes `Arc`/allocator overhead).
     pub fn approx_heap_bytes(&self) -> usize {
+        let alloc_bytes = |cap: usize| if cap == 0 { 0 } else { cap.saturating_add(16) };
         let shared_str_cost = |s: &SharedStr| {
             let count = s.strong_count().max(1);
-            (16 + s.len()).div_ceil(count)
+            (32 + s.len()).div_ceil(count)
         };
-        let ext_imports_cost = if self.external_imports.is_empty() {
-            0
-        } else {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(32)
+            .saturating_add(alloc_bytes(self.id.capacity()))
+            .saturating_add(shared_str_cost(&self.module))
+            .saturating_add(alloc_bytes(self.name.capacity()))
+            .saturating_add(shared_str_cost(&self.language))
+            .saturating_add(self.file_path.as_ref().map_or(0, shared_str_cost))
+            .saturating_add(self.directive.as_ref().map_or(0, shared_str_cost))
+            .saturating_add(alloc_bytes(self.contract.signature.capacity()));
+
+        if self.previous_names.capacity() > 0 {
+            bytes = bytes.saturating_add(
+                16 + self.previous_names.capacity() * std::mem::size_of::<String>(),
+            );
+            for pn in &self.previous_names {
+                bytes = bytes.saturating_add(alloc_bytes(pn.capacity()));
+            }
+        }
+        if self.contract.behavior_tags.capacity() > 0 {
+            bytes = bytes.saturating_add(
+                16 + self.contract.behavior_tags.capacity() * std::mem::size_of::<String>(),
+            );
+            for tag in &self.contract.behavior_tags {
+                bytes = bytes.saturating_add(alloc_bytes(tag.capacity()));
+            }
+        }
+        if self.contract.signature_spans.capacity() > 0 {
+            bytes = bytes.saturating_add(
+                16 + self.contract.signature_spans.capacity()
+                    * std::mem::size_of::<SymbolSpanRef>(),
+            );
+            for span in &self.contract.signature_spans {
+                if let SymbolRefTarget::Node { ref node_id } = span.target {
+                    bytes = bytes.saturating_add(shared_str_cost(node_id));
+                }
+            }
+        }
+        if self.edges.capacity() > 0 {
+            bytes = bytes.saturating_add(
+                16 + self.edges.capacity() * std::mem::size_of::<Edge>(),
+            );
+            for edge in &self.edges {
+                bytes = bytes.saturating_add(shared_str_cost(&edge.to));
+            }
+        }
+        if !self.external_imports.is_empty() {
             let count = self.external_imports.strong_count().max(1);
-            (16 + self.external_imports.len() * 40).div_ceil(count)
-        };
-        160 + self.id.len()
-            + shared_str_cost(&self.module)
-            + self.name.len()
-            + shared_str_cost(&self.language)
-            + self.file_path.as_ref().map_or(0, shared_str_cost)
-            + self.directive.as_ref().map_or(0, shared_str_cost)
-            + self.contract.signature.len()
-            + self.contract.behavior_tags.len() * 24
-            + self.contract.signature_spans.len() * 40
-            + self.edges.len() * 24
-            + ext_imports_cost
-            + self.body_refs.len() * 20
-            + self.previous_names.len() * 24
+            let mut ext_total = 32usize.saturating_add(
+                self.external_imports.len() * std::mem::size_of::<ExternalImport>(),
+            );
+            for imp in &self.external_imports {
+                ext_total = ext_total
+                    .saturating_add(shared_str_cost(&imp.specifier))
+                    .saturating_add(shared_str_cost(&imp.clause));
+            }
+            bytes = bytes.saturating_add(ext_total.div_ceil(count));
+        }
+        if self.body_refs.capacity() > 0 {
+            bytes = bytes.saturating_add(
+                16 + self.body_refs.capacity() * std::mem::size_of::<SharedStr>(),
+            );
+            for r in &self.body_refs {
+                bytes = bytes.saturating_add(shared_str_cost(r));
+            }
+        }
+        if let Some(ref s) = self.confidentiality_scope {
+            bytes = bytes.saturating_add(alloc_bytes(s.capacity()));
+        }
+        if let Some(ref s) = self.confidentiality_envelope_sha512 {
+            bytes = bytes.saturating_add(alloc_bytes(s.capacity()));
+        }
+        if self.secret_meta.is_some() {
+            bytes = bytes.saturating_add(std::mem::size_of::<crate::secrets::SecretMetaSummary>() + 16);
+        }
+        if let Some(ref b) = self.blob_ref {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<BlobRef>()
+                    + 16
+                    + alloc_bytes(b.sha512.capacity())
+                    + alloc_bytes(b.media_type.capacity())
+                    + alloc_bytes(b.tree_root.capacity())
+                    + alloc_bytes(b.codec_id.capacity())
+                    + b.chunk_manifest.as_ref().map_or(0, |s| alloc_bytes(s.capacity())),
+            );
+        }
+        bytes
     }
 }
 

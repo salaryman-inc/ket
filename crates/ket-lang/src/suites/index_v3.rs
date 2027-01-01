@@ -21,16 +21,18 @@ use super::{
     MAGIC, MAX_ENCODED_BYTES, MAX_UNCOMPRESSED_BYTES, WITNESS_INDEX_SEMANTICS_VERSION, ZSTD_LEVEL,
 };
 use ket_core::{
-    ArenaSpan, CompactStrArena, CompactStrArenaBuilder, NodeId, NodeKind, SemanticGraph,
-    SemanticNodeMeta,
-    BoundedArcLru, CacheMetricsSnapshot, WorkspaceCacheBudgets,
+    ArenaSpan, CacheMetricsSnapshot, CacheSlotId, CompactStrArena, CompactStrArenaBuilder, NodeId,
+    NodeKind, SemanticGraph, SemanticNodeMeta, SharedBoundedCache, WorkspaceCacheBudgets,
+    WorkspaceCachePool,
 };
 use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(unix))]
+use std::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub(super) const WITNESS_INDEX_FORMAT_VERSION_V3: u32 = 3;
@@ -300,7 +302,7 @@ pub(super) struct BackedWitnessIndex {
     ident_blocks: Vec<KeyRangeBlockDesc>,
     pub(super) hot_v2: BlockDesc,
     pub(super) edit_v2: BlockDesc,
-    block_cache: Mutex<BoundedArcLru<WitnessBlockKey, WitnessBlockEntry>>,
+    block_cache: SharedBoundedCache<WitnessBlockKey, WitnessBlockEntry>,
     pub(super) legacy_hot_fallback: OnceLock<Box<super::WitnessIndex>>,
 }
 
@@ -314,24 +316,19 @@ impl BackedWitnessIndex {
     }
 
     pub(super) fn apply_cache_budgets(&self, budgets: &WorkspaceCacheBudgets) {
-        self.block_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .set_max_bytes(budgets.witness_block_bytes);
+        self.block_cache.set_max_bytes(budgets.witness_block_bytes);
+    }
+
+    pub(super) fn attach_cache_pool(&self, pool: &Arc<WorkspaceCachePool>) {
+        self.block_cache.attach_pool(pool);
     }
 
     pub(super) fn invalidate_caches(&self) {
-        self.block_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidate_all();
+        self.block_cache.invalidate_all();
     }
 
     pub(super) fn cache_metrics(&self, shared_holders: usize) -> CacheMetricsSnapshot {
-        self.block_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot("witness_blocks", shared_holders)
+        self.block_cache.snapshot("witness_blocks", shared_holders)
     }
 
     pub(super) fn directory_bytes(&self) -> u64 {
@@ -376,20 +373,17 @@ impl BackedWitnessIndex {
 
     fn load_suite_block(&self, block_idx: usize) -> Result<Arc<WitnessBlockEntry>, String> {
         let key = WitnessBlockKey::Suite(block_idx);
-        {
-            let mut cache = self
-                .block_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.get(&key) {
-                return Ok(hit);
-            }
+        if let Some(hit) = self.block_cache.get(&key) {
+            return Ok(hit);
         }
         let t0 = Instant::now();
         let bdesc = self
             .suite_blocks
             .get(block_idx)
             .ok_or_else(|| format!("Witness suite block {block_idx} out of range"))?;
+        let reservation = self
+            .block_cache
+            .reserve_in_flight(bdesc.desc.uncomp_len as usize);
         let raw = self.read_verified_block(bdesc.desc)?;
         let raw_len = raw.len() as u64;
         let mut r = Reader::new(&raw);
@@ -418,12 +412,14 @@ impl BackedWitnessIndex {
             first_suite_idx: bdesc.first_suite_idx,
             suites,
         }));
-        let mut cache = self
-            .block_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&key, raw_len, elapsed_us);
-        cache.insert(key, Arc::clone(&arc), approx_bytes);
+        self.block_cache.record_miss_and_insert(
+            key,
+            Arc::clone(&arc),
+            approx_bytes,
+            raw_len,
+            elapsed_us,
+            reservation,
+        );
         Ok(arc)
     }
 
@@ -432,20 +428,17 @@ impl BackedWitnessIndex {
         block_idx: usize,
     ) -> Result<Arc<WitnessBlockEntry>, String> {
         let key = WitnessBlockKey::SuiteTarget(block_idx);
-        {
-            let mut cache = self
-                .block_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.get(&key) {
-                return Ok(hit);
-            }
+        if let Some(hit) = self.block_cache.get(&key) {
+            return Ok(hit);
         }
         let t0 = Instant::now();
         let bdesc = self
             .suite_target_blocks
             .get(block_idx)
             .ok_or_else(|| format!("Witness suite target block {block_idx} out of range"))?;
+        let reservation = self
+            .block_cache
+            .reserve_in_flight(bdesc.desc.uncomp_len as usize);
         let raw = self.read_verified_block(bdesc.desc)?;
         let raw_len = raw.len() as u64;
         let mut r = Reader::new(&raw);
@@ -486,31 +479,30 @@ impl BackedWitnessIndex {
             first_suite_idx: bdesc.first_suite_idx,
             targets,
         }));
-        let mut cache = self
-            .block_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&key, raw_len, elapsed_us);
-        cache.insert(key, Arc::clone(&arc), approx_bytes);
+        self.block_cache.record_miss_and_insert(
+            key,
+            Arc::clone(&arc),
+            approx_bytes,
+            raw_len,
+            elapsed_us,
+            reservation,
+        );
         Ok(arc)
     }
 
     fn load_direct_block(&self, block_idx: usize) -> Result<Arc<WitnessBlockEntry>, String> {
         let key = WitnessBlockKey::Direct(block_idx);
-        {
-            let mut cache = self
-                .block_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.get(&key) {
-                return Ok(hit);
-            }
+        if let Some(hit) = self.block_cache.get(&key) {
+            return Ok(hit);
         }
         let t0 = Instant::now();
         let bdesc = self
             .direct_blocks
             .get(block_idx)
             .ok_or_else(|| format!("Witness direct block {block_idx} out of range"))?;
+        let reservation = self
+            .block_cache
+            .reserve_in_flight(bdesc.desc.uncomp_len as usize);
         let raw = self.read_verified_block(bdesc.desc)?;
         let raw_len = raw.len() as u64;
         let mut r = Reader::new(&raw);
@@ -528,31 +520,30 @@ impl BackedWitnessIndex {
         }
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let arc = Arc::new(WitnessBlockEntry::Direct(DecodedDirectBlock { entries }));
-        let mut cache = self
-            .block_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&key, raw_len, elapsed_us);
-        cache.insert(key, Arc::clone(&arc), approx_bytes);
+        self.block_cache.record_miss_and_insert(
+            key,
+            Arc::clone(&arc),
+            approx_bytes,
+            raw_len,
+            elapsed_us,
+            reservation,
+        );
         Ok(arc)
     }
 
     fn load_ident_block(&self, block_idx: usize) -> Result<Arc<WitnessBlockEntry>, String> {
         let key = WitnessBlockKey::Ident(block_idx);
-        {
-            let mut cache = self
-                .block_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(hit) = cache.get(&key) {
-                return Ok(hit);
-            }
+        if let Some(hit) = self.block_cache.get(&key) {
+            return Ok(hit);
         }
         let t0 = Instant::now();
         let bdesc = self
             .ident_blocks
             .get(block_idx)
             .ok_or_else(|| format!("Witness ident block {block_idx} out of range"))?;
+        let reservation = self
+            .block_cache
+            .reserve_in_flight(bdesc.desc.uncomp_len as usize);
         let raw = self.read_verified_block(bdesc.desc)?;
         let raw_len = raw.len() as u64;
         let mut r = Reader::new(&raw);
@@ -572,12 +563,14 @@ impl BackedWitnessIndex {
         }
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let arc = Arc::new(WitnessBlockEntry::Ident(DecodedIdentBlock { entries }));
-        let mut cache = self
-            .block_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.record_miss(&key, raw_len, elapsed_us);
-        cache.insert(key, Arc::clone(&arc), approx_bytes);
+        self.block_cache.record_miss_and_insert(
+            key,
+            Arc::clone(&arc),
+            approx_bytes,
+            raw_len,
+            elapsed_us,
+            reservation,
+        );
         Ok(arc)
     }
 
@@ -885,9 +878,10 @@ pub(super) fn open_v3_file(
         ident_blocks: parsed_hdr.ident_blocks,
         hot_v2: parsed_hdr.hot_v2,
         edit_v2: parsed_hdr.edit_v2,
-        block_cache: Mutex::new(BoundedArcLru::new(
+        block_cache: SharedBoundedCache::new(
+            CacheSlotId::WitnessBlocks,
             WorkspaceCacheBudgets::from_env().witness_block_bytes,
-        )),
+        ),
         legacy_hot_fallback: OnceLock::new(),
     }))
 }

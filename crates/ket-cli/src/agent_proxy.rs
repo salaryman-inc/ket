@@ -600,9 +600,9 @@ fn open_foreground_workspace(
                 .as_u64()
                 .and_then(|v| usize::try_from(v).ok())
             {
-                ws.set_cache_budgets(
-                    ket_core::WorkspaceCacheBudgets::from_total_memory_bytes(bytes),
-                );
+                let mut cache_cfg = ket_core::WorkspaceCacheBudgets::from_env_resolved();
+                cache_cfg.apply_total_budget_bytes(bytes);
+                ws.set_cache_policy(cache_cfg);
             }
         }
     }
