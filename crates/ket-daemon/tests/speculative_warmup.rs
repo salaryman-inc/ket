@@ -618,6 +618,7 @@ fn exact_reuse_on_identical_inputs_and_mismatch_on_any_change() {
     }));
 
     let dry_req = DryCheckRequest {
+        diagnostic_options: ket_core::DiagnosticOptions::default(),
         lens_dir: repo_dir.clone(),
         against_frontier: true,
         fresh: false,
@@ -1110,6 +1111,7 @@ fn compare_enabled_and_disabled_latency_memory_cpu_and_wasted_work() {
     let client_d = connect_client(&disabled_state, "bench-disabled", "alice");
     let signer_d = CallerSigner::human(alice_d).unwrap();
     let disabled_req = DryCheckRequest {
+        diagnostic_options: ket_core::DiagnosticOptions::default(),
         lens_dir: disabled_repo,
         against_frontier: true,
         fresh: false,
@@ -1178,6 +1180,7 @@ fn compare_enabled_and_disabled_latency_memory_cpu_and_wasted_work() {
     }));
 
     let enabled_req = DryCheckRequest {
+        diagnostic_options: ket_core::DiagnosticOptions::default(),
         lens_dir: enabled_repo,
         against_frontier: true,
         fresh: false,

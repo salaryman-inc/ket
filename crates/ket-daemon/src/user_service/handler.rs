@@ -1029,6 +1029,7 @@ impl UserServiceHandler {
                     })?;
                 bind_and_validate_dry_check(&ctx.verified_caller, &mut req)?;
                 let against_frontier = req.against_frontier;
+                let diag_opts = req.diagnostic_options;
                 let (lens_dir, options) = req.into_options();
                 for attempt in 0..MAX_DRY_CHECK_INVALIDATION_RETRIES {
                     self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
@@ -1120,9 +1121,28 @@ impl UserServiceHandler {
                             reused_evidence,
                         );
                     }
-                    let val = serde_json::to_value(report).map_err(|e| {
+                    let mut val = serde_json::to_value(report).map_err(|e| {
                         WorkspaceError::general(format!("Encode dry_check report: {e}"))
                     })?;
+                    if !diag_opts.is_disabled() {
+                        let svc_diag = self.collect_scoped_service_diag_value(
+                            &store_id,
+                            &store_key,
+                            &worker_scope.trust_boundary_digest,
+                            diag_opts,
+                        );
+                        let redaction = leased
+                            .runtime()
+                            .with_workspace(|ws| Ok(ws.redaction_snapshot()))
+                            .unwrap_or_default();
+                        crate::workspace::enrich_value_with_service_diagnostics(
+                            &mut val,
+                            diag_opts,
+                            "per_user_service",
+                            svc_diag.as_ref(),
+                            &redaction,
+                        );
+                    }
                     return Ok((val, None, None));
                 }
                 Err(WorkspaceError::stale_state(
@@ -1939,6 +1959,35 @@ impl UserServiceHandler {
         }
     }
 
+    fn collect_scoped_service_diag_value(
+        &self,
+        store_id: &CanonicalStoreId,
+        store_key: &str,
+        trust_boundary_digest: &str,
+        diag_opts: ket_core::DiagnosticOptions,
+    ) -> Option<Value> {
+        if !(diag_opts.wants_deep_diagnostics() || diag_opts.wants_explain()) {
+            return None;
+        }
+        let workspace_diag = self
+            .host
+            .scoped_diagnostics(store_id, trust_boundary_digest)?;
+        let worker_diag = scoped_worker_diagnostics(store_key, trust_boundary_digest);
+        let verify_diag = self
+            .verification_coordinator()
+            .scoped_diagnostics(store_key, trust_boundary_digest);
+        serde_json::to_value(ServiceWorkspaceDiagnostics {
+            workspace: workspace_diag,
+            workers: worker_diag,
+            verification_jobs: verify_diag,
+            speculative_warmup: self.optional_speculative_warmup().map_or_else(
+                ScopedWarmupDiagnostics::default,
+                |w| w.scoped_diagnostics(store_key, trust_boundary_digest),
+            ),
+        })
+        .ok()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_detached_mcp_check(
         &self,
@@ -1952,7 +2001,10 @@ impl UserServiceHandler {
         arguments: &Value,
     ) -> WorkspaceResult<Value> {
         const MAX_CHECK_INVALIDATION_RETRIES: usize = 3;
-        let store_key = CanonicalStoreId::local(ctx.store.canonical_store_root.clone()).as_key();
+        let store_id = CanonicalStoreId::local(ctx.store.canonical_store_root.clone());
+        let store_key = store_id.as_key();
+        let diag_opts = ket_core::DiagnosticOptions::from_mcp_args(arguments)
+            .map_err(WorkspaceError::invalid_invocation)?;
         for attempt in 0..MAX_CHECK_INVALIDATION_RETRIES {
             self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
             let (prepared, policy_state_before, frontier_before, merkle_before) = leased
@@ -1977,7 +2029,7 @@ impl UserServiceHandler {
                 })
                 .map_err(WorkspaceError::from_legacy_message)??;
 
-            let out = match prepared {
+            let mut out = match prepared {
                 PreparedCheck::Immediate(val) => val,
                 PreparedCheck::NeedsVerification(job) => {
                     let sub_ctx = self.build_verification_subscriber_context(
@@ -2059,6 +2111,25 @@ impl UserServiceHandler {
                     );
                 }
             }
+            if !diag_opts.is_disabled() {
+                let svc_diag = self.collect_scoped_service_diag_value(
+                    &store_id,
+                    &store_key,
+                    &worker_scope.trust_boundary_digest,
+                    diag_opts,
+                );
+                let redaction = leased
+                    .runtime()
+                    .with_workspace(|ws| Ok(ws.redaction_snapshot()))
+                    .unwrap_or_default();
+                crate::workspace::enrich_value_with_service_diagnostics(
+                    &mut out,
+                    diag_opts,
+                    "service_mcp",
+                    svc_diag.as_ref(),
+                    &redaction,
+                );
+            }
             return Ok(out);
         }
         Err(WorkspaceError::stale_state(
@@ -2080,7 +2151,11 @@ impl UserServiceHandler {
         rpc_id: Option<&Value>,
     ) -> WorkspaceResult<(Value, Option<MutationReceiptStatus>, Option<Value>)> {
         let verified_actor = ctx.verified_caller.actor_id();
-        let store_key = CanonicalStoreId::local(ctx.store.canonical_store_root.clone()).as_key();
+        let store_id = CanonicalStoreId::local(ctx.store.canonical_store_root.clone());
+        let store_key = store_id.as_key();
+        let diag_opts = ket_core::DiagnosticOptions::from_mcp_args(arguments)
+            .map_err(WorkspaceError::invalid_invocation)?;
+        let diag_start = (!diag_opts.is_disabled()).then(std::time::Instant::now);
         let max_attempts = leased
             .runtime()
             .with_workspace(|ws| Ok(ws.commit_retry_policy().max_attempts()))
@@ -2088,7 +2163,7 @@ impl UserServiceHandler {
             .max(1);
 
         let fallback_inline = || -> WorkspaceResult<(Value, Option<MutationReceiptStatus>, Option<Value>)> {
-            let (out, receipt_status, event) = leased
+            let (mut out, receipt_status, event, redaction) = leased
                 .runtime()
                 .with_workspace(|ws| {
                     if ctx.operation_policy.mutates_state {
@@ -2128,7 +2203,8 @@ impl UserServiceHandler {
                     } else {
                         (None, None)
                     };
-                    Ok(Ok((out, receipt_status, event)))
+                    let redaction = (!diag_opts.is_disabled()).then(|| ws.redaction_snapshot());
+                    Ok(Ok((out, receipt_status, event, redaction)))
                 })
                 .map_err(WorkspaceError::from_legacy_message)??;
             if ctx.operation_policy.mutates_state
@@ -2137,6 +2213,22 @@ impl UserServiceHandler {
                 let _ = self
                     .verification_coordinator()
                     .invalidate_store(&store_key, "frontier_advanced");
+            }
+            if !diag_opts.is_disabled() {
+                let svc_diag = self.collect_scoped_service_diag_value(
+                    &store_id,
+                    &store_key,
+                    &worker_scope.trust_boundary_digest,
+                    diag_opts,
+                );
+                let red = redaction.unwrap_or_default();
+                crate::workspace::enrich_value_with_service_diagnostics(
+                    &mut out,
+                    diag_opts,
+                    "service_mcp",
+                    svc_diag.as_ref(),
+                    &red,
+                );
             }
             let response = wrap_optional_mcp_rpc(out, rpc_id);
             Ok((response, receipt_status, event))
@@ -2205,15 +2297,35 @@ impl UserServiceHandler {
                     ) {
                         return Ok(Err(err));
                     }
+                    let base_frontier_before = diag_opts
+                        .wants_explain()
+                        .then(|| ws.repo.frontier_id());
+                    let landed_len_before = if diag_opts.wants_explain() {
+                        ws.repo.landed_patches.len()
+                    } else {
+                        0
+                    };
                     let committed = match ws.commit_if_preverified(false, preverified, |ws| {
                         ws.call_tool_locked(tool_name, arguments)
                     }) {
                         Ok(opt) => opt,
                         Err(e) => return Ok(Err(WorkspaceError::from_legacy_message(e))),
                     };
-                    let Some(out) = committed else {
+                    let Some(mut out) = committed else {
                         return Ok(Ok(None));
                     };
+                    if let Some(start) = diag_start {
+                        ws.attach_mcp_diagnostics_if_requested(
+                            tool_name,
+                            arguments,
+                            &mut out,
+                            diag_opts,
+                            "service_mcp",
+                            start.elapsed().as_secs_f64() * 1000.0,
+                            base_frontier_before.as_deref(),
+                            landed_len_before,
+                        );
+                    }
                     let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
                     let status = receipt_status_from_tool_payload(&out, ws);
                     let ev = build_mcp_tool_event(
@@ -2229,15 +2341,32 @@ impl UserServiceHandler {
                         &request.request_id,
                         verified_actor,
                     );
-                    Ok(Ok(Some((out, status, ev))))
+                    let redaction = (!diag_opts.is_disabled()).then(|| ws.redaction_snapshot());
+                    Ok(Ok(Some((out, status, ev, redaction))))
                 })
                 .map_err(WorkspaceError::from_legacy_message)??;
 
-            if let Some((out, receipt_status, event)) = committed {
+            if let Some((mut out, receipt_status, event, redaction)) = committed {
                 if out.get("ok").and_then(Value::as_bool) == Some(true) {
                     let _ = self
                         .verification_coordinator()
                         .invalidate_store(&store_key, "frontier_advanced");
+                }
+                if !diag_opts.is_disabled() {
+                    let svc_diag = self.collect_scoped_service_diag_value(
+                        &store_id,
+                        &store_key,
+                        &worker_scope.trust_boundary_digest,
+                        diag_opts,
+                    );
+                    let red = redaction.unwrap_or_default();
+                    crate::workspace::enrich_value_with_service_diagnostics(
+                        &mut out,
+                        diag_opts,
+                        "service_mcp",
+                        svc_diag.as_ref(),
+                        &red,
+                    );
                 }
                 let response = wrap_optional_mcp_rpc(out, rpc_id);
                 return Ok((response, Some(receipt_status), Some(event)));
@@ -2812,12 +2941,44 @@ impl UserServiceHandler {
                 if ctx.operation_policy.mutates_state {
                     inject_operation_id(&req.name, &mut req.arguments, &request.request_id);
                 }
-                let out = if req.name == "ket_changes" {
+                let diag_opts = ket_core::DiagnosticOptions::from_mcp_args(&req.arguments)
+                    .map_err(WorkspaceError::invalid_invocation)?;
+                let diag_start = (!diag_opts.is_disabled()).then(std::time::Instant::now);
+                let mut out = if req.name == "ket_changes" {
                     self.execute_changes_with_stream(&ctx.store, ws, &req.arguments)?
                 } else {
                     ws.call_tool(&req.name, &req.arguments)
                         .map_err(WorkspaceError::from_legacy_message)?
                 };
+                if let Some(start) = diag_start {
+                    ws.attach_mcp_diagnostics_if_requested(
+                        &req.name,
+                        &req.arguments,
+                        &mut out,
+                        diag_opts,
+                        "service_mcp",
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        None,
+                        ws.repo.landed_patches.len(),
+                    );
+                    let store_id = CanonicalStoreId::local(ctx.store.canonical_store_root.clone());
+                    let store_key = store_id.as_key();
+                    let worker_scope = worker_scope_for_caller(&ctx.store, &ctx.verified_caller);
+                    let svc_diag = self.collect_scoped_service_diag_value(
+                        &store_id,
+                        &store_key,
+                        &worker_scope.trust_boundary_digest,
+                        diag_opts,
+                    );
+                    let redaction = ws.redaction_snapshot();
+                    crate::workspace::enrich_value_with_service_diagnostics(
+                        &mut out,
+                        diag_opts,
+                        "service_mcp",
+                        svc_diag.as_ref(),
+                        &redaction,
+                    );
+                }
                 let (receipt_status, event) = if ctx.operation_policy.mutates_state {
                     let status = receipt_status_from_tool_payload(&out, ws);
                     let ev = build_mcp_tool_event(
@@ -2907,7 +3068,14 @@ impl UserServiceHandler {
                     called_tool_name = Some(tool_name);
                 }
                 let tools = ws.get_tool_definitions();
-                let rpc_resp = if called_tool_name.as_deref() == Some("ket_changes") {
+                let rpc_diag_opts = if method == "tools/call" {
+                    ket_core::DiagnosticOptions::from_mcp_args(&called_tool_args)
+                        .map_err(WorkspaceError::invalid_invocation)?
+                } else {
+                    ket_core::DiagnosticOptions::default()
+                };
+                let rpc_diag_start = (!rpc_diag_opts.is_disabled()).then(std::time::Instant::now);
+                let mut rpc_resp = if called_tool_name.as_deref() == Some("ket_changes") {
                     let store = &ctx.store;
                     handle_json_rpc(&rpc_req, &tools, |_, args| {
                         self.execute_changes_with_stream(store, ws, args)
@@ -2916,6 +3084,50 @@ impl UserServiceHandler {
                 } else {
                     handle_json_rpc(&rpc_req, &tools, |name, args| ws.call_tool(name, args))
                 };
+                if let Some(start) = rpc_diag_start {
+                    if let Some(text) = rpc_resp
+                        .pointer("/result/content/0/text")
+                        .and_then(Value::as_str)
+                    {
+                        if let Ok(mut inner) = serde_json::from_str::<Value>(text) {
+                            if let Some(ref tname) = called_tool_name {
+                                ws.attach_mcp_diagnostics_if_requested(
+                                    tname,
+                                    &called_tool_args,
+                                    &mut inner,
+                                    rpc_diag_opts,
+                                    "service_mcp",
+                                    start.elapsed().as_secs_f64() * 1000.0,
+                                    None,
+                                    ws.repo.landed_patches.len(),
+                                );
+                            }
+                            let store_id =
+                                CanonicalStoreId::local(ctx.store.canonical_store_root.clone());
+                            let store_key = store_id.as_key();
+                            let worker_scope = worker_scope_for_caller(&ctx.store, &ctx.verified_caller);
+                            let svc_diag = self.collect_scoped_service_diag_value(
+                                &store_id,
+                                &store_key,
+                                &worker_scope.trust_boundary_digest,
+                                rpc_diag_opts,
+                            );
+                            let redaction = ws.redaction_snapshot();
+                            crate::workspace::enrich_value_with_service_diagnostics(
+                                &mut inner,
+                                rpc_diag_opts,
+                                "service_mcp",
+                                svc_diag.as_ref(),
+                                &redaction,
+                            );
+                            if let Ok(encoded) = serde_json::to_string(&inner) {
+                                if let Some(slot) = rpc_resp.pointer_mut("/result/content/0/text") {
+                                    *slot = Value::String(encoded);
+                                }
+                            }
+                        }
+                    }
+                }
                 let (receipt_status, event) = if ctx.operation_policy.mutates_state {
                     let inner_payload = rpc_resp
                         .pointer("/result/content/0/text")
@@ -4375,6 +4587,8 @@ fn change_set_outcome_to_response(
                 evidence,
                 reconciled: report.deduplicated,
                 attempts: report.attempts,
+                explanation: None,
+                diagnostics: None,
             })
         }
         crate::workspace::ChangeSetPublicationOutcome::Superposition {
@@ -4412,6 +4626,8 @@ fn change_set_outcome_to_response(
                 evidence: None,
                 reconciled: deduplicated,
                 attempts: 1,
+                explanation: None,
+                diagnostics: None,
             })
         }
         crate::workspace::ChangeSetPublicationOutcome::CausalConflict {
@@ -4447,6 +4663,8 @@ fn change_set_outcome_to_response(
                 evidence: None,
                 reconciled: false,
                 attempts: 1,
+                explanation: None,
+                diagnostics: None,
             })
         }
         crate::workspace::ChangeSetPublicationOutcome::StructuralConflict {
@@ -4484,6 +4702,8 @@ fn change_set_outcome_to_response(
                 evidence: None,
                 reconciled: false,
                 attempts: 1,
+                explanation: None,
+                diagnostics: None,
             })
         }
         crate::workspace::ChangeSetPublicationOutcome::VerificationFailed {
@@ -4523,6 +4743,8 @@ fn change_set_outcome_to_response(
                 evidence: None,
                 reconciled: false,
                 attempts: 1,
+                explanation: None,
+                diagnostics: None,
             })
         }
         crate::workspace::ChangeSetPublicationOutcome::Cancelled { reason, .. } => {
@@ -4550,6 +4772,8 @@ fn change_set_outcome_to_response(
             contention: Some(contention),
             evidence: None,
             reconciled: false,
+            explanation: None,
+            diagnostics: None,
         }),
         crate::workspace::ChangeSetPublicationOutcome::Queued { .. } => {
             Err(WorkspaceError::general(

@@ -51,6 +51,8 @@ use revisions::ProposalJournal;
 mod discovery;
 mod edit;
 pub(crate) mod excision;
+mod explain;
+pub use explain::enrich_value_with_service_diagnostics;
 pub use excision::{
     AdditionalRemovalsPlan, CosignatureImpact, InvariantConflict, ProposalApprovalImpact,
     UnaffectedSiblingGroup,
@@ -2078,12 +2080,14 @@ pub struct DetachedEditCheckJob {
     causal_conflicts: Vec<ket_core::CausalConflict>,
     resource_relink: IncrementalRelinkReport,
     actor_policy: Option<CapabilityPolicy>,
+    caller_actor: Option<String>,
     finality: FinalityController,
     raw_superpositions: bool,
     candidate: CandidateFingerprint,
     base_frontier: FrontierId,
     live_frontier: FrontierId,
     fresh: bool,
+    diagnostic_options: ket_core::DiagnosticOptions,
     _preview_dir: Option<tempfile::TempDir>,
 }
 
@@ -2101,6 +2105,7 @@ pub struct DetachedOnDemandCheckJob {
     actor_policy: Option<CapabilityPolicy>,
     finality: FinalityController,
     raw_superpositions: bool,
+    diagnostic_options: ket_core::DiagnosticOptions,
 }
 
 impl DetachedCheckJob {
@@ -2133,6 +2138,7 @@ impl DetachedCheckJob {
 
 impl DetachedEditCheckJob {
     fn execute(self) -> Value {
+        let diag_start = (!self.diagnostic_options.is_disabled()).then(Instant::now);
         let verification = self.verifier.verify_for_track(
             &self.repo,
             &self.candidate_graph,
@@ -2158,7 +2164,7 @@ impl DetachedEditCheckJob {
             Some(&self.finality),
             self.raw_superpositions,
         );
-        json!({
+        let mut out = json!({
             "ok": ok,
             "dryRun": true,
             "fresh": self.fresh,
@@ -2174,12 +2180,37 @@ impl DetachedEditCheckJob {
             "resourceRelink": self.resource_relink,
             "verification": verification,
             "summary": summary,
-        })
+        });
+        if let Some(start) = diag_start {
+            explain::attach_mcp_edit_check_diagnostics(
+                &mut out,
+                self.diagnostic_options,
+                "standalone",
+                start.elapsed().as_secs_f64() * 1000.0,
+                &self.repo,
+                &self.repo.graph,
+                &self.candidate_graph,
+                &self.patches,
+                &self.targeted_witnesses,
+                Some(&verification),
+                &self.structural_conflicts,
+                &self.superpositions,
+                &self.causal_conflicts,
+                Some(&self.candidate),
+                self.fresh,
+                self.actor_policy.as_ref(),
+                self.caller_actor.as_deref(),
+                self.target_track.as_deref(),
+                &self.verifier.redaction,
+            );
+        }
+        out
     }
 }
 
 impl DetachedOnDemandCheckJob {
     fn execute(self) -> Value {
+        let diag_start = (!self.diagnostic_options.is_disabled()).then(Instant::now);
         let mut verification = self.verifier.verify_on_demand(
             &self.repo,
             &self.selection.registered_witnesses,
@@ -2239,6 +2270,24 @@ impl DetachedOnDemandCheckJob {
         });
         if !rendered_sups.is_empty() {
             out["activeSuperpositions"] = Value::Array(rendered_sups);
+        }
+        if let Some(start) = diag_start {
+            explain::attach_mcp_on_demand_check_diagnostics(
+                &mut out,
+                self.diagnostic_options,
+                "standalone",
+                start.elapsed().as_secs_f64() * 1000.0,
+                &self.repo,
+                &self.scope,
+                &self.selection,
+                self.tests_only,
+                self.typecheck_only,
+                self.fresh,
+                &verification,
+                self.actor_policy.as_ref(),
+                self.target_track.as_deref(),
+                &effective_redaction,
+            );
         }
         out
     }
@@ -4877,6 +4926,7 @@ impl KetWorkspaceServer {
     /// Prepare an on-demand `ket_check` against the current live Frontier without proposing an
     /// edit or mutating `.ket/` state.
     fn prepare_on_demand_check_locked(&mut self, args: &Value) -> Result<PreparedCheck, String> {
+        let diag_opts = ket_core::DiagnosticOptions::from_mcp_args(args)?;
         let opts = check::parse_on_demand_options(args)?;
         let raw_actor = args["actorId"]
             .as_str()
@@ -4956,6 +5006,24 @@ impl KetWorkspaceServer {
                 rejection["mode"] = json!("on_demand");
                 rejection["summary"] =
                     json!(diagnostics::format_rejection_summary(&reason, None));
+                if !diag_opts.is_disabled() {
+                    let redaction = self.redaction_snapshot();
+                    explain::attach_mcp_tool_diagnostics(
+                        "ket_check",
+                        args,
+                        &mut rejection,
+                        diag_opts,
+                        "standalone",
+                        0.0,
+                        &self.repo,
+                        None,
+                        &[],
+                        actor_policy.as_ref(),
+                        Some(&actor_id),
+                        None,
+                        &redaction,
+                    );
+                }
                 return Ok(PreparedCheck::Immediate(rejection));
             }
         };
@@ -4982,6 +5050,24 @@ impl KetWorkspaceServer {
                 rejection["mode"] = json!("on_demand");
                 rejection["summary"] =
                     json!(diagnostics::format_rejection_summary(&reason, None));
+                if !diag_opts.is_disabled() {
+                    let redaction = self.redaction_snapshot();
+                    explain::attach_mcp_tool_diagnostics(
+                        "ket_check",
+                        args,
+                        &mut rejection,
+                        diag_opts,
+                        "standalone",
+                        0.0,
+                        &self.repo,
+                        None,
+                        &[],
+                        actor_policy.as_ref(),
+                        Some(&actor_id),
+                        None,
+                        &redaction,
+                    );
+                }
                 return Ok(PreparedCheck::Immediate(rejection));
             }
         };
@@ -5007,6 +5093,7 @@ impl KetWorkspaceServer {
                 actor_policy,
                 finality: self.finality.clone(),
                 raw_superpositions,
+                diagnostic_options: diag_opts,
             })),
         )))
     }
@@ -5029,13 +5116,38 @@ impl KetWorkspaceServer {
         if !check::has_edit_payload(args) {
             return self.prepare_on_demand_check_locked(args);
         }
+        let diag_opts = ket_core::DiagnosticOptions::from_mcp_args(args)?;
         check::reject_on_demand_flags_in_edit_mode(args)?;
         let mut prepared = match self.prepare_mcp_edit_candidate(
             "ket_check",
             args,
             candidate::McpEditPlanMode::Check,
         )? {
-            candidate::McpEditPlanOutcome::Rejected(rejection) => {
+            candidate::McpEditPlanOutcome::Rejected(mut rejection) => {
+                if !diag_opts.is_disabled() {
+                    let redaction = self.redaction_snapshot();
+                    let caller = args["actorId"].as_str();
+                    let actor_policy = caller.and_then(|a| {
+                        self.resolve_actor_authority(a, &args["cert"])
+                            .ok()
+                            .map(|(_, eff)| eff.policy)
+                    });
+                    explain::attach_mcp_tool_diagnostics(
+                        "ket_check",
+                        args,
+                        &mut rejection,
+                        diag_opts,
+                        "standalone",
+                        0.0,
+                        &self.repo,
+                        None,
+                        &[],
+                        actor_policy.as_ref(),
+                        caller,
+                        None,
+                        &redaction,
+                    );
+                }
                 return Ok(PreparedCheck::Immediate(rejection));
             }
             candidate::McpEditPlanOutcome::Ready(prepared) => *prepared,
@@ -5107,7 +5219,7 @@ impl KetWorkspaceServer {
                 Some(&self.finality),
                 raw_superpositions,
             );
-            return Ok(PreparedCheck::Immediate(json!({
+            let mut immediate = json!({
                 "ok": false,
                 "dryRun": true,
                 "fresh": prepared.fresh,
@@ -5122,7 +5234,32 @@ impl KetWorkspaceServer {
                 "resourceRelink": IncrementalRelinkReport::default(),
                 "verification": Value::Null,
                 "summary": summary,
-            })));
+            });
+            if !diag_opts.is_disabled() {
+                let redaction = self.redaction_snapshot();
+                explain::attach_mcp_edit_check_diagnostics(
+                    &mut immediate,
+                    diag_opts,
+                    "standalone",
+                    0.0,
+                    &self.repo,
+                    &prepared.bind_graph,
+                    &dry_repo.graph,
+                    std::slice::from_ref(&prepared.patch),
+                    &[],
+                    None,
+                    &structural_conflicts,
+                    &superpositions,
+                    &causal_conflicts,
+                    None,
+                    prepared.fresh,
+                    Some(&prepared.effective_policy.policy),
+                    Some(&prepared.actor_id),
+                    Some(&prepared.target_track),
+                    &redaction,
+                );
+            }
+            return Ok(PreparedCheck::Immediate(immediate));
         }
 
         let advanced_ids: Vec<PatchId> = component
@@ -5168,7 +5305,7 @@ impl KetWorkspaceServer {
                 &stale_conflicts,
                 diagnostics::SummaryOptions::default(),
             );
-            return Ok(PreparedCheck::Immediate(json!({
+            let mut immediate = json!({
                 "ok": false,
                 "dryRun": true,
                 "fresh": prepared.fresh,
@@ -5183,7 +5320,32 @@ impl KetWorkspaceServer {
                 "resourceRelink": resource_relink,
                 "verification": Value::Null,
                 "summary": summary,
-            })));
+            });
+            if !diag_opts.is_disabled() {
+                let redaction = self.redaction_snapshot();
+                explain::attach_mcp_edit_check_diagnostics(
+                    &mut immediate,
+                    diag_opts,
+                    "standalone",
+                    0.0,
+                    &self.repo,
+                    &prepared.bind_graph,
+                    &candidate_graph,
+                    &component_patches,
+                    &[],
+                    None,
+                    &[],
+                    &[],
+                    &stale_conflicts,
+                    None,
+                    prepared.fresh,
+                    Some(&prepared.effective_policy.policy),
+                    Some(&prepared.actor_id),
+                    Some(&prepared.target_track),
+                    &redaction,
+                );
+            }
+            return Ok(PreparedCheck::Immediate(immediate));
         }
 
         let targeted_witnesses = ket_lang::select_semantic_witnesses_for_patches(
@@ -5233,12 +5395,14 @@ impl KetWorkspaceServer {
                 causal_conflicts: Vec::new(),
                 resource_relink,
                 actor_policy: Some(prepared.effective_policy.policy),
+                caller_actor: Some(prepared.actor_id),
                 finality: self.finality.clone(),
                 raw_superpositions,
                 candidate: candidate_fp,
                 base_frontier,
                 live_frontier,
                 fresh: prepared.fresh,
+                diagnostic_options: diag_opts,
                 _preview_dir: prepared.preview_dir,
             })),
         )))
@@ -10556,14 +10720,93 @@ impl KetWorkspaceServer {
         self.search_index.read_telemetry()
     }
 
+    /// Attach opt-in `explanation` and `diagnostics` fields to a completed MCP tool payload
+    /// when requested by `diag_opts`, preserving caller scope, redaction, and zero overhead
+    /// when disabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_mcp_diagnostics_if_requested(
+        &self,
+        name: &str,
+        args: &Value,
+        val: &mut Value,
+        diag_opts: ket_core::DiagnosticOptions,
+        execution_mode: &str,
+        total_ms: f64,
+        base_frontier_before: Option<&str>,
+        landed_len_before: usize,
+    ) {
+        if diag_opts.is_disabled() {
+            return;
+        }
+        let is_prepare_or_reconcile = args["prepareOnly"].as_bool() == Some(true)
+            || args["reconcileOnly"].as_bool() == Some(true);
+        if is_prepare_or_reconcile {
+            return;
+        }
+        let caller_actor = args["actorId"]
+            .as_str()
+            .or_else(|| args["requesterId"].as_str())
+            .or_else(|| args["cert"]["actorId"].as_str());
+        let actor_policy = caller_actor.and_then(|actor| {
+            self.resolve_actor_authority(actor, &args["cert"])
+                .ok()
+                .map(|(_, eff)| eff.policy)
+        });
+        let patches: Vec<CausalPatch> = if self.repo.landed_patches.len() > landed_len_before {
+            self.repo.landed_patches[landed_len_before..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let base_graph = base_frontier_before.and_then(|f| self.repo.frontier_snapshots.get(f));
+        let redaction = self.redaction_snapshot();
+        let timings_snap = self.last_phase_timings;
+        explain::attach_mcp_tool_diagnostics(
+            name,
+            args,
+            val,
+            diag_opts,
+            execution_mode,
+            total_ms,
+            &self.repo,
+            base_graph,
+            &patches,
+            actor_policy.as_ref(),
+            caller_actor,
+            Some(&timings_snap),
+            &redaction,
+        );
+    }
+
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        let diag_opts = ket_core::DiagnosticOptions::from_mcp_args(args)?;
+        let diag_start = (!diag_opts.is_disabled()).then(Instant::now);
+        let base_frontier_before = diag_opts
+            .wants_explain()
+            .then(|| self.repo.frontier_id());
+        let landed_len_before = if diag_opts.wants_explain() {
+            self.repo.landed_patches.len()
+        } else {
+            0
+        };
         self.last_phase_timings = ket_core::PhaseTimings::default();
         let before_io = self.repo.graph.read_telemetry();
-        let res = self.call_tool_dispatch(name, args);
+        let mut res = self.call_tool_dispatch(name, args);
         let after_io = self.repo.graph.read_telemetry();
         self.last_phase_timings
             .node_io
             .add_assign(&after_io.delta_since(&before_io));
+        if let (Some(start), Ok(val)) = (diag_start, res.as_mut()) {
+            self.attach_mcp_diagnostics_if_requested(
+                name,
+                args,
+                val,
+                diag_opts,
+                "standalone",
+                start.elapsed().as_secs_f64() * 1000.0,
+                base_frontier_before.as_deref(),
+                landed_len_before,
+            );
+        }
         res
     }
 

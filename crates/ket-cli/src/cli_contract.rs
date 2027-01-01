@@ -37,6 +37,9 @@ pub(crate) enum OutputMode {
 static ACTIVE_OUTPUT_MODE: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_COLOR_PREF: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_VERBOSITY: AtomicU8 = AtomicU8::new(1);
+static ACTIVE_DIAG_VERBOSITY: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_DIAG_EXPLAIN: AtomicBool = AtomicBool::new(false);
+static DIAGNOSTIC_EMITTED: AtomicBool = AtomicBool::new(false);
 static EXPLICIT_JSON_FLAG: AtomicBool = AtomicBool::new(false);
 static CLI_CANCELLED: AtomicBool = AtomicBool::new(false);
 static CANCEL_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -203,6 +206,31 @@ pub(crate) fn set_output_verbosity(verbosity: OutputVerbosity) {
 #[allow(dead_code)]
 pub(crate) fn output_verbosity() -> OutputVerbosity {
     OutputVerbosity::from_u8(ACTIVE_VERBOSITY.load(Ordering::SeqCst))
+}
+
+/// Set the active process-wide opt-in diagnostic/explain options (`-v`, `-vv`, `--explain`).
+pub(crate) fn set_diagnostic_options(opts: ket_core::DiagnosticOptions) {
+    ACTIVE_DIAG_VERBOSITY.store(opts.verbosity, Ordering::SeqCst);
+    ACTIVE_DIAG_EXPLAIN.store(opts.explain, Ordering::SeqCst);
+    DIAGNOSTIC_EMITTED.store(false, Ordering::SeqCst);
+}
+
+/// Return the active process-wide opt-in diagnostic/explain options.
+pub(crate) fn diagnostic_options() -> ket_core::DiagnosticOptions {
+    ket_core::DiagnosticOptions::new(
+        ACTIVE_DIAG_VERBOSITY.load(Ordering::SeqCst),
+        ACTIVE_DIAG_EXPLAIN.load(Ordering::SeqCst),
+    )
+}
+
+/// Mark that the active command already rendered command-specific diagnostics/explanation.
+pub(crate) fn mark_diagnostic_emitted() {
+    DIAGNOSTIC_EMITTED.store(true, Ordering::SeqCst);
+}
+
+/// Returns `true` when the active command already rendered its diagnostics/explanation.
+pub(crate) fn was_diagnostic_emitted() -> bool {
+    DIAGNOSTIC_EMITTED.load(Ordering::SeqCst)
 }
 
 /// Return the active CLI output mode.
@@ -459,6 +487,8 @@ pub(crate) struct CliError {
     pub(crate) next_steps: Vec<String>,
     pub(crate) details: Option<Value>,
     pub(crate) already_emitted_stdout: bool,
+    pub(crate) explanation: Option<Box<ket_core::DecisionExplanation>>,
+    pub(crate) diagnostics: Option<Box<ket_core::VerboseDiagnostics>>,
 }
 
 impl CliError {
@@ -470,7 +500,21 @@ impl CliError {
             next_steps: Vec::new(),
             details: None,
             already_emitted_stdout: false,
+            explanation: None,
+            diagnostics: None,
         }
+    }
+
+    /// Attach a structured decision explanation to this CLI error (`--explain`).
+    pub(crate) fn with_explanation(mut self, explanation: ket_core::DecisionExplanation) -> Self {
+        self.explanation = Some(Box::new(explanation));
+        self
+    }
+
+    /// Attach structured verbose diagnostics to this CLI error (`-v` / `-vv`).
+    pub(crate) fn with_diagnostics(mut self, diagnostics: ket_core::VerboseDiagnostics) -> Self {
+        self.diagnostics = Some(Box::new(diagnostics));
+        self
     }
 
     /// Attach an actionable next step to this error.
@@ -581,6 +625,8 @@ impl CliError {
             "nextSteps": self.next_steps,
             "details": self.details,
             "alreadyEmittedStdout": self.already_emitted_stdout,
+            "explanation": self.explanation,
+            "diagnostics": self.diagnostics,
         });
         format!("{TAGGED_ERROR_PREFIX}{payload}")
     }
@@ -604,11 +650,28 @@ impl CliError {
             redact_json_with_registry(&reg, &mut redacted);
             error_obj["details"] = redacted;
         }
-        json!({
+        let mut env = json!({
             "ok": false,
             "schemaVersion": CLI_CONTRACT_SCHEMA_VERSION,
             "error": error_obj,
-        })
+        });
+        if let Some(ref exp) = self.explanation {
+            let mut clean = (**exp).clone();
+            clean.redact(&reg);
+            if let Ok(mut v) = serde_json::to_value(clean) {
+                redact_json_with_registry(&reg, &mut v);
+                env["explanation"] = v;
+            }
+        }
+        if let Some(ref diag) = self.diagnostics {
+            let mut clean = (**diag).clone();
+            clean.redact(&reg);
+            if let Ok(mut v) = serde_json::to_value(clean) {
+                redact_json_with_registry(&reg, &mut v);
+                env["diagnostics"] = v;
+            }
+        }
+        env
     }
 
     /// Render a redacted single-line JSONL error event for `--jsonl` mode.
@@ -640,6 +703,9 @@ impl CliError {
             OutputMode::Quiet => {
                 let msg = redact_cli_text(&self.message);
                 eprintln!("ket error [{}]: {msg}", self.code.as_str());
+                if let Some(ref exp) = self.explanation {
+                    emit_human_explanation(exp, true);
+                }
             }
             OutputMode::Human => {
                 let reg = build_cli_redaction_registry();
@@ -647,6 +713,12 @@ impl CliError {
                 eprintln!("ket error [{}]: {msg}", self.code.as_str());
                 for step in &self.next_steps {
                     eprintln!("  next: {}", redact_with_registry(&reg, step));
+                }
+                if let Some(ref exp) = self.explanation {
+                    emit_human_explanation(exp, true);
+                }
+                if let Some(ref diag) = self.diagnostics {
+                    emit_human_diagnostics(diag);
                 }
             }
         }
@@ -700,13 +772,456 @@ fn decode_tagged_error(raw: &str) -> Option<CliError> {
         .get("alreadyEmittedStdout")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let explanation = parsed
+        .get("explanation")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let diagnostics = parsed
+        .get("diagnostics")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
     Some(CliError {
         code,
         message,
         next_steps,
         details,
         already_emitted_stdout,
+        explanation,
+        diagnostics,
     })
+}
+
+/// Print a redacted human decision explanation to `stdout` (success / `-q --explain`) or `stderr` (error).
+pub(crate) fn emit_human_explanation(exp: &ket_core::DecisionExplanation, to_stderr: bool) {
+    let reg = build_cli_redaction_registry();
+    let mut clean = exp.clone();
+    clean.redact(&reg);
+    let rendered = redact_with_registry(&reg, &ket_core::format_explanation_human(&clean));
+    if to_stderr {
+        eprintln!("{rendered}");
+    } else {
+        println!("{rendered}");
+    }
+    mark_diagnostic_emitted();
+}
+
+/// Print redacted human verbose (`-v`) or deep (`-vv`) diagnostics strictly to `stderr`.
+pub(crate) fn emit_human_diagnostics(diag: &ket_core::VerboseDiagnostics) {
+    let reg = build_cli_redaction_registry();
+    let mut clean = diag.clone();
+    clean.redact(&reg);
+    let rendered = redact_with_registry(&reg, &ket_core::format_diagnostics_human(&clean));
+    eprintln!("{rendered}");
+    mark_diagnostic_emitted();
+}
+
+/// Emit a redacted JSONL explanation record (`{"type":"explanation",...}`) to `stdout`.
+pub(crate) fn emit_jsonl_explanation(exp: &ket_core::DecisionExplanation) -> Result<(), String> {
+    let reg = build_cli_redaction_registry();
+    let mut clean = exp.clone();
+    clean.redact(&reg);
+    let mut val = json!({
+        "type": "explanation",
+        "explanation": clean,
+    });
+    redact_json_with_registry(&reg, &mut val);
+    mark_diagnostic_emitted();
+    emit_jsonl_value(&val)
+}
+
+/// Emit a redacted JSONL diagnostic record (`{"type":"diagnostic",...}`) to `stdout`.
+pub(crate) fn emit_jsonl_diagnostics(diag: &ket_core::VerboseDiagnostics) -> Result<(), String> {
+    let reg = build_cli_redaction_registry();
+    let mut clean = diag.clone();
+    clean.redact(&reg);
+    let mut val = json!({
+        "type": "diagnostic",
+        "level": clean.level.clone(),
+        "diagnostics": clean,
+    });
+    redact_json_with_registry(&reg, &mut val);
+    mark_diagnostic_emitted();
+    emit_jsonl_value(&val)
+}
+
+/// Attach optional redacted `explanation` and `diagnostics` fields additively to a `--json` object.
+pub(crate) fn attach_json_diagnostics_and_explanation(
+    target: &mut Value,
+    explanation: Option<&ket_core::DecisionExplanation>,
+    diagnostics: Option<&ket_core::VerboseDiagnostics>,
+) {
+    let Some(obj) = target.as_object_mut() else {
+        return;
+    };
+    let reg = build_cli_redaction_registry();
+    if let Some(exp) = explanation {
+        let mut clean = exp.clone();
+        clean.redact(&reg);
+        if let Ok(mut v) = serde_json::to_value(clean) {
+            redact_json_with_registry(&reg, &mut v);
+            obj.insert("explanation".to_owned(), v);
+            mark_diagnostic_emitted();
+        }
+    }
+    if let Some(diag) = diagnostics {
+        let mut clean = diag.clone();
+        clean.redact(&reg);
+        if let Ok(mut v) = serde_json::to_value(clean) {
+            redact_json_with_registry(&reg, &mut v);
+            obj.insert("diagnostics".to_owned(), v);
+            mark_diagnostic_emitted();
+        }
+    }
+}
+
+/// Build redacted `explanation` and `diagnostics` for `ket status` from its structured JSON snapshot.
+pub(crate) fn build_status_explanation_and_diagnostics(
+    payload: &Value,
+    execution_mode: &str,
+    elapsed_ms: f64,
+    service_diag: Option<Value>,
+) -> (
+    Option<ket_core::DecisionExplanation>,
+    Option<ket_core::VerboseDiagnostics>,
+) {
+    let opts = diagnostic_options();
+    if opts.is_disabled() {
+        return (None, None);
+    }
+    let reg = build_cli_redaction_registry();
+    let frontier = payload["frontier"].as_str().unwrap_or("F0");
+    let working_base = payload["workingBase"].as_str().unwrap_or("F0");
+    let clean = payload["clean"].as_bool().unwrap_or(false);
+    let files = payload["files"].as_array().map_or(&[][..], Vec::as_slice);
+    let semantic_ops = payload["semanticOps"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let superpositions = payload["superpositions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let causal_conflicts = payload["causalConflicts"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let pending = payload["pendingPatches"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let drifted = payload["drift"]["drifted"].as_bool().unwrap_or(false);
+
+    let explanation = opts.wants_explain().then(|| {
+        let outcome = if !superpositions.is_empty() || !causal_conflicts.is_empty() {
+            ket_core::DecisionOutcome::BlockedConflict
+        } else if clean {
+            ket_core::DecisionOutcome::NoOp
+        } else {
+            ket_core::DecisionOutcome::Ran
+        };
+        let summary = if !superpositions.is_empty() || !causal_conflicts.is_empty() {
+            format!(
+                "Workspace at {frontier} has {} active superposition(s) and {} causal conflict(s).",
+                superpositions.len(),
+                causal_conflicts.len()
+            )
+        } else if clean && !drifted {
+            format!("Working tree is clean at Frontier {frontier} (working base {working_base}).")
+        } else {
+            format!(
+                "Working tree has {} modified file(s), {} semantic op(s), {} pending patch(es) against Frontier {frontier} (base {working_base}, drifted={drifted}).",
+                files.len(),
+                semantic_ops.len(),
+                pending.len()
+            )
+        };
+        let mut exp = ket_core::DecisionExplanation::new("status", outcome, summary);
+        for op in semantic_ops.iter().take(ket_core::MAX_EXPLAIN_CHANGED_NODES) {
+            if let Some(nid) = op["nodeId"].as_str() {
+                let sym = op["symbol"].as_str().unwrap_or(nid);
+                let module = sym.split("::").next().unwrap_or_default().to_owned();
+                exp.changed_nodes.push(ket_core::ExplainedNode {
+                    node_id: nid.to_owned(),
+                    symbol: sym.to_owned(),
+                    module,
+                    file_path: None,
+                    change_kind: op["kind"].as_str().unwrap_or("modified").to_owned(),
+                });
+            }
+        }
+        for sup in superpositions.iter().take(ket_core::MAX_EXPLAIN_CONFLICTS) {
+            exp.conflict_scope.push(ket_core::ConflictScopeItem {
+                kind: "superposition".to_owned(),
+                node_id: sup["nodeId"].as_str().map(str::to_owned),
+                symbol: sup["symbol"].as_str().map(str::to_owned),
+                file_path: sup["filePath"].as_str().map(str::to_owned),
+                reason: sup["mergeReason"]
+                    .as_str()
+                    .unwrap_or("Active competing variants require resolution")
+                    .to_owned(),
+                caused_by_patches: sup["variants"]
+                    .as_array()
+                    .map_or_default(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v["patchId"].as_str().map(str::to_owned))
+                            .collect()
+                    }),
+                variant_count: sup["variants"].as_array().map(Vec::len),
+                resolution_owner: sup
+                    .pointer("/resolution/ownerActorId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                escalated: sup
+                    .pointer("/resolution/escalated")
+                    .and_then(Value::as_bool),
+                assumption_source: None,
+            });
+        }
+        for cc in causal_conflicts.iter().take(ket_core::MAX_EXPLAIN_CONFLICTS) {
+            exp.conflict_scope.push(ket_core::ConflictScopeItem {
+                kind: "causal_conflict".to_owned(),
+                node_id: cc["nodeId"].as_str().map(str::to_owned),
+                symbol: cc["symbol"].as_str().map(str::to_owned),
+                file_path: None,
+                reason: cc["reason"].as_str().unwrap_or("Causal conflict").to_owned(),
+                caused_by_patches: cc["causedByPatchIds"]
+                    .as_array()
+                    .map_or_default(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    }),
+                variant_count: None,
+                resolution_owner: None,
+                escalated: None,
+                assumption_source: cc["source"].as_str().map(str::to_owned),
+            });
+        }
+        if payload["remoteFreshness"].is_null() {
+            exp.push_uncertainty(ket_core::DecisionUncertainty {
+                code: "remote_freshness_unknown".to_owned(),
+                scope: "remote".to_owned(),
+                reason: "No remote freshness observation is cached for this workspace.".to_owned(),
+                impact: "Remote divergence cannot be determined without contacting a configured remote.".to_owned(),
+            });
+        }
+        if !superpositions.is_empty() {
+            exp.push_remediation("Run `ket diff` to inspect variants and `ket resolve <target> --from-lens` or `--take <N>`.");
+        } else if !files.is_empty() {
+            exp.push_remediation("Run `ket check` to verify edits before `ket land -m \"<summary>\"`.");
+        } else if drifted {
+            exp.push_remediation("Run `ket sync` to update working files to the active Frontier.");
+        }
+        exp.redact(&reg);
+        exp
+    });
+
+    let diagnostics = opts.wants_verbose().then(|| {
+        let mut diag = ket_core::VerboseDiagnostics::new("status", opts, execution_mode);
+        diag.timings.total_ms = elapsed_ms;
+        diag.backend_notes.push(format!(
+            "frontier={frontier} workingBase={working_base} filesChanged={} clean={clean}",
+            files.len()
+        ));
+        if let Some(ref mut deep) = diag.deep {
+            deep.workspace_state = Some(ket_core::WorkspaceDiagnosticsState {
+                frontier: Some(frontier.to_owned()),
+                working_base: Some(working_base.to_owned()),
+                clean: Some(clean),
+                candidate_merkle_root: None,
+                target_track: None,
+                actor_scope: None,
+                restricted_scope_applied: false,
+            });
+            deep.service_diagnostics = service_diag;
+            deep.redaction_applied = true;
+        }
+        diag.redact(&reg);
+        diag
+    });
+
+    (explanation, diagnostics)
+}
+
+/// Build redacted `explanation` and `diagnostics` for `ket log` (`--json`, `--jsonl`, human).
+pub(crate) fn build_log_explanation_and_diagnostics(
+    entry_count: usize,
+    genesis_nodes: usize,
+    execution_mode: &str,
+    elapsed_ms: f64,
+) -> (
+    Option<ket_core::DecisionExplanation>,
+    Option<ket_core::VerboseDiagnostics>,
+) {
+    let opts = diagnostic_options();
+    if opts.is_disabled() {
+        return (None, None);
+    }
+    let reg = build_cli_redaction_registry();
+    let explanation = opts.wants_explain().then(|| {
+        let mut exp = ket_core::DecisionExplanation::new(
+            "log",
+            ket_core::DecisionOutcome::Verified,
+            format!(
+                "Verified SHA-512 hash chain and ML-DSA-87 signatures across {entry_count} audit log entry(ies) ({genesis_nodes} genesis node(s))."
+            ),
+        );
+        exp.redact(&reg);
+        exp
+    });
+    let diagnostics = opts.wants_verbose().then(|| {
+        let mut diag = ket_core::VerboseDiagnostics::new("log", opts, execution_mode);
+        diag.timings.total_ms = elapsed_ms;
+        diag.backend_notes
+            .push(format!("entries={entry_count} genesisNodes={genesis_nodes}"));
+        diag.redact(&reg);
+        diag
+    });
+    (explanation, diagnostics)
+}
+
+/// Build redacted `explanation` and `diagnostics` for `ket doctor` (`--json`, `--jsonl`, human).
+pub(crate) fn build_doctor_explanation_and_diagnostics(
+    warnings: usize,
+    check_count: usize,
+    elapsed_ms: f64,
+) -> (
+    Option<ket_core::DecisionExplanation>,
+    Option<ket_core::VerboseDiagnostics>,
+) {
+    let opts = diagnostic_options();
+    if opts.is_disabled() {
+        return (None, None);
+    }
+    let reg = build_cli_redaction_registry();
+    let explanation = opts.wants_explain().then(|| {
+        let outcome = if warnings == 0 {
+            ket_core::DecisionOutcome::Verified
+        } else {
+            ket_core::DecisionOutcome::Failed
+        };
+        let mut exp = ket_core::DecisionExplanation::new(
+            "doctor",
+            outcome,
+            format!("Completed {check_count} environment and workspace health check(s) with {warnings} warning(s)."),
+        );
+        if warnings > 0 {
+            exp.push_remediation("Inspect the WARN entries above to install missing tools or restore sandbox isolation.");
+        }
+        exp.redact(&reg);
+        exp
+    });
+    let diagnostics = opts.wants_verbose().then(|| {
+        let mut diag = ket_core::VerboseDiagnostics::new("doctor", opts, "standalone");
+        diag.timings.total_ms = elapsed_ms;
+        diag.backend_notes
+            .push(format!("checks={check_count} warnings={warnings}"));
+        diag.redact(&reg);
+        diag
+    });
+    (explanation, diagnostics)
+}
+
+/// Populate fallback redacted `explanation` and `diagnostics` on a failing [`CliError`] when
+/// `--explain` / `-v` / `-vv` was requested and the command did not already attach richer ones.
+pub(crate) fn attach_fallback_error_diagnostics(
+    err: &mut CliError,
+    operation: &str,
+    elapsed_ms: f64,
+) {
+    let opts = diagnostic_options();
+    if opts.is_disabled() {
+        return;
+    }
+    let reg = build_cli_redaction_registry();
+    if opts.wants_explain() && err.explanation.is_none() {
+        let outcome = match err.code {
+            ErrorCode::VerificationFailed => ket_core::DecisionOutcome::BlockedVerification,
+            ErrorCode::Conflict => ket_core::DecisionOutcome::BlockedConflict,
+            ErrorCode::StaleState | ErrorCode::StalePlan => {
+                ket_core::DecisionOutcome::BlockedStaleState
+            }
+            ErrorCode::PermissionDenied => ket_core::DecisionOutcome::BlockedPolicy,
+            ErrorCode::ResourceLimit => ket_core::DecisionOutcome::BlockedResourceLimit,
+            ErrorCode::MissingDependency => ket_core::DecisionOutcome::BlockedMissingDependency,
+            _ => ket_core::DecisionOutcome::Failed,
+        };
+        let mut exp = ket_core::DecisionExplanation::new(
+            operation,
+            outcome,
+            format!(
+                "Operation '{operation}' failed with {} ({}): {}",
+                err.code.as_str(),
+                err.code.category().as_str(),
+                redact_with_registry(&reg, &err.message)
+            ),
+        );
+        for step in &err.next_steps {
+            exp.push_remediation(step.clone());
+        }
+        if err.code == ErrorCode::General || err.code == ErrorCode::ServiceUnavailable {
+            exp.push_uncertainty(ket_core::DecisionUncertainty {
+                code: "external_or_unclassified_failure".to_owned(),
+                scope: operation.to_owned(),
+                reason: "The failure occurred outside semantic graph verification or in an external/service dependency.".to_owned(),
+                impact: "Inspect the error message and `-vv` diagnostics rather than assuming a semantic conflict.".to_owned(),
+            });
+        }
+        exp.redact(&reg);
+        err.explanation = Some(Box::new(exp));
+    }
+    if opts.wants_verbose() && err.diagnostics.is_none() {
+        let mut diag = ket_core::VerboseDiagnostics::new(operation, opts, "cli");
+        diag.timings.total_ms = elapsed_ms;
+        diag.backend_notes.push(format!(
+            "errorCode={} category={} exitCode={}",
+            err.code.as_str(),
+            err.code.category().as_str(),
+            err.exit_code()
+        ));
+        diag.redact(&reg);
+        err.diagnostics = Some(Box::new(diag));
+    }
+}
+
+/// Emit fallback execution diagnostics/explanation for commands that did not already emit
+/// command-specific diagnostics, strictly respecting `--json` single-document stdout rules.
+pub(crate) fn emit_fallback_success_diagnostics(operation: &str, elapsed_ms: f64) {
+    let opts = diagnostic_options();
+    if opts.is_disabled() || was_diagnostic_emitted() {
+        return;
+    }
+    let mode = output_mode();
+    if mode == OutputMode::Json {
+        return;
+    }
+    let reg = build_cli_redaction_registry();
+    if opts.wants_explain() {
+        let mut exp = ket_core::DecisionExplanation::new(
+            operation,
+            ket_core::DecisionOutcome::Ran,
+            format!("Operation '{operation}' completed successfully."),
+        );
+        exp.push_uncertainty(ket_core::DecisionUncertainty {
+            code: "command_level_provenance_only".to_owned(),
+            scope: operation.to_owned(),
+            reason: "This command does not perform semantic candidate reconciliation or witness selection.".to_owned(),
+            impact: "Only top-level execution outcome is available.".to_owned(),
+        });
+        exp.redact(&reg);
+        if mode == OutputMode::Jsonl {
+            let _ = emit_jsonl_explanation(&exp);
+        } else {
+            emit_human_explanation(&exp, false);
+        }
+    }
+    if opts.wants_verbose() {
+        let mut diag = ket_core::VerboseDiagnostics::new(operation, opts, "cli");
+        diag.timings.total_ms = elapsed_ms;
+        diag.redact(&reg);
+        if mode == OutputMode::Jsonl {
+            let _ = emit_jsonl_diagnostics(&diag);
+        } else if mode == OutputMode::Human {
+            emit_human_diagnostics(&diag);
+        }
+    }
 }
 
 /// Build a [`RedactionRegistry`] populated with high-confidence secret patterns and any
