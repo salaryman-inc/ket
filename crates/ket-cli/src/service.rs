@@ -13,18 +13,20 @@ use ket_daemon::service_ipc::{
 };
 use ket_daemon::user_service::{
     connect_or_select_user_service, default_user_service_state_dir, ensure_private_state_dir,
-    evaluate_registration_health, load_background_sync_state, probe_daemon_binary,
-    process_rss_bytes, redact_diagnostic_text, redact_service_log_text, refuse_symlink,
-    resolve_bundled_daemon_binary, resolve_local_store_identity, transition_legacy_daemon,
-    verify_daemon_compatibility, BackgroundSyncCredentialSource, BackgroundSyncDisableRequest,
-    BackgroundSyncEnrollRequest, BackgroundSyncPolicy, BackgroundSyncStatusEntry,
-    BackgroundSyncStatusRequest, BackgroundSyncTriggerRequest, CallerSigner, DaemonBinaryMetadata,
-    DiscoveryTrigger, DisposableRegistry, HostEvictionPolicy, LandChangeSetOutcomeResponse,
-    LandChangeSetSubmitRequest, LandSubmitRequest, LocalOpenOptions, McpToolCallRequest,
-    NativeManagerState, NativeServiceAdapter, PreviousVersionSnapshot, RegistrationHealth,
-    ServiceLaunchSpec, ServiceRegistrationRecord, ServiceStatusReport, UserServiceBackend,
-    UserServiceClient, UserServiceConfig, UserServiceServer, OP_LENS_LAND_SUBMIT,
-    OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_MCP_TOOL_CALL, SERVICE_CONTROL_FILE,
+    evaluate_registration_health, load_background_sync_state, load_speculative_warmup_state,
+    probe_daemon_binary, process_rss_bytes, redact_diagnostic_text, redact_service_log_text,
+    refuse_symlink, resolve_bundled_daemon_binary, resolve_local_store_identity,
+    transition_legacy_daemon, verify_daemon_compatibility, BackgroundSyncCredentialSource,
+    BackgroundSyncDisableRequest, BackgroundSyncEnrollRequest, BackgroundSyncPolicy,
+    BackgroundSyncStatusEntry, BackgroundSyncStatusRequest, BackgroundSyncTriggerRequest,
+    CallerSigner, DaemonBinaryMetadata, DiscoveryTrigger, DisposableRegistry, HostEvictionPolicy,
+    LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, LandSubmitRequest, LocalOpenOptions,
+    McpToolCallRequest, NativeManagerState, NativeServiceAdapter, PreviousVersionSnapshot,
+    RegistrationHealth, ServiceLaunchSpec, ServiceRegistrationRecord, ServiceStatusReport,
+    SpeculativeWarmupPolicy, SpeculativeWarmupSummary, UserServiceBackend, UserServiceClient,
+    UserServiceConfig, UserServiceServer, WarmupDisableRequest, WarmupEnableRequest,
+    WarmupNotifyChangeRequest, WarmupTriggerRequest, WarmupWorkspaceStatusEntry,
+    OP_LENS_LAND_SUBMIT, OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_MCP_TOOL_CALL, SERVICE_CONTROL_FILE,
     SERVICE_LIFECYCLE_LOCK_FILE, SERVICE_LOG_FILE, SERVICE_REGISTRY_FILE,
 };
 use ket_daemon::service_ipc::{MutationReceiptStatus, ReconciliationOutcome};
@@ -154,6 +156,11 @@ enum Action {
         #[command(subcommand)]
         action: SyncAction,
     },
+    /// Manage opt-in speculative verification and workspace cache warming (`#414`)
+    Warmup {
+        #[command(subcommand)]
+        action: WarmupAction,
+    },
     /// Drain, stop, disable startup, unregister the OS service, and restore standalone operation
     Uninstall {
         #[arg(long)]
@@ -249,6 +256,87 @@ enum SyncAction {
     Offline {
         /// Set offline mode `on` or `off`
         mode: String,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(clap::Args)]
+struct WarmupEnableArgs {
+    /// Disable non-authoritative workspace search/metadata cache warming
+    #[arg(long)]
+    no_cache_warm: bool,
+    /// Disable detached speculative verification (warm workspace caches only)
+    #[arg(long)]
+    no_speculative_verify: bool,
+    /// Explicitly permit executing configured project test runners when `KET_TRUST_PROJECT_RUNNERS=1`
+    #[arg(long)]
+    allow_project_runners: bool,
+    /// Explicit allowlist of trusted configured runner names (repeatable, e.g. `pytest`, `vitest`)
+    #[arg(long = "trusted-runner")]
+    trusted_runners: Vec<String>,
+    /// Explicitly watched local lens directory for speculative dry-check warmup (repeatable)
+    #[arg(long = "lens-dir")]
+    lens_dirs: Vec<PathBuf>,
+    /// Check local lens files only instead of reconciling against the live Frontier
+    #[arg(long)]
+    local_only: bool,
+    /// Debounce interval in milliseconds for coalescing edit bursts
+    #[arg(long)]
+    debounce_ms: Option<u64>,
+    /// Quiet window in milliseconds after foreground activity before resuming warmup
+    #[arg(long)]
+    foreground_cooldown_ms: Option<u64>,
+    /// Maximum wall-clock milliseconds allowed per speculative warmup job
+    #[arg(long)]
+    max_wall_ms: Option<u64>,
+}
+
+#[derive(clap::Subcommand)]
+enum WarmupAction {
+    /// Explicitly opt this workspace into speculative verification and/or cache warming
+    Enable(Box<WarmupEnableArgs>),
+    /// Disable speculative verification and cache warming for this workspace
+    Disable {
+        /// Also reset accumulated per-workspace telemetry counters
+        #[arg(long)]
+        clear_telemetry: bool,
+    },
+    /// Show speculative warmup status and hit/waste/cost counters for this workspace
+    Status {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// List all workspaces with speculative warmup preferences without waking cold stores
+    List {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Trigger speculative warmup for this opted-in workspace
+    Trigger {
+        /// Optional local lens directory to warm instead of the committed Frontier
+        #[arg(long)]
+        lens_dir: Option<PathBuf>,
+        /// Skip the debounce delay and schedule immediately
+        #[arg(long)]
+        immediate: bool,
+    },
+    /// Notify speculative warmup of relevant local filesystem edits in an opted-in lens
+    Notify {
+        /// Local lens directory where files changed
+        #[arg(long)]
+        lens_dir: PathBuf,
+        /// Changed relative or absolute file paths (repeatable)
+        #[arg(long = "path")]
+        paths: Vec<PathBuf>,
+    },
+    /// Pause all speculative warmup globally across the per-user service
+    Pause {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Resume global speculative warmup (and clear pressure shutdown once headroom returns)
+    Resume {
         #[arg(long)]
         state_dir: Option<PathBuf>,
     },
@@ -352,6 +440,7 @@ impl Options {
             Action::Logs { state_dir, lines } => run_logs(state_dir.as_deref(), lines),
             Action::Workspaces { state_dir } => run_workspaces(state_dir.as_deref()),
             Action::Sync { action } => run_sync_action(action),
+            Action::Warmup { action } => run_warmup_action(action),
             Action::Uninstall { state_dir } => run_uninstall(state_dir.as_deref()),
         }
     }
@@ -2584,6 +2673,321 @@ fn emit_sync_status_list(
                         .last_event_seq
                         .map_or_else(|| "-".to_owned(), |s| s.to_string()),
                     e.cursor.consecutive_failures
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_per_user_service_for_warmup(
+    store_root: &Path,
+) -> Result<(Box<UserServiceClient>, CanonicalStoreIdentity, CallerSigner), String> {
+    match select_backend_for_store(store_root, None, None, None, None)? {
+        SelectedStoreBackend::PerUserService {
+            client,
+            store,
+            signer,
+        } => Ok((client, store, signer)),
+        SelectedStoreBackend::Embedded => Err(cli_contract::map_workspace_err(
+            WorkspaceError::service_unavailable(
+                "Speculative verification and cache warming require the optional per-user service; standalone mode never runs background warmup",
+            )
+            .with_next_step(
+                "Enable the per-user service first with `ket service install` or `ket service enable`, then opt in with `ket service warmup enable`.",
+            ),
+        )),
+    }
+}
+
+fn run_warmup_action(action: WarmupAction) -> Result<(), String> {
+    match action {
+        WarmupAction::Enable(args) => {
+            let WarmupEnableArgs {
+                no_cache_warm,
+                no_speculative_verify,
+                allow_project_runners,
+                trusted_runners,
+                lens_dirs,
+                local_only,
+                debounce_ms,
+                foreground_cooldown_ms,
+                max_wall_ms,
+            } = *args;
+            let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+            let store_root = store.as_deref().unwrap_or(&src);
+            let (client, canonical_store, signer) =
+                require_per_user_service_for_warmup(store_root)?;
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let watched_lens_dirs: BTreeSet<PathBuf> = lens_dirs
+                .into_iter()
+                .map(|p| if p.is_absolute() { p } else { cwd.join(p) })
+                .collect();
+            let mut policy = SpeculativeWarmupPolicy {
+                warm_caches: !no_cache_warm,
+                speculative_verify: !no_speculative_verify,
+                allow_project_runners,
+                trusted_runners: trusted_runners.into_iter().collect(),
+                watched_lens_dirs,
+                against_frontier: !local_only,
+                ..SpeculativeWarmupPolicy::default()
+            };
+            if let Some(ms) = debounce_ms {
+                policy.debounce_ms = ms;
+            }
+            if let Some(ms) = foreground_cooldown_ms {
+                policy.foreground_cooldown_ms = ms;
+            }
+            if let Some(ms) = max_wall_ms {
+                policy.max_wall_ms_per_job = ms;
+            }
+            let req = WarmupEnableRequest { policy };
+            let entry = client
+                .warmup_enable(&canonical_store, &signer, &req, &SystemClock::new())
+                .map_err(cli_contract::map_workspace_err)?;
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "workspace": entry,
+                }))?;
+            } else if !cli_contract::is_quiet() {
+                println!(
+                    "Enabled speculative warmup for workspace '{}' (state={:?}, warmCaches={}, speculativeVerify={}, allowProjectRunners={})",
+                    entry.workspace_id,
+                    entry.state,
+                    entry.policy.warm_caches,
+                    entry.policy.speculative_verify,
+                    entry.policy.allow_project_runners
+                );
+            }
+            Ok(())
+        }
+        WarmupAction::Disable { clear_telemetry } => {
+            let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+            let store_root = store.as_deref().unwrap_or(&src);
+            let (client, canonical_store, signer) =
+                require_per_user_service_for_warmup(store_root)?;
+            let req = WarmupDisableRequest { clear_telemetry };
+            let entry = client
+                .warmup_disable(&canonical_store, &signer, &req, &SystemClock::new())
+                .map_err(cli_contract::map_workspace_err)?;
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "workspace": entry,
+                }))?;
+            } else if !cli_contract::is_quiet() {
+                println!(
+                    "Disabled speculative warmup for workspace '{}' (state={:?})",
+                    entry.workspace_id, entry.state
+                );
+            }
+            Ok(())
+        }
+        WarmupAction::Status { state_dir } => {
+            let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+            let store_root = store.as_deref().unwrap_or(&src);
+            if let SelectedStoreBackend::PerUserService {
+                client,
+                store: canonical_store,
+                signer,
+            } = select_backend_for_store(store_root, None, None, None, None)?
+            {
+                let entry = client
+                    .warmup_status(&canonical_store, &signer, &SystemClock::new())
+                    .map_err(cli_contract::map_workspace_err)?;
+                return emit_warmup_status_single(true, &entry);
+            }
+            let resolved_state_dir = resolve_state_dir(state_dir.as_deref())?;
+            let persisted = load_speculative_warmup_state(&resolved_state_dir)
+                .map_err(cli_contract::map_workspace_err)?;
+            let canon = fs::canonicalize(store_root).unwrap_or_else(|_| store_root.to_path_buf());
+            let entry = persisted
+                .enrollments
+                .values()
+                .find(|r| r.store_root == canon)
+                .map(WarmupWorkspaceStatusEntry::from_record);
+            if let Some(entry) = entry {
+                emit_warmup_status_single(false, &entry)
+            } else if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "live": false,
+                    "enabled": false,
+                    "state": "disabled",
+                }))
+            } else {
+                if !cli_contract::is_quiet() {
+                    println!(
+                        "Speculative warmup: disabled (explicit opt-in required via `ket service warmup enable`)"
+                    );
+                }
+                Ok(())
+            }
+        }
+        WarmupAction::List { state_dir } => {
+            let resolved_state_dir = resolve_state_dir(state_dir.as_deref())?;
+            if let Some(client) = try_connect_live_control(&resolved_state_dir) {
+                let resp = client
+                    .control_warmup_status()
+                    .map_err(cli_contract::map_workspace_err)?;
+                return emit_warmup_status_list(true, &resp.summary, &resp.workspaces);
+            }
+            let persisted = load_speculative_warmup_state(&resolved_state_dir)
+                .map_err(cli_contract::map_workspace_err)?;
+            let workspaces: Vec<WarmupWorkspaceStatusEntry> = persisted
+                .enrollments
+                .values()
+                .map(WarmupWorkspaceStatusEntry::from_record)
+                .collect();
+            let summary = SpeculativeWarmupSummary {
+                paused: persisted.limits.paused,
+                enrolled_workspaces: workspaces.iter().filter(|w| w.enabled).count(),
+                limits: persisted.limits,
+                ..SpeculativeWarmupSummary::default()
+            };
+            emit_warmup_status_list(false, &summary, &workspaces)
+        }
+        WarmupAction::Trigger {
+            lens_dir,
+            immediate,
+        } => {
+            let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+            let store_root = store.as_deref().unwrap_or(&src);
+            let (client, canonical_store, signer) =
+                require_per_user_service_for_warmup(store_root)?;
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let abs_lens = lens_dir.map(|p| if p.is_absolute() { p } else { cwd.join(p) });
+            let req = WarmupTriggerRequest {
+                lens_dir: abs_lens,
+                immediate,
+            };
+            let entry = client
+                .warmup_trigger(&canonical_store, &signer, &req, &SystemClock::new())
+                .map_err(cli_contract::map_workspace_err)?;
+            emit_warmup_status_single(true, &entry)
+        }
+        WarmupAction::Notify { lens_dir, paths } => {
+            let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+            let store_root = store.as_deref().unwrap_or(&src);
+            let (client, canonical_store, signer) =
+                require_per_user_service_for_warmup(store_root)?;
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            let abs_lens = if lens_dir.is_absolute() {
+                lens_dir
+            } else {
+                cwd.join(lens_dir)
+            };
+            let req = WarmupNotifyChangeRequest {
+                lens_dir: abs_lens,
+                changed_paths: paths,
+            };
+            let resp = client
+                .warmup_notify_change(&canonical_store, &signer, &req, &SystemClock::new())
+                .map_err(cli_contract::map_workspace_err)?;
+            if cli_contract::is_json() {
+                cli_contract::emit_json_value(&json!({
+                    "ok": true,
+                    "scheduled": resp.scheduled,
+                }))?;
+            } else if !cli_contract::is_quiet() {
+                println!(
+                    "Warmup change notification: {}",
+                    if resp.scheduled {
+                        "scheduled"
+                    } else {
+                        "ignored"
+                    }
+                );
+            }
+            Ok(())
+        }
+        WarmupAction::Pause { state_dir } => set_warmup_paused(state_dir.as_deref(), true),
+        WarmupAction::Resume { state_dir } => set_warmup_paused(state_dir.as_deref(), false),
+    }
+}
+
+fn set_warmup_paused(state_dir: Option<&Path>, paused: bool) -> Result<(), String> {
+    let resolved_state_dir = resolve_state_dir(state_dir)?;
+    let client = try_connect_live_control(&resolved_state_dir).ok_or_else(|| {
+        cli_contract::map_workspace_err(WorkspaceError::service_unavailable(
+            "Per-user service is not running; start it with `ket service start` before toggling live warmup pause state",
+        ))
+    })?;
+    let current = client
+        .control_warmup_status()
+        .map_err(cli_contract::map_workspace_err)?;
+    let mut limits = current.summary.limits;
+    limits.paused = paused;
+    let summary = client
+        .control_set_warmup_policy(limits)
+        .map_err(cli_contract::map_workspace_err)?;
+    if cli_contract::is_json() {
+        cli_contract::emit_json_value(&json!({
+            "ok": true,
+            "paused": summary.paused,
+            "summary": summary,
+        }))?;
+    } else if !cli_contract::is_quiet() {
+        println!(
+            "Speculative warmup: {}",
+            if summary.paused { "paused" } else { "active" }
+        );
+    }
+    Ok(())
+}
+
+fn emit_warmup_status_single(live: bool, entry: &WarmupWorkspaceStatusEntry) -> Result<(), String> {
+    if cli_contract::is_json() {
+        cli_contract::emit_json_value(&json!({
+            "ok": true,
+            "live": live,
+            "workspace": entry,
+        }))?;
+    } else if !cli_contract::is_quiet() {
+        println!(
+            "{}  enabled={}  state={:?}  hits={}  mismatches={}  wasted={}  runs={}  durationMs={}  cpuMs={}",
+            entry.workspace_id,
+            entry.enabled,
+            entry.state,
+            entry.telemetry.speculative_reuse_hits_total,
+            entry.telemetry.exact_input_mismatches_total,
+            entry.telemetry.wasted_jobs_total,
+            entry.telemetry.runs_completed_total,
+            entry.telemetry.total_duration_ms,
+            entry.telemetry.total_cpu_ms,
+        );
+    }
+    Ok(())
+}
+
+fn emit_warmup_status_list(
+    live: bool,
+    summary: &SpeculativeWarmupSummary,
+    workspaces: &[WarmupWorkspaceStatusEntry],
+) -> Result<(), String> {
+    if cli_contract::is_json() {
+        cli_contract::emit_json_value(&json!({
+            "ok": true,
+            "live": live,
+            "summary": summary,
+            "workspaces": workspaces,
+        }))?;
+    } else if !cli_contract::is_quiet() {
+        if workspaces.is_empty() {
+            println!("No workspaces opted into speculative warmup (explicit opt-in required)");
+        } else {
+            for w in workspaces {
+                println!(
+                    "{}  enabled={}  state={:?}  hits={}  mismatches={}  wasted={}  runs={}  durationMs={}",
+                    w.workspace_id,
+                    w.enabled,
+                    w.state,
+                    w.telemetry.speculative_reuse_hits_total,
+                    w.telemetry.exact_input_mismatches_total,
+                    w.telemetry.wasted_jobs_total,
+                    w.telemetry.runs_completed_total,
+                    w.telemetry.total_duration_ms,
                 );
             }
         }

@@ -976,17 +976,28 @@ impl TestPolicy {
         }
         let suite_policy = policy.clone().with_timeout(suite_timeout);
         let start = Instant::now();
-        let changed = base.diff_node_ids(candidate);
+        let diff = crate::semantic_key::semantic_diff_node_ids(registry, base, candidate);
+        let changed = &diff.semantic_changed;
         let previous = discover_witnesses(base)?;
-        let old_selected = base.select_affected_witnesses(&changed, &previous);
+        let old_selected = base.select_affected_witnesses(changed, &previous);
         let suites = discover(candidate)?;
         let witnesses = suites.iter().map(|s| s.witness.clone()).collect::<Vec<_>>();
-        let selected: BTreeSet<_> = candidate
-            .select_affected_witnesses(&changed, &witnesses)
+        let mut selected: BTreeSet<String> = candidate
+            .select_affected_witnesses(changed, &witnesses)
             .into_iter()
             .chain(old_selected)
-            .map(|w| &w.id)
+            .map(|w| w.id.clone())
             .collect();
+        if !diff.cosmetic_only.is_empty() {
+            selected.extend(crate::semantic_key::select_byte_sensitive_suite_ids(
+                base,
+                candidate,
+                &diff.cosmetic_only,
+                suites
+                    .iter()
+                    .map(|s| (s.node.as_str(), s.path.as_str(), &s.witness)),
+            ));
+        }
         let mut green = None;
         let mut old_base_workspace = None;
         for suite in suites

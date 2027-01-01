@@ -8,7 +8,7 @@ Standalone-default baseline only — no new latency or memory limits are propose
 - **Host:** Linux-7.0.0-56-generic-x86_64-with-glibc2.43 · AMD Ryzen 7 8845HS w/ Radeon 780M Graphics · 58.7 GiB RAM
 - **Compiler:** `rustc 1.101.0 (4fe83d837 2026-12-22)`
 - **Reference latency hardware:** `false (observational only)`
-- **Notes:** Standalone-default baseline on main e7fa4fb plus this PR (branch head c278d44), after #400/#449 single-owner daemon execution. Release build with pinned workers (ket-lang-python, ket-lang-ts, ket-lang-svelte, ket-lang-rust) on Linux x86_64. Shared host: load average about 10 on 16 cores from concurrent builds in other sessions during the run. All latency rows are observational/insufficient (N < 100 and not on the M4 Max 64 GiB reference hardware).
+- **Notes:** Standalone-default baseline on main e7fa4fb plus #397 (c278d44), after #400/#449 single-owner daemon execution, with rs0 sync re-measured for #486 (N=3, pinned release workers on Linux x86_64, ext4 /var/tmp, host load ~4.0-4.7/16; before-fix rs0 sync on 3bb436f was 4.55-29.18 s). Other rows remain from c278d44 (host load ~10/16). All latency rows are observational/insufficient (N < 100 and not on the M4 Max 64 GiB reference hardware).
 
 ## Fixture: `small` (8 files)
 
@@ -109,10 +109,10 @@ Standalone-default baseline only — no new latency or memory limits are propose
 | `status` | cold | 1 | 14161.9 | — | 18.01 | 14121.9 | 202.1 | 68.79 / 30.12 / 103.2 | 1 / 0 | insufficient |
 | `status` | warm | 1 | 13623.0 | — | 31.58 | 13570.6 | 205.6 | 68.11 / 34.09 / 103.4 | 1 / 0 | insufficient |
 | `status` | dormant | 1 | 12766.9 | — | 18.78 | 12729.4 | 201.9 | 68.61 / 29.93 / 103.3 | 1 / 0 | insufficient |
-| `sync` | absent | 1 | 23476.6 | — | 22.06 | 23440.6 | 126.2 | 70.56 / 0 / 56.12 | 0 / 0 | insufficient |
-| `sync` | cold | 1 | 29559.3 | — | 19.56 | 29535.0 | 158.9 | 21.32 / 81.5 / 56.12 | 1 / 0 | insufficient |
-| `sync` | warm | 1 | 23499.3 | — | 18.52 | 23476.5 | 161.1 | 21.59 / 83.43 / 56.18 | 1 / 0 | insufficient |
-| `sync` | dormant | 1 | 24014.0 | — | 22.42 | 23987.0 | 158.2 | 21.45 / 80.64 / 56.14 | 1 / 0 | insufficient |
+| `sync` | absent | 3 | 514.9 | — | 21.78 | 480.1 | 91.74 | 77.56 / 0 / 14.18 | 0 / 0 | insufficient |
+| `sync` | cold | 3 | 468.6 | — | 18.83 | 441.2 | 124.1 | 24.03 / 86.47 / 14.15 | 1 / 1 | insufficient |
+| `sync` | warm | 3 | 438.7 | — | 18.33 | 411.4 | 130.1 | 24.03 / 91.93 / 14.14 | 1 / 1 | insufficient |
+| `sync` | dormant | 3 | 458.2 | — | 22.59 | 426.9 | 125.1 | 24.42 / 86.65 / 14.12 | 1 / 1 | insufficient |
 | `lens_spawn` | absent | 1 | 1923.3 | — | 25.24 | 1885.0 | 139.4 | 83.28 / 0 / 56.11 | 0 / 0 | insufficient |
 | `lens_spawn` | cold | 1 | 2112.5 | — | 33.68 | 2073.7 | 172.4 | 26.77 / 89.63 / 56.1 | 1 / 1 | insufficient |
 | `lens_spawn` | warm | 1 | 2126.4 | — | 23.05 | 2098.5 | 174.6 | 26.78 / 91.65 / 56.17 | 1 / 1 | insufficient |
@@ -124,24 +124,24 @@ Standalone-default baseline only — no new latency or memory limits are propose
 
 ### Phase Breakdown (Median ms)
 
-| Command | State | Startup | Discovery | WS Load | Lock Wait | Hydrate | Sign | Verify | Persist |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `status` | absent | 12.71 | 3.12 | 3.58 | 0.01 | 3.03 | 0 | 0 | 0 |
-| `status` | cold | 11.83 | 2.91 | 3.27 | 0.26 | 2.78 | 0 | 0 | 0 |
-| `status` | warm | 20.8 | 4.86 | 5.92 | 0.25 | 5.17 | 0 | 0 | 0 |
-| `status` | dormant | 12.12 | 3.18 | 3.48 | 0 | 2.98 | 0 | 0 | 0 |
-| `sync` | absent | 12.35 | 6.23 | 3.48 | 0 | 2.95 | 0 | 0 | 0 |
-| `sync` | cold | 12.62 | 6.94 | 0 | 0.02 | 0 | 0 | 0 | 0 |
-| `sync` | warm | 12.14 | 6.38 | 0 | 0 | 0 | 0 | 0 | 0 |
-| `sync` | dormant | 12.23 | 6.29 | 3.62 | 0 | 3.25 | 0 | 0 | 0 |
-| `lens_spawn` | absent | 12.71 | 8.95 | 3.58 | 0.02 | 2.99 | 0.41 | 0 | 5.69 |
-| `lens_spawn` | cold | 19.84 | 13.84 | 0 | 0.04 | 0 | 0.84 | 0 | 5.99 |
-| `lens_spawn` | warm | 13.41 | 9.64 | 0 | 0.04 | 0 | 0.63 | 0 | 6.27 |
-| `lens_spawn` | dormant | 12.63 | 9.2 | 3.42 | 0.02 | 3.12 | 0.5 | 0 | 6.2 |
-| `watch_once` | absent | 12.77 | 3.7 | 3.55 | 0.01 | 3.01 | 0 | 0 | 0 |
-| `watch_once` | cold | 20.43 | 6.29 | 0 | 0 | 0 | 0 | 0 | 0 |
-| `watch_once` | warm | 16.03 | 6.45 | 0 | 0 | 0 | 0 | 0 | 0 |
-| `watch_once` | dormant | 17.09 | 4.9 | 3.32 | 0 | 3 | 0 | 0 | 0 |
+| Command | State | Startup | Discovery | WS Load | Lock Wait | Hydrate | Sign | Verify | Persist | Lens Proj | Lens Mat |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `status` | absent | 12.71 | 3.12 | 3.58 | 0.01 | 3.03 | 0 | 0 | 0 | — | — |
+| `status` | cold | 11.83 | 2.91 | 3.27 | 0.26 | 2.78 | 0 | 0 | 0 | — | — |
+| `status` | warm | 20.8 | 4.86 | 5.92 | 0.25 | 5.17 | 0 | 0 | 0 | — | — |
+| `status` | dormant | 12.12 | 3.18 | 3.48 | 0 | 2.98 | 0 | 0 | 0 | — | — |
+| `sync` | absent | 12.48 | 6.16 | 3.35 | 0.01 | 2.85 | 0 | 0 | 0 | 312.8 | 76.68 |
+| `sync` | cold | 12.45 | 6.45 | 0 | 0 | 0 | 0 | 0 | 0 | 279.1 | 75.28 |
+| `sync` | warm | 11.77 | 6.56 | 0 | 0 | 0 | 0 | 0 | 0 | 260.1 | 70.3 |
+| `sync` | dormant | 12.09 | 6.85 | 3.29 | 0 | 2.89 | 0 | 0 | 0 | 270.2 | 72.83 |
+| `lens_spawn` | absent | 12.71 | 8.95 | 3.58 | 0.02 | 2.99 | 0.41 | 0 | 5.69 | — | — |
+| `lens_spawn` | cold | 19.84 | 13.84 | 0 | 0.04 | 0 | 0.84 | 0 | 5.99 | — | — |
+| `lens_spawn` | warm | 13.41 | 9.64 | 0 | 0.04 | 0 | 0.63 | 0 | 6.27 | — | — |
+| `lens_spawn` | dormant | 12.63 | 9.2 | 3.42 | 0.02 | 3.12 | 0.5 | 0 | 6.2 | — | — |
+| `watch_once` | absent | 12.77 | 3.7 | 3.55 | 0.01 | 3.01 | 0 | 0 | 0 | — | — |
+| `watch_once` | cold | 20.43 | 6.29 | 0 | 0 | 0 | 0 | 0 | 0 | — | — |
+| `watch_once` | warm | 16.03 | 6.45 | 0 | 0 | 0 | 0 | 0 | 0 | — | — |
+| `watch_once` | dormant | 17.09 | 4.9 | 3.32 | 0 | 3 | 0 | 0 | 0 | — | — |
 
 ### Deterministic Process & Workspace Open Counters
 
@@ -151,10 +151,10 @@ Standalone-default baseline only — no new latency or memory limits are propose
 | `status` | cold | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 58 (0) | 0 | 0 | 0 | 1/0 |
 | `status` | warm | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 56 (0) | 0 | 0 | 0 | 1/0 |
 | `status` | dormant | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 2 (0) | 0 | 0 | 0 | 1/0 |
-| `sync` | absent | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 3 (0) | 0 | 0 | 0 | 0/0 |
-| `sync` | cold | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 6 (0) | 0 | 0 | 0 | 1/0 |
-| `sync` | warm | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 6 (0) | 0 | 0 | 0 | 1/0 |
-| `sync` | dormant | 0 | 1 | 1 | 1 | 0 | 1 | 1 | 8 (0) | 0 | 0 | 0 | 1/0 |
+| `sync` | absent | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 4 (0) | 0 | 0 | 0 | 0/0 |
+| `sync` | cold | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 3 (0) | 0 | 0 | 0 | 1/1 |
+| `sync` | warm | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 3 (0) | 0 | 0 | 0 | 1/1 |
+| `sync` | dormant | 0 | 1 | 1 | 1 | 0 | 1 | 1 | 6 (0) | 0 | 0 | 0 | 1/1 |
 | `lens_spawn` | absent | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 5 (0) | 1 | 0 | 1 | 0/0 |
 | `lens_spawn` | cold | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 8 (0) | 1 | 0 | 1 | 1/1 |
 | `lens_spawn` | warm | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 8 (0) | 1 | 0 | 1 | 1/1 |
@@ -168,7 +168,7 @@ Standalone-default baseline only — no new latency or memory limits are propose
 
 - **Missing command/state pairs:** rs0/check/absent, rs0/check/cold, rs0/check/warm, rs0/check/dormant, rs0/land/absent, rs0/land/cold, rs0/land/warm, rs0/land/dormant
 - Timing is not comparable run to run on this shared host (load average ~10/16 during this run). Wall times here are 2-8x higher than in STANDALONE-4683ade.md for several small-fixture pairs (for example land/absent 1385 ms vs 182 ms). That difference cannot be attributed to code without an A/B run on a quiet host. Deterministic counters are unaffected by load.
-- rs0 measured status, sync, lens_spawn and watch_once only (N=1). check/land were skipped: they stop at structural conflicts before verify.run (#487), and STANDALONE-4683ade.md covers them. ts0 and full Kibana were not re-measured; see STANDALONE-4683ade.md.
-- rs0 sync takes 23-30 s of untraced command work here, vs 1.6-2.0 s pre-change (#486).
+- rs0 measured status, lens_spawn and watch_once at c278d44 (N=1) and sync after #486 (N=3). check/land were skipped: they stop at structural conflicts before verify.run (#487), and STANDALONE-4683ade.md covers them. ts0 and full Kibana were not re-measured; see STANDALONE-4683ade.md.
+- rs0 sync was re-measured for #486 (N=3, ext4 /var/tmp, load ~4.0-4.7/16) with lens.project and lens.materialize spans: median wall time dropped from 23.5-29.6 s (c278d44) / 4.55-29.18 s (3bb436f before-fix) to 438.7-514.9 ms (Lens Proj 260.1-312.8 ms, Lens Mat 70.3-76.7 ms), and worker peak RSS dropped from ~56.2 MiB to ~14.2 MiB. Non-sync rs0 rows (status, lens_spawn, watch_once) were not re-measured here and show — for Lens Proj / Lens Mat.
 - Full pinned rust-lang/rust (260,548 nodes) not measured: the shared host had under 50 GB free disk (14 GB at one point during this run).
 - Daemon-backed land, sync, lens_spawn and watch_once now open no workspace in the CLI (#400/#449). The dormant states wake the daemon exactly once and reopen the workspace there.

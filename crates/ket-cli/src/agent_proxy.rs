@@ -16,10 +16,12 @@ use ket_crypto::{canonical_cert_payload, ActorKeyPair, ShortLivedCert, SignedCrl
 use ket_daemon::server::{DaemonClient, ForegroundMcpSession};
 use ket_daemon::service_ipc::{
     CanonicalStoreIdentity, ResumeSubscriptionResponse, ServiceModePolicy,
+    DEFAULT_RESUME_WAIT_TIMEOUT_MS,
 };
 use ket_daemon::user_service::{
-    resolve_local_store_identity, CallerSigner, UserServiceClient,
+    resolve_local_store_identity, CallerSigner, SubscriberCancelSignal, UserServiceClient,
 };
+use ket_daemon::server::LifecycleClock;
 use ket_daemon::{SystemClock, WorkspaceErrorCode};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
@@ -830,9 +832,14 @@ fn service_event_matches_uri(uri: &str, event: &Value) -> bool {
 type ServiceConnector =
     Arc<dyn Fn(&CallerSigner) -> Result<UserServiceClient, String> + Send + Sync>;
 
-/// Authenticated per-user service transport (`#408` / `#410` / `#411`) preserving strictly
-/// client-side [`AgentSigner`] signing, per-request ML-DSA-87 certificate `PoP`, live
-/// resource notifications over bound cursors, cancellation, timeouts, and safe reconnect.
+const SUBSCRIPTION_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const SUBSCRIPTION_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(2);
+const LEGACY_SUBSCRIPTION_FALLBACK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Authenticated per-user service transport (`#408` / `#410` / `#411` / `#521`) preserving strictly
+/// client-side [`AgentSigner`] signing, per-request ML-DSA-87 certificate `PoP`, authenticated
+/// bounded blocking resource notifications over bound cursors, immediate cancellation, timeouts,
+/// and safe reconnect.
 struct UserServiceMcpTransport {
     client: Mutex<Option<UserServiceClient>>,
     connector: ServiceConnector,
@@ -841,6 +848,7 @@ struct UserServiceMcpTransport {
     subscriptions: Arc<Mutex<BTreeSet<String>>>,
     cancelled_ids: Mutex<HashSet<String>>,
     closed: Arc<AtomicBool>,
+    active_wait_cancel: Arc<Mutex<Option<SubscriberCancelSignal>>>,
     watcher_wake: Arc<(Mutex<bool>, Condvar)>,
     watcher_handle: Mutex<Option<JoinHandle<()>>>,
     clock: SystemClock,
@@ -865,9 +873,28 @@ impl UserServiceMcpTransport {
         signer: AgentSigner,
         outbound: Arc<OutboundHub>,
     ) -> Result<Arc<Self>, String> {
+        Self::new_with_connector_and_wait_ms(
+            client,
+            connector,
+            store,
+            signer,
+            outbound,
+            DEFAULT_RESUME_WAIT_TIMEOUT_MS,
+        )
+    }
+
+    fn new_with_connector_and_wait_ms(
+        client: UserServiceClient,
+        connector: ServiceConnector,
+        store: CanonicalStoreIdentity,
+        signer: AgentSigner,
+        outbound: Arc<OutboundHub>,
+        wait_timeout_ms: u64,
+    ) -> Result<Arc<Self>, String> {
         let signer = Arc::new(signer);
         let subscriptions = Arc::new(Mutex::new(BTreeSet::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let active_wait_cancel = Arc::new(Mutex::new(None));
         let watcher_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let handle = Self::spawn_subscription_watcher(
             store.clone(),
@@ -876,7 +903,9 @@ impl UserServiceMcpTransport {
             outbound,
             Arc::clone(&subscriptions),
             Arc::clone(&closed),
+            Arc::clone(&active_wait_cancel),
             Arc::clone(&watcher_wake),
+            wait_timeout_ms,
         )?;
         Ok(Arc::new(Self {
             client: Mutex::new(Some(client)),
@@ -886,12 +915,25 @@ impl UserServiceMcpTransport {
             subscriptions,
             cancelled_ids: Mutex::new(HashSet::new()),
             closed,
+            active_wait_cancel,
             watcher_wake,
             watcher_handle: Mutex::new(Some(handle)),
             clock: SystemClock::new(),
         }))
     }
 
+    fn cancel_active_subscription_wait(&self) {
+        if let Some(cancel) = self
+            .active_wait_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            cancel.cancel();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn spawn_subscription_watcher(
         store: CanonicalStoreIdentity,
         signer: Arc<AgentSigner>,
@@ -899,7 +941,9 @@ impl UserServiceMcpTransport {
         outbound: Arc<OutboundHub>,
         subscriptions: Arc<Mutex<BTreeSet<String>>>,
         closed: Arc<AtomicBool>,
+        active_wait_cancel: Arc<Mutex<Option<SubscriberCancelSignal>>>,
         watcher_wake: Arc<(Mutex<bool>, Condvar)>,
+        wait_timeout_ms: u64,
     ) -> Result<JoinHandle<()>, String> {
         thread::Builder::new()
             .name("ket-svc-mcp-sub".to_owned())
@@ -907,15 +951,17 @@ impl UserServiceMcpTransport {
                 let clock = SystemClock::new();
                 let mut sub_client: Option<UserServiceClient> = None;
                 let mut cursor_token: Option<String> = None;
+                let mut retry_backoff = SUBSCRIPTION_RECONNECT_INITIAL_BACKOFF;
+                let mut retried_cert_renewal = false;
                 loop {
                     if closed.load(Ordering::SeqCst) {
                         return;
                     }
-                    let active_subs: BTreeSet<String> = subscriptions
+                    let has_subs = !subscriptions
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
-                    if active_subs.is_empty() {
+                        .is_empty();
+                    if !has_subs {
                         let (lock, cvar) = &*watcher_wake;
                         let mut guard = lock
                             .lock()
@@ -934,12 +980,17 @@ impl UserServiceMcpTransport {
                         if *guard || closed.load(Ordering::SeqCst) {
                             return;
                         }
+                        retry_backoff = SUBSCRIPTION_RECONNECT_INITIAL_BACKOFF;
                         continue;
                     }
 
+                    if signer.needs_renewal_now() {
+                        let _ = signer.ensure_fresh_cert();
+                    }
+                    let active_cert = signer.current_cert();
                     let Ok(caller_signer) = CallerSigner::agent(
                         signer.signing_key().clone(),
-                        signer.current_cert(),
+                        active_cert.clone(),
                     ) else {
                         return;
                     };
@@ -947,12 +998,11 @@ impl UserServiceMcpTransport {
                     if sub_client.is_none() {
                         if let Ok(c) = connector(&caller_signer) {
                             sub_client = Some(c);
+                            retry_backoff = SUBSCRIPTION_RECONNECT_INITIAL_BACKOFF;
                         } else {
-                            Self::wait_poll_interval(
-                                &watcher_wake,
-                                &closed,
-                                Duration::from_millis(120),
-                            );
+                            Self::wait_poll_interval(&watcher_wake, &closed, retry_backoff);
+                            retry_backoff =
+                                (retry_backoff.saturating_mul(2)).min(SUBSCRIPTION_RECONNECT_MAX_BACKOFF);
                             continue;
                         }
                     }
@@ -965,20 +1015,79 @@ impl UserServiceMcpTransport {
                         None => match client.subscribe(&store, &caller_signer, None, &clock) {
                             Ok(sub) => {
                                 cursor_token = Some(sub.cursor_token.clone());
+                                retry_backoff = SUBSCRIPTION_RECONNECT_INITIAL_BACKOFF;
                                 sub.cursor_token
                             }
                             Err(err) if err.code == WorkspaceErrorCode::PermissionDenied => {
+                                if !retried_cert_renewal
+                                    && signer.needs_renewal_now()
+                                    && signer.ensure_fresh_cert().is_ok()
+                                {
+                                    retried_cert_renewal = true;
+                                    continue;
+                                }
                                 return;
                             }
                             Err(_) => {
                                 sub_client = None;
-                                Self::wait_poll_interval(&watcher_wake, &closed, Duration::from_millis(120));
+                                Self::wait_poll_interval(&watcher_wake, &closed, retry_backoff);
+                                retry_backoff = (retry_backoff.saturating_mul(2))
+                                    .min(SUBSCRIPTION_RECONNECT_MAX_BACKOFF);
                                 continue;
                             }
                         },
                     };
 
-                    match client.resume_subscription(&store, &caller_signer, token, None, &clock) {
+                    let blocking_supported =
+                        wait_timeout_ms > 0 && client.supports_blocking_subscription_delivery();
+                    let requested_wait_ms = if blocking_supported {
+                        let now_unix = clock.now_unix_secs();
+                        let cert_remaining_ms = active_cert
+                            .not_after
+                            .saturating_sub(now_unix)
+                            .saturating_add(1)
+                            .saturating_mul(1000);
+                        Some(wait_timeout_ms.min(cert_remaining_ms.max(100)))
+                    } else {
+                        None
+                    };
+
+                    let call_cancel = SubscriberCancelSignal::new();
+                    {
+                        let mut slot = active_wait_cancel
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if closed.load(Ordering::SeqCst)
+                            || subscriptions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .is_empty()
+                        {
+                            call_cancel.cancel();
+                        }
+                        *slot = Some(call_cancel.clone());
+                    }
+
+                    let resume_result = client.resume_subscription_blocking(
+                        &store,
+                        &caller_signer,
+                        token,
+                        None,
+                        None,
+                        None,
+                        requested_wait_ms,
+                        &clock,
+                        Some(&call_cancel),
+                    );
+
+                    {
+                        let mut slot = active_wait_cancel
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *slot = None;
+                    }
+
+                    match resume_result {
                         Ok(ResumeSubscriptionResponse::Replay {
                             events,
                             next_cursor_token,
@@ -986,8 +1095,14 @@ impl UserServiceMcpTransport {
                             has_more,
                             ..
                         }) => {
+                            retried_cert_renewal = false;
+                            retry_backoff = SUBSCRIPTION_RECONNECT_INITIAL_BACKOFF;
                             cursor_token = Some(next_cursor_token);
                             if !events.is_empty() {
+                                let active_subs: BTreeSet<String> = subscriptions
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .clone();
                                 let mut counts: std::collections::BTreeMap<String, usize> =
                                     std::collections::BTreeMap::new();
                                 for ev in &events {
@@ -1013,7 +1128,7 @@ impl UserServiceMcpTransport {
                                     }));
                                 }
                             }
-                            if has_more {
+                            if has_more || blocking_supported {
                                 continue;
                             }
                         }
@@ -1023,7 +1138,13 @@ impl UserServiceMcpTransport {
                             fresh_cursor,
                             ..
                         }) => {
+                            retried_cert_renewal = false;
+                            retry_backoff = SUBSCRIPTION_RECONNECT_INITIAL_BACKOFF;
                             cursor_token = Some(fresh_cursor_token);
+                            let active_subs: BTreeSet<String> = subscriptions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
                             let reason_str = serde_json::to_value(reason)
                                 .ok()
                                 .and_then(|v| {
@@ -1047,18 +1168,44 @@ impl UserServiceMcpTransport {
                                     }
                                 }));
                             }
+                            if blocking_supported {
+                                continue;
+                            }
                         }
                         Err(err) if err.code == WorkspaceErrorCode::PermissionDenied => {
+                            if !retried_cert_renewal
+                                && signer.needs_renewal_now()
+                                && signer.ensure_fresh_cert().is_ok()
+                            {
+                                retried_cert_renewal = true;
+                                continue;
+                            }
                             return;
                         }
                         Err(_) => {
+                            if closed.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let still_subscribed = !subscriptions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .is_empty();
+                            if !still_subscribed {
+                                continue;
+                            }
                             sub_client = None;
-                            Self::wait_poll_interval(&watcher_wake, &closed, Duration::from_millis(120));
+                            Self::wait_poll_interval(&watcher_wake, &closed, retry_backoff);
+                            retry_backoff = (retry_backoff.saturating_mul(2))
+                                .min(SUBSCRIPTION_RECONNECT_MAX_BACKOFF);
                             continue;
                         }
                     }
 
-                    Self::wait_poll_interval(&watcher_wake, &closed, Duration::from_millis(75));
+                    Self::wait_poll_interval(
+                        &watcher_wake,
+                        &closed,
+                        LEGACY_SUBSCRIPTION_FALLBACK_INTERVAL,
+                    );
                 }
             })
             .map_err(|e| format!("Failed to spawn per-user service MCP subscription watcher: {e}"))
@@ -1216,10 +1363,17 @@ impl ProxyTransport for UserServiceMcpTransport {
                     let (_, cvar) = &*self.watcher_wake;
                     cvar.notify_all();
                 } else if method == "resources/unsubscribe" {
-                    self.subscriptions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&uri);
+                    let now_empty = {
+                        let mut subs = self
+                            .subscriptions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        subs.remove(&uri);
+                        subs.is_empty()
+                    };
+                    if now_empty {
+                        self.cancel_active_subscription_wait();
+                    }
                 }
             }
         }
@@ -1270,6 +1424,7 @@ impl ProxyTransport for UserServiceMcpTransport {
 
     fn close_session(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.cancel_active_subscription_wait();
         {
             let (lock, cvar) = &*self.watcher_wake;
             *lock
@@ -1656,6 +1811,7 @@ mod tests {
         drop_first_mutating_edit: bool,
         mutating_edit_submits: Arc<AtomicUsize>,
         reconcile_only_calls: Arc<AtomicUsize>,
+        resume_subscription_calls: Arc<AtomicUsize>,
         dropped_once: AtomicBool,
     }
 
@@ -1666,6 +1822,7 @@ mod tests {
                 drop_first_mutating_edit,
                 mutating_edit_submits: Arc::new(AtomicUsize::new(0)),
                 reconcile_only_calls: Arc::new(AtomicUsize::new(0)),
+                resume_subscription_calls: Arc::new(AtomicUsize::new(0)),
                 dropped_once: AtomicBool::new(false),
             }
         }
@@ -1745,6 +1902,8 @@ mod tests {
             request: &ResumeSubscriptionRequest,
             cursor_mac_key: &[u8; 32],
         ) -> WorkspaceResult<ResumeSubscriptionResponse> {
+            self.resume_subscription_calls
+                .fetch_add(1, Ordering::SeqCst);
             self.inner.resume_subscription(ctx, request, cursor_mac_key)
         }
     }
@@ -1989,5 +2148,312 @@ mod tests {
             1,
             "exactly 1 committed patch in workspace audit log"
         );
+    }
+
+    struct JsonLineChannelWriter {
+        buf: Vec<u8>,
+        tx: std::sync::mpsc::Sender<Value>,
+    }
+
+    impl io::Write for JsonLineChannelWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                if let Ok(val) = serde_json::from_slice::<Value>(&line) {
+                    let _ = self.tx.send(val);
+                }
+            }
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mcp_service_subscription_separates_idle_zero_polling_from_active_delivery_cancel_and_restart()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        let key_home = dir.path().join("key-home");
+        let state_dir = dir.path().join("service-state");
+        fs::create_dir_all(&repo).expect("repo dir");
+        fs::create_dir_all(&key_home).expect("key home");
+        fs::write(repo.join("app.py"), "def greet():\n    return 'hi'\n").expect("write app.py");
+
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &repo,
+            None,
+            ket_daemon::McpProfile::Full,
+            Some(key_home),
+        )
+        .expect("init repo");
+        let ca = ActorKeyPair::generate("test-ca-sub").expect("ca key");
+        let agent_key = ActorKeyPair::generate("agent-mcp-sub").expect("agent key");
+        ws.add_trusted_ca(&ca.public_only());
+        ws.keys
+            .register_public_key(&agent_key.actor_id, &agent_key.public_key_b64);
+        ws.policies.insert(
+            agent_key.actor_id.clone(),
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["*".to_owned()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.persist_all().expect("persist");
+        drop(ws);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_secs();
+        let cert = sign_cert(
+            &ca,
+            ShortLivedCert {
+                cert_id: "cert-mcp-sub-1".to_owned(),
+                actor_id: agent_key.actor_id.clone(),
+                issuer_id: ca.actor_id.clone(),
+                not_before: now.saturating_sub(60),
+                not_after: now + 3600,
+                subject_public_key_b64: agent_key.public_key_b64.clone(),
+                allowed_nodes: vec!["*".to_owned()],
+                scope: Some(CertScope {
+                    allowed_modules: vec!["*".to_owned()],
+                    allowed_read_modules: vec!["*".to_owned()],
+                    allowed_tracks: vec!["*".to_owned()],
+                    ..CertScope::default()
+                }),
+                issuer_cert_id: None,
+                issuer_signature: None,
+            },
+        )
+        .expect("issue cert");
+
+        let store = resolve_local_store_identity(&repo).expect("store");
+        let signer = AgentSigner::new(agent_key.clone(), cert).expect("signer");
+
+        let backing1_dir = dir.path().join("backing-sub-1");
+        let backing2_dir = dir.path().join("backing-sub-2");
+        let (backing1, ipc1, fault1) = start_mcp_fault_server(&state_dir, &backing1_dir, false);
+        let epoch1 = ipc1.descriptor().service_epoch;
+        let client1 = connect_state_dir(&state_dir, &agent_key.actor_id);
+
+        let state_dir_for_conn = state_dir.clone();
+        let connector: ServiceConnector = Arc::new(move |caller| {
+            let clock = SystemClock::new();
+            let backend = connect_or_select_user_service(
+                &state_dir_for_conn,
+                ServiceModePolicy::Enabled,
+                "test-mcp-sub",
+                caller.actor_id(),
+                &NegotiationOffer::default_v1(),
+                &clock,
+                BoundedWaitPolicy::default(),
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            match backend {
+                UserServiceBackend::Service(client) => Ok(*client),
+                UserServiceBackend::Embedded => Err("expected service backend".to_owned()),
+            }
+        });
+
+        let outbound = OutboundHub::new(64, 1024 * 1024);
+        let (notif_tx, notif_rx) = std::sync::mpsc::channel();
+        let writer_handle = outbound
+            .spawn_writer(JsonLineChannelWriter {
+                buf: Vec::new(),
+                tx: notif_tx,
+            })
+            .expect("spawn outbound writer");
+
+        let transport = UserServiceMcpTransport::new_with_connector_and_wait_ms(
+            client1,
+            connector,
+            store,
+            signer,
+            Arc::clone(&outbound),
+            DEFAULT_RESUME_WAIT_TIMEOUT_MS,
+        )
+        .expect("transport");
+
+        let (init_resp, _) = transport
+            .request(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }
+                }),
+                None,
+                None,
+            )
+            .expect("initialize");
+        assert!(init_resp.get("error").is_none());
+
+        let (sub_resp, _) = transport
+            .request(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "resources/subscribe",
+                    "params": { "uri": "ket://frontier" }
+                }),
+                None,
+                None,
+            )
+            .expect("subscribe");
+        assert!(sub_resp.get("error").is_none());
+
+        thread::sleep(Duration::from_millis(1_200));
+        let idle_resume_calls = fault1.resume_subscription_calls.load(Ordering::SeqCst);
+        assert!(
+            idle_resume_calls <= 1,
+            "idle blocking subscription must not poll periodically (observed {idle_resume_calls} resume calls in 1.2s)"
+        );
+        assert!(
+            notif_rx.try_recv().is_err(),
+            "idle subscription must emit zero spurious resource notifications"
+        );
+
+        for (idx, body) in [(1, "hello active 1"), (2, "hello active 2")] {
+            let commit_t0 = std::time::Instant::now();
+            let (edit_resp, _) = transport
+                .request(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 10 + idx,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "ket_edit",
+                            "arguments": {
+                                "symbol": "app::greet",
+                                "code": format!("def greet():\n    return '{body}'\n"),
+                                "intent": format!("active delivery {idx}"),
+                                "operationId": format!("mcp_op_active_{idx}")
+                            }
+                        }
+                    }),
+                    None,
+                    None,
+                )
+                .expect("ket_edit active");
+            assert!(edit_resp.get("error").is_none(), "{edit_resp}");
+            let notif = notif_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("expected live MCP notification on active commit");
+            let latency = commit_t0.elapsed();
+            assert_eq!(notif["method"], "notifications/resources/updated");
+            assert_eq!(notif["params"]["uri"], "ket://frontier");
+            assert!(
+                latency < Duration::from_secs(2),
+                "active delivery notification latency was too high ({latency:?})"
+            );
+        }
+
+        let (unsub_resp, _) = transport
+            .request(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "resources/unsubscribe",
+                    "params": { "uri": "ket://frontier" }
+                }),
+                None,
+                None,
+            )
+            .expect("unsubscribe");
+        assert!(unsub_resp.get("error").is_none());
+        thread::sleep(Duration::from_millis(150));
+        let calls_after_unsub = fault1.resume_subscription_calls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(
+            fault1.resume_subscription_calls.load(Ordering::SeqCst),
+            calls_after_unsub,
+            "unsubscribed session must remain parked with zero resume calls"
+        );
+
+        let (resub_resp, _) = transport
+            .request(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "resources/subscribe",
+                    "params": { "uri": "ket://frontier" }
+                }),
+                None,
+                None,
+            )
+            .expect("resubscribe");
+        assert!(resub_resp.get("error").is_none());
+        thread::sleep(Duration::from_millis(120));
+
+        let stop_t0 = std::time::Instant::now();
+        ipc1.stop_intentionally(BoundedWaitPolicy::default())
+            .expect("stop ipc1");
+        backing1
+            .stop_intentionally(BoundedWaitPolicy::default())
+            .expect("stop backing1");
+        assert!(
+            stop_t0.elapsed() < Duration::from_secs(3),
+            "service stop must unblock active MCP watcher promptly"
+        );
+
+        let (backing2, ipc2, _fault2) = start_mcp_fault_server(&state_dir, &backing2_dir, false);
+        assert!(ipc2.descriptor().service_epoch > epoch1);
+
+        let rollover_notif = notif_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected stale EpochRolledOver notification after restart");
+        assert_eq!(rollover_notif["method"], "notifications/resources/updated");
+        assert_eq!(rollover_notif["params"]["uri"], "ket://frontier");
+        assert_eq!(rollover_notif["params"]["stale"], true);
+        assert_eq!(rollover_notif["params"]["resetRequired"], true);
+        assert_eq!(rollover_notif["params"]["reason"], "epoch_rolled_over");
+
+        let (edit_after, _) = transport
+            .request(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 22,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ket_edit",
+                        "arguments": {
+                            "symbol": "app::greet",
+                            "code": "def greet():\n    return 'hello after restart'\n",
+                            "intent": "post-restart active delivery",
+                            "operationId": "mcp_op_after_restart_1"
+                        }
+                    }
+                }),
+                None,
+                None,
+            )
+            .expect("post-restart edit");
+        assert!(edit_after.get("error").is_none(), "{edit_after}");
+        let live_after = notif_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected live notification after restart");
+        assert_eq!(live_after["method"], "notifications/resources/updated");
+        assert_eq!(live_after["params"]["uri"], "ket://frontier");
+        assert!(live_after["params"].get("stale").is_none());
+
+        let close_t0 = std::time::Instant::now();
+        transport.close_session();
+        assert!(
+            close_t0.elapsed() < Duration::from_secs(2),
+            "close_session must cancel active 25s blocking subscription wait promptly"
+        );
+        outbound.finish();
+        let _ = writer_handle.join();
+        ipc2.stop_intentionally(BoundedWaitPolicy::default())
+            .expect("stop ipc2");
+        backing2
+            .stop_intentionally(BoundedWaitPolicy::default())
+            .expect("stop backing2");
     }
 }

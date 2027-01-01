@@ -1380,6 +1380,7 @@ fn warm_service_remote_sync_keeps_private_keys_client_side_for_pop_sync_head_and
             auth: None,
             signer_public_key: Some(ci_key_for_cert.clone()),
             signer_callback: None,
+            reconcile_mixed: false,
         })
         .unwrap_err();
     assert!(
@@ -1396,6 +1397,7 @@ fn warm_service_remote_sync_keeps_private_keys_client_side_for_pop_sync_head_and
             auth: None,
             signer_public_key: None,
             signer_callback: None,
+            reconcile_mixed: false,
         })
         .unwrap_err();
     assert!(
@@ -1769,6 +1771,8 @@ fn warm_service_remote_sync_rejects_mismatched_manifest_reconciliation_and_daemo
                         inventory: Box::new(unrelated_inv),
                         previous_remote: None,
                         reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: None,
                     }),
                 });
                 attack_results_srv
@@ -1789,6 +1793,8 @@ fn warm_service_remote_sync_rejects_mismatched_manifest_reconciliation_and_daemo
                         inventory: Box::new(forged_audit_inv),
                         previous_remote: Some(Box::new(remote_snapshot_srv.clone())),
                         reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: None,
                     }),
                 });
                 attack_results_srv

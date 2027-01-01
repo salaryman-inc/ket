@@ -204,6 +204,9 @@ pub(super) enum Commands {
         /// Optional trusted CA ML-DSA-87 public key JSON file(s) for CA-chained cert verification
         #[arg(long = "trusted-ca")]
         trusted_cas: Vec<PathBuf>,
+        /// Explicitly reconcile diverged mixed v1/v2 history while preserving original signatures, dependencies, and atomic groups
+        #[arg(long)]
+        reconcile: bool,
     },
 }
 
@@ -271,6 +274,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             auth,
             trusted_keys,
             trusted_cas,
+            reconcile,
         } => {
             let mut ws = workspace.open()?;
             let remote_target = ws
@@ -279,7 +283,13 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                 .map_or_else(|| remote.clone(), |configured| configured.url.clone());
             let auth = auth.resolve_for(&remote_target)?;
             load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
-            let stats = remote::pull_target(&mut ws, &remote_target, auth.as_ref())?;
+            let mode = if reconcile {
+                remote::MixedReconcileMode::Explicit
+            } else {
+                remote::MixedReconcileMode::FailClosed
+            };
+            let stats =
+                remote::pull_target_with_reconcile(&mut ws, &remote_target, auth.as_ref(), mode)?;
             println!(
                 "{}",
                 serde_json::to_string(&stats).map_err(|e| e.to_string())?

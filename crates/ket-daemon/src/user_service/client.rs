@@ -6,6 +6,9 @@
 use super::background_sync::{
     BackgroundSyncStatusEntry, BackgroundSyncSummary, QueueSubmissionOutcome,
 };
+use super::speculative_warmup::{
+    SpeculativeWarmupLimits, SpeculativeWarmupSummary, WarmupWorkspaceStatusEntry,
+};
 use super::operations::{
     BackgroundSyncDisableRequest, BackgroundSyncEnrollRequest, BackgroundSyncOfflineControlRequest,
     BackgroundSyncQueueSubmissionRequest, BackgroundSyncStatusRequest,
@@ -25,7 +28,10 @@ use super::operations::{
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
     OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
-    OP_WORKSPACE_STATUS,
+    OP_WORKSPACE_STATUS, OP_WARMUP_DISABLE, OP_WARMUP_ENABLE, OP_WARMUP_NOTIFY_CHANGE,
+    OP_WARMUP_STATUS, OP_WARMUP_TRIGGER, WarmupControlPolicyRequest, WarmupDisableRequest,
+    WarmupEnableRequest, WarmupNotifyChangeRequest, WarmupNotifyChangeResponse,
+    WarmupStatusResponse, WarmupTriggerRequest,
 };
 use super::parity::{
     GoalPolicyRequest, GoalsQueryRequest, InventoryRequest, LensCloseRequest, LensInspectRequest,
@@ -259,6 +265,106 @@ impl UserServiceClient {
     ) -> WorkspaceResult<BackgroundSyncSummary> {
         let req = BackgroundSyncOfflineControlRequest { offline };
         self.control_call("POST", "/control/sync/offline", Some(&req))
+    }
+
+    /// Query global speculative warmup summary and opted-in workspaces without waking cold stores.
+    pub fn control_warmup_status(&self) -> WorkspaceResult<WarmupStatusResponse> {
+        self.control_call("GET", "/control/warmup/status", Option::<&Value>::None)
+    }
+
+    /// Update global speculative warmup resource limits or pause/resume toggle live.
+    pub fn control_set_warmup_policy(
+        &self,
+        limits: SpeculativeWarmupLimits,
+    ) -> WorkspaceResult<SpeculativeWarmupSummary> {
+        let req = WarmupControlPolicyRequest { limits };
+        self.control_call("POST", "/control/warmup/policy", Some(&req))
+    }
+
+    /// Explicitly opt `store` into speculative verification and/or workspace cache warming (`#414`).
+    pub fn warmup_enable(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WarmupEnableRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WarmupWorkspaceStatusEntry> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::invalid_invocation(format!("Encode warmup.enable: {e}")))?;
+        let val = self.dispatch_operation(store, signer, None, OP_WARMUP_ENABLE, payload, clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode warmup.enable: {e}")))
+    }
+
+    /// Disable speculative verification and cache warming for `store` (`#414`).
+    pub fn warmup_disable(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WarmupDisableRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WarmupWorkspaceStatusEntry> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!("Encode warmup.disable: {e}"))
+        })?;
+        let val =
+            self.dispatch_operation(store, signer, None, OP_WARMUP_DISABLE, payload, clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode warmup.disable: {e}")))
+    }
+
+    /// Inspect speculative warmup status and hit/waste/cost counters for `store` (`#414`).
+    pub fn warmup_status(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WarmupWorkspaceStatusEntry> {
+        let val =
+            self.dispatch_operation(store, signer, None, OP_WARMUP_STATUS, json!({}), clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode warmup.status: {e}")))
+    }
+
+    /// Explicitly trigger speculative warmup for an opted-in `store` (`#414`).
+    pub fn warmup_trigger(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WarmupTriggerRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WarmupWorkspaceStatusEntry> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!("Encode warmup.trigger: {e}"))
+        })?;
+        let val =
+            self.dispatch_operation(store, signer, None, OP_WARMUP_TRIGGER, payload, clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode warmup.trigger: {e}")))
+    }
+
+    /// Notify speculative warmup of relevant local filesystem changes in `lens_dir` (`#414`).
+    pub fn warmup_notify_change(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WarmupNotifyChangeRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WarmupNotifyChangeResponse> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::invalid_invocation(format!("Encode warmup.notify_change: {e}"))
+        })?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_WARMUP_NOTIFY_CHANGE,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!("Decode warmup.notify_change: {e}"))
+        })
     }
 
     /// Explicitly enroll one `(repository, remote)` pair for background `KetKeep` synchronization.
@@ -534,6 +640,15 @@ impl UserServiceClient {
         })
     }
 
+    /// Return `true` when the connected per-user service negotiated authenticated bounded
+    /// blocking subscription delivery (`ServiceCapability::BlockingSubscriptionDelivery`).
+    pub fn supports_blocking_subscription_delivery(&self) -> bool {
+        self.ipc
+            .session()
+            .contract
+            .supports(&crate::service_ipc::ServiceCapability::BlockingSubscriptionDelivery)
+    }
+
     /// Resume an existing bound subscription cursor (`POST /v1/subscriptions/resume`).
     pub fn resume_subscription(
         &self,
@@ -560,6 +675,7 @@ impl UserServiceClient {
             filter: None,
             max_events: None,
             max_bytes: None,
+            wait_timeout_ms: None,
             credential,
         };
         self.ipc.resume_subscription(&req, clock)
@@ -578,6 +694,34 @@ impl UserServiceClient {
         max_bytes: Option<usize>,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<ResumeSubscriptionResponse> {
+        self.resume_subscription_blocking(
+            store,
+            signer,
+            cursor_token,
+            filter,
+            max_events,
+            max_bytes,
+            None,
+            clock,
+            None,
+        )
+    }
+
+    /// Resume an existing bound subscription cursor with optional bounded blocking wait
+    /// (`wait_timeout_ms`) and event-driven client cancellation (`cancel`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_subscription_blocking(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        cursor_token: String,
+        filter: Option<SubscriptionFilter>,
+        max_events: Option<usize>,
+        max_bytes: Option<usize>,
+        wait_timeout_ms: Option<u64>,
+        clock: &dyn LifecycleClock,
+        cancel: Option<&crate::workspace::SubscriberCancelSignal>,
+    ) -> WorkspaceResult<ResumeSubscriptionResponse> {
         if let Some(ref f) = filter {
             f.validate()?;
         }
@@ -588,7 +732,7 @@ impl UserServiceClient {
         let request_id = generate_operation_id("sub").map_err(WorkspaceError::general)?;
         let request =
             self.build_bound_request(store, request_id, "subscription.resume", json!({}));
-        let credential = signer.sign_resume_with_options(
+        let credential = signer.sign_resume_with_wait(
             store,
             &request,
             &cursor_token,
@@ -596,6 +740,7 @@ impl UserServiceClient {
             filter.as_ref(),
             max_events,
             max_bytes,
+            wait_timeout_ms,
             clock,
         )?;
         let req = ResumeSubscriptionRequest {
@@ -605,9 +750,10 @@ impl UserServiceClient {
             filter,
             max_events,
             max_bytes,
+            wait_timeout_ms,
             credential,
         };
-        self.ipc.resume_subscription(&req, clock)
+        self.ipc.resume_subscription_cancellable(&req, clock, cancel)
     }
 
     /// Fetch [`DaemonWorkspaceContext`] for `store`.
@@ -1533,20 +1679,49 @@ impl ServiceEventConsumer {
         signer: &CallerSigner,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<ServiceEventBatch> {
+        self.resume_batch_internal(client, store, signer, None, clock, None)
+    }
+
+    /// Block up to `wait_timeout_ms` on the per-user service for one bounded batch of newly
+    /// committed authorized events, deduplicating replayed events and supporting event-driven
+    /// client cancellation via `cancel`.
+    pub fn wait_batch(
+        &mut self,
+        client: &UserServiceClient,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        wait_timeout_ms: u64,
+        clock: &dyn LifecycleClock,
+        cancel: Option<&crate::workspace::SubscriberCancelSignal>,
+    ) -> WorkspaceResult<ServiceEventBatch> {
+        self.resume_batch_internal(client, store, signer, Some(wait_timeout_ms), clock, cancel)
+    }
+
+    fn resume_batch_internal(
+        &mut self,
+        client: &UserServiceClient,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        wait_timeout_ms: Option<u64>,
+        clock: &dyn LifecycleClock,
+        cancel: Option<&crate::workspace::SubscriberCancelSignal>,
+    ) -> WorkspaceResult<ServiceEventBatch> {
         let Some(token) = self.cursor_token.clone() else {
             return Err(WorkspaceError::invalid_invocation(
                 "ServiceEventConsumer has no cursor token; call subscribe() first",
             ));
         };
         let filter_arg = (!self.filter.is_empty()).then(|| self.filter.clone());
-        match client.resume_subscription_with_options(
+        match client.resume_subscription_blocking(
             store,
             signer,
             token,
             filter_arg,
             self.max_events,
             self.max_bytes,
+            wait_timeout_ms,
             clock,
+            cancel,
         ) {
             Ok(ResumeSubscriptionResponse::Replay {
                 events,
