@@ -867,10 +867,10 @@ fn reconcile_commit(ws: &mut KetWorkspaceServer, git: &Git<'_>, sha: String) -> 
                 if let (Some(local), Some(incoming)) =
                     (ws.repo.graph.get_node(node_id), graph.get_node(node_id))
                 {
-                    if local.contract != incoming.contract {
-                        retained_contracts.insert(node_id.clone(), local.contract.clone());
-                    } else {
+                    if local.contract == incoming.contract {
                         retained_contracts.remove(node_id);
+                    } else {
+                        retained_contracts.insert(node_id.clone(), local.contract.clone());
                     }
                 }
             }
