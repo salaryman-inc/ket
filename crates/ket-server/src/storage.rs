@@ -8,8 +8,9 @@
 //!   SQLite/Postgres deployments plug in directly without changing server core logic.
 
 use crate::outbox::{
-    trim_event_vec, unix_now_secs, window_from_slice, OutboxRetention, OutboxStoreStats,
-    PendingRepoEvent, RepoEventWindow, RepoSseEvent,
+    trim_event_vec, unix_now_secs, window_from_slice, IntakeWakeBatch, OutboxRetention,
+    OutboxStoreStats, PendingRepoEvent, RepoEventWindow, RepoSseEvent,
+    MAX_INTAKE_WAKE_ENTRIES_PER_REPO,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -2123,6 +2124,16 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
         events: Vec<PendingRepoEvent>,
         retention: OutboxRetention,
     ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError>;
+    fn compare_and_swap_repo_with_events_and_intake_wakes(
+        &self,
+        expected_version: u64,
+        updated: RepoRecord,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+        _intake_wake_slugs: Vec<String>,
+    ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError> {
+        self.compare_and_swap_repo_with_events(expected_version, updated, events, retention)
+    }
     fn commit_sync_atomic(&self, commit: SyncCommit) -> Result<RepoRecord, StorageError> {
         self.commit_sync_atomic_with_events(commit, Vec::new(), OutboxRetention::default())
             .map(|(repo, _)| repo)
@@ -2133,6 +2144,26 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
         events: Vec<PendingRepoEvent>,
         retention: OutboxRetention,
     ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError>;
+    fn commit_sync_atomic_with_events_and_intake_wakes(
+        &self,
+        commit: SyncCommit,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+        _intake_wake_slugs: Vec<String>,
+    ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError> {
+        self.commit_sync_atomic_with_events(commit, events, retention)
+    }
+    fn latest_intake_wake_seq(&self, _org: &str, _repo: &str) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+    fn read_intake_wakes_after(
+        &self,
+        _org: &str,
+        _repo: &str,
+        _after_seq: u64,
+    ) -> Result<IntakeWakeBatch, StorageError> {
+        Ok(IntakeWakeBatch::default())
+    }
     fn get_repo(&self, org: &str, repo: &str) -> Result<Option<RepoRecord>, StorageError>;
     fn get_repo_with_event_window(
         &self,
@@ -3135,6 +3166,32 @@ pub trait SqlTableBackend: Send + Sync + fmt::Debug {
         retention: OutboxRetention,
     ) -> Result<Vec<RepoSseEvent>, StorageError>;
 
+    /// Execute a batch of row writes together with durable outbox event appends and scoped
+    /// intake wake sequence updates as a single atomic transaction.
+    fn execute_transaction_with_events_and_intake_wakes(
+        &self,
+        ops: &[SqlWriteOp],
+        events: &[PendingRepoEvent],
+        retention: OutboxRetention,
+        _intake_wakes: &[(String, String)],
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        self.execute_transaction_with_events(ops, events, retention)
+    }
+
+    /// Return the latest committed intake wake sequence for repository namespace `ns`.
+    fn latest_intake_wake_seq(&self, _ns: &str) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+
+    /// Read scoped intake wake slugs committed strictly after `after_seq` for `ns`.
+    fn read_intake_wakes_after(
+        &self,
+        _ns: &str,
+        _after_seq: u64,
+    ) -> Result<IntakeWakeBatch, StorageError> {
+        Ok(IntakeWakeBatch::default())
+    }
+
     /// Fetch a JSON-serialized row from `table` by primary key `pk`.
     fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError>;
 
@@ -3192,6 +3249,10 @@ impl<B: SqlTableBackend + ?Sized> SqlTableBackend for Arc<B> {
         (**self).coordination()
     }
 
+    fn supports_fast_outbox_poll(&self) -> bool {
+        (**self).supports_fast_outbox_poll()
+    }
+
     fn upsert_row(&self, table: &str, pk: &str, payload_json: &str) -> Result<(), StorageError> {
         (**self).upsert_row(table, pk, payload_json)
     }
@@ -3207,6 +3268,33 @@ impl<B: SqlTableBackend + ?Sized> SqlTableBackend for Arc<B> {
         retention: OutboxRetention,
     ) -> Result<Vec<RepoSseEvent>, StorageError> {
         (**self).execute_transaction_with_events(ops, events, retention)
+    }
+
+    fn execute_transaction_with_events_and_intake_wakes(
+        &self,
+        ops: &[SqlWriteOp],
+        events: &[PendingRepoEvent],
+        retention: OutboxRetention,
+        intake_wakes: &[(String, String)],
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        (**self).execute_transaction_with_events_and_intake_wakes(
+            ops,
+            events,
+            retention,
+            intake_wakes,
+        )
+    }
+
+    fn latest_intake_wake_seq(&self, ns: &str) -> Result<u64, StorageError> {
+        (**self).latest_intake_wake_seq(ns)
+    }
+
+    fn read_intake_wakes_after(
+        &self,
+        ns: &str,
+        after_seq: u64,
+    ) -> Result<IntakeWakeBatch, StorageError> {
+        (**self).read_intake_wakes_after(ns, after_seq)
     }
 
     fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError> {
@@ -3324,6 +3412,8 @@ struct InMemorySqlState {
     tables: BTreeMap<String, BTreeMap<String, String>>,
     event_heads: BTreeMap<String, u64>,
     event_outbox: BTreeMap<String, Vec<RepoSseEvent>>,
+    intake_wake_heads: BTreeMap<String, u64>,
+    intake_wakes: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 /// In-memory relational table backend implementing [`SqlTableBackend`] for tests and embedded deployments.
@@ -3352,6 +3442,16 @@ impl SqlTableBackend for InMemorySqlBackend {
         events: &[PendingRepoEvent],
         retention: OutboxRetention,
     ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        self.execute_transaction_with_events_and_intake_wakes(ops, events, retention, &[])
+    }
+
+    fn execute_transaction_with_events_and_intake_wakes(
+        &self,
+        ops: &[SqlWriteOp],
+        events: &[PendingRepoEvent],
+        retention: OutboxRetention,
+        intake_wakes: &[(String, String)],
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
         let now_unix = unix_now_secs();
         let mut guard = self
             .state
@@ -3379,7 +3479,84 @@ impl SqlTableBackend for InMemorySqlBackend {
                 trim_event_vec(vec, latest_seq, retention, now_unix);
             }
         }
+        let mut seen_wakes = BTreeSet::new();
+        let mut touched_wake_ns = BTreeSet::new();
+        for (ns, slug) in intake_wakes {
+            if slug.is_empty() || !seen_wakes.insert((ns.as_str(), slug.as_str())) {
+                continue;
+            }
+            let head = guard.intake_wake_heads.entry(ns.clone()).or_insert(0);
+            *head = head.saturating_add(1);
+            let seq = *head;
+            guard
+                .intake_wakes
+                .entry(ns.clone())
+                .or_default()
+                .insert(slug.clone(), seq);
+            touched_wake_ns.insert(ns.clone());
+        }
+        let max_keep = MAX_INTAKE_WAKE_ENTRIES_PER_REPO as u64;
+        for ns in touched_wake_ns {
+            let latest = guard.intake_wake_heads.get(&ns).copied().unwrap_or(0);
+            let cutoff = latest.saturating_sub(max_keep);
+            if cutoff > 0 {
+                if let Some(map) = guard.intake_wakes.get_mut(&ns) {
+                    map.retain(|_, seq| *seq > cutoff);
+                }
+            }
+        }
         Ok(committed)
+    }
+
+    fn latest_intake_wake_seq(&self, ns: &str) -> Result<u64, StorageError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(guard.intake_wake_heads.get(ns).copied().unwrap_or(0))
+    }
+
+    fn read_intake_wakes_after(
+        &self,
+        ns: &str,
+        after_seq: u64,
+    ) -> Result<IntakeWakeBatch, StorageError> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest_seq = guard.intake_wake_heads.get(ns).copied().unwrap_or(0);
+        if latest_seq == after_seq {
+            return Ok(IntakeWakeBatch {
+                latest_seq,
+                slugs: Vec::new(),
+                overflowed: false,
+            });
+        }
+        if after_seq > latest_seq
+            || latest_seq.saturating_sub(after_seq) > MAX_INTAKE_WAKE_ENTRIES_PER_REPO as u64
+        {
+            return Ok(IntakeWakeBatch {
+                latest_seq,
+                slugs: Vec::new(),
+                overflowed: true,
+            });
+        }
+        let mut pairs: Vec<(u64, String)> = guard
+            .intake_wakes
+            .get(ns)
+            .map_or_else(Vec::new, |map| {
+                map.iter()
+                    .filter(|(_, &seq)| seq > after_seq)
+                    .map(|(slug, &seq)| (seq, slug.clone()))
+                    .collect()
+            });
+        pairs.sort_by_key(|(seq, _)| *seq);
+        Ok(IntakeWakeBatch {
+            latest_seq,
+            slugs: pairs.into_iter().map(|(_, slug)| slug).collect(),
+            overflowed: false,
+        })
     }
 
     fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError> {
@@ -3612,9 +3789,26 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
     fn compare_and_swap_repo_with_events(
         &self,
         expected_version: u64,
+        updated: RepoRecord,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+    ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError> {
+        self.compare_and_swap_repo_with_events_and_intake_wakes(
+            expected_version,
+            updated,
+            events,
+            retention,
+            Vec::new(),
+        )
+    }
+
+    fn compare_and_swap_repo_with_events_and_intake_wakes(
+        &self,
+        expected_version: u64,
         mut updated: RepoRecord,
         events: Vec<PendingRepoEvent>,
         retention: OutboxRetention,
+        intake_wake_slugs: Vec<String>,
     ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -3647,16 +3841,24 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         updated.version = expected_version.saturating_add(1);
         let new_json =
             serde_json::to_string(&updated).map_err(|e| StorageError::Codec(e.to_string()))?;
-        let committed_events = self.backend.execute_transaction_with_events(
-            &[SqlWriteOp::CompareAndSwap {
-                table: "repos".to_string(),
-                pk,
-                expected_payload_json: Some(existing_raw),
-                new_payload_json: new_json,
-            }],
-            &events,
-            retention,
-        )?;
+        let wakes: Vec<(String, String)> = intake_wake_slugs
+            .into_iter()
+            .filter(|slug| !slug.is_empty())
+            .map(|slug| (pk.clone(), slug))
+            .collect();
+        let committed_events = self
+            .backend
+            .execute_transaction_with_events_and_intake_wakes(
+                &[SqlWriteOp::CompareAndSwap {
+                    table: "repos".to_string(),
+                    pk,
+                    expected_payload_json: Some(existing_raw),
+                    new_payload_json: new_json,
+                }],
+                &events,
+                retention,
+                &wakes,
+            )?;
         Ok((updated, committed_events))
     }
 
@@ -3665,6 +3867,16 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         commit: SyncCommit,
         events: Vec<PendingRepoEvent>,
         retention: OutboxRetention,
+    ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError> {
+        self.commit_sync_atomic_with_events_and_intake_wakes(commit, events, retention, Vec::new())
+    }
+
+    fn commit_sync_atomic_with_events_and_intake_wakes(
+        &self,
+        commit: SyncCommit,
+        events: Vec<PendingRepoEvent>,
+        retention: OutboxRetention,
+        intake_wake_slugs: Vec<String>,
     ) -> Result<(RepoRecord, Vec<RepoSseEvent>), StorageError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -3740,6 +3952,11 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         updated_repo.version = commit.expected_version.saturating_add(1);
         let updated_json =
             serde_json::to_string(&updated_repo).map_err(|e| StorageError::Codec(e.to_string()))?;
+        let wakes: Vec<(String, String)> = intake_wake_slugs
+            .into_iter()
+            .filter(|slug| !slug.is_empty())
+            .map(|slug| (pk.clone(), slug))
+            .collect();
         ops.push(SqlWriteOp::CompareAndSwap {
             table: "repos".to_string(),
             pk,
@@ -3749,8 +3966,26 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
 
         let committed_events = self
             .backend
-            .execute_transaction_with_events(&ops, &events, retention)?;
+            .execute_transaction_with_events_and_intake_wakes(&ops, &events, retention, &wakes)?;
         Ok((updated_repo, committed_events))
+    }
+
+    fn latest_intake_wake_seq(&self, org: &str, repo: &str) -> Result<u64, StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
+        self.backend.latest_intake_wake_seq(&format!("{org}/{repo}"))
+    }
+
+    fn read_intake_wakes_after(
+        &self,
+        org: &str,
+        repo: &str,
+        after_seq: u64,
+    ) -> Result<IntakeWakeBatch, StorageError> {
+        validate_identifier(org, "org")?;
+        validate_identifier(repo, "repo")?;
+        self.backend
+            .read_intake_wakes_after(&format!("{org}/{repo}"), after_seq)
     }
 
     fn get_repo(&self, org: &str, repo: &str) -> Result<Option<RepoRecord>, StorageError> {

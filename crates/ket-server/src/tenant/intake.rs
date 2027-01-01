@@ -549,7 +549,13 @@ impl TenantManager {
         let expired = repo.expire_submissions(now);
         if !expired.is_empty() {
             self.metadata
-                .compare_and_swap_repo(repo.version, repo)
+                .compare_and_swap_repo_with_events_and_intake_wakes(
+                    repo.version,
+                    repo,
+                    Vec::new(),
+                    self.outbox_retention(),
+                    expired.clone(),
+                )
                 .map_err(map_storage_error)?;
             self.notify_intake_slugs(&ns, &expired);
             repo = load()?;
@@ -730,19 +736,19 @@ impl TenantManager {
         {
             return Err(quota());
         }
+        let intake_wake_slugs: Vec<String> = wake_slug.into_iter().collect();
         let (_, committed_events) = self
             .metadata
-            .compare_and_swap_repo_with_events(
+            .compare_and_swap_repo_with_events_and_intake_wakes(
                 repo.version,
                 repo,
                 staged_events,
                 self.outbox_retention(),
+                intake_wake_slugs.clone(),
             )
             .map_err(map_storage_error)?;
         self.notify_committed_events(&committed_events);
-        if let Some(slug) = wake_slug {
-            self.notify_intake_slugs(&ns, &[slug]);
-        }
+        self.notify_intake_slugs(&ns, &intake_wake_slugs);
         Ok(response)
     }
 }

@@ -15,6 +15,7 @@ use ket_crypto::{
 use ket_server::{
     hosted_workspace_id, open_metadata_store_from_url, KetServerConfig, KetServerHandle,
     LocalFsObjectStore, OutboxRetention, PendingRepoEvent, RevokeCertRequest, StorageError,
+    SyncCommit,
 };
 use ket_workspace::remote::{self, RemoteAuth};
 use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
@@ -1610,4 +1611,869 @@ fn live_intake_cross_replica_recovery_and_revocation() {
         Duration::from_millis(500),
     );
     assert_eq!(reconn_code, 403);
+}
+
+fn start_sql_replica_with_ca(
+    shared_dir: &Path,
+    db_url: &str,
+    admin_token: &str,
+    ca_keys: ActorKeyPair,
+) -> KetServerHandle {
+    let mut cfg = KetServerConfig::local(shared_dir, "127.0.0.1:0", admin_token).unwrap();
+    cfg.ca_id.clone_from(&ca_keys.actor_id);
+    cfg.ca_keys = ca_keys;
+    cfg.object_store = Arc::new(LocalFsObjectStore::open(shared_dir.join("objects")).unwrap());
+    cfg.metadata_store = open_metadata_store_from_url(db_url).unwrap();
+    KetServerHandle::start(cfg).unwrap()
+}
+
+fn get_metrics_json(http: &ureq::Agent, addr: &str, admin_token: &str) -> (String, Value) {
+    let mut resp = http
+        .get(&format!("{addr}/v1/metrics"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .call()
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let raw = resp.body_mut().read_to_string().unwrap();
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    (raw, parsed)
+}
+
+fn get_metrics_prometheus(http: &ureq::Agent, addr: &str, admin_token: &str) -> String {
+    let mut resp = http
+        .get(&format!("{addr}/v1/metrics?format=prometheus"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .call()
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    resp.body_mut().read_to_string().unwrap()
+}
+
+fn parse_prometheus_u64(body: &str, metric: &str) -> u64 {
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix(metric) {
+            if let Some(val) = rest.strip_prefix(' ') {
+                return val.trim().parse::<u64>().unwrap();
+            }
+        }
+    }
+    panic!("missing prometheus metric '{metric}' in:\n{body}");
+}
+
+fn wait_for_active_intake_streams(
+    http: &ureq::Agent,
+    addr: &str,
+    admin_token: &str,
+    expected: u64,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let (_, json_metrics) = get_metrics_json(http, addr, admin_token);
+        if json_metrics["intakeStreams"]["activeStreams"].as_u64() == Some(expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for activeStreams={expected}, got {}",
+            json_metrics["intakeStreams"]
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn run_two_replica_scoped_intake_wake_suite(db_url: &str, shared_dir: &Path) {
+    let admin = "issue-563-admin";
+    let shared_ca = ActorKeyPair::generate("ket-563-shared-ca").unwrap();
+    let replica_a = start_sql_replica_with_ca(shared_dir, db_url, admin, shared_ca.clone());
+    let replica_b = start_sql_replica_with_ca(shared_dir, db_url, admin, shared_ca.clone());
+
+    let mut fx = IntakeFixture::init_on(tempdir().unwrap(), replica_a, shared_ca);
+    let repo_url_b = format!("{}/v1/repos/org/app", replica_b.addr);
+
+    assert_eq!(
+        replica_b.manager.intake_fallback_interval(),
+        Duration::from_secs(1)
+    );
+    replica_b
+        .manager
+        .set_intake_fallback_interval(Duration::from_secs(5));
+
+    let (raw_init_json, init_metrics) = get_metrics_json(&fx.http, &replica_b.addr, admin);
+    let init_prom = get_metrics_prometheus(&fx.http, &replica_b.addr, admin);
+    assert_eq!(init_metrics["intakeStreams"]["activeStreams"], 0);
+    assert_eq!(init_metrics["intakeStreams"]["streamReadsTotal"], 0);
+    assert_eq!(parse_prometheus_u64(&init_prom, "ket_intake_active_streams"), 0);
+    assert_eq!(
+        parse_prometheus_u64(&init_prom, "ket_intake_stream_reads_total"),
+        0
+    );
+    assert!(!raw_init_json.contains("external-"));
+
+    let outside2_token = fx
+        .server
+        .manager
+        .issue_tenant_token("org", "app", "outside2", false)
+        .unwrap();
+    let outside3_token = fx
+        .server
+        .manager
+        .issue_tenant_token("org", "app", "outside3", false)
+        .unwrap();
+
+    let outbox_baseline = fx
+        .server
+        .manager
+        .metadata
+        .read_repo_events_after("org", "app", 0, 128)
+        .unwrap()
+        .0
+        .latest_seq;
+
+    let (bundle_a1, patches_a1) = fx.export_new_proposal(
+        "scoped-a",
+        "app::rate",
+        "export function rate(): number { return 41; }",
+    );
+    let sub_a = fx.submit(&bundle_a1);
+    let slug_a = sub_a["slug"].as_str().unwrap().to_owned();
+    let mut cursor_a = sub_a["cursor"].as_u64().unwrap();
+
+    let bundle_b = fx.export_independent_proposal(
+        "outside2",
+        "scoped-b",
+        "other::other",
+        "export function other(): number { return 42; }",
+    );
+    let sub_b = fx.submit_as(&outside2_token, &bundle_b);
+    let slug_b = sub_b["slug"].as_str().unwrap().to_owned();
+    let mut cursor_b = sub_b["cursor"].as_u64().unwrap();
+
+    let bundle_c = fx.export_independent_proposal(
+        "outside3",
+        "scoped-c",
+        "app::r3",
+        "export function r3(): number { return 43; }",
+    );
+    let sub_c = fx.submit_as(&outside3_token, &bundle_c);
+    let slug_c = sub_c["slug"].as_str().unwrap().to_owned();
+    let mut cursor_c = sub_c["cursor"].as_u64().unwrap();
+
+    let (unauth_code, _) = open_intake_sse_raw(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_a,
+        &outside2_token,
+        Some(cursor_a),
+        None,
+        Duration::from_millis(400),
+    );
+    assert_eq!(unauth_code, 403);
+    assert_eq!(replica_b.manager.active_intake_stream_count(), 0);
+
+    let mut sse_owner_a = open_intake_sse(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_a,
+        &fx.outside_token,
+        Some(cursor_a),
+        Duration::from_secs(2),
+    );
+    let mut sse_reviewer_a = open_intake_sse(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_a,
+        &fx.review_token,
+        Some(cursor_a),
+        Duration::from_secs(2),
+    );
+    let mut sse_owner_b = open_intake_sse(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_b,
+        &outside2_token,
+        Some(cursor_b),
+        Duration::from_millis(350),
+    );
+
+    let (raw_live_json, live_metrics) = get_metrics_json(&fx.http, &replica_b.addr, admin);
+    let live_prom = get_metrics_prometheus(&fx.http, &replica_b.addr, admin);
+    assert_eq!(live_metrics["intakeStreams"]["activeStreams"], 3);
+    assert!(
+        live_metrics["intakeStreams"]["streamReadsTotal"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+    assert_eq!(parse_prometheus_u64(&live_prom, "ket_intake_active_streams"), 3);
+    assert!(parse_prometheus_u64(&live_prom, "ket_intake_stream_reads_total") >= 3);
+    for forbidden in [
+        slug_a.as_str(),
+        slug_b.as_str(),
+        slug_c.as_str(),
+        "outside2",
+        "outside3",
+        "org/app",
+        fx.outside_token.as_str(),
+    ] {
+        assert!(
+            !raw_live_json.contains(forbidden),
+            "JSON /v1/metrics leaked private identifier '{forbidden}'"
+        );
+        assert!(
+            !live_prom.contains(forbidden),
+            "Prometheus /v1/metrics leaked private identifier '{forbidden}'"
+        );
+    }
+
+    let t0 = Instant::now();
+    admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug_a, 1);
+    for want in ["admitted", "infrastructure_unavailable"] {
+        let (s1, _, e1) = expect_frame(&mut sse_owner_a);
+        let (s2, _, e2) = expect_frame(&mut sse_reviewer_a);
+        assert_eq!(s1, cursor_a + 1);
+        assert_eq!(s2, cursor_a + 1);
+        assert_eq!(e1.payload["status"], want);
+        assert_eq!(e2.payload["status"], want);
+        assert_eq!(e1.event_id, e2.event_id);
+        cursor_a = s1;
+    }
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica admit took {:?}",
+        t0.elapsed()
+    );
+
+    call_json(
+        &fx.http,
+        &fx.repo_url,
+        &fx.worker_token,
+        "verifier/v1/register",
+        json!({}),
+    );
+    let t0 = Instant::now();
+    admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug_a, 1);
+    let (s1, _, e1) = expect_frame(&mut sse_owner_a);
+    let (s2, _, e2) = expect_frame(&mut sse_reviewer_a);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica admit retry took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(s1, cursor_a + 1);
+    assert_eq!(s2, cursor_a + 1);
+    assert_eq!(e1.payload["status"], "pending");
+    assert_eq!(e2.payload["status"], "pending");
+    cursor_a = s1;
+
+    let t0 = Instant::now();
+    call_json(
+        &fx.http,
+        &fx.repo_url,
+        &fx.review_token,
+        "intake/request_changes",
+        json!({"slug": slug_a, "revision": 1}),
+    );
+    let (s1, _, e1) = expect_frame(&mut sse_owner_a);
+    let (s2, _, e2) = expect_frame(&mut sse_reviewer_a);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica request_changes took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(s1, cursor_a + 1);
+    assert_eq!(s2, cursor_a + 1);
+    assert_eq!(e1.payload["status"], "changes_requested");
+    assert_eq!(e2.payload["status"], "changes_requested");
+    cursor_a = s1;
+
+    let (bundle_a2, _) = fx.export_revision(
+        "scoped-a",
+        1,
+        "app::r2",
+        "export function r2(): number { return 44; }",
+        &patches_a1,
+    );
+    let t0 = Instant::now();
+    fx.submit(&bundle_a2);
+    let (s1, _, e1) = expect_frame(&mut sse_owner_a);
+    let (s2, _, e2) = expect_frame(&mut sse_reviewer_a);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica submit revision took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(s1, cursor_a + 1);
+    assert_eq!(s2, cursor_a + 1);
+    assert_eq!(e1.payload["revision"], 2);
+    assert_eq!(e1.payload["status"], "submitted");
+    assert_eq!(e2.payload["revision"], 2);
+    assert_eq!(e2.payload["status"], "submitted");
+    cursor_a = s1;
+
+    let reads_before_rollback = replica_b.manager.intake_stream_read_count();
+    let wake_seq_before_rollback = fx
+        .server
+        .manager
+        .metadata
+        .latest_intake_wake_seq("org", "app")
+        .unwrap();
+    let (stale_code, _) = post_json(
+        &fx.http,
+        &fx.repo_url,
+        &fx.review_token,
+        "intake/admit",
+        json!({"slug": slug_a, "revision": 2, "targetHash": "wrong", "bundle": "wrong"}),
+    );
+    assert_eq!(stale_code, 409);
+    let stale_repo = fx
+        .server
+        .manager
+        .metadata
+        .get_repo("org", "app")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        fx.server
+            .manager
+            .metadata
+            .compare_and_swap_repo_with_events_and_intake_wakes(
+                0,
+                stale_repo.clone(),
+                Vec::new(),
+                OutboxRetention::default(),
+                vec![slug_a.clone()],
+            ),
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(matches!(
+        fx.server
+            .manager
+            .metadata
+            .commit_sync_atomic_with_events_and_intake_wakes(
+                SyncCommit {
+                    expected_version: 0,
+                    expected_head_manifest: None,
+                    updated_repo: stale_repo,
+                    new_audit_entries: Vec::new(),
+                },
+                Vec::new(),
+                OutboxRetention::default(),
+                vec![slug_a.clone()],
+            ),
+        Err(StorageError::Conflict(_))
+    ));
+    assert_eq!(
+        fx.server
+            .manager
+            .metadata
+            .latest_intake_wake_seq("org", "app")
+            .unwrap(),
+        wake_seq_before_rollback
+    );
+    assert!(matches!(read_sse_event(&mut sse_owner_b), SseRead::Timeout));
+    assert_eq!(
+        replica_b.manager.intake_stream_read_count(),
+        reads_before_rollback,
+        "rolled-back transactions must not wake remote intake streams"
+    );
+
+    let reads_before_idle = replica_b.manager.intake_stream_read_count();
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        replica_b.manager.intake_stream_read_count(),
+        reads_before_idle,
+        "idle SQL intake streams must not poll while fallback is 5s"
+    );
+
+    drop(sse_owner_a);
+    drop(sse_reviewer_a);
+    wait_for_active_intake_streams(&fx.http, &replica_b.addr, admin, 1, Duration::from_secs(2));
+    let reads_only_b = replica_b.manager.intake_stream_read_count();
+    admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug_a, 2);
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        replica_b.manager.intake_stream_read_count(),
+        reads_only_b,
+        "mutating slug_a must not wake unrelated slug_b on replica B"
+    );
+
+    admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug_b, 1);
+    for want in ["admitted", "pending"] {
+        let (s, _, ev) = expect_frame(&mut sse_owner_b);
+        assert_eq!(s, cursor_b + 1);
+        assert_eq!(ev.payload["status"], want);
+        cursor_b = s;
+    }
+
+    let mut sse_owner_c = open_intake_sse(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_c,
+        &outside3_token,
+        Some(cursor_c),
+        Duration::from_secs(2),
+    );
+    admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug_c, 1);
+    for want in ["admitted", "pending"] {
+        let (s, _, ev) = expect_frame(&mut sse_owner_c);
+        assert_eq!(s, cursor_c + 1);
+        assert_eq!(ev.payload["status"], want);
+        cursor_c = s;
+    }
+
+    let mut track_cfg = fx
+        .server
+        .manager
+        .metadata
+        .get_repo("org", "app")
+        .unwrap()
+        .unwrap()
+        .track_state
+        .to_config();
+    track_cfg
+        .definitions
+        .get_mut("prod")
+        .unwrap()
+        .min_verification_tier = ket_core::VerificationTier::RunnerAttested;
+    let t0 = Instant::now();
+    fx.server
+        .manager
+        .update_repo_tracks("org", "app", &track_cfg)
+        .unwrap();
+    let (sb, _, evb) = expect_frame(&mut sse_owner_b);
+    let (sc, _, evc) = expect_frame(&mut sse_owner_c);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica track update wake took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(sb, cursor_b + 1);
+    assert_eq!(sc, cursor_c + 1);
+    assert_eq!(evb.payload["status"], "target_changed");
+    assert_eq!(evc.payload["status"], "target_changed");
+    cursor_b = sb;
+    cursor_c = sc;
+
+    let t0 = Instant::now();
+    call_json(
+        &fx.http,
+        &fx.repo_url,
+        &fx.review_token,
+        "intake/reject",
+        json!({"slug": slug_b, "revision": 1}),
+    );
+    let (sb, _, evb) = expect_frame(&mut sse_owner_b);
+    expect_eof(&mut sse_owner_b);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica reject wake+close took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(sb, cursor_b + 1);
+    assert_eq!(evb.payload["status"], "rejected");
+    drop(sse_owner_b);
+
+    admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug_a, 2);
+    let status_a = call_json(
+        &fx.http,
+        &fx.repo_url,
+        &fx.outside_token,
+        "intake/status",
+        json!({"slug": slug_a}),
+    );
+    let next_cursor_a = status_a["cursor"].as_u64().unwrap();
+    assert!(next_cursor_a > cursor_a);
+    cursor_a = next_cursor_a;
+    let lease_a = call_json(
+        &fx.http,
+        &fx.repo_url,
+        &fx.worker_token,
+        "verifier/v1/claim",
+        json!({}),
+    );
+    assert!(lease_a["job"].is_object(), "expected claimed job for slug_a: {lease_a}");
+
+    admit_intake(&fx.http, &fx.repo_url, &fx.review_token, &slug_c, 1);
+    for want in ["admitted", "pending"] {
+        let (sc, _, evc) = expect_frame(&mut sse_owner_c);
+        assert_eq!(sc, cursor_c + 1);
+        assert_eq!(evc.payload["status"], want);
+        cursor_c = sc;
+    }
+
+    let mut sse_a_final = open_intake_sse(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_a,
+        &fx.outside_token,
+        Some(cursor_a),
+        Duration::from_secs(2),
+    );
+    let t0 = Instant::now();
+    call_json(
+        &fx.http,
+        &fx.repo_url,
+        &fx.worker_token,
+        "verifier/v1/submit",
+        make_proof(&lease_a, &fx.runner, true, false),
+    );
+    let (sa, _, eva) = expect_frame(&mut sse_a_final);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica runner pass took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(sa, cursor_a + 1);
+    assert_eq!(eva.payload["status"], "passed");
+    cursor_a = sa;
+
+    let t0 = Instant::now();
+    approve_intake(
+        &fx.http,
+        &fx.repo_url,
+        &fx.server,
+        &fx.review_token,
+        &fx.reviewer,
+        &slug_a,
+    );
+    for want in ["approved", "integrated"] {
+        let (sa, _, eva) = expect_frame(&mut sse_a_final);
+        assert_eq!(sa, cursor_a + 1);
+        assert_eq!(eva.payload["status"], want);
+        cursor_a = sa;
+    }
+    expect_eof(&mut sse_a_final);
+    let (sc, _, evc) = expect_frame(&mut sse_owner_c);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica approval+integration+invalidation took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(sc, cursor_c + 1);
+    assert_eq!(evc.payload["status"], "target_changed");
+    cursor_c = sc;
+    drop(sse_a_final);
+
+    for url in [&fx.repo_url, &repo_url_b] {
+        let fresh = call_json(
+            &fx.http,
+            url,
+            &fx.outside_token,
+            "intake/status",
+            json!({"slug": slug_a, "after": cursor_a}),
+        );
+        assert_eq!(fresh["status"], "integrated");
+        assert_eq!(fresh["revision"], 2);
+        assert_eq!(fresh["cursor"].as_u64(), Some(cursor_a));
+    }
+
+    let (outbox_window, outbox_events) = fx
+        .server
+        .manager
+        .metadata
+        .read_repo_events_after("org", "app", 0, 256)
+        .unwrap();
+    assert_eq!(
+        outbox_window.latest_seq, outbox_baseline,
+        "external intake mutations must stay out of the bounded repository outbox"
+    );
+    assert!(
+        outbox_events.iter().all(|ev| {
+            !ev.event
+                .payload
+                .to_string()
+                .contains("external-")
+        }),
+        "repository outbox must not store external intake submissions"
+    );
+
+    drop(sse_owner_c);
+    replica_b.manager.set_suppress_live_broadcast(true);
+    replica_b
+        .manager
+        .set_intake_fallback_interval(Duration::from_millis(120));
+    let mut sse_miss = open_intake_sse(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_c,
+        &outside3_token,
+        Some(cursor_c),
+        Duration::from_secs(2),
+    );
+    call_json(
+        &fx.http,
+        &fx.repo_url,
+        &fx.review_token,
+        "intake/request_changes",
+        json!({"slug": slug_c, "revision": 1}),
+    );
+    let (sc, _, evc) = expect_frame(&mut sse_miss);
+    assert_eq!(sc, cursor_c + 1);
+    assert_eq!(evc.payload["status"], "changes_requested");
+    cursor_c = sc;
+    let miss_status = call_json(
+        &fx.http,
+        &repo_url_b,
+        &outside3_token,
+        "intake/status",
+        json!({"slug": slug_c, "after": cursor_c}),
+    );
+    assert_eq!(miss_status["status"], "changes_requested");
+    assert_eq!(miss_status["cursor"].as_u64(), Some(cursor_c));
+    drop(sse_miss);
+    replica_b.manager.set_suppress_live_broadcast(false);
+    replica_b
+        .manager
+        .set_intake_fallback_interval(Duration::from_secs(5));
+
+    let rev_tok_rec = fx
+        .server
+        .manager
+        .issue_tenant_token_with_options("org", "app", "outside3", false, false, 3600)
+        .unwrap();
+    let mut sse_tok = open_intake_sse(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_c,
+        &rev_tok_rec.token,
+        Some(cursor_c),
+        Duration::from_secs(2),
+    );
+    let t0 = Instant::now();
+    fx.server
+        .manager
+        .revoke_tenant_token("org", "app", &rev_tok_rec.token_id)
+        .unwrap();
+    expect_eof(&mut sse_tok);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica token revocation took {:?}",
+        t0.elapsed()
+    );
+    let (tok_reconn, _) = open_intake_sse_raw(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_c,
+        &rev_tok_rec.token,
+        Some(cursor_c),
+        None,
+        Duration::from_millis(500),
+    );
+    assert!(matches!(tok_reconn, 401 | 403));
+    drop(sse_tok);
+
+    let rev2_key = ActorKeyPair::generate("reviewer2").unwrap();
+    let mut rev2_policy = CapabilityPolicy::operator_full();
+    rev2_policy.can_approve_proposals = true;
+    fx.server
+        .manager
+        .enroll_repo_actor(
+            "org",
+            "app",
+            "reviewer2",
+            &rev2_key.public_key_b64,
+            Some(rev2_policy.clone()),
+        )
+        .unwrap();
+    let rev2_token = fx
+        .server
+        .manager
+        .issue_tenant_token("org", "app", "reviewer2", true)
+        .unwrap();
+    let mut sse_rev2 = open_intake_sse(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_c,
+        &rev2_token,
+        Some(cursor_c),
+        Duration::from_secs(2),
+    );
+    rev2_policy.can_approve_proposals = false;
+    let t0 = Instant::now();
+    fx.server
+        .manager
+        .enroll_repo_actor(
+            "org",
+            "app",
+            "reviewer2",
+            &rev2_key.public_key_b64,
+            Some(rev2_policy),
+        )
+        .unwrap();
+    expect_eof(&mut sse_rev2);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica reviewer downgrade took {:?}",
+        t0.elapsed()
+    );
+    let (rev2_reconn, _) = open_intake_sse_raw(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_c,
+        &rev2_token,
+        Some(cursor_c),
+        None,
+        Duration::from_millis(500),
+    );
+    assert_eq!(rev2_reconn, 403);
+    drop(sse_rev2);
+
+    let cert_kp = ActorKeyPair::generate("outside3").unwrap();
+    let now = unix_now();
+    let cert = sign_cert(
+        &fx.ca_keys,
+        ShortLivedCert {
+            cert_id: "cert-563-cross-replica".into(),
+            actor_id: "outside3".into(),
+            issuer_id: fx.ca_keys.actor_id.clone(),
+            not_before: now - 10,
+            not_after: now + 600,
+            allowed_nodes: vec!["*".into()],
+            subject_public_key_b64: cert_kp.public_key_b64.clone(),
+            issuer_cert_id: None,
+            scope: Some(CertScope {
+                allowed_repos: vec!["org/app".into()],
+                allowed_tracks: vec!["prod".into()],
+                allowed_modules: vec!["*".into()],
+                allowed_read_modules: vec!["*".into()],
+                allowed_secret_scopes: vec!["*".into()],
+                can_sync_remote: true,
+                ..CertScope::default()
+            }),
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let (cert_code, mut sse_cert) = open_intake_sse_cert_raw(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_c,
+        &cert,
+        &cert_kp,
+        "nonce-563-1",
+        Some(cursor_c),
+        Duration::from_secs(2),
+    );
+    assert_eq!(cert_code, 200);
+    let t0 = Instant::now();
+    fx.server
+        .manager
+        .revoke_cert(RevokeCertRequest {
+            cert_id: cert.cert_id.clone(),
+            actor_id: Some("outside3".into()),
+            org: Some("org".into()),
+            reason: "cross-replica-crl-test".into(),
+            expires_at: None,
+            excise_history: false,
+        })
+        .unwrap();
+    expect_eof(&mut sse_cert);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica cert CRL revocation took {:?}",
+        t0.elapsed()
+    );
+    let (cert_reconn, _) = open_intake_sse_cert_raw(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_c,
+        &cert,
+        &cert_kp,
+        "nonce-563-2",
+        Some(cursor_c),
+        Duration::from_millis(500),
+    );
+    assert!(matches!(cert_reconn, 401 | 403));
+    drop(sse_cert);
+
+    let mut sse_grant = open_intake_sse(
+        &replica_b.addr,
+        "org",
+        "app",
+        &slug_c,
+        &outside3_token,
+        Some(cursor_c),
+        Duration::from_secs(2),
+    );
+    let t0 = Instant::now();
+    call_json(
+        &fx.http,
+        &fx.repo_url,
+        &fx.review_token,
+        "intake/configure",
+        json!({"grants": {}}),
+    );
+    expect_eof(&mut sse_grant);
+    assert!(
+        t0.elapsed() < Duration::from_millis(600),
+        "cross-replica grant revocation took {:?}",
+        t0.elapsed()
+    );
+    drop(sse_grant);
+
+    wait_for_active_intake_streams(&fx.http, &replica_b.addr, admin, 0, Duration::from_secs(2));
+    let (final_raw_json, final_metrics) = get_metrics_json(&fx.http, &replica_b.addr, admin);
+    let final_prom = get_metrics_prometheus(&fx.http, &replica_b.addr, admin);
+    assert_eq!(final_metrics["intakeStreams"]["activeStreams"], 0);
+    assert!(
+        final_metrics["intakeStreams"]["streamReadsTotal"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(parse_prometheus_u64(&final_prom, "ket_intake_active_streams"), 0);
+    assert!(parse_prometheus_u64(&final_prom, "ket_intake_stream_reads_total") > 0);
+    assert!(!final_raw_json.contains(&slug_a));
+    assert!(!final_prom.contains(&slug_a));
+}
+
+#[test]
+fn live_intake_two_replica_sqlite_scoped_wakeups_rollback_idle_and_telemetry() {
+    let shared_dir = tempdir().unwrap();
+    let db_path = shared_dir.path().join("meta.sqlite");
+    let db_url = format!("sqlite://{}", db_path.display());
+    run_two_replica_scoped_intake_wake_suite(&db_url, shared_dir.path());
+}
+
+#[test]
+#[ignore = "requires KET_TEST_POSTGRES_URL pointing at a disposable local database"]
+fn live_intake_two_replica_postgres_scoped_wakeups_rollback_idle_and_telemetry() {
+    let url = std::env::var("KET_TEST_POSTGRES_URL").unwrap();
+    let mut client = ket_server::PostgresSqlBackend::connect(&url)
+        .unwrap()
+        .session()
+        .unwrap();
+    let schema = format!(
+        "ket_{}",
+        ket_workspace::workspace::generate_action_nonce()
+            .unwrap()
+            .replace('-', "_")
+    );
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .unwrap();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let scoped_url = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    let shared_dir = tempdir().unwrap();
+    let result = std::panic::catch_unwind(|| {
+        run_two_replica_scoped_intake_wake_suite(&scoped_url, shared_dir.path());
+    });
+    let _ = client.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"));
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }

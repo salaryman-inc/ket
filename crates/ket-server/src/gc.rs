@@ -1356,8 +1356,16 @@ impl TenantManager {
 
             let updated_gc_state: RepoGcState = repo.gc_state.clone();
             repo.gc_state = updated_gc_state;
-            let committed_repo = match self.metadata.compare_and_swap_repo(expected_version, repo) {
-                Ok(updated) => updated,
+            let committed_repo = match self
+                .metadata
+                .compare_and_swap_repo_with_events_and_intake_wakes(
+                    expected_version,
+                    repo,
+                    Vec::new(),
+                    self.outbox_retention(),
+                    expired_intake.clone(),
+                ) {
+                Ok((updated, _)) => updated,
                 Err(StorageError::Conflict(_)) if req.plan_id.is_some() => {
                     return Err(TenantError::StalePlan(StalePlanError {
                         operation: "server gc".to_owned(),

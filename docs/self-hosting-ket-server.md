@@ -113,12 +113,13 @@ SQLite WAL and PostgreSQL execute metadata table updates and outbox writes insid
 #### Schema & JSON-to-SQL Migration
 
 - Schema migration `v2` runs automatically at startup via `ket_schema_migrations` (advisory-locked on PostgreSQL, `BEGIN IMMEDIATE` on SQLite) and creates `ket_event_heads`, `ket_event_outbox`, and `ket_event_outbox_ns_created_idx`.
+- Schema migration `v3` creates `ket_intake_wake_heads`, `ket_intake_wakes`, and `ket_intake_wakes_ns_seq_idx` so external proposal intake updates (`submit`, `admit`, `reject`, `request_changes`, expiry, verification, approval, integration, and track updates) wake remote SQL replicas transactionally without consuming slots in the bounded repository outbox.
 - Upgrading PostgreSQL from `v1` automatically copies retained rows from legacy `ket_events` into `ket_event_outbox` (`ON CONFLICT DO NOTHING`) while keeping existing `ket_event_heads` cursors continuous.
 - Running `--migrate-from-json` copies retained outbox entries and `latest_seq` heads from `<data-dir>/meta` into SQL (`eventOutboxEntries` in the migration summary) so existing SSE cursors remain valid after cutover.
 
 #### Backlog & Delivery Metrics (`/v1/metrics`)
 
-Admin `GET /v1/metrics` (JSON `eventOutbox` object) and `GET /v1/metrics?format=prometheus` expose:
+Admin `GET /v1/metrics` (JSON `eventOutbox` and `intakeStreams` objects) and `GET /v1/metrics?format=prometheus` expose:
 
 | Prometheus Metric | Type | Meaning |
 | --- | --- | --- |
@@ -132,6 +133,8 @@ Admin `GET /v1/metrics` (JSON `eventOutbox` object) and `GET /v1/metrics?format=
 | `ket_event_outbox_subscriber_lags_total` | Counter | Live subscribers that fell behind the 128-slot live ring and recovered via outbox replay |
 | `ket_event_outbox_active_subscribers` | Gauge | Active live SSE subscribers attached to this replica |
 | `ket_event_outbox_oldest_event_age_secs` | Gauge | Age in seconds of the oldest retained outbox event |
+| `ket_intake_active_streams` | Gauge | Active live intake SSE streams attached to this replica (aggregate only, no tenant/slug/actor identifiers) |
+| `ket_intake_stream_reads_total` | Counter | Total read-only intake snapshots performed by live intake SSE streams |
 
 #### Recovery Procedures
 
