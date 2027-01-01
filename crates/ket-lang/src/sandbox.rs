@@ -1127,7 +1127,7 @@ impl SandboxedChild {
             #[cfg(not(windows))]
             SandboxedChildInner::Unix { child, killed } => (!*killed).then(|| child.id()),
             #[cfg(windows)]
-            SandboxedChildInner::Windows { .. } => None,
+            SandboxedChildInner::Windows { proc, .. } => proc.pid().ok(),
         }
     }
 
@@ -1142,7 +1142,10 @@ impl SandboxedChild {
                 matches!(child.try_wait(), Ok(None))
             }
             #[cfg(windows)]
-            SandboxedChildInner::Windows { .. } => true,
+            SandboxedChildInner::Windows { proc, .. } => matches!(
+                proc.wait(Some(Duration::ZERO)),
+                Ok(win_custody::WaitOutcome::TimedOut)
+            ),
         }
     }
 
