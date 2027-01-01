@@ -18,7 +18,7 @@ Ket runs one managed HTTP daemon per workspace (`ket daemon start --managed`), b
 ### Why Two-Stage Managed Lifecycle Is the Simplest Safe Design
 
 1. **Preserves client lifecycles without a supervisor rewrite:** Long-lived clients (`ket agent-proxy` / `AgentClient`, Web Review UI tabs opened via `ket daemon ui`, direct `/mcp` and `/rpc` callers) hold a fixed loopback origin URL, bearer token, and `mcp-session-id`. Pure exit-and-restart breaks all of them on short idle windows. Retaining the existing lightweight Axum listener during Stage 1 dormancy preserves every client handle and coalesces concurrent wakeups into a single workspace load.
-2. **Reaches true `0.00 MB` incremental memory for abandoned repositories:** Because Ket forbids `unsafe` workspace-wide (`unsafe_code = "forbid"`), in-process unloading cannot invoke platform-specific `malloc_zone_pressure_relief` / `malloc_trim` FFI; on macOS `libmalloc`, freed small-object magazine pages stay mapped in RSS until OS memory pressure or process exit. Keeping the existing Stage 2 managed exit (`--idle-timeout-secs`, default `1,200 s`) guarantees abandoned repositories return 100% of process RSS (`0.00 MB`) to the OS, while CLI commands (`ket land`, `ket sync`, `ket watch`, `ket daemon ui`, `ket agent-proxy`) transparently restart via `daemon::ensure`.
+2. **Reaches true `0.00 MB` incremental memory for abandoned repositories:** Because Ket forbids `unsafe` workspace-wide (`unsafe_code = "forbid"`), in-process unloading cannot invoke platform-specific `malloc_zone_pressure_relief` / `malloc_trim` FFI; on macOS `libmalloc`, freed small-object magazine pages stay mapped in RSS until OS memory pressure or process exit. Keeping the existing Stage 2 managed exit (`--idle-timeout-secs`, default `1,200 s`) guarantees abandoned repositories return 100% of process RSS (`0.00 MB`) to the OS, while ordinary CLI commands (`ket land`, `ket sync`, `ket lens spawn`, `ket watch`) run standalone by default without restarting a daemon and explicit service entrypoints (`ket daemon start`, `ket daemon ui`, `ket agent-proxy`) start one on demand.
 3. **Explicit foreground mode remains predictable:** `ket daemon start --foreground` and `ket serve` disable both automatic unload and automatic exit (`foreground: true`).
 
 ## 2. Configurable Policies, `#349` Pressure Signals & Protection Guards
@@ -145,7 +145,40 @@ Expensive multi-gigabyte repository benchmarks stay manual/nightly via `benchmar
 ## 5. Limitations
 
 1. **macOS `libmalloc` magazine retention in Stage 1:** Because Ket enforces `#![forbid(unsafe_code)]`, Stage 1 in-process unload drops 100% of live Rust allocations (`0.00 MB` attributed baseline + cache) and terminates child language workers (`0.00 MB` worker RSS), and macOS reclaims large multi-megabyte allocations (`kibana-cold`: `-35.2 MB` RSS after churn), **but** smaller freed `libmalloc` magazine pages remain mapped in process RSS (`37.88 MB` on Rust, `70.42 MB` on Kibana after light single-query probes) until OS memory pressure or Stage 2 hard-idle process exit (`0.00 MB`). Linux `glibc`/`jemalloc` retention characteristics will differ.
-2. **Stage 2 exit breaks already-bound HTTP/MCP/Web-UI clients:** Clients that do not re-run `.ket/daemon.json` discovery (such as an idle browser tab after 20 minutes with SSE closed) must reconnect via `ket daemon ui` or CLI `daemon::ensure` once Stage 2 exits the process. Workloads needing indefinite listener continuity can set `--idle-timeout-secs 0` while keeping Stage 1 `--workspace-unload-secs` enabled.
+2. **Stage 2 exit breaks already-bound HTTP/MCP/Web-UI clients:** Clients that do not re-run `.ket/daemon.json` discovery (such as an idle browser tab after 20 minutes with SSE closed) must reconnect via `ket daemon ui` or `ket daemon start` once Stage 2 exits the process. Workloads needing indefinite listener continuity can set `--idle-timeout-secs 0` while keeping Stage 1 `--workspace-unload-secs` enabled.
 3. **Pressure threshold sensitivity on narrow workloads:** Under a `4 MiB` cache budget, single-query Rust probes peaked at `84.1%` active-cache utilization (just under the `85%` default) before crossing `94.3%` on subsequent queries, whereas Kibana triggered pressure immediately at `5.45 s`. Operators with strict memory ceilings can lower `KET_DAEMON_PRESSURE_UTILIZATION` or set `--pressure-live-bytes`.
 4. **Single-machine reference measurements:** Absolute RSS and wake latencies reflect Apple M4 Max / macOS with warm filesystem cache; cold disk wake times will include OS page-in latency.
 5. **Out-of-scope exclusions:** Lens environment isolation and external multi-repo host orchestration / cgroup enforcement are intentionally excluded from this change.
+
+## 6. Single-Owner Request Execution, Open Counts & Required Recovery Reloads (`#400`)
+
+CLI commands (`ket land`, local `ket sync`, remote `ket sync`, `ket lens spawn`, and `ket watch`) enforce **one authoritative workspace owner per request**:
+
+- **Standalone mode** (`daemon::active_owner` returns `None`): the CLI opens `KetWorkspaceServer` **exactly once** (`initialOpens = 1, reloads = 0`) and reuses that instance across remote detection, execution, and lens projection (eliminating the previous double-open in bare `ket sync` and repeated reloads in continuous `ket watch`).
+- **Warm-service mode** (`daemon::active_owner` returns `Some(client)`): the CLI performs **0** `KetWorkspaceServer` opens and the warm daemon performs **0** additional opens or disk-revision reloads. Private signing keys (`land`, `lens spawn`, clean auto-merge `ket_resolve`, and remote `sync` per `#449`) remain strictly local in the CLI process; the CLI fetches lightweight metadata from `GET /api/workspace/context`, verifies prepared patches locally, signs locally, and for `POST /api/remote/sync` exposes an ephemeral per-request loopback signing callback so `X-Ket-Cert` PoP, `SyncHead`, and diverged reconciled patches are signed strictly client-side with zero private key material crossing daemon IPC.
+- **Fail-closed active-owner semantics:** if an active daemon is transitioning/unhealthy or an active-owner RPC fails mid-request, the CLI returns the error immediately and **never** catches the failure to open a local `KetWorkspaceServer` or replay a mutation. Explicit `--unsafe-unsandboxed-witnesses` fails closed against a sandboxed active daemon rather than weakening daemon policy or bypassing ownership.
+
+### Required Recovery Reloads
+
+Outside steady-state warm requests (`0` opens / `0` reloads) and standalone one-shot requests (`1` initial open / `0` reloads), the following reloads are expected and observable via `KET_PROFILE_STARTUP=1` (`phase = "workspace.load"`) and `GET /api/metrics` (`workspaceOpenCounts` + `workspaceLifecycle`):
+
+1. **Dormant daemon wake (`workspaceLifecycle.wakeCount += 1`, `workspaceOpenCounts.initialOpens += 1`, `reloads += 0`):** the first request hitting a managed daemon in `dormant` state performs one single-flight reopen; the CLI still performs `0` opens, and subsequent warm requests return to `0` opens / `0` reloads.
+2. **External disk commit reload (`workspaceOpenCounts.reloads += 1`, `reason=reload`):** when another process commits to `.ket/` on disk while a `KetWorkspaceServer` is resident (e.g., standalone continuous `ket watch` observing another CLI's commit, or a daemon refreshing after an external offline write), `lock_current()` reloads once because the committed disk revision changed.
+3. **Poisoned mutex recovery reload (`workspaceOpenCounts.reloads += 1`):** if a daemon worker thread panics while holding `Mutex<KetWorkspaceServer>`, `lock_workspace_recovered()` invalidates `disk_revision` and reloads clean persisted state from disk.
+4. **Interrupted transaction recovery:** `.ket/transaction.json` recovery runs inline during the single initial open without adding an extra workspace load.
+
+### Disposable-Fixture Resource Comparison (`3f592aa` Baseline vs `#400`)
+
+Measured on a disposable 120-file Python workspace (Linux x86_64, `debug=0` dev build, median of 3 trials per command):
+
+| Mode & Command | Baseline (`3f592aa`) Wall (ms) | After (`#400`) Wall (ms) | Speedup | Baseline CLI Peak RSS (MB) | After CLI Peak RSS (MB) | After CLI Loads | Daemon Open/Reload Delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Warm `ket land` | 273.6 | **156.7** | **1.75×** | 63.0 | **39.7** | **0** | `+0` (`+0` reloads) |
+| Warm `ket sync --local` | 221.1 | **82.4** | **2.68×** | 63.1 | **34.9** | **0** | `+0` (`+0` reloads) |
+| Warm `ket sync` (bare remote) | 209.7 | **88.4** | **2.37×** | 64.3 | **36.1** | **0** | `+0` (`+0` reloads) |
+| Warm `ket lens spawn` | 208.6 | **92.2** | **2.26×** | 64.7 | **38.3** | **0** | `+0` (`+0` reloads) |
+| Warm `ket watch --once` | 23.1 | **16.3** | **1.42×** | 49.1 | **37.3** | **0** | `+0` (`+0` reloads) |
+| Warm `ket watch --once --sync` | 215.5 | **111.4** | **1.93×** | 63.6 | **37.8** | **0** | `+0` (`+0` reloads) |
+| Standalone (all 6 paths) | 22.9–285.0 | 22.2–306.2 | ~1.0× | 47.6–63.2 | 48.3–63.9 | **1** (was **2** for bare `sync`) | n/a |
+
+Deterministic PR CI verification lives in `cargo test --locked -p ket-cli --test workspace_open_dedup`.
