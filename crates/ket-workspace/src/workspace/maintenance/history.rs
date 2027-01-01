@@ -1,6 +1,7 @@
-use super::{KetWorkspaceServer, KeyRegistry, PatchLogStore, Result, WorkspaceState};
+use super::{KetWorkspaceServer, KeyRegistry, Result, WorkspaceState};
 use crate::FrontierCheckpoint;
-use ket_core::{CausalPatch, GraphOp, SemanticGraph, TrackManager};
+use ket_core::{CausalPatch, FinalityState, GraphOp, SemanticGraph, TrackManager};
+use ket_crypto::change_set::{mixed_log_tip_hash, AuditLogEntry};
 use ket_crypto::{
     canonical_proposal_approval_payload, verify_landing_approval, verify_patch_signature,
 };
@@ -8,7 +9,7 @@ use ket_lang::{replay_frontier_batch_on_graph, LanguageRegistry};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn check(
-    log: &PatchLogStore,
+    audit_entries: &[AuditLogEntry],
     state: Option<&WorkspaceState>,
     keys: &KeyRegistry,
     registry: &LanguageRegistry,
@@ -18,75 +19,146 @@ pub(super) fn check(
     let expected_workspace_id = format!("ket-ws-v1:{}", genesis.merkle_root_hex());
     let mut roots = BTreeMap::from([(0, (0, genesis.merkle_root_hex()))]);
     let mut committed = BTreeSet::new();
-    for entry in &log.entries {
-        let patch = &entry.patch;
-        if patch.co_signed && patch.authorization.is_none() {
-            return Err(format!(
-                "Co-signed patch {} missing LandingAuthorization envelope",
-                patch.id
-            ));
-        }
-        if let Some(ref auth) = patch.authorization {
-            if auth.version != 1 || auth.workspace_id != expected_workspace_id {
-                return Err(format!(
-                    "Invalid landing authorization workspace or version for {}",
-                    patch.id
-                ));
+    let mut all_patches: Vec<(usize, CausalPatch)> = Vec::new();
+
+    for entry in audit_entries {
+        match entry {
+            AuditLogEntry::V1(v1) => {
+                let patch = &v1.patch;
+                if patch.co_signed && patch.authorization.is_none() {
+                    return Err(format!(
+                        "Co-signed patch {} missing LandingAuthorization envelope",
+                        patch.id
+                    ));
+                }
+                if let Some(ref auth) = patch.authorization {
+                    if auth.version != 1 || auth.workspace_id != expected_workspace_id {
+                        return Err(format!(
+                            "Invalid landing authorization workspace or version for {}",
+                            patch.id
+                        ));
+                    }
+                }
+                if patch
+                    .principal
+                    .as_ref()
+                    .is_some_and(|p| p.actor_id != patch.author)
+                {
+                    return Err(format!("Signer and author disagree for {}", patch.id));
+                }
+                let mut unique = BTreeSet::new();
+                for parent in &patch.parents {
+                    let superseded = patch.mutates.iter().any(|op| {
+                        matches!(op,
+                        GraphOp::ResolveSuperposition{supersedes,..} if supersedes.contains(parent))
+                    }) && state.is_some_and(|s| s.track.patch_catalog.contains_key(parent));
+                    if parent == &patch.id
+                        || !unique.insert(parent)
+                        || (!committed.contains(parent) && !superseded)
+                    {
+                        return Err(format!("Invalid causal parent {parent} of {}", patch.id));
+                    }
+                }
+                if patch.id.is_empty() || !committed.insert(patch.id.clone()) {
+                    return Err(format!("Duplicate or empty patch ID {}", patch.id));
+                }
+                all_patches.push((v1.index, patch.clone()));
             }
-        }
-        if patch
-            .principal
-            .as_ref()
-            .is_some_and(|p| p.actor_id != patch.author)
-        {
-            return Err(format!("Signer and author disagree for {}", patch.id));
-        }
-        let mut unique = BTreeSet::new();
-        for parent in &patch.parents {
-            let superseded = patch.mutates.iter().any(|op| {
-                matches!(op,
-                GraphOp::ResolveSuperposition{supersedes,..} if supersedes.contains(parent))
-            }) && state.is_some_and(|s| s.track.patch_catalog.contains_key(parent));
-            if parent == &patch.id
-                || !unique.insert(parent)
-                || (!committed.contains(parent) && !superseded)
-            {
-                return Err(format!("Invalid causal parent {parent} of {}", patch.id));
+            AuditLogEntry::V2(v2) => {
+                for member in &v2.members {
+                    let patch = member.to_causal_patch();
+                    if patch
+                        .principal
+                        .as_ref()
+                        .is_some_and(|p| p.actor_id != patch.author)
+                    {
+                        return Err(format!("Signer and author disagree for {}", patch.id));
+                    }
+                    let mut unique = BTreeSet::new();
+                    for parent in &patch.parents {
+                        let superseded = patch.mutates.iter().any(|op| {
+                            matches!(op,
+                            GraphOp::ResolveSuperposition{supersedes,..} if supersedes.contains(parent))
+                        }) && state.is_some_and(|s| s.track.patch_catalog.contains_key(parent));
+                        if parent == &patch.id
+                            || !unique.insert(parent)
+                            || (!committed.contains(parent) && !superseded)
+                        {
+                            return Err(format!("Invalid causal parent {parent} of {}", patch.id));
+                        }
+                    }
+                    if patch.id.is_empty() || !committed.insert(patch.id.clone()) {
+                        return Err(format!("Duplicate or empty patch ID {}", patch.id));
+                    }
+                    all_patches.push((v2.index, patch));
+                }
             }
-        }
-        if patch.id.is_empty() || !committed.insert(patch.id.clone()) {
-            return Err(format!("Duplicate or empty patch ID {}", patch.id));
+            AuditLogEntry::V2Shredded(shredded) => {
+                for (_, member) in &shredded.retained_members {
+                    let patch = member.to_causal_patch();
+                    if patch
+                        .principal
+                        .as_ref()
+                        .is_some_and(|p| p.actor_id != patch.author)
+                    {
+                        return Err(format!("Signer and author disagree for {}", patch.id));
+                    }
+                    if patch.id.is_empty() || !committed.insert(patch.id.clone()) {
+                        return Err(format!("Duplicate or empty patch ID {}", patch.id));
+                    }
+                    all_patches.push((shredded.index, patch));
+                }
+            }
         }
     }
+
     let empty = BTreeSet::new();
     let excised = state.map_or(&empty, |s| &s.track.excised_patch_ids);
+    let tip_hash = mixed_log_tip_hash(audit_entries);
     let (final_index, final_graph) = if let Some(s) = state {
         if s.log_tip
             .as_ref()
-            .is_some_and(|tip| tip != &log.tip_hash() || s.log_entry_count != log.entries.len())
+            .is_some_and(|tip| tip != &tip_hash || s.log_entry_count != audit_entries.len())
             || (s.log_tip.is_none() && s.log_entry_count != 0)
         {
             return Err("state.json log tip or entry count mismatch".into());
         }
-        check_state(s, log, keys, &committed, &genesis, &expected_workspace_id)?;
+        check_state(
+            s,
+            audit_entries,
+            &all_patches,
+            keys,
+            &committed,
+            &genesis,
+            &expected_workspace_id,
+        )?;
         let mut graph = genesis;
         let mut batch = Vec::new();
         let mut index = 0;
-        for entry in &log.entries {
-            if !excised.contains(&entry.patch.id) {
-                batch.push(entry.patch.clone());
+        let mut patch_cursor = 0usize;
+        for entry in audit_entries {
+            let entry_idx = entry.index();
+            while patch_cursor < all_patches.len() && all_patches[patch_cursor].0 == entry_idx {
+                let patch = &all_patches[patch_cursor].1;
+                patch_cursor += 1;
+                if excised.contains(&patch.id) {
+                    continue;
+                }
+                batch.push(patch.clone());
                 let next = format!("F{}", index + 1);
                 if !s.frontier_tips.is_empty() {
                     let tips = s
                         .frontier_tips
                         .get(&next)
                         .ok_or_else(|| format!("Missing frontier {next}"))?;
-                    if tips.get(batch.len() - 1) != Some(&entry.patch.id) {
+                    if tips.get(batch.len() - 1) != Some(&patch.id) {
                         return Err(format!("Inconsistent frontier tips at {next}"));
                     }
                     if batch.len() < tips.len() {
                         continue;
                     }
+                } else if entry.is_v2() && patch_cursor < all_patches.len() && all_patches[patch_cursor].0 == entry_idx {
+                    continue;
                 }
                 let (replayed_graph, _) =
                     replay_frontier_batch_on_graph(registry, &graph, &batch)
@@ -111,7 +183,16 @@ pub(super) fn check(
                 batch.clear();
                 index += 1;
             }
-            roots.insert(entry.index + 1, (index, graph.merkle_root_hex()));
+            if !batch.is_empty() && s.frontier_tips.is_empty() {
+                let next = format!("F{}", index + 1);
+                let (replayed_graph, _) =
+                    replay_frontier_batch_on_graph(registry, &graph, &batch)
+                        .map_err(|err| format!("Cannot replay signed frontier {next}: {err}"))?;
+                graph = replayed_graph;
+                batch.clear();
+                index += 1;
+            }
+            roots.insert(entry_idx + 1, (index, graph.merkle_root_hex()));
         }
         if !batch.is_empty()
             || (!s.frontier_tips.is_empty()
@@ -125,7 +206,14 @@ pub(super) fn check(
         (0, genesis)
     };
     for (name, cp) in manifests {
-        let hash = KetWorkspaceServer::prefix_hash(log, cp.log_entry_count, excised);
+        let tip = if cp.log_entry_count == 0 {
+            None
+        } else {
+            audit_entries
+                .get(cp.log_entry_count - 1)
+                .map(AuditLogEntry::entry_hash)
+        };
+        let hash = KetWorkspaceServer::prefix_hash_from_tip(tip, excised);
         if cp
             .history_hash
             .as_ref()
@@ -183,7 +271,8 @@ fn verify_catalog_patch(patch: &CausalPatch, keys: &KeyRegistry) -> Result<()> {
 
 fn check_state(
     s: &WorkspaceState,
-    log: &PatchLogStore,
+    audit_entries: &[AuditLogEntry],
+    all_patches: &[(usize, CausalPatch)],
     keys: &KeyRegistry,
     committed: &BTreeSet<String>,
     genesis: &SemanticGraph,
@@ -191,14 +280,15 @@ fn check_state(
 ) -> Result<()> {
     let track_state = &s.track;
     let excised = &track_state.excised_patch_ids;
-    if !excised.is_subset(committed) {
+    let has_shredded = audit_entries.iter().any(AuditLogEntry::is_shredded);
+    if !has_shredded && !excised.is_subset(committed) {
         return Err("Unknown excised patch in state.json".into());
     }
     let finality = &s.finality;
     if !finality.records.is_empty() {
         for (id, record) in &finality.records {
             if id != &record.patch_id
-                || !committed.contains(id)
+                || (!has_shredded && !committed.contains(id))
                 || record.state.is_removed() != excised.contains(id)
             {
                 return Err(format!("Inconsistent finality for {id}"));
@@ -207,18 +297,39 @@ fn check_state(
         if excised.iter().any(|id| !finality.records.contains_key(id)) {
             return Err("Missing excision finality record".into());
         }
+        for entry in audit_entries {
+            if entry.is_v2() {
+                let mut settled = 0usize;
+                let mut unsettled = 0usize;
+                for pid in entry.patch_ids() {
+                    if excised.contains(&pid) {
+                        continue;
+                    }
+                    match finality.records.get(&pid).map(|r| &r.state) {
+                        Some(FinalityState::Settled) => settled += 1,
+                        Some(_) | None => unsettled += 1,
+                    }
+                }
+                if settled > 0 && unsettled > 0 {
+                    return Err(format!(
+                        "Change set {} has partially settled finality state",
+                        entry.change_set_id().unwrap_or("<unknown>")
+                    ));
+                }
+            }
+        }
     }
     let mut effective_catalog = BTreeMap::new();
-    for entry in &log.entries {
-        if let Some(existing) = track_state.patch_catalog.get(&entry.patch.id) {
-            if existing != &entry.patch {
+    for (_, patch) in all_patches {
+        if let Some(existing) = track_state.patch_catalog.get(&patch.id) {
+            if existing != patch {
                 return Err(format!(
                     "Patch catalog disagrees with log for {}",
-                    entry.patch.id
+                    patch.id
                 ));
             }
         }
-        effective_catalog.insert(entry.patch.id.clone(), entry.patch.clone());
+        effective_catalog.insert(patch.id.clone(), patch.clone());
     }
     for (id, patch) in &track_state.patch_catalog {
         if id != &patch.id {

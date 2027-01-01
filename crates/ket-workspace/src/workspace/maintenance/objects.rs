@@ -1,7 +1,9 @@
 use super::{
     children, exists, history, io, read, ContentObjectStore, KetWorkspaceServer, KeyRegistry,
-    PatchLogStore, Plan, Result, WorkspaceState,
+    Plan, Result, WorkspaceState,
 };
+use ket_crypto::change_set::AuditLogEntry;
+use ket_crypto::PatchLogStore;
 use crate::{
     checkpoint_codec::{decode_compact_checkpoint, is_compact_checkpoint_bytes},
     object_pack::{is_valid_sha384_hex, verify_pack_exhaustive},
@@ -23,7 +25,7 @@ use std::path::{Path, PathBuf};
 pub(super) fn inspect(
     root: &Path,
     plan: &mut Plan,
-    log: &PatchLogStore,
+    audit_entries: &[AuditLogEntry],
     state: Option<&WorkspaceState>,
     keys: &KeyRegistry,
     registry: &ket_lang::LanguageRegistry,
@@ -103,7 +105,7 @@ pub(super) fn inspect(
         };
         if cp.frontier_id != format!("F{}", cp.frontier_index)
             || cp.frontier_index > cp.log_entry_count
-            || cp.log_entry_count > log.entries.len()
+            || cp.log_entry_count > audit_entries.len()
             || (label.starts_with('F')
                 && label[1..].bytes().all(|b| b.is_ascii_digit())
                 && label != cp.frontier_id)
@@ -180,17 +182,19 @@ pub(super) fn inspect(
 
     let empty_excised = BTreeSet::new();
     let excised = state.map_or(&empty_excised, |s| &s.track.excised_patch_ids);
-    for entry in &log.entries {
-        if excised.contains(&entry.patch.id) {
-            continue;
-        }
-        for op in &entry.patch.mutates {
-            if let Some(blob_ref) = op.blob_ref() {
-                verify_blob_ref_reachability(
-                    blob_ref,
-                    &verified_manifests,
-                    &format!("log patch {} target {}", entry.patch.id, op.target_node_id()),
-                )?;
+    for entry in audit_entries {
+        for patch in entry.causal_patches() {
+            if excised.contains(&patch.id) {
+                continue;
+            }
+            for op in &patch.mutates {
+                if let Some(blob_ref) = op.blob_ref() {
+                    verify_blob_ref_reachability(
+                        blob_ref,
+                        &verified_manifests,
+                        &format!("log patch {} target {}", patch.id, op.target_node_id()),
+                    )?;
+                }
             }
         }
     }
@@ -224,10 +228,19 @@ pub(super) fn inspect(
         .ok_or("Missing genesis checkpoint")?;
     let workspace_id = format!("ket-ws-v1:{}", genesis.merkle_root_hex());
     let (frontier_index, final_graph) =
-        history::check(log, state, keys, registry, genesis, &manifests)?;
-    if plan.require_derived_packs {
+        history::check(audit_entries, state, keys, registry, genesis, &manifests)?;
+    let has_v2 = audit_entries.iter().any(AuditLogEntry::is_v2);
+    if plan.require_derived_packs && !has_v2 {
         if let Some((_, latest)) = manifests.iter().find(|(label, _)| label == "latest") {
-            check_prefix_cache(plan, &checkpoints.join("latest.prefix"), log, state, latest)?;
+            let v1_entries: Vec<ket_crypto::LogEntry> = audit_entries
+                .iter()
+                .filter_map(|e| match e {
+                    AuditLogEntry::V1(v1) => Some(v1.clone()),
+                    AuditLogEntry::V2(_) | AuditLogEntry::V2Shredded(_) => None,
+                })
+                .collect();
+            let v1_log = PatchLogStore::from_entries(dir.join("log.jsonl"), v1_entries);
+            check_prefix_cache(plan, &checkpoints.join("latest.prefix"), &v1_log, state, latest)?;
         }
     }
     Ok((

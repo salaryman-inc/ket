@@ -29,9 +29,13 @@ pub(super) use portability::is_temp_artifact_name;
 use super::{KetWorkspaceServer, LocalLensManifest, PersistedKetConfig, WorkspaceState};
 use crate::{write_atomic, ContentObjectStore};
 use ket_core::MetricEvent;
+use ket_crypto::change_set::{
+    mixed_log_tip_hash, parse_audit_log_line, verify_mixed_audit_log_integrity,
+    verify_mixed_log_tip, AuditLogEntry, RepositoryBinding,
+};
 use ket_crypto::{
     persistence::WorkspaceLock, schema, ActorKeyPair, KeyRegistry, LmsReleaseKeyPair,
-    LogTipAttestation, PatchLogStore,
+    LogTipAttestation,
 };
 use serde::de::DeserializeOwned;
 use std::fs;
@@ -154,6 +158,40 @@ impl Plan {
             if self.migrate {
                 updated.push_str(&schema::upgrade(line)?);
             }
+        }
+        if self.migrate && updated.as_bytes() != bytes {
+            self.replace(path, Some(bytes), updated.into_bytes());
+        }
+        Ok(records)
+    }
+
+    fn audit_lines(&mut self, path: &Path) -> Result<Vec<AuditLogEntry>> {
+        if !exists(path)? {
+            return Ok(vec![]);
+        }
+        let bytes = read(path)?;
+        let mut records = Vec::new();
+        let mut updated = String::new();
+        for (i, line) in std::str::from_utf8(&bytes)
+            .map_err(io)?
+            .split_inclusive('\n')
+            .enumerate()
+        {
+            if line.trim().is_empty() {
+                if self.migrate {
+                    updated.push_str(line);
+                }
+                continue;
+            }
+            let entry = parse_audit_log_line(line.as_bytes())
+                .map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))?;
+            if self.migrate {
+                match &entry {
+                    AuditLogEntry::V1(_) => updated.push_str(&schema::upgrade(line)?),
+                    AuditLogEntry::V2(_) | AuditLogEntry::V2Shredded(_) => updated.push_str(line),
+                }
+            }
+            records.push(entry);
         }
         if self.migrate && updated.as_bytes() != bytes {
             self.replace(path, Some(bytes), updated.into_bytes());
@@ -356,17 +394,57 @@ fn inspect_locked(
         keys.register_public_key(actor, key);
     }
     let log_path = dir.join("log.jsonl");
-    let sealed_pack = crate::log_pack::open_optional_log_pack(&dir)?;
-    let tail_entries = plan.lines(&log_path)?;
-    let log = if let Some(pack) = sealed_pack {
-        let reconciled = crate::log_pack::reconcile_tail_entries_with_sealed(&pack, tail_entries)?;
-        let mut combined = pack.read_all_entries()?;
+    let sealed_pack = crate::log_pack::open_optional_audit_log_pack(&dir)?;
+    let tail_entries = plan.audit_lines(&log_path)?;
+    let audit_entries = if let Some(pack) = sealed_pack {
+        let reconciled =
+            crate::log_pack::reconcile_audit_tail_entries_with_sealed(&pack, tail_entries)?;
+        let mut combined = pack.read_all_audit_entries()?;
         combined.extend(reconciled);
-        PatchLogStore::from_entries(log_path.clone(), combined)
+        combined
     } else {
-        PatchLogStore::from_entries(log_path.clone(), tail_entries)
+        tail_entries
     };
-    let integrity = log.verify_integrity(Some(&keys));
+    let state_path = dir.join("state.json");
+    let state: Option<WorkspaceState> = if exists(&state_path)? {
+        if !exists(&log_path)? && !exists(&crate::log_pack::log_pack_path(&dir))? {
+            return Err("Missing log.jsonl for state.json".into());
+        }
+        Some(plan.record(&state_path)?)
+    } else if !audit_entries.is_empty() {
+        return Err("Missing state.json for signed history".into());
+    } else {
+        None
+    };
+    if let Some(ref st) = state {
+        if config.format_activation.is_some()
+            && st.format_activation.is_some()
+            && config.format_activation != st.format_activation
+        {
+            return Err("config.json and state.json formatActivation disagree".into());
+        }
+    }
+    let format_activation = config
+        .format_activation
+        .as_ref()
+        .or_else(|| state.as_ref().and_then(|s| s.format_activation.as_ref()));
+    let expected_repo = match ContentObjectStore::open_readonly(root)
+        .ok()
+        .and_then(|s| s.load_checkpoint_meta("genesis").ok().flatten())
+    {
+        Some(cp) => Some(
+            RepositoryBinding::from_genesis_root(cp.merkle_root_hex)
+                .map_err(|e| format!("genesis checkpoint binding invalid: {e}"))?,
+        ),
+        None => None,
+    };
+    let integrity = verify_mixed_audit_log_integrity(
+        &audit_entries,
+        expected_repo.as_ref(),
+        Some(&keys),
+        Some(&config.access.issued_certs),
+        format_activation,
+    );
     if !integrity.ok {
         return Err(format!("log.jsonl: {}", integrity.errors.join(", ")));
     }
@@ -374,22 +452,11 @@ fn inspect_locked(
     let has_local_tip = exists(&default_tip)?;
     let attested = has_local_tip || tip.is_some();
     if has_local_tip {
-        verify_tip(&log, &keys, &plan.record(&default_tip)?)?;
+        verify_tip(&audit_entries, &keys, &plan.record(&default_tip)?)?;
     }
     if let Some(path) = tip {
-        verify_tip(&log, &keys, &schema::read(path)?)?;
+        verify_tip(&audit_entries, &keys, &schema::read(path)?)?;
     }
-    let state_path = dir.join("state.json");
-    let state: Option<WorkspaceState> = if exists(&state_path)? {
-        if !exists(&log.path)? && !exists(&crate::log_pack::log_pack_path(&dir))? {
-            return Err("Missing log.jsonl for state.json".into());
-        }
-        Some(plan.record(&state_path)?)
-    } else if !log.entries.is_empty() {
-        return Err("Missing state.json for signed history".into());
-    } else {
-        None
-    };
     let trust_verified =
         super::identity::verify_trust_anchors(root, None, &config, state.as_ref())?;
     let mut registry = ket_lang::create_default_language_registry();
@@ -402,6 +469,7 @@ fn inspect_locked(
     }
     plan.lines::<MetricEvent>(&dir.join("metrics.jsonl"))?;
     let mut keyring_workspace = None;
+    let mut shredded_scope_ids = std::collections::BTreeSet::new();
     for path in children(&dir)? {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         match name.as_ref() {
@@ -429,12 +497,25 @@ fn inspect_locked(
             "keyring.json" => {
                 let manifest: ket_crypto::KeyringManifest = plan.record(&path)?;
                 manifest.verify(&keys)?;
+                shredded_scope_ids.extend(manifest.shredded_scopes.keys().cloned());
                 keyring_workspace = Some(manifest.workspace_id);
             }
             n if n.starts_with("git-") && path.extension().is_some_and(|ext| ext == "json") => {
                 plan.record::<crate::git::Cursor>(&path)?;
             }
             _ => {}
+        }
+    }
+    for entry in &audit_entries {
+        for tomb in entry.tombstones() {
+            if let Some(ref scope_id) = tomb.shredded_scope_id {
+                if !shredded_scope_ids.contains(scope_id) {
+                    return Err(format!(
+                        "Shredded tombstone at log entry {} references unattested scope '{scope_id}'",
+                        entry.index()
+                    ));
+                }
+            }
         }
     }
     let lens = root.join(".ket-lens");
@@ -451,7 +532,7 @@ fn inspect_locked(
         }
     }
     let (objects, checkpoints, workspace_id, frontier_index, final_graph) =
-        objects::inspect(root, plan, &log, state.as_ref(), &keys, &registry)?;
+        objects::inspect(root, plan, &audit_entries, state.as_ref(), &keys, &registry)?;
     if keyring_workspace.is_some_and(|id| id != workspace_id) {
         return Err("Keyring workspace mismatch".into());
     }
@@ -464,18 +545,18 @@ fn inspect_locked(
         frontier_id: format!("F{frontier_index}"),
         frontier_index,
         merkle_root_hex,
-        log_entry_count: log.entries.len(),
-        log_tip_hash: log.tip_hash(),
+        log_entry_count: audit_entries.len(),
+        log_tip_hash: mixed_log_tip_hash(&audit_entries),
         attested,
         latest_graph: plan.capture_latest_graph.then_some(final_graph),
         publish_note,
     })
 }
 
-fn verify_tip(log: &PatchLogStore, keys: &KeyRegistry, tip: &LogTipAttestation) -> Result<()> {
+fn verify_tip(entries: &[AuditLogEntry], keys: &KeyRegistry, tip: &LogTipAttestation) -> Result<()> {
     if !keys
         .get(&tip.signer_id)
-        .is_some_and(|key| log.verify_tip(key, tip))
+        .is_some_and(|key| verify_mixed_log_tip(entries, key, tip))
     {
         return Err("Invalid or untrusted log tip attestation".into());
     }

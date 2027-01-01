@@ -229,6 +229,9 @@ pub(crate) fn compute_config_trust_anchor_mac(
     if cfg.tracks.is_some() {
         canonical["tracks"] = serde_json::json!(&cfg.tracks);
     }
+    if cfg.format_activation.is_some() {
+        canonical["formatActivation"] = serde_json::json!(&cfg.format_activation);
+    }
     let payload = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
     hmac_sha512_hex(key, b"ket-trust-anchor-config-v1:", &payload)
 }
@@ -271,6 +274,9 @@ pub(crate) fn compute_state_trust_anchor_mac(
     }
     if !state.remote_sync_anchors.is_empty() {
         canonical["remoteSyncAnchors"] = serde_json::json!(&state.remote_sync_anchors);
+    }
+    if state.format_activation.is_some() {
+        canonical["formatActivation"] = serde_json::json!(&state.format_activation);
     }
     let payload = serde_json::to_vec(&canonical).map_err(|e| e.to_string())?;
     hmac_sha512_hex(key, b"ket-trust-anchor-state-v1:", &payload)

@@ -412,21 +412,29 @@ impl OwnershipCoordinator {
         }
         let _guard = self.acquire_transition_lock()?;
         let owner_lock = self.open_owner_lock()?;
-        match owner_lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                let current = self.load_fence_unlocked(clock.now_unix_secs()).ok();
-                return Err(WorkspaceError::conflict(
-                    "Competing per-user service owner detected: owner.lock is already held",
-                )
-                .with_next_step("Run `ket service status` to inspect the live owner, or `ket service restart` to perform a fenced restart.")
-                .with_details(json!({
-                    "kind": "competing_service_owner",
-                    "existingFence": current,
-                })));
-            }
-            Err(TryLockError::Error(e)) => {
-                return Err(WorkspaceError::from_io_error("Lock owner.lock", &e));
+        let lock_deadline = std::time::Instant::now() + Duration::from_millis(150);
+        loop {
+            match owner_lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock)
+                    if std::time::Instant::now() < lock_deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let current = self.load_fence_unlocked(clock.now_unix_secs()).ok();
+                    return Err(WorkspaceError::conflict(
+                        "Competing per-user service owner detected: owner.lock is already held",
+                    )
+                    .with_next_step("Run `ket service status` to inspect the live owner, or `ket service restart` to perform a fenced restart.")
+                    .with_details(json!({
+                        "kind": "competing_service_owner",
+                        "existingFence": current,
+                    })));
+                }
+                Err(TryLockError::Error(e)) => {
+                    return Err(WorkspaceError::from_io_error("Lock owner.lock", &e));
+                }
             }
         }
         let now = clock.now_unix_secs();

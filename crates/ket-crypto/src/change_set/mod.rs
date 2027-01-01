@@ -8,6 +8,7 @@
 //! persistence (`#390`), unified landing (`#391`), selective revert (`#392`), surgical excision
 //! (`#393`), proposals (`#394`), partial sync (`#395`), and rollout gates pass.
 
+pub mod audit_log;
 pub mod canonical;
 pub mod merkle;
 pub mod sign;
@@ -16,6 +17,13 @@ pub mod verify;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+pub use audit_log::{
+    inspect_audit_log_schema_version, mixed_log_tip_hash, parse_audit_log_jsonl_slice,
+    parse_audit_log_line, read_audit_log_jsonl_locked, sign_mixed_log_tip,
+    verify_mixed_audit_log_integrity, verify_mixed_log_tip, AuditLogEntry, ShreddedLogEntryV2,
+    AUDIT_LOG_SCHEMA_VERSION_V2,
+};
 
 pub use canonical::{
     decode_canonical_b64, decode_sha512_hex, domain_jcs_payload, is_lower_hex, jcs_encode,

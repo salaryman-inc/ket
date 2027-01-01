@@ -296,6 +296,17 @@ impl SessionTable {
     fn get(&self, session_id: &str) -> Option<AuthenticatedSession> {
         self.sessions.get(session_id).cloned()
     }
+
+    fn stats(&self) -> (usize, usize) {
+        let total = self.sessions.len();
+        let mut non_control_callers = std::collections::BTreeSet::new();
+        for session in self.sessions.values() {
+            if session.caller_id != "ket-service-ctl" {
+                non_control_callers.insert(session.caller_id.as_str());
+            }
+        }
+        (total, non_control_callers.len())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -548,6 +559,15 @@ impl ServiceIpcServer {
     /// Return the current count of executing in-flight mutations.
     pub fn in_flight_mutations(&self) -> usize {
         self.shared.drain_gate.in_flight_count()
+    }
+
+    /// Return `(active_sessions, connected_agents)` currently authenticated to this service.
+    pub fn active_session_stats(&self) -> (usize, usize) {
+        self.shared
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats()
     }
 
     /// Stop admitting new mutations, persist drain fencing in `ownership.json`, and wait

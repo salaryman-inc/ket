@@ -55,7 +55,7 @@ struct LogBlockMeta {
 
 /// Verified header and block index for a `.ket/log.klog` sealed audit log archive.
 #[derive(Debug, Clone)]
-pub(crate) struct LogPackIndex {
+pub struct LogPackIndex {
     pub(crate) path: PathBuf,
     pub(crate) entry_count: usize,
     pub(crate) file_sha512_hex: String,
@@ -72,14 +72,14 @@ pub(crate) struct WrittenLogPack {
     pub(crate) bytes_written: usize,
 }
 
-fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
+pub(crate) fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
     let slice = bytes
         .get(offset..offset + 4)
         .ok_or_else(|| "Truncated log archive".to_string())?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, String> {
+pub(crate) fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, String> {
     let slice = bytes
         .get(offset..offset + 8)
         .ok_or_else(|| "Truncated log archive".to_string())?;
@@ -88,7 +88,7 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, String> {
     ]))
 }
 
-fn decode_sha512_hex(hex_str: &str) -> Result<[u8; 64], String> {
+pub(crate) fn decode_sha512_hex(hex_str: &str) -> Result<[u8; 64], String> {
     if hex_str.len() != 128 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("Invalid SHA-512 hash '{hex_str}'"));
     }
@@ -102,7 +102,7 @@ fn is_canonical_b64(raw: &[u8], original: &str) -> bool {
     B64.encode(raw) == original
 }
 
-fn write_log_pack_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_log_pack_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -296,7 +296,7 @@ pub(crate) fn write_log_pack(path: &Path, entries: &[LogEntry]) -> Result<Writte
 impl LogPackIndex {
     /// Open and cryptographically authenticate a `.ket/log.klog` archive (checking magic,
     /// fail-closed `schemaVersion`, flags, block layout, and full-file `SHA-512` footer).
-    pub(crate) fn open(path: &Path) -> Result<Self, String> {
+    pub fn open(path: &Path) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let file_len = file
             .metadata()
@@ -681,7 +681,7 @@ impl LogPackIndex {
 }
 
 /// Return the path to `.ket/log.klog`.
-pub(crate) fn log_pack_path(ket_dir: &Path) -> PathBuf {
+pub fn log_pack_path(ket_dir: &Path) -> PathBuf {
     ket_dir.join(LOG_PACK_FILE)
 }
 
@@ -774,6 +774,199 @@ pub(crate) fn open_combined_log_locked(
                 pack.into_loader(),
                 tail,
             ))
+        }
+    }
+}
+
+/// Unified sealed audit log archive supporting both `KETL1` (pure v1) and `KETL2` (v2/mixed).
+#[derive(Debug, Clone)]
+pub enum SealedAuditLog {
+    /// Legacy pure-v1 sealed archive (`KETL1`).
+    Ketl1(LogPackIndex),
+    /// Mixed v1/v2 sealed archive (`KETL2`) with embedded bidirectional indexes.
+    Ketl2(crate::log_pack_v2::LogPackV2Index),
+}
+
+impl SealedAuditLog {
+    /// Total number of sealed audit log entries.
+    pub const fn entry_count(&self) -> usize {
+        match self {
+            Self::Ketl1(p) => p.entry_count,
+            Self::Ketl2(p) => p.entry_count,
+        }
+    }
+
+    /// Return the full-file SHA-512 digest hex of `.ket/log.klog`.
+    pub fn file_sha512_hex(&self) -> &str {
+        match self {
+            Self::Ketl1(p) => &p.file_sha512_hex,
+            Self::Ketl2(p) => &p.file_sha512_hex,
+        }
+    }
+
+    /// Return the tip `entry_hash` of the final sealed entry.
+    pub fn tip_hash_hex(&self) -> String {
+        match self {
+            Self::Ketl1(p) => p.tip_hash_hex(),
+            Self::Ketl2(p) => p.tip_hash_hex(),
+        }
+    }
+
+    /// Return `true` when this archive uses the `KETL2` format.
+    pub const fn is_ketl2(&self) -> bool {
+        matches!(self, Self::Ketl2(_))
+    }
+
+    /// Decode all sealed entries as unified [`ket_crypto::change_set::AuditLogEntry`] records.
+    pub fn read_all_audit_entries(&self) -> Result<Vec<ket_crypto::change_set::AuditLogEntry>, String> {
+        match self {
+            Self::Ketl1(p) => Ok(p
+                .read_all_entries()?
+                .into_iter()
+                .map(ket_crypto::change_set::AuditLogEntry::V1)
+                .collect()),
+            Self::Ketl2(p) => p.read_all_entries(),
+        }
+    }
+
+    /// Return `(block_id, entry_offset_in_block)` for a sealed `log_index`.
+    pub fn block_location_for_log_index(&self, log_index: usize) -> Option<(u32, u32)> {
+        match self {
+            Self::Ketl1(p) => {
+                if log_index >= p.entry_count {
+                    return None;
+                }
+                let block_idx = p
+                    .blocks
+                    .binary_search_by(|b| {
+                        let start = b.start_index as usize;
+                        let end = start + b.entry_count as usize;
+                        if log_index < start {
+                            std::cmp::Ordering::Greater
+                        } else if log_index >= end {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .ok()?;
+                let start = p.blocks[block_idx].start_index as usize;
+                Some((block_idx as u32, (log_index - start) as u32))
+            }
+            Self::Ketl2(p) => p.block_location_for_log_index(log_index),
+        }
+    }
+}
+
+/// Open `.ket/log.klog` if present, dispatching automatically to `KETL1` or `KETL2` while
+/// rejecting unknown magic bytes or future schema versions fail-closed.
+pub fn open_optional_audit_log_pack(ket_dir: &Path) -> Result<Option<SealedAuditLog>, String> {
+    let path = log_pack_path(ket_dir);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_symlink() => {
+            return Err(format!("Refusing symlink {}", path.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    let mut file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic)
+        .map_err(|e| format!("Truncated log archive {}: {e}", path.display()))?;
+    if &magic == LOG_PACK_MAGIC {
+        LogPackIndex::open(&path).map(|p| Some(SealedAuditLog::Ketl1(p)))
+    } else if &magic == crate::log_pack_v2::KETL2_MAGIC {
+        crate::log_pack_v2::LogPackV2Index::open(&path).map(|p| Some(SealedAuditLog::Ketl2(p)))
+    } else {
+        Err(format!(
+            "{}: Unsupported log archive magic. Upgrade ket.",
+            path.display()
+        ))
+    }
+}
+
+/// Reconcile a mixed v1/v2 `log.jsonl` tail chained after `sealed`, tolerating the exact
+/// crash-window case where `log.klog` was published right before `log.jsonl` was truncated.
+pub fn reconcile_audit_tail_entries_with_sealed(
+    sealed: &SealedAuditLog,
+    tail_entries: Vec<ket_crypto::change_set::AuditLogEntry>,
+) -> Result<Vec<ket_crypto::change_set::AuditLogEntry>, String> {
+    if tail_entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sealed_count = sealed.entry_count();
+    let sealed_tip = sealed.tip_hash_hex();
+    let first = &tail_entries[0];
+    if first.index() == sealed_count && first.prev_hash() == sealed_tip {
+        return Ok(tail_entries);
+    }
+    if first.index() == 0 && tail_entries.len() >= sealed_count {
+        if let Some(overlap_tip) = tail_entries.get(sealed_count - 1) {
+            if overlap_tip.index() == sealed_count - 1 && overlap_tip.entry_hash() == sealed_tip {
+                return Ok(tail_entries[sealed_count..].to_vec());
+            }
+        }
+    }
+    Err(format!(
+        "Audit log tail at index {} disagrees with sealed log archive ({sealed_count} entries)",
+        first.index()
+    ))
+}
+
+/// Read combined mixed v1/v2 audit log entries from `.ket/log.klog` (`KETL1`/`KETL2`) plus
+/// `.ket/log.jsonl` without mutating either file.
+pub fn read_combined_audit_log_entries_readonly(
+    ket_dir: &Path,
+) -> Result<Vec<ket_crypto::change_set::AuditLogEntry>, String> {
+    let sealed = open_optional_audit_log_pack(ket_dir)?;
+    let log_path = ket_dir.join("log.jsonl");
+    let raw_tail = match fs::read(&log_path) {
+        Ok(bytes) => {
+            let line_offset = sealed.as_ref().map_or(0, SealedAuditLog::entry_count);
+            let (entries, _, _) = ket_crypto::change_set::parse_audit_log_jsonl_slice(
+                &log_path,
+                &bytes,
+                line_offset,
+            )?;
+            entries
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("Read {}: {e}", log_path.display())),
+    };
+    match sealed {
+        None => Ok(raw_tail),
+        Some(pack) => {
+            let tail = reconcile_audit_tail_entries_with_sealed(&pack, raw_tail)?;
+            let mut all = pack.read_all_audit_entries()?;
+            all.extend(tail);
+            Ok(all)
+        }
+    }
+}
+
+pub(crate) type CombinedAuditLog = (
+    Option<SealedAuditLog>,
+    Vec<ket_crypto::change_set::AuditLogEntry>,
+    Vec<ket_crypto::change_set::AuditLogEntry>,
+);
+
+/// Open combined mixed v1/v2 audit log entries under `.ket/lock`, recovering torn trailing
+/// JSONL lines and crash-overlap states safely.
+pub(crate) fn open_combined_audit_log_locked(
+    ket_dir: &Path,
+    _lock: &WorkspaceLock,
+) -> Result<CombinedAuditLog, String> {
+    let log_path = ket_dir.join("log.jsonl");
+    let sealed = open_optional_audit_log_pack(ket_dir)?;
+    let raw_tail = ket_crypto::change_set::read_audit_log_jsonl_locked(&log_path)?;
+    match sealed {
+        None => Ok((None, raw_tail.clone(), raw_tail)),
+        Some(pack) => {
+            let tail = reconcile_audit_tail_entries_with_sealed(&pack, raw_tail)?;
+            let mut all = pack.read_all_audit_entries()?;
+            all.extend(tail.iter().cloned());
+            Ok((Some(pack), tail, all))
         }
     }
 }

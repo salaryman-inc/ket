@@ -8,6 +8,7 @@ pub mod client;
 pub mod handler;
 pub mod legacy;
 mod mcp_scope;
+pub mod native;
 pub mod operations;
 pub mod parity;
 pub mod paths;
@@ -24,6 +25,12 @@ pub use ket_workspace_host::{
 pub use legacy::{
     cleanup_stale_legacy_descriptor, inspect_legacy_daemon, transition_legacy_daemon,
     LegacyDaemonStatus, LegacyTransitionOutcome,
+};
+pub use native::{
+    evaluate_registration_health, probe_daemon_binary, resolve_bundled_daemon_binary,
+    verify_daemon_compatibility, DaemonBinaryMetadata, NativeManagerState, NativePlatform,
+    NativeServiceAdapter, PreviousVersionSnapshot, RegistrationHealth, ServiceLaunchSpec,
+    ServiceRegistrationRecord, SERVICE_REGISTRATION_SCHEMA_VERSION,
 };
 pub use operations::{
     canonical_repo_name_for_store, classify_service_operation, operation_records_receipt,
@@ -47,9 +54,12 @@ pub use parity::{
     WorkspaceRemotesRequest, MAX_REVERT_EVIDENCE_ENTRIES,
 };
 pub use paths::{
-    default_user_service_state_dir, ensure_private_state_dir, redact_diagnostic_text,
-    refuse_symlink, resolve_user_service_state_dir, verify_private_file, SERVICE_CONTROL_FILE,
-    SERVICE_LOG_FILE, SERVICE_REGISTRY_FILE, SERVICE_START_LOCK_FILE,
+    redact_diagnostic_text,
+    current_process_rss_bytes, default_user_service_state_dir, ensure_private_state_dir,
+    process_rss_bytes, redact_service_log_text, refuse_symlink, resolve_user_service_state_dir,
+    verify_private_file, SERVICE_CONTROL_FILE, SERVICE_LIFECYCLE_LOCK_FILE, SERVICE_LOG_FILE,
+    SERVICE_REGISTRATION_FILE, SERVICE_REGISTRY_FILE, SERVICE_START_LOCK_FILE,
+    WORKSPACE_STORAGE_SCHEMA_VERSION,
 };
 pub use runtime::{
     ServiceControlDescriptor, ServiceShutdownReason, UserServiceConfig, UserServiceServer,

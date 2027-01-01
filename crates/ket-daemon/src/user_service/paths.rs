@@ -1,11 +1,15 @@
 //! Per-user isolated service state directory resolution and filesystem guards.
 
 use crate::{WorkspaceError, WorkspaceResult};
+use ket_core::{RedactionRegistry, REDACTED_SECRET_MARKER};
 use ket_crypto::persistence::ensure_directory;
 use ket_workspace_host::is_ket_store_dir;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+
+/// Current Ket workspace `.ket/config.json` storage schema version supported by this build.
+pub const WORKSPACE_STORAGE_SCHEMA_VERSION: u32 = 1;
 
 /// Disposable non-authoritative store routing cache stored inside the per-user state dir.
 pub const SERVICE_REGISTRY_FILE: &str = "registry.json";
@@ -13,8 +17,14 @@ pub const SERVICE_REGISTRY_FILE: &str = "registry.json";
 /// Authenticated per-user control endpoint descriptor (`0600`).
 pub const SERVICE_CONTROL_FILE: &str = "control.json";
 
+/// Persisted native OS service registration metadata (`0600`).
+pub const SERVICE_REGISTRATION_FILE: &str = "registration.json";
+
 /// Level 2 OS advisory lock serializing simultaneous service launches for the same user.
 pub const SERVICE_START_LOCK_FILE: &str = "service.start.lock";
+
+/// Level 2 OS advisory lock serializing concurrent lifecycle commands (`install`/`enable`/`disable`/`stop`/`restart`/`uninstall`).
+pub const SERVICE_LIFECYCLE_LOCK_FILE: &str = "lifecycle.lock";
 
 /// Private background service log file (`0600`).
 pub const SERVICE_LOG_FILE: &str = "service.log";
@@ -127,6 +137,284 @@ pub fn verify_private_file(path: &Path) -> WorkspaceResult<()> {
         }
     }
     Ok(())
+}
+
+/// Inspect the current process resident set size in bytes when supported by the OS.
+pub fn current_process_rss_bytes() -> Option<u64> {
+    process_rss_bytes(std::process::id())
+}
+
+/// Inspect resident set size in bytes for `pid` without using unsafe code.
+#[allow(clippy::missing_const_for_fn)]
+pub fn process_rss_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let kb = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        Some(kb.saturating_mul(1024))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+const SERVICE_LOG_SECRET_KEYS: &[&str] = &[
+    "controlsecrethex",
+    "sharedsecrethex",
+    "privatekeyb64",
+    "private_key_b64",
+    "x-ket-control-mac",
+    "x-ket-ipc-client-mac",
+    "x-ket-ipc-server-mac",
+    "authorization",
+    "bearer",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "session_key",
+];
+
+const SERVICE_SENSITIVE_ENV_VARS: &[&str] = &[
+    "KET_SERVER_ADMIN_TOKEN",
+    "KET_REMOTE_TOKEN",
+    "KET_OIDC_TOKEN",
+    "KET_DAEMON_TOKEN",
+    "KET_WEBHOOK_SECRET",
+    "KET_RELEASE_SIGNING_TOKEN",
+];
+
+/// Redact credentials, service IPC/control secrets, private keys, and sensitive environment
+/// tokens from service diagnostic logs.
+pub fn redact_service_log_text(raw: &str, state_dir: Option<&Path>) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut registry = RedactionRegistry::new();
+    for var in SERVICE_SENSITIVE_ENV_VARS {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if trimmed.len() >= 4 {
+                registry.register_secret_str(trimmed);
+            }
+        }
+    }
+    if let Some(dir) = state_dir {
+        for (file, field) in [
+            ("service.json", "sharedSecretHex"),
+            (SERVICE_CONTROL_FILE, "controlSecretHex"),
+        ] {
+            if let Ok(bytes) = fs::read(dir.join(file)) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(secret) = val.get(field).and_then(serde_json::Value::as_str) {
+                        if secret.len() >= 8 {
+                            registry.register_secret_str(secret);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pass1 = registry.redact_text(raw);
+    let mut out = String::with_capacity(pass1.len());
+    for (idx, line) in pass1.split_inclusive('\n').enumerate() {
+        let _ = idx;
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(stripped) => (stripped, "\n"),
+            None => (line, ""),
+        };
+        out.push_str(&redact_service_log_line(body));
+        out.push_str(newline);
+    }
+    out
+}
+
+fn redact_service_log_line(line: &str) -> String {
+    let mut result = line.to_owned();
+    let lower = result.to_ascii_lowercase();
+    if lower.contains("-----begin ") && lower.contains("private key-----") {
+        return REDACTED_SECRET_MARKER.to_owned();
+    }
+    result = redact_auth_scheme(&result, "bearer");
+    result = redact_auth_scheme(&result, "basic");
+    for key in SERVICE_LOG_SECRET_KEYS {
+        result = redact_json_field(&result, key);
+        result = redact_kv_field(&result, key);
+    }
+    result
+}
+
+fn redact_auth_scheme(input: &str, scheme_lower: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(scheme_lower) {
+        let start = cursor + rel;
+        let boundary_before = start == 0
+            || !matches!(
+                bytes[start - 1],
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'
+            );
+        let after = start + scheme_lower.len();
+        if !boundary_before || after >= bytes.len() || !matches!(bytes[after], b' ' | b'\t') {
+            out.push_str(&input[cursor..after]);
+            cursor = after;
+            continue;
+        }
+        out.push_str(&input[cursor..after]);
+        let rest = &input[after..];
+        let ws_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        out.push_str(&rest[..ws_len]);
+        let val_slice = &rest[ws_len..];
+        if val_slice.is_empty() || val_slice.starts_with(REDACTED_SECRET_MARKER) {
+            cursor = after + ws_len;
+            continue;
+        }
+        let token_len = val_slice
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | ']' | '}'))
+            .unwrap_or(val_slice.len());
+        if token_len == 0 {
+            cursor = after + ws_len;
+            continue;
+        }
+        out.push_str(REDACTED_SECRET_MARKER);
+        cursor = after + ws_len + token_len;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_json_field(input: &str, key_lower: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let needle = format!("\"{key_lower}\"");
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(&needle) {
+        let start = cursor + rel;
+        let after_key = start + needle.len();
+        out.push_str(&input[cursor..after_key]);
+        let rest = &input[after_key..];
+        let trimmed_ws = rest.trim_start_matches([' ', '\t']);
+        let ws_len = rest.len() - trimmed_ws.len();
+        if let Some(after_colon) = trimmed_ws.strip_prefix(':') {
+            let after_colon_ws = after_colon.trim_start_matches([' ', '\t']);
+            let colon_ws_len = after_colon.len() - after_colon_ws.len();
+            if let Some(val_rest) = after_colon_ws.strip_prefix('"') {
+                if let Some(end_quote) = find_unescaped_quote(val_rest) {
+                    out.push_str(&rest[..ws_len + 1 + colon_ws_len]);
+                    out.push('"');
+                    out.push_str(REDACTED_SECRET_MARKER);
+                    out.push('"');
+                    cursor = after_key + ws_len + 1 + colon_ws_len + 1 + end_quote + 1;
+                    continue;
+                }
+            }
+        }
+        cursor = after_key;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn find_unescaped_quote(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn redact_kv_field(input: &str, key_lower: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut cursor = 0usize;
+    while let Some(rel) = lower[cursor..].find(key_lower) {
+        let start = cursor + rel;
+        let boundary_before = start == 0
+            || !matches!(
+                bytes[start - 1],
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-'
+            );
+        let after_key = start + key_lower.len();
+        if !boundary_before || after_key >= bytes.len() {
+            out.push_str(&input[cursor..after_key]);
+            cursor = after_key;
+            continue;
+        }
+        let sep = bytes[after_key];
+        if sep != b'=' && sep != b':' {
+            out.push_str(&input[cursor..after_key]);
+            cursor = after_key;
+            continue;
+        }
+        out.push_str(&input[cursor..=after_key]);
+        let rest = &input[after_key + 1..];
+        let leading_ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        out.push_str(&rest[..leading_ws]);
+        let val_slice = &rest[leading_ws..];
+        if val_slice.is_empty() || val_slice.starts_with(REDACTED_SECRET_MARKER) {
+            cursor = after_key + 1 + leading_ws;
+            continue;
+        }
+        if let Some(quoted) = val_slice.strip_prefix('"') {
+            if let Some(end_q) = find_unescaped_quote(quoted) {
+                out.push('"');
+                out.push_str(REDACTED_SECRET_MARKER);
+                out.push('"');
+                cursor = after_key + 1 + leading_ws + 1 + end_q + 1;
+                continue;
+            }
+        }
+        let token_len = val_slice
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | ')' | ']' | '}'))
+            .unwrap_or(val_slice.len());
+        if token_len == 0 {
+            cursor = after_key + 1 + leading_ws;
+            continue;
+        }
+        out.push_str(REDACTED_SECRET_MARKER);
+        cursor = after_key + 1 + leading_ws + token_len;
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
 /// Redact private keys, IPC/control shared secrets, and bearer tokens from diagnostic text

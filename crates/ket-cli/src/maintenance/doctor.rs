@@ -1,7 +1,11 @@
 use crate::cli_contract::{self, OutputMode};
+use crate::service::inspect_service_diagnostics;
 use ket_crypto::schema;
+use ket_daemon::service_ipc::ServiceModePolicy;
+use ket_daemon::user_service::RegistrationHealth;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -11,25 +15,6 @@ use std::time::Duration;
 pub(super) fn run(root: &Path) -> Result<(), String> {
     let mode = cli_contract::output_mode();
     let mut checks: Vec<Value> = Vec::new();
-    let mut emit_check = |name: &str, status: &str, detail: String| -> Result<(), String> {
-        let entry = json!({
-            "type": "check",
-            "name": name,
-            "status": status,
-            "detail": detail,
-        });
-        match mode {
-            OutputMode::Jsonl => cli_contract::emit_jsonl_value(&entry)?,
-            OutputMode::Json => checks.push(entry),
-            OutputMode::Quiet => {
-                if status == "warn" {
-                    println!("WARN {name}: {detail}");
-                }
-            }
-            OutputMode::Human => {}
-        }
-        Ok(())
-    };
 
     for (name, package) in [
         ("tsc", "TypeScript"),
@@ -41,15 +26,18 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
             if mode == OutputMode::Human {
                 println!("OK {name} found at {}", path.display());
             }
-            emit_check(name, "ok", format!("found at {}", path.display()))?;
+            push_check(mode, &mut checks, name, "ok", &format!("found at {}", path.display()), None)?;
         } else {
             if mode == OutputMode::Human {
                 println!("WARN {name} missing. Install {package} and add it to PATH.");
             }
-            emit_check(
+            push_check(
+                mode,
+                &mut checks,
                 name,
                 "warn",
-                format!("missing. Install {package} and add it to PATH."),
+                &format!("missing. Install {package} and add it to PATH."),
+                None,
             )?;
         }
     }
@@ -57,25 +45,32 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
     if mode == OutputMode::Human {
         isolation(&caps);
     }
-    emit_check(
+    push_check(
+        mode,
+        &mut checks,
         "sandbox",
         if caps.full_isolation() { "ok" } else { "warn" },
-        format!(
+        &format!(
             "backend={} os={} full_isolation={}",
             caps.backend,
             caps.os,
             caps.full_isolation()
         ),
+        None,
     )?;
     let dir = root.join(".ket");
+    emit_service_and_execution_checks(mode, &dir, &caps, &mut checks)?;
     if !dir.is_dir() {
         if mode == OutputMode::Human {
             println!("No .ket store. Run ket init at the project root.");
         }
-        emit_check(
+        push_check(
+            mode,
+            &mut checks,
             "workspace",
             "warn",
-            "No .ket store. Run ket init at the project root.".into(),
+            "No .ket store. Run ket init at the project root.",
+            None,
         )?;
         return finalize_doctor(mode, &checks);
     }
@@ -83,10 +78,13 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
     if mode == OutputMode::Human {
         println!("Workspace lock: {lock_msg}");
     }
-    emit_check(
+    push_check(
+        mode,
+        &mut checks,
         "workspace_lock",
         if lock_msg.starts_with("WARN") { "warn" } else { "ok" },
-        lock_msg,
+        &lock_msg,
+        None,
     )?;
     if dir.join("keyring.json").is_file() {
         match super::maintenance::fsck(root, false, None) {
@@ -94,17 +92,20 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
                 if mode == OutputMode::Human {
                     println!("OK offline store and keyring verification");
                 }
-                emit_check(
+                push_check(
+                    mode,
+                    &mut checks,
                     "store_integrity",
                     "ok",
-                    "offline store and keyring verification passed".into(),
+                    "offline store and keyring verification passed",
+                    None,
                 )?;
             }
             Err(err) => {
                 if mode == OutputMode::Human {
                     println!("WARN offline store or keyring verification failed: {err}");
                 }
-                emit_check("store_integrity", "warn", err)?;
+                push_check(mode, &mut checks, "store_integrity", "warn", &err, None)?;
             }
         }
     }
@@ -131,7 +132,7 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
                 println!("{name}: {msg}");
             }
         }
-        emit_check(name, st, msg)?;
+        push_check(mode, &mut checks, name, st, &msg, None)?;
     }
     if dir.join("config.json").is_file() {
         match super::maintenance::inspect_workspace_trust(root, None) {
@@ -145,7 +146,7 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
                 if mode == OutputMode::Human {
                     println!("WARN trust_anchor: {msg}");
                 }
-                emit_check("trust_anchor", "warn", msg)?;
+                push_check(mode, &mut checks, "trust_anchor", "warn", &msg, None)?;
             }
             Ok(report) => {
                 let msg = format!(
@@ -157,13 +158,13 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
                 if mode == OutputMode::Human {
                     println!("OK trust_anchor: {msg}");
                 }
-                emit_check("trust_anchor", "ok", msg)?;
+                push_check(mode, &mut checks, "trust_anchor", "ok", &msg, None)?;
             }
             Err(err) => {
                 if mode == OutputMode::Human {
                     println!("WARN trust_anchor: {err}");
                 }
-                emit_check("trust_anchor", "warn", err)?;
+                push_check(mode, &mut checks, "trust_anchor", "warn", &err, None)?;
             }
         }
     }
@@ -172,7 +173,7 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
             if mode == OutputMode::Human {
                 println!("Daemon: {message}");
             }
-            emit_check("daemon", "ok", message)?;
+            push_check(mode, &mut checks, "daemon", "ok", &message, None)?;
         }
         Err(e) => {
             let msg = format!(
@@ -181,10 +182,226 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
             if mode == OutputMode::Human {
                 println!("WARN daemon: {msg}");
             }
-            emit_check("daemon", "warn", msg)?;
+            push_check(mode, &mut checks, "daemon", "warn", &msg, None)?;
         }
     }
     finalize_doctor(mode, &checks)
+}
+
+fn push_check(
+    mode: OutputMode,
+    checks: &mut Vec<Value>,
+    name: &str,
+    status: &str,
+    detail: &str,
+    extra: Option<Value>,
+) -> Result<(), String> {
+    let mut entry = json!({
+        "type": "check",
+        "name": name,
+        "status": status,
+        "detail": detail,
+    });
+    if let (Some(obj), Some(extra_val)) = (entry.as_object_mut(), extra) {
+        obj.insert("details".to_owned(), extra_val);
+    }
+    match mode {
+        OutputMode::Jsonl => cli_contract::emit_jsonl_value(&entry)?,
+        OutputMode::Json => checks.push(entry),
+        OutputMode::Quiet => {
+            if status == "warn" {
+                println!("WARN {name}: {detail}");
+            }
+        }
+        OutputMode::Human => {}
+    }
+    Ok(())
+}
+
+fn emit_service_and_execution_checks(
+    mode: OutputMode,
+    ket_dir: &Path,
+    caps: &ket_lang::SandboxCapabilities,
+    checks: &mut Vec<Value>,
+) -> Result<(), String> {
+    let mut push = |name: &str, status: &str, detail: &str, extra: Option<Value>| -> Result<(), String> {
+        push_check(mode, checks, name, status, detail, extra)
+    };
+
+    let service_diag = inspect_service_diagnostics(None);
+    match service_diag {
+        Ok(diag) => {
+            let mode_detail = format!(
+                "mode={} (required landing verification is synchronous)",
+                diag.execution_mode
+            );
+            if mode == OutputMode::Human {
+                println!("Execution mode: {mode_detail}");
+            }
+            push(
+                "execution_mode",
+                "ok",
+                &mode_detail,
+                Some(json!({
+                    "executionMode": diag.execution_mode,
+                    "serviceEnabled": diag.mode == ServiceModePolicy::Enabled,
+                })),
+            )?;
+
+            let service_warn = !diag.version_compatible
+                || matches!(diag.registration_health, RegistrationHealth::Partial { .. })
+                || (diag.mode == ServiceModePolicy::Enabled
+                    && (!diag.running || diag.crash_detected || diag.intentionally_stopped));
+            let service_status = if service_warn { "warn" } else { "ok" };
+            let mut service_detail = format!(
+                "registered={} enabled_at_login={} running={} health={} platform={} ket={} ket-daemon={}",
+                diag.registered,
+                diag.enabled_at_login,
+                diag.running,
+                diag.health,
+                diag.platform,
+                diag.client_version,
+                diag.daemon_version.as_deref().unwrap_or("none")
+            );
+            if let Some(ref compat_err) = diag.compatibility_error {
+                let _ = write!(service_detail, " ({compat_err})");
+            }
+            if mode == OutputMode::Human {
+                if service_warn {
+                    println!("WARN service_state: {service_detail}");
+                    for step in &diag.next_steps {
+                        println!("  next: {step}");
+                    }
+                } else {
+                    println!("Service state: {service_detail}");
+                }
+            }
+            push(
+                "service_state",
+                service_status,
+                &service_detail,
+                Some(json!({
+                    "registered": diag.registered,
+                    "registrationHealth": diag.registration_health,
+                    "enabledAtLogin": diag.enabled_at_login,
+                    "running": diag.running,
+                    "health": diag.health,
+                    "intentionallyStopped": diag.intentionally_stopped,
+                    "crashDetected": diag.crash_detected,
+                    "platform": diag.platform,
+                    "serviceName": diag.service_name,
+                    "clientVersion": diag.client_version,
+                    "daemonVersion": diag.daemon_version,
+                    "versionCompatible": diag.version_compatible,
+                    "nextSteps": diag.next_steps,
+                })),
+            )?;
+
+            if let Some(ref res) = diag.resource_use {
+                let cache_state = match res.aggregate_cache_limit_bytes {
+                    Some(limit) => format!(
+                        "shared_cache={}/{}B",
+                        res.scoped_cache_bytes, limit
+                    ),
+                    None => format!("shared_cache={}B (unbounded)", res.scoped_cache_bytes),
+                };
+                let mem_detail = res.process_rss_bytes.map_or_else(
+                    || format!("attributed_live_bytes={}", res.attributed_live_bytes),
+                    |rss| {
+                        format!(
+                            "attributed_live_bytes={} process_rss_bytes={rss}",
+                            res.attributed_live_bytes
+                        )
+                    },
+                );
+                let res_detail = format!(
+                    "{cache_state} active_workspaces={} (registered={}, cold={}) connected_agents={} {mem_detail}",
+                    res.resident_workspaces,
+                    res.registered_workspaces,
+                    res.cold_workspaces,
+                    res.connected_agents,
+                );
+                if mode == OutputMode::Human {
+                    println!("Service resources: {res_detail}");
+                }
+                push(
+                    "service_resources",
+                    "ok",
+                    &res_detail,
+                    Some(json!({
+                        "sharedCacheState": {
+                            "scopedCacheBytes": res.scoped_cache_bytes,
+                            "aggregateCacheLimitBytes": res.aggregate_cache_limit_bytes,
+                        },
+                        "activeWorkspaceCount": res.resident_workspaces,
+                        "registeredWorkspaceCount": res.registered_workspaces,
+                        "coldWorkspaceCount": res.cold_workspaces,
+                        "connectedAgents": res.connected_agents,
+                        "activeSessions": res.active_sessions,
+                        "memoryUse": {
+                            "attributedLiveBytes": res.attributed_live_bytes,
+                            "processRssBytes": res.process_rss_bytes,
+                        },
+                    })),
+                )?;
+            }
+        }
+        Err(err) => {
+            if mode == OutputMode::Human {
+                println!("WARN service_state: {err}");
+            }
+            push("service_state", "warn", &err, None)?;
+        }
+    }
+
+    let verif_detail = format!(
+        "synchronous (required landing verification is synchronous in standalone and service modes; sandbox_full_isolation={})",
+        caps.full_isolation()
+    );
+    if mode == OutputMode::Human {
+        println!("Verification mode: {verif_detail}");
+    }
+    push(
+        "verification_mode",
+        "ok",
+        &verif_detail,
+        Some(json!({
+            "landingVerification": "synchronous",
+            "sandboxFullIsolation": caps.full_isolation(),
+        })),
+    )?;
+
+    let configured_remotes = count_configured_remotes(ket_dir);
+    let sync_detail = format!(
+        "disabled (explicit opt-in per repository; service installation does not opt repositories into remote sync; configured_remotes={configured_remotes})"
+    );
+    if mode == OutputMode::Human {
+        println!("Background sync: {sync_detail}");
+    }
+    push(
+        "background_sync",
+        "ok",
+        &sync_detail,
+        Some(json!({
+            "backgroundSyncEnabled": false,
+            "optInPerRepository": true,
+            "configuredRemotes": configured_remotes,
+        })),
+    )?;
+    Ok(())
+}
+
+fn count_configured_remotes(ket_dir: &Path) -> usize {
+    let config_path = ket_dir.join("config.json");
+    let Ok(raw) = fs::read(&config_path) else {
+        return 0;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+        return 0;
+    };
+    val.get("remotes")
+        .and_then(Value::as_object)
+        .map_or(0, serde_json::Map::len)
 }
 
 fn finalize_doctor(mode: OutputMode, checks: &[Value]) -> Result<(), String> {
