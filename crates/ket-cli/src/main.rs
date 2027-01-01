@@ -2079,11 +2079,12 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             let (signer_public_key, signer_callback, _callback_guard) =
                 if let Some(signer_key) = client_signer_key {
                     let pub_key = signer_key.public_only();
-                    let server = remote_signer::RemoteSyncCallbackServer::start(
+                    let server = remote_signer::RemoteSyncCallbackServer::start_with_reconcile(
                         signer_key,
                         daemon_auth.as_ref().and_then(|a| a.cert.as_ref()),
                         &resolved_remote,
                         trust_ctx,
+                        reconcile,
                     )?;
                     let desc = server.descriptor();
                     (Some(pub_key), Some(desc), Some(server))
@@ -2148,11 +2149,12 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             let (signer_public_key, signer_callback, _callback_guard) =
                 if let Some(signer_key) = client_signer_key {
                     let pub_key = signer_key.public_only();
-                    let server = remote_signer::RemoteSyncCallbackServer::start(
+                    let server = remote_signer::RemoteSyncCallbackServer::start_with_reconcile(
                         signer_key,
                         daemon_auth.as_ref().and_then(|a| a.cert.as_ref()),
                         &resolved_remote,
                         trust_ctx,
+                        reconcile,
                     )?;
                     let desc = server.descriptor();
                     (Some(pub_key), Some(desc), Some(server))

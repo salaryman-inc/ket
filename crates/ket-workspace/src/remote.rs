@@ -353,6 +353,10 @@ pub struct SyncHeadSignContext {
     pub previous_remote: Option<Box<VerifiedRemoteSnapshot>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reconciled_entries: Vec<LogEntry>,
+    /// Canonical JSON objects for preserved mixed v1/v2 audit entries re-chained onto
+    /// `previous_remote` during explicit mixed-history reconciliation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reconciled_mixed_entries: Vec<String>,
 }
 
 /// Request context passed to client-side reconciled patch signing so the client can bind
@@ -474,7 +478,9 @@ pub struct RemoteSyncTrustContext {
     pub signed_crls: Vec<SignedCrl>,
     pub default_landing_track: String,
     pub local_audit_entries: Vec<LogEntry>,
+    pub local_mixed_audit_entries: Vec<AuditLogEntry>,
     pub local_audit_hashes: Vec<String>,
+    pub local_format_activation: Option<FormatActivationRecord>,
     pub local_frontier_tips: BTreeMap<String, Vec<String>>,
     pub local_track_heads: BTreeMap<String, Vec<String>>,
     pub local_excised_patch_ids: BTreeSet<String>,
@@ -570,38 +576,130 @@ impl RemoteSyncTrustContext {
             )?;
         }
 
-        let local_audit_entries = crate::log_pack::read_combined_log_entries_readonly(&ket_dir)?;
+        let local_format_activation = match (
+            parsed_config.as_ref().and_then(|c| c.format_activation.as_ref()),
+            parsed_state.as_ref().and_then(|s| s.format_activation.as_ref()),
+        ) {
+            (Some(cfg_act), Some(st_act)) => {
+                if cfg_act != st_act {
+                    return Err(
+                        "Corrupt local workspace: config.json and state.json disagree on FormatActivationRecord"
+                            .into(),
+                    );
+                }
+                Some(cfg_act.clone())
+            }
+            (Some(act), None) | (None, Some(act)) => Some(act.clone()),
+            (None, None) => None,
+        };
+
+        let local_mixed_audit_entries =
+            crate::log_pack::read_combined_audit_log_entries_readonly(&ket_dir)?;
         let mut expected_prev = PatchLogStore::genesis_hash();
-        let mut local_audit_hashes = Vec::with_capacity(local_audit_entries.len());
-        for (idx, entry) in local_audit_entries.iter().enumerate() {
-            if entry.index != idx {
+        let mut local_audit_hashes = Vec::with_capacity(local_mixed_audit_entries.len());
+        let mut all_v1 = local_format_activation.is_none();
+        for (idx, entry) in local_mixed_audit_entries.iter().enumerate() {
+            if entry.index() != idx {
                 return Err(format!(
                     "Corrupt local audit log: expected index {idx}, got {}",
-                    entry.index
+                    entry.index()
                 ));
             }
-            if entry.prev_hash != expected_prev {
+            if entry.prev_hash() != expected_prev {
                 return Err(format!(
                     "Corrupt local audit log: prev_hash mismatch at index {idx}"
                 ));
             }
-            let computed = PatchLogStore::compute_entry_hash(&entry.prev_hash, &entry.patch)?;
-            if entry.entry_hash != computed {
+            if let Some(ref act) = local_format_activation {
+                verify_downgrade_guard(
+                    act.payload.activation_log_index,
+                    act.payload.min_write_protocol_version,
+                    idx as u64,
+                    entry.protocol_version(),
+                )
+                .map_err(|e| format!("Corrupt local audit log: {e}"))?;
+            }
+            match entry {
+                AuditLogEntry::V1(v1) => {
+                    let computed = PatchLogStore::compute_entry_hash(&v1.prev_hash, &v1.patch)?;
+                    if v1.entry_hash != computed {
+                        return Err(format!(
+                            "Corrupt local audit log: entry_hash mismatch at index {idx}"
+                        ));
+                    }
+                }
+                AuditLogEntry::V2(v2) => {
+                    all_v1 = false;
+                    let body = LogEntryV2Body {
+                        envelope: v2.envelope.clone(),
+                        index: v2.index,
+                        members: v2.members.clone(),
+                    };
+                    let computed = log_entry_v2_hash(&v2.prev_hash, &body).map_err(err)?;
+                    if v2.entry_hash != computed {
+                        return Err(format!(
+                            "Corrupt local audit log: v2 entry_hash mismatch at index {idx}"
+                        ));
+                    }
+                }
+                AuditLogEntry::V2Shredded(s) => {
+                    all_v1 = false;
+                    if s.entry_hash.len() != 128
+                        || !s
+                            .entry_hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return Err(format!(
+                            "Corrupt local audit log: shredded entry_hash invalid at index {idx}"
+                        ));
+                    }
+                }
+            }
+            expected_prev = entry.entry_hash().to_string();
+            local_audit_hashes.push(audit_entry_digest(entry)?);
+        }
+        if let Some(ref act) = local_format_activation {
+            let act_idx = act.payload.activation_log_index as usize;
+            if act_idx > local_mixed_audit_entries.len() {
                 return Err(format!(
-                    "Corrupt local audit log: entry_hash mismatch at index {idx}"
+                    "Corrupt local workspace: FormatActivationRecord activationLogIndex {act_idx} exceeds audit log length {}",
+                    local_mixed_audit_entries.len()
                 ));
             }
-            expected_prev.clone_from(&entry.entry_hash);
-            local_audit_hashes.push(digest(&encode(entry)?));
+            let expected_act_prev = if act_idx == 0 {
+                PatchLogStore::genesis_hash()
+            } else {
+                local_mixed_audit_entries[act_idx - 1]
+                    .entry_hash()
+                    .to_string()
+            };
+            if act.payload.prev_tip_hash_sha512 != expected_act_prev {
+                return Err(
+                    "Corrupt local workspace: FormatActivationRecord prevTipHashSha512 disagrees with audit log"
+                        .into(),
+                );
+            }
         }
+        let local_audit_entries: Vec<LogEntry> = if all_v1 {
+            local_mixed_audit_entries
+                .iter()
+                .filter_map(|e| match e {
+                    AuditLogEntry::V1(v1) => Some(v1.clone()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         if let Some(ref st) = parsed_state {
-            if (st.log_entry_count > 0 || !local_audit_entries.is_empty())
-                && local_audit_entries.len() != st.log_entry_count
+            if (st.log_entry_count > 0 || !local_mixed_audit_entries.is_empty())
+                && local_mixed_audit_entries.len() != st.log_entry_count
             {
                 return Err(format!(
                     "Local audit log length ({}) disagrees with state.json ({})",
-                    local_audit_entries.len(),
+                    local_mixed_audit_entries.len(),
                     st.log_entry_count
                 ));
             }
@@ -772,7 +870,9 @@ impl RemoteSyncTrustContext {
             signed_crls,
             default_landing_track,
             local_audit_entries,
+            local_mixed_audit_entries,
             local_audit_hashes,
+            local_format_activation,
             local_frontier_tips,
             local_track_heads,
             local_excised_patch_ids,
@@ -807,6 +907,21 @@ impl RemoteSyncTrustContext {
             &self.enrolled_actors,
             &self.local_public_keys,
         )
+    }
+
+    /// Return `true` when the local workspace uses mixed v1/v2 (`ket-change-set-v1`) history
+    /// or has an active [`FormatActivationRecord`].
+    pub fn is_mixed_v2(&self) -> bool {
+        self.local_format_activation.is_some()
+            || self
+                .local_mixed_audit_entries
+                .iter()
+                .any(AuditLogEntry::is_v2)
+    }
+
+    /// Return `Some(2)` when the local workspace is on mixed v1/v2 protocol v2, else `None`.
+    pub fn local_protocol_version_opt(&self) -> Option<u32> {
+        self.is_mixed_v2().then_some(2)
     }
 
     /// Return the local workspace's last recorded excision epoch.
@@ -844,6 +959,23 @@ impl RemoteSyncTrustContext {
             return Err(
                 "Remote inventory genesis does not match this local workspace".into(),
             );
+        }
+        verify_format_activation_ratchet(
+            None,
+            None,
+            snapshot.inventory.version,
+            snapshot.inventory.format_activation.as_ref(),
+        )?;
+        if let (Some(local_act), Some(remote_act)) = (
+            self.local_format_activation.as_ref(),
+            snapshot.inventory.format_activation.as_ref(),
+        ) {
+            if local_act != remote_act {
+                return Err(
+                    "CONFLICTING_FORMAT_ACTIVATION: local and remote have conflicting FormatActivationRecords"
+                        .into(),
+                );
+            }
         }
         if snapshot.inventory.excision_epoch < self.local_excision_epoch()
             || !snapshot
@@ -1004,7 +1136,7 @@ impl RemoteSyncTrustContext {
             return Ok(());
         }
         if self.latest_checkpoint.is_none()
-            && self.local_audit_entries.is_empty()
+            && self.local_audit_hashes.is_empty()
             && actual_digest == self.genesis_digest
         {
             return Ok(());
@@ -1023,7 +1155,7 @@ impl RemoteSyncTrustContext {
                             && disk_latest.history_hash == expected.history_hash
                             && disk_latest.node_headers == expected.node_headers
                     } else {
-                        self.local_audit_entries.is_empty()
+                        self.local_audit_hashes.is_empty()
                             && disk_latest.frontier_id == "F0"
                             && disk_latest.frontier_index == 0
                             && disk_latest.merkle_root_hex
@@ -1137,6 +1269,7 @@ impl ActiveRemoteSigner {
         inventory: &SyncInventory,
         previous_remote: Option<&VerifiedRemoteSnapshot>,
         reconciled_entries: &[LogEntry],
+        reconciled_mixed_entries: &[String],
     ) -> Result<String> {
         let payload = sync_head_signing_payload(inventory.version, manifest)?;
         let signature = match self {
@@ -1146,6 +1279,7 @@ impl ActiveRemoteSigner {
                 inventory: Box::new(inventory.clone()),
                 previous_remote: previous_remote.cloned().map(Box::new),
                 reconciled_entries: reconciled_entries.to_vec(),
+                reconciled_mixed_entries: reconciled_mixed_entries.to_vec(),
             })?,
         };
         if !self.public_key().verify_bytes(&payload, &signature) {
@@ -3706,15 +3840,31 @@ fn upload_audit_entries(
     Ok(())
 }
 
+fn encode_mixed_entries_for_callback(entries: &[AuditLogEntry]) -> Result<Vec<String>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let raw = encode_audit_log_object(entry)?;
+            String::from_utf8(raw).map_err(err)
+        })
+        .collect()
+}
+
 fn sign_push_head(
     signer: &ActiveRemoteSigner,
     manifest: String,
     inventory: &SyncInventory,
     previous_remote: Option<&VerifiedRemoteSnapshot>,
     reconciled_entries: &[LogEntry],
+    reconciled_mixed_entries: &[String],
 ) -> Result<SyncHead> {
-    let signature =
-        signer.sign_sync_head(&manifest, inventory, previous_remote, reconciled_entries)?;
+    let signature = signer.sign_sync_head(
+        &manifest,
+        inventory,
+        previous_remote,
+        reconciled_entries,
+        reconciled_mixed_entries,
+    )?;
     Ok(SyncHead {
         manifest,
         signer: signer.actor_id().to_owned(),
@@ -3812,18 +3962,32 @@ fn push_with_lock_ttl_and_signing_mode(
     } else {
         None
     };
-    let reconciled_entries: Vec<LogEntry> = if reconciled_in_sync {
-        previous_remote
+    let (reconciled_entries, reconciled_mixed_entries) = if reconciled_in_sync {
+        if let Some(prev) = previous_remote
             .as_ref()
             .filter(|prev| inventory.audit.starts_with(&prev.inventory.audit))
-            .map_or_else(Vec::new, |prev| {
-                entries.iter().skip(prev.inventory.audit.len()).filter_map(|entry| match entry {
-                    AuditLogEntry::V1(e) => Some(e.clone()),
-                    _ => None,
-                }).collect()
-            })
+        {
+            if inventory.version == 2 {
+                (
+                    Vec::new(),
+                    encode_mixed_entries_for_callback(&entries[prev.inventory.audit.len()..])?,
+                )
+            } else {
+                let v1: Vec<LogEntry> = entries
+                    .iter()
+                    .skip(prev.inventory.audit.len())
+                    .filter_map(|entry| match entry {
+                        AuditLogEntry::V1(e) => Some(e.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                (v1, Vec::new())
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        }
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let head = sign_push_head(
         &signer,
@@ -3831,6 +3995,7 @@ fn push_with_lock_ttl_and_signing_mode(
         &inventory,
         previous_remote.as_ref(),
         &reconciled_entries,
+        &reconciled_mixed_entries,
     )?;
     let mut stats = Transfer {
         frontier,
@@ -3979,6 +4144,7 @@ fn push_url_with_timeouts_and_signing_mode(
         inventory,
         manifest,
         reconciled_entries,
+        reconciled_mixed_entries,
         entries_to_upload,
         mut stats,
         unchanged,
@@ -4047,20 +4213,34 @@ fn push_url_with_timeouts_and_signing_mode(
             stats.new_entries = inventory.audit.len();
             (0, false)
         };
-        let reconciled_entries: Vec<LogEntry> = if reconciled_in_sync {
-            previous_remote
+        let (reconciled_entries, reconciled_mixed_entries) = if reconciled_in_sync {
+            if let Some(prev) = previous_remote
                 .as_ref()
                 .filter(|prev| inventory.audit.starts_with(&prev.inventory.audit))
-                .map_or_else(Vec::new, |prev| {
-                    ws.log
+            {
+                if inventory.version == 2 {
+                    let all_mixed = ws.audit_entries()?;
+                    (
+                        Vec::new(),
+                        encode_mixed_entries_for_callback(
+                            &all_mixed[prev.inventory.audit.len()..],
+                        )?,
+                    )
+                } else {
+                    let v1: Vec<LogEntry> = ws
+                        .log
                         .entries
                         .iter()
                         .skip(prev.inventory.audit.len())
                         .cloned()
-                        .collect()
-                })
+                        .collect();
+                    (v1, Vec::new())
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            }
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let entries_to_upload = if unchanged {
             Vec::new()
@@ -4077,6 +4257,7 @@ fn push_url_with_timeouts_and_signing_mode(
             inventory,
             manifest,
             reconciled_entries,
+            reconciled_mixed_entries,
             entries_to_upload,
             stats,
             unchanged,
@@ -4091,6 +4272,7 @@ fn push_url_with_timeouts_and_signing_mode(
         &inventory,
         previous_remote.as_ref(),
         &reconciled_entries,
+        &reconciled_mixed_entries,
     )?;
 
     store.upload_checkpoint(ws, &initial, &mut stats)?;

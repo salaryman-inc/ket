@@ -12,16 +12,20 @@ use ket_crypto::change_set::{
     ChangeSetReplayGuard, ChangeSetWriteGate, FormatActivationPayload, MemberPatchPayload,
     ReplayPolicy, SignedChangeSet, MIN_WRITE_PROTOCOL_VERSION_V2, PROTOCOL_VERSION,
 };
-use ket_crypto::{ActorKeyPair, CapabilityPolicy};
-use ket_daemon::remote;
+use ket_crypto::{ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, RepoCapabilityOverride};
+use ket_daemon::remote::{self, RemoteAuth};
+use ket_daemon::server::SystemClock;
+use ket_daemon::user_service::{UserServiceConfig, UserServiceServer};
 use ket_daemon::{
     init_ket_workspace_in, KetWorkspaceServer, McpProfile, WorkspaceChangeSetPublishOptions,
 };
+use ket_server::{KetServerConfig, KetServerHandle};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const fn ket_bin() -> &'static str {
@@ -173,6 +177,21 @@ fn run_ket(args: &[&str], ket_home: &Path) -> std::process::Output {
         .env("KET_SERVICE_AUTOSTART", "0")
         .output()
         .expect("run ket binary")
+}
+
+fn run_ket_with_service(
+    args: &[&str],
+    ket_home: &Path,
+    service_state_dir: &Path,
+) -> std::process::Output {
+    Command::new(ket_bin())
+        .args(args)
+        .env("KET_HOME", ket_home)
+        .env("KET_SERVICE_MODE", "service")
+        .env("KET_SERVICE_STATE_DIR", service_state_dir)
+        .env("KET_SERVICE_AUTOSTART", "0")
+        .output()
+        .expect("run ket binary with per-user service")
 }
 
 #[test]
@@ -490,4 +509,601 @@ fn cli_pull_and_sync_reconcile_diverged_mixed_history_push_reopen_and_verify_fre
         fresh.format_activation.as_ref(),
     );
     assert!(report.ok, "{:?}", report.errors);
+}
+
+#[test]
+fn cli_warm_per_user_service_mixed_v2_sync_reconcile_denials_and_fresh_replica() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let server = KetServerHandle::start(
+        KetServerConfig::local(root.join("ketkeep"), "127.0.0.1:0", "admin").unwrap(),
+    )
+    .unwrap();
+    server
+        .manager
+        .create_or_update_org(
+            "org",
+            "Org",
+            OrgCapabilityPolicy::new("org", CapabilityPolicy::operator_full()),
+        )
+        .unwrap();
+    server
+        .manager
+        .create_repo("org", "mixed", RepoCapabilityOverride::default())
+        .unwrap();
+    let repo_url = format!("{}/v1/repos/org/mixed", server.addr);
+
+    let src_a = root.join("alice_ws");
+    let home_a = root.join("alice_home");
+    fs::create_dir_all(&src_a).unwrap();
+    fs::write(src_a.join("mod_a.py"), "def fn_a():\n    return 'a0'\n").unwrap();
+    fs::write(src_a.join("mod_b.py"), "def fn_b():\n    return 'b0'\n").unwrap();
+    fs::write(src_a.join("mod_c.py"), "def fn_c():\n    return 'c0'\n").unwrap();
+
+    let (_, _, alice) = init_ket_workspace_in(&src_a, "alice", Some(&home_a)).unwrap();
+    let src_b = root.join("bob_ws");
+    let home_b = root.join("bob_home");
+    fs::create_dir_all(&src_b).unwrap();
+    let (_, _, bob) = init_ket_workspace_in(&src_b, "bob", Some(&home_b)).unwrap();
+    let src_conflict = root.join("conflict_ws");
+    let home_conflict = root.join("conflict_home");
+    fs::create_dir_all(&src_conflict).unwrap();
+    let (_, _, charlie) =
+        init_ket_workspace_in(&src_conflict, "charlie", Some(&home_conflict)).unwrap();
+
+    for kp in [&alice, &bob, &charlie] {
+        server
+            .manager
+            .enroll_repo_actor(
+                "org",
+                "mixed",
+                &kp.actor_id,
+                &kp.public_key_b64,
+                Some(CapabilityPolicy::operator_full()),
+            )
+            .unwrap();
+    }
+    let alice_token = server
+        .manager
+        .issue_tenant_token("org", "mixed", "alice", true)
+        .unwrap();
+    let bob_token = server
+        .manager
+        .issue_tenant_token("org", "mixed", "bob", true)
+        .unwrap();
+
+    let mut ws_a =
+        KetWorkspaceServer::new_with_key_home(&src_a, None, McpProfile::Full, Some(home_a.clone()))
+            .unwrap();
+    for kp in [&alice, &bob, &charlie] {
+        ws_a.keys
+            .keys
+            .entry(kp.actor_id.clone())
+            .or_insert_with(|| kp.public_only());
+        ws_a.policies
+            .insert(kp.actor_id.clone(), CapabilityPolicy::operator_full());
+        ws_a.human_actors.insert(kp.actor_id.clone());
+    }
+    let id_a = find_node(&ws_a, "mod_a", "fn_a");
+    let id_b = find_node(&ws_a, "mod_b", "fn_b");
+    let id_c = find_node(&ws_a, "mod_c", "fn_c");
+
+    let v1_pid = ws_a
+        .land_ops_patch_with_signer(
+            "alice",
+            "common v1",
+            ws_a.repo.frontier_id(),
+            vec![],
+            vec![GraphOp::MutateBody {
+                node_id: id_a.clone(),
+                new_body: "def fn_a():\n    return 'v1'\n".into(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+            Some(&alice),
+        )
+        .unwrap()
+        .unwrap();
+    ws_a.persist_all().unwrap();
+    activate_v2(&mut ws_a, &alice);
+    let base_f = ws_a.repo.frontier_id();
+    let cs_common = build_signed_cs(
+        &ws_a,
+        &alice,
+        "common v2",
+        vec![make_member(
+            "p_svc_common_v2",
+            "alice",
+            &base_f,
+            vec![v1_pid],
+            &id_c,
+            "def fn_c():\n    return 'common_v2'\n",
+            false,
+        )],
+        None,
+    );
+    publish_cs(&mut ws_a, &cs_common);
+    drop(ws_a);
+
+    let alice_svc_state = root.join("alice_service_state");
+    let clock = Arc::new(SystemClock::new());
+    let mut alice_cfg = UserServiceConfig::new(&alice_svc_state);
+    alice_cfg.open_options.key_home_override = Some(home_a.clone());
+    alice_cfg.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+    alice_cfg.respect_env_offline = false;
+    let _alice_svc = UserServiceServer::start(alice_cfg).unwrap();
+
+    let src_a_str = src_a.to_string_lossy().to_string();
+    let dead_svc_state = root.join("not_running_service_state");
+    let no_fallback = run_ket_with_service(
+        &[
+            "sync",
+            &src_a_str,
+            "--remote",
+            &repo_url,
+            "--token",
+            &alice_token,
+            "--reconcile",
+        ],
+        &home_a,
+        &dead_svc_state,
+    );
+    assert!(
+        !no_fallback.status.success(),
+        "KET_SERVICE_MODE=service must fail closed when no service is running instead of falling back"
+    );
+
+    let pure_push_sync = run_ket_with_service(
+        &[
+            "--json",
+            "sync",
+            &src_a_str,
+            "--remote",
+            &repo_url,
+            "--token",
+            &alice_token,
+        ],
+        &home_a,
+        &alice_svc_state,
+    );
+    assert!(
+        pure_push_sync.status.success(),
+        "warm-service pure mixed v1/v2 push failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pure_push_sync.stdout),
+        String::from_utf8_lossy(&pure_push_sync.stderr)
+    );
+    let pure_json: Value = serde_json::from_slice(&pure_push_sync.stdout).unwrap();
+    assert_eq!(pure_json["pushed_entries"], 2);
+    assert_eq!(pure_json["frontier"], "F2");
+
+    let mut ws_b =
+        KetWorkspaceServer::new_with_key_home(&src_b, None, McpProfile::Full, Some(home_b.clone()))
+            .unwrap();
+    for kp in [&alice, &bob, &charlie] {
+        ws_b.keys
+            .keys
+            .insert(kp.actor_id.clone(), kp.public_only());
+        ws_b.policies
+            .insert(kp.actor_id.clone(), CapabilityPolicy::operator_full());
+        ws_b.human_actors.insert(kp.actor_id.clone());
+    }
+    ws_b.persist_all().unwrap();
+    remote::pull_url(&mut ws_b, &repo_url, Some(&RemoteAuth::bearer(&bob_token))).unwrap();
+
+    let mut ws_a_reopen =
+        KetWorkspaceServer::new_with_key_home(&src_a, None, McpProfile::Full, Some(home_a.clone()))
+            .unwrap();
+    let fa = ws_a_reopen.repo.frontier_id();
+    let cs_a = build_signed_cs(
+        &ws_a_reopen,
+        &alice,
+        "alice remote diverged v2",
+        vec![make_member(
+            "p_svc_alice_1",
+            "alice",
+            &fa,
+            vec!["p_svc_common_v2".into()],
+            &id_a,
+            "def fn_a():\n    return 'svc_alice'\n",
+            false,
+        )],
+        None,
+    );
+    publish_cs(&mut ws_a_reopen, &cs_a);
+    remote::push_url(
+        &ws_a_reopen,
+        &repo_url,
+        Some(&RemoteAuth::bearer(&alice_token)),
+    )
+    .unwrap();
+    drop(ws_a_reopen);
+
+    let fb = ws_b.repo.frontier_id();
+    let cs_b = build_signed_cs(
+        &ws_b,
+        &bob,
+        "bob diverged 2-member co-signed atomic group",
+        vec![
+            make_member(
+                "p_svc_bob_0",
+                "bob",
+                &fb,
+                vec!["p_svc_common_v2".into()],
+                &id_b,
+                "def fn_b():\n    return 'svc_bob_0'\n",
+                false,
+            ),
+            make_member(
+                "p_svc_bob_1",
+                "bob",
+                &fb,
+                vec!["p_svc_bob_0".into()],
+                &id_c,
+                "def fn_c():\n    return 'svc_bob_1'\n",
+                true,
+            ),
+        ],
+        Some(&charlie),
+    );
+    publish_cs(&mut ws_b, &cs_b);
+    let expected_bob_env = cs_b.envelope.clone();
+    let pre_sync_bob_tip = ws_b.audit_tip_hash();
+    let pre_sync_bob_count = ws_b.audit_entry_count();
+    drop(ws_b);
+
+    let bob_svc_state = root.join("bob_service_state");
+    let mut bob_cfg = UserServiceConfig::new(&bob_svc_state);
+    bob_cfg.open_options.key_home_override = Some(home_b.clone());
+    bob_cfg.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+    bob_cfg.respect_env_offline = false;
+    let _bob_svc = UserServiceServer::start(bob_cfg).unwrap();
+
+    let bob_ws_arg = src_b.to_string_lossy().to_string();
+    let implicit_svc_sync = run_ket_with_service(
+        &[
+            "sync",
+            &bob_ws_arg,
+            "--remote",
+            &repo_url,
+            "--token",
+            &bob_token,
+        ],
+        &home_b,
+        &bob_svc_state,
+    );
+    assert!(
+        !implicit_svc_sync.status.success(),
+        "warm-service ket sync without --reconcile must fail closed on diverged mixed history"
+    );
+    let implicit_stderr = String::from_utf8_lossy(&implicit_svc_sync.stderr);
+    assert!(
+        implicit_stderr.contains("MIXED_HISTORY_DIVERGED")
+            && implicit_stderr.contains("--reconcile"),
+        "expected MIXED_HISTORY_DIVERGED + --reconcile guidance, got: {implicit_stderr}"
+    );
+    let bob_after_implicit = KetWorkspaceServer::new_with_key_home(
+        &src_b,
+        None,
+        McpProfile::Full,
+        Some(home_b.clone()),
+    )
+    .unwrap();
+    assert_eq!(bob_after_implicit.audit_entry_count(), pre_sync_bob_count);
+    assert_eq!(bob_after_implicit.audit_tip_hash(), pre_sync_bob_tip);
+    drop(bob_after_implicit);
+
+    let explicit_svc_sync = run_ket_with_service(
+        &[
+            "--json",
+            "sync",
+            &bob_ws_arg,
+            "--remote",
+            &repo_url,
+            "--token",
+            &bob_token,
+            "--reconcile",
+        ],
+        &home_b,
+        &bob_svc_state,
+    );
+    assert!(
+        explicit_svc_sync.status.success(),
+        "warm-service ket sync --reconcile failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&explicit_svc_sync.stdout),
+        String::from_utf8_lossy(&explicit_svc_sync.stderr)
+    );
+    let rec_json: Value = serde_json::from_slice(&explicit_svc_sync.stdout).unwrap();
+    assert_eq!(rec_json["new_entries"], 1);
+    assert_eq!(rec_json["reconciled_entries"], 1);
+    assert_eq!(rec_json["pushed_entries"], 1);
+    assert_eq!(rec_json["frontier"], "F4");
+
+    let fresh_dir = root.join("fresh_svc_replica");
+    fs::create_dir_all(&fresh_dir).unwrap();
+    let mut fresh = KetWorkspaceServer::new(&fresh_dir, None, McpProfile::Full).unwrap();
+    for kp in [&alice, &bob, &charlie] {
+        fresh
+            .keys
+            .register_public_key(&kp.actor_id, &kp.public_key_b64);
+        fresh
+            .policies
+            .insert(kp.actor_id.clone(), CapabilityPolicy::operator_full());
+        fresh.human_actors.insert(kp.actor_id.clone());
+    }
+    remote::pull_url(&mut fresh, &repo_url, Some(&RemoteAuth::bearer(&bob_token))).unwrap();
+    let fresh_entries = fresh.audit_entries().unwrap();
+    assert_eq!(fresh_entries.len(), 4);
+    match &fresh_entries[3] {
+        AuditLogEntry::V2(v2) => {
+            assert_eq!(v2.envelope, expected_bob_env);
+            assert_eq!(v2.members.len(), 2);
+        }
+        other => panic!("expected preserved Bob v2 atomic entry at index 3, got {other:?}"),
+    }
+    assert_eq!(
+        fresh.repo.frontier_tips.get("F4"),
+        Some(&vec!["p_svc_bob_0".to_string(), "p_svc_bob_1".to_string()])
+    );
+    let repo_binding = fresh.repository_binding().unwrap();
+    let report = verify_mixed_audit_log_integrity(
+        &fresh_entries,
+        Some(&repo_binding),
+        Some(&fresh.keys),
+        Some(&fresh.access.issued_certs),
+        fresh.format_activation.as_ref(),
+    );
+    assert!(report.ok, "{:?}", report.errors);
+
+    let charlie_token = server
+        .manager
+        .issue_tenant_token("org", "mixed", "charlie", true)
+        .unwrap();
+    let mut ws_conflict = KetWorkspaceServer::new_with_key_home(
+        &src_conflict,
+        None,
+        McpProfile::Full,
+        Some(home_conflict.clone()),
+    )
+    .unwrap();
+    for kp in [&alice, &bob, &charlie] {
+        ws_conflict
+            .keys
+            .keys
+            .insert(kp.actor_id.clone(), kp.public_only());
+        ws_conflict
+            .policies
+            .insert(kp.actor_id.clone(), CapabilityPolicy::operator_full());
+        ws_conflict.human_actors.insert(kp.actor_id.clone());
+    }
+    ws_conflict.persist_all().unwrap();
+    remote::pull_url(
+        &mut ws_conflict,
+        &repo_url,
+        Some(&RemoteAuth::bearer(&charlie_token)),
+    )
+    .unwrap();
+
+    let mut ws_a_advance =
+        KetWorkspaceServer::new_with_key_home(&src_a, None, McpProfile::Full, Some(home_a))
+            .unwrap();
+    remote::pull_url(
+        &mut ws_a_advance,
+        &repo_url,
+        Some(&RemoteAuth::bearer(&alice_token)),
+    )
+    .unwrap();
+    let fa2 = ws_a_advance.repo.frontier_id();
+    let cs_a_conflict = build_signed_cs(
+        &ws_a_advance,
+        &alice,
+        "alice conflicting edit on mod_a",
+        vec![make_member(
+            "p_svc_alice_conflict",
+            "alice",
+            &fa2,
+            vec!["p_svc_bob_1".into()],
+            &id_a,
+            "def fn_a():\n    return 'alice_wins'\n",
+            false,
+        )],
+        None,
+    );
+    publish_cs(&mut ws_a_advance, &cs_a_conflict);
+    remote::push_url(
+        &ws_a_advance,
+        &repo_url,
+        Some(&RemoteAuth::bearer(&alice_token)),
+    )
+    .unwrap();
+    drop(ws_a_advance);
+
+    let fc = ws_conflict.repo.frontier_id();
+    let charlie_conflict_cs = build_signed_cs(
+        &ws_conflict,
+        &charlie,
+        "charlie conflicting edit on mod_a",
+        vec![make_member(
+            "p_svc_charlie_conflict",
+            "charlie",
+            &fc,
+            vec!["p_svc_bob_1".into()],
+            &id_a,
+            "def fn_a():\n    return 'charlie_local'\n",
+            false,
+        )],
+        None,
+    );
+    publish_cs(&mut ws_conflict, &charlie_conflict_cs);
+    let pre_conflict_tip = ws_conflict.audit_tip_hash();
+    let pre_conflict_count = ws_conflict.audit_entry_count();
+    drop(ws_conflict);
+
+    let charlie_svc_state = root.join("charlie_service_state");
+    let mut charlie_cfg = UserServiceConfig::new(&charlie_svc_state);
+    charlie_cfg.open_options.key_home_override = Some(home_conflict.clone());
+    charlie_cfg.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+    charlie_cfg.respect_env_offline = false;
+    let _charlie_svc = UserServiceServer::start(charlie_cfg).unwrap();
+
+    let conflict_str = src_conflict.to_string_lossy().to_string();
+    let denied_conflict = run_ket_with_service(
+        &[
+            "sync",
+            &conflict_str,
+            "--remote",
+            &repo_url,
+            "--token",
+            &charlie_token,
+            "--reconcile",
+        ],
+        &home_conflict,
+        &charlie_svc_state,
+    );
+    assert!(
+        !denied_conflict.status.success(),
+        "warm-service ket sync --reconcile must fail closed on conflicting edits"
+    );
+    let conflict_reopen = KetWorkspaceServer::new_with_key_home(
+        &src_conflict,
+        None,
+        McpProfile::Full,
+        Some(home_conflict),
+    )
+    .unwrap();
+    assert_eq!(conflict_reopen.audit_entry_count(), pre_conflict_count);
+    assert_eq!(conflict_reopen.audit_tip_hash(), pre_conflict_tip);
+}
+
+#[test]
+fn cli_warm_per_user_service_preserves_v1_automatic_reconcile_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    let src_a = root.join("v1_alice");
+    let home_a = root.join("v1_alice_home");
+    fs::create_dir_all(&src_a).unwrap();
+    fs::write(src_a.join("mod_a.py"), "def fn_a():\n    return 'a0'\n").unwrap();
+    fs::write(src_a.join("mod_b.py"), "def fn_b():\n    return 'b0'\n").unwrap();
+
+    let (_, _, alice) = init_ket_workspace_in(&src_a, "alice", Some(&home_a)).unwrap();
+    let src_b = root.join("v1_bob");
+    let home_b = root.join("v1_bob_home");
+    fs::create_dir_all(&src_b).unwrap();
+    let (_, _, bob) = init_ket_workspace_in(&src_b, "bob", Some(&home_b)).unwrap();
+
+    let mut ws_a =
+        KetWorkspaceServer::new_with_key_home(&src_a, None, McpProfile::Full, Some(home_a))
+            .unwrap();
+    ws_a.keys
+        .keys
+        .insert(bob.actor_id.clone(), bob.public_only());
+    ws_a.policies
+        .insert(bob.actor_id.clone(), CapabilityPolicy::operator_full());
+    ws_a.human_actors.insert(bob.actor_id.clone());
+    let id_a = find_node(&ws_a, "mod_a", "fn_a");
+    let id_b = find_node(&ws_a, "mod_b", "fn_b");
+
+    ws_a.land_ops_patch_with_signer(
+        "alice",
+        "common v1 base",
+        ws_a.repo.frontier_id(),
+        vec![],
+        vec![GraphOp::MutateBody {
+            node_id: id_a.clone(),
+            new_body: "def fn_a():\n    return 'v1_base'\n".into(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+            new_blob_ref: None,
+        }],
+        Some(&alice),
+    )
+    .unwrap();
+    ws_a.persist_all().unwrap();
+
+    let remote_dir = root.join("v1_remote.ket");
+    remote::push(&ws_a, &remote_dir).unwrap();
+
+    let mut ws_b =
+        KetWorkspaceServer::new_with_key_home(&src_b, None, McpProfile::Full, Some(home_b.clone()))
+            .unwrap();
+    ws_b.keys
+        .keys
+        .insert(alice.actor_id.clone(), alice.public_only());
+    ws_b.keys
+        .keys
+        .insert(bob.actor_id.clone(), bob.public_only());
+    ws_b.policies
+        .insert(alice.actor_id.clone(), CapabilityPolicy::operator_full());
+    ws_b.policies
+        .insert(bob.actor_id.clone(), CapabilityPolicy::operator_full());
+    ws_b.human_actors.insert(alice.actor_id.clone());
+    ws_b.human_actors.insert(bob.actor_id.clone());
+    ws_b.persist_all().unwrap();
+    remote::pull(&mut ws_b, &remote_dir).unwrap();
+
+    ws_a.land_ops_patch_with_signer(
+        "alice",
+        "alice v1 diverged",
+        ws_a.repo.frontier_id(),
+        vec![],
+        vec![GraphOp::MutateBody {
+            node_id: id_a,
+            new_body: "def fn_a():\n    return 'v1_alice'\n".into(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+            new_blob_ref: None,
+        }],
+        Some(&alice),
+    )
+    .unwrap();
+    ws_a.persist_all().unwrap();
+    remote::push(&ws_a, &remote_dir).unwrap();
+    drop(ws_a);
+
+    ws_b.land_ops_patch_with_signer(
+        "bob",
+        "bob v1 diverged",
+        ws_b.repo.frontier_id(),
+        vec![],
+        vec![GraphOp::MutateBody {
+            node_id: id_b,
+            new_body: "def fn_b():\n    return 'v1_bob'\n".into(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+            new_blob_ref: None,
+        }],
+        Some(&bob),
+    )
+    .unwrap();
+    ws_b.persist_all().unwrap();
+    drop(ws_b);
+
+    let service_state_dir = root.join("v1_service_state");
+    let clock = Arc::new(SystemClock::new());
+    let mut cfg = UserServiceConfig::new(&service_state_dir);
+    cfg.open_options.key_home_override = Some(home_b.clone());
+    cfg.clock = Arc::clone(&clock) as Arc<dyn ket_daemon::server::LifecycleClock>;
+    cfg.respect_env_offline = false;
+    let _svc = UserServiceServer::start(cfg).unwrap();
+
+    let src_b_str = src_b.to_string_lossy().to_string();
+    let remote_str = remote_dir.to_string_lossy().to_string();
+    let v1_auto_sync = run_ket_with_service(
+        &["--json", "sync", &src_b_str, "--remote", &remote_str],
+        &home_b,
+        &service_state_dir,
+    );
+    assert!(
+        v1_auto_sync.status.success(),
+        "warm-service v1 automatic diverged sync must preserve parity without --reconcile: stdout={} stderr={}",
+        String::from_utf8_lossy(&v1_auto_sync.stdout),
+        String::from_utf8_lossy(&v1_auto_sync.stderr)
+    );
+    let sync_json: Value = serde_json::from_slice(&v1_auto_sync.stdout).unwrap();
+    assert_eq!(sync_json["new_entries"], 1);
+    assert_eq!(sync_json["rebased_patches"], 1);
+    assert_eq!(sync_json["pushed_entries"], 1);
+    assert_eq!(sync_json["frontier"], "F3");
 }
