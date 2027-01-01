@@ -629,7 +629,11 @@ fn journal_reconciliation_before_retries_drain_restart_disable_and_subscriptions
             next_cursor_token,
             ..
         } => {
-            assert_eq!(events.len(), 1);
+            assert!(
+                events.iter().any(|ev| ev["type"] == "frontier.advanced")
+                    && events.iter().any(|ev| ev["type"] == "symbol.changed"),
+                "expected frontier.advanced and symbol.changed in {events:?}"
+            );
             next_cursor_token
         }
         other @ ResumeSubscriptionResponse::ResetRequired { .. } => {
@@ -1648,9 +1652,13 @@ fn disjoint_agents_same_os_account_resources_events_rotation_revocation_eviction
             next_cursor_token,
             ..
         } => {
-            assert_eq!(events.len(), 1, "alpha should see its alpha edit event");
+            assert!(
+                events.iter().any(|ev| ev["type"] == "symbol.changed"),
+                "alpha should see its alpha symbol.changed event: {events:?}"
+            );
             let serialized = serde_json::to_string(&events).unwrap();
             assert!(serialized.contains("alpha"));
+            assert!(!serialized.contains("beta"));
             assert!(!serialized.contains("privateKeyB64"));
             next_cursor_token
         }
@@ -1743,7 +1751,10 @@ fn disjoint_agents_same_os_account_resources_events_rotation_revocation_eviction
         .unwrap();
     match beta_resume_2 {
         ResumeSubscriptionResponse::Replay { events, .. } => {
-            assert_eq!(events.len(), 1, "beta should observe its own beta edit");
+            assert!(
+                events.iter().any(|ev| ev["type"] == "symbol.changed"),
+                "beta should observe its own beta symbol.changed event: {events:?}"
+            );
             let serialized = serde_json::to_string(&events).unwrap();
             assert!(serialized.contains("beta"));
             assert!(!serialized.contains("alpha"));

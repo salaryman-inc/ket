@@ -3,18 +3,21 @@
 //! Uses `#410` hardened authenticated IPC primitives (`classify_operation`, `verify_caller`, full
 //! [`StoreRequestBinding`] resolution, `begin_or_reconcile_with_workspace`, and bound cursors).
 
+use super::events::{
+    capture_committed_workspace, enforce_subscription_filter_scope, issue_subscription_response,
+    resume_bounded_events, StoreEventStream,
+};
 use super::legacy::transition_legacy_daemon;
 use super::mcp_scope::{
     bind_and_validate_dry_check, bind_and_validate_mcp_caller,
     bind_and_validate_mcp_resource_caller, enforce_check_edit_scope,
     enforce_mcp_resource_scope_on_workspace, enforce_mcp_tool_scope_on_workspace,
-    filter_and_redact_event_for_caller, refine_mcp_operation_policy_with_workspace,
-    refine_mcp_resource_policy_with_workspace,
+    refine_mcp_operation_policy_with_workspace, refine_mcp_resource_policy_with_workspace,
 };
 use super::operations::{
     classify_service_operation, operation_records_receipt, DryCheckRequest,
     LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, LandSubmitRequest,
-    McpToolCallRequest, RegisterStoreResponse, SubscribeRequest, SubscribeResponse, OP_GOAL_POLICY,
+    McpToolCallRequest, RegisterStoreResponse, SubscribeRequest, OP_GOAL_POLICY,
     OP_LENS_CLOSE, OP_LENS_INSPECT, OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH,
     OP_LENS_LAND_PREPARE, OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT,
     OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST, OP_LENS_OPEN,
@@ -39,18 +42,17 @@ use super::parity::{
 use crate::server::{
     changes, handle_json_rpc, resources, CallbackRemoteSyncSigner, DaemonLensSpawnRequest,
     DaemonLensSpawnResponse, DaemonRemoteSyncRequest, DaemonRemoteSyncResponse,
-    DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse, DaemonWorkspaceContext, EventHub,
-    LifecycleClock, Snapshot,
+    DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse, DaemonWorkspaceContext,
+    LifecycleClock,
 };
 use crate::service_ipc::{
-    compute_payload_digest_sha512, compute_subscription_scope_digest, plan_bound_cursor_resume,
-    random_hex, AgentAccessRequest, AgentAuthorizer, AuthenticatedRequestContext,
-    BeginMutationDecision, BoundServiceRequest, BoundSubscriptionCursor, CallerCredential,
-    CanonicalStoreIdentity, CursorResumeContext, CursorResumeDecision, DurableReceiptStore,
-    MutationReceipt, MutationReceiptStatus, NonceReplayWindow, ReceiptLookupKey,
-    ReconcileReceiptRequest, ReconciliationOutcome, ResumeSubscriptionRequest,
+    compute_payload_digest_sha512, compute_subscription_scope_digest_for_filter,
+    AgentAccessRequest, AgentAuthorizer, AuthenticatedRequestContext, BeginMutationDecision,
+    BoundServiceRequest, CallerCredential, CanonicalStoreIdentity, DecodedCursorToken,
+    DurableReceiptStore, MutationReceipt, MutationReceiptStatus, NonceReplayWindow,
+    ReceiptLookupKey, ReconcileReceiptRequest, ReconciliationOutcome, ResumeSubscriptionRequest,
     ResumeSubscriptionResponse, ServerOperationPolicy, ServiceIpcHandler, StoreRequestBinding,
-    VerifiedCallerAuthority,
+    SubscriptionFilter, VerifiedCallerAuthority,
 };
 use crate::workspace::{
     build_next_lens_patch, compute_node_provenance, compute_remote_freshness,
@@ -62,7 +64,7 @@ use crate::workspace::{
     LensCheckEditRequest, LensLock, LensPatchOutcome, OPERATION_ID_METADATA_KEY,
 };
 use crate::{WorkspaceError, WorkspaceErrorCode, WorkspaceResult};
-use ket_core::{EventReplayBuffer, DEFAULT_EVENT_REPLAY_CAPACITY};
+use ket_core::DEFAULT_EVENT_REPLAY_CAPACITY;
 use ket_workspace_host::{
     discover_local_store, probe_local_store_fingerprint, CanonicalStoreId, DiscoveryResolution,
     DiscoveryTrigger, HostError, LeaseKind, LeasedStore, LocalOpenOptions, LocalWorkspaceHost,
@@ -72,27 +74,6 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-
-struct StoreEventStream {
-    stream_epoch: String,
-    buffer: EventReplayBuffer<Value>,
-    event_hub: EventHub,
-    last_snapshot: Option<Snapshot>,
-}
-
-impl StoreEventStream {
-    fn new(workspace_id: &str, capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        let event_hub = EventHub::new(workspace_id, cap);
-        let stream_epoch = random_hex(8).unwrap_or_else(|_| event_hub.stream_epoch().to_owned());
-        Self {
-            stream_epoch,
-            buffer: EventReplayBuffer::new(cap),
-            event_hub,
-            last_snapshot: None,
-        }
-    }
-}
 
 /// Optional test/fault-injection hook invoked after `BeginMutationDecision::Admitted` and
 /// before executing a workspace mutation (for crash/drain/reconciliation testing).
@@ -354,48 +335,61 @@ impl UserServiceHandler {
         Ok(leased)
     }
 
-    fn publish_store_event(
+    fn ensure_baseline_snapshot(
         &self,
         store: &CanonicalStoreIdentity,
-        event_type: &str,
-        payload: &Value,
-    ) {
+        ws: &mut KetWorkspaceServer,
+    ) -> WorkspaceResult<()> {
         let store_key = CanonicalStoreId::local(store.canonical_store_root.clone()).as_key();
-        let mut streams = self
-            .store_streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stream = streams
-            .entry(store_key)
-            .or_insert_with(|| StoreEventStream::new(&store.workspace_id, self.event_replay_capacity));
-        let ws_id = store.workspace_id.clone();
-        let event_type = event_type.to_owned();
-        let now = self.clock.now_unix_secs();
-        let _ = stream.buffer.push_with(|seq| {
-            json!({
-                "seq": seq,
-                "type": event_type,
-                "workspaceId": ws_id,
-                "timestampUnix": now,
-                "payload": payload,
-            })
-        });
+        let needs_baseline = {
+            let mut streams = self
+                .store_streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !streams.contains_key(&store_key) {
+                let loaded = StoreEventStream::open_or_load(
+                    &store.canonical_store_root,
+                    &store.workspace_id,
+                    self.event_replay_capacity,
+                )?;
+                streams.insert(store_key.clone(), loaded);
+            }
+            streams
+                .get(&store_key)
+                .is_none_or(|s| !s.has_baseline_snapshot())
+        };
+        if needs_baseline {
+            let _ = self.sync_store_events_from_workspace(store, ws)?;
+        }
+        Ok(())
     }
 
-    fn ensure_store_stream_window(&self, store: &CanonicalStoreIdentity) -> (String, u64, u64) {
+    fn sync_store_events_from_workspace(
+        &self,
+        store: &CanonicalStoreIdentity,
+        ws: &mut KetWorkspaceServer,
+    ) -> WorkspaceResult<(String, u64, u64, String)> {
+        let capture = capture_committed_workspace(ws)?;
+        let frontier = capture.snapshot.frontier.clone();
         let store_key = CanonicalStoreId::local(store.canonical_store_root.clone()).as_key();
         let mut streams = self
             .store_streams
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stream = streams
-            .entry(store_key)
-            .or_insert_with(|| StoreEventStream::new(&store.workspace_id, self.event_replay_capacity));
-        (
-            stream.stream_epoch.clone(),
-            stream.buffer.earliest_available_seq(),
-            stream.buffer.latest_seq(),
-        )
+        if !streams.contains_key(&store_key) {
+            let loaded = StoreEventStream::open_or_load(
+                &store.canonical_store_root,
+                &store.workspace_id,
+                self.event_replay_capacity,
+            )?;
+            streams.insert(store_key.clone(), loaded);
+        }
+        let stream = streams.get_mut(&store_key).ok_or_else(|| {
+            WorkspaceError::general("Store event stream missing after initialization")
+        })?;
+        let _ = stream.sync_committed_state(capture, self.clock.as_ref())?;
+        let (epoch, earliest, latest) = stream.cursor_window();
+        Ok((epoch, earliest, latest, frontier))
     }
 
     fn execute_resource_rpc_with_stream(
@@ -404,25 +398,34 @@ impl UserServiceHandler {
         ws: &mut KetWorkspaceServer,
         rpc_req: &Value,
     ) -> WorkspaceResult<Value> {
-        let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
-        let snapshot = Snapshot::capture(ws).map_err(WorkspaceError::from_legacy_message)?;
+        let capture = capture_committed_workspace(ws)?;
         let store_key = CanonicalStoreId::local(store.canonical_store_root.clone()).as_key();
         let mut streams = self
             .store_streams
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stream = streams
-            .entry(store_key)
-            .or_insert_with(|| StoreEventStream::new(&store.workspace_id, self.event_replay_capacity));
-        if let Some(ref prev) = stream.last_snapshot {
-            if prev.revision != snapshot.revision {
-                snapshot.changes(prev, &stream.event_hub);
-            }
+        if !streams.contains_key(&store_key) {
+            let loaded = StoreEventStream::open_or_load(
+                &store.canonical_store_root,
+                &store.workspace_id,
+                self.event_replay_capacity,
+            )?;
+            streams.insert(store_key.clone(), loaded);
         }
+        let stream = streams.get_mut(&store_key).ok_or_else(|| {
+            WorkspaceError::general("Store event stream missing after initialization")
+        })?;
+        let _ = stream.sync_committed_state(capture, self.clock.as_ref())?;
+        let snapshot = stream.last_snapshot().ok_or_else(|| {
+            WorkspaceError::general("Store event snapshot missing after sync")
+        })?;
         let mut subs = resources::Subscriptions::new();
-        let resp = resources::rpc(&snapshot, Some(&stream.event_hub), rpc_req, &mut subs);
-        stream.last_snapshot = Some(snapshot);
-        Ok(resp)
+        Ok(resources::rpc(
+            snapshot,
+            Some(stream.event_hub()),
+            rpc_req,
+            &mut subs,
+        ))
     }
 
     fn execute_changes_with_stream(
@@ -431,25 +434,29 @@ impl UserServiceHandler {
         ws: &mut KetWorkspaceServer,
         args: &Value,
     ) -> WorkspaceResult<Value> {
-        let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
-        let snapshot = Snapshot::capture(ws).map_err(WorkspaceError::from_legacy_message)?;
+        let capture = capture_committed_workspace(ws)?;
         let store_key = CanonicalStoreId::local(store.canonical_store_root.clone()).as_key();
         let mut streams = self
             .store_streams
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stream = streams
-            .entry(store_key)
-            .or_insert_with(|| StoreEventStream::new(&store.workspace_id, self.event_replay_capacity));
-        if let Some(ref prev) = stream.last_snapshot {
-            if prev.revision != snapshot.revision {
-                snapshot.changes(prev, &stream.event_hub);
-            }
+        if !streams.contains_key(&store_key) {
+            let loaded = StoreEventStream::open_or_load(
+                &store.canonical_store_root,
+                &store.workspace_id,
+                self.event_replay_capacity,
+            )?;
+            streams.insert(store_key.clone(), loaded);
         }
-        let resp = changes::execute_changes(&snapshot, &stream.event_hub, args)
-            .map_err(WorkspaceError::from_legacy_message)?;
-        stream.last_snapshot = Some(snapshot);
-        Ok(resp)
+        let stream = streams.get_mut(&store_key).ok_or_else(|| {
+            WorkspaceError::general("Store event stream missing after initialization")
+        })?;
+        let _ = stream.sync_committed_state(capture, self.clock.as_ref())?;
+        let snapshot = stream.last_snapshot().ok_or_else(|| {
+            WorkspaceError::general("Store event snapshot missing after sync")
+        })?;
+        changes::execute_changes(snapshot, stream.event_hub(), args)
+            .map_err(WorkspaceError::from_legacy_message)
     }
 
     fn receipt_store(store: &CanonicalStoreIdentity) -> DurableReceiptStore {
@@ -1391,11 +1398,18 @@ impl UserServiceHandler {
                 Ok((val, None, None))
             }
             OP_SUBSCRIPTION_SUBSCRIBE => {
-                let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
                 let req: SubscribeRequest = serde_json::from_value(request.payload.clone())
                     .map_err(|e| {
                         WorkspaceError::invalid_invocation(format!("Invalid subscribe request: {e}"))
                     })?;
+                let effective_filter = SubscriptionFilter::effective_with_legacy_module(
+                    req.filter.as_ref(),
+                    req.module_filter.as_deref(),
+                );
+                {
+                    let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
+                    enforce_subscription_filter_scope(ws, &ctx.verified_caller, &effective_filter)?;
+                }
                 let mac_key = (*self
                     .cursor_mac_key
                     .lock()
@@ -1403,31 +1417,46 @@ impl UserServiceHandler {
                 .ok_or_else(|| {
                     WorkspaceError::service_unavailable("Service cursor MAC key is not initialized")
                 })?;
-                let scope_digest = compute_subscription_scope_digest(
+                let scope_digest = compute_subscription_scope_digest_for_filter(
                     &ctx.store.workspace_id,
                     verified_actor,
                     ctx.verified_caller.effective_policy_fingerprint(),
-                    req.module_filter.as_deref(),
-                );
-                let (stream_epoch, earliest, latest) = self.ensure_store_stream_window(&ctx.store);
-                let frontier = ws.repo.frontier_id();
-                let cursor = BoundSubscriptionCursor::issue(
-                    &mac_key,
-                    &ctx.store.workspace_id,
-                    ctx.service_epoch,
-                    &stream_epoch,
-                    verified_actor,
-                    scope_digest,
-                    latest,
-                    frontier.clone(),
+                    &effective_filter,
                 )?;
-                let cursor_token = cursor.encode_token()?;
-                let resp = SubscribeResponse {
-                    cursor_token,
-                    cursor,
-                    current_frontier: frontier,
-                    earliest_available_seq: earliest,
-                    latest_seq: latest,
+                let capture = capture_committed_workspace(ws)?;
+                let frontier = capture.snapshot.frontier.clone();
+                let store_key =
+                    CanonicalStoreId::local(ctx.store.canonical_store_root.clone()).as_key();
+                let resp = {
+                    let mut streams = self
+                        .store_streams
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !streams.contains_key(&store_key) {
+                        let loaded = StoreEventStream::open_or_load(
+                            &ctx.store.canonical_store_root,
+                            &ctx.store.workspace_id,
+                            self.event_replay_capacity,
+                        )?;
+                        streams.insert(store_key.clone(), loaded);
+                    }
+                    let stream = streams.get_mut(&store_key).ok_or_else(|| {
+                        WorkspaceError::general("Store event stream missing after initialization")
+                    })?;
+                    let _ = stream.sync_committed_state(capture, self.clock.as_ref())?;
+                    let (stream_epoch, earliest, latest) = stream.cursor_window();
+                    issue_subscription_response(
+                        &mac_key,
+                        &ctx.store.workspace_id,
+                        ctx.service_epoch,
+                        &stream_epoch,
+                        &ctx.verified_caller,
+                        &scope_digest,
+                        earliest,
+                        latest,
+                        frontier,
+                        stream.last_snapshot(),
+                    )?
                 };
                 let val = serde_json::to_value(resp)
                     .map_err(|e| WorkspaceError::general(format!("Encode subscribe response: {e}")))?;
@@ -1571,12 +1600,18 @@ impl ServiceIpcHandler for UserServiceHandler {
         if !records_receipt {
             let result = leased
                 .runtime()
-                .with_workspace(|ws| Ok(self.execute_operation_inner(ctx, request, ws)))
+                .with_workspace(|ws| {
+                    if mutates {
+                        let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
+                    }
+                    let outcome = self.execute_operation_inner(ctx, request, ws);
+                    if outcome.is_ok() && mutates {
+                        let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
+                    }
+                    Ok(outcome)
+                })
                 .map_err(WorkspaceError::from_legacy_message)?;
-            let (value, _, event_opt) = result?;
-            if let Some(ref ev) = event_opt {
-                self.publish_store_event(&ctx.store, &request.operation, ev);
-            }
+            let (value, _, _) = result?;
             leased.runtime().refresh_scope(leased.scope());
             return Ok(value);
         }
@@ -1662,11 +1697,18 @@ impl ServiceIpcHandler for UserServiceHandler {
 
         let exec_res = leased
             .runtime()
-            .with_workspace(|ws| Ok(self.execute_operation_inner(ctx, request, ws)))
+            .with_workspace(|ws| {
+                let _ = self.ensure_baseline_snapshot(&ctx.store, ws);
+                let outcome = self.execute_operation_inner(ctx, request, ws);
+                if outcome.is_ok() {
+                    let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
+                }
+                Ok(outcome)
+            })
             .map_err(WorkspaceError::from_legacy_message)?;
 
         match exec_res {
-            Ok((value, receipt_status_opt, event_opt)) => {
+            Ok((value, receipt_status_opt, _event_opt)) => {
                 if let Some(status) = receipt_status_opt {
                     let _ = receipt_store.record_terminal(
                         &receipt_key,
@@ -1676,9 +1718,6 @@ impl ServiceIpcHandler for UserServiceHandler {
                         Some(value.clone()),
                         self.clock.as_ref(),
                     );
-                }
-                if let Some(ref ev) = event_opt {
-                    self.publish_store_event(&ctx.store, &request.operation, ev);
                 }
                 leased.runtime().refresh_scope(leased.scope());
                 Ok(value)
@@ -1745,88 +1784,65 @@ impl ServiceIpcHandler for UserServiceHandler {
         request: &ResumeSubscriptionRequest,
         cursor_mac_key: &[u8; 32],
     ) -> WorkspaceResult<ResumeSubscriptionResponse> {
-        let cursor = BoundSubscriptionCursor::decode_token(&request.cursor_token)?;
+        let cursor = DecodedCursorToken::parse(&request.cursor_token)?;
+        let effective_filter = SubscriptionFilter::effective_with_legacy_module(
+            request.filter.as_ref(),
+            request.module_filter.as_deref(),
+        );
         let leased = self.acquire_store_lease(
             &ctx.store,
             LeaseKind::Subscription,
             "resume-subscription",
             false,
         )?;
-        let actor_id = ctx.verified_caller.actor_id();
-        let current_frontier = leased
+        let capture = leased
             .runtime()
             .with_workspace(|ws| {
-                let _lock = ws.lock_current()?;
-                Ok(ws.repo.frontier_id())
+                {
+                    let _lock = ws.lock_current()?;
+                    if let Err(err) =
+                        enforce_subscription_filter_scope(ws, &ctx.verified_caller, &effective_filter)
+                    {
+                        return Ok(Err(err));
+                    }
+                }
+                Ok(capture_committed_workspace(ws))
             })
-            .map_err(WorkspaceError::from_legacy_message)?;
-
-        let current_scope_digest = compute_subscription_scope_digest(
-            &ctx.store.workspace_id,
-            actor_id,
-            ctx.verified_caller.effective_policy_fingerprint(),
-            request.module_filter.as_deref(),
-        );
+            .map_err(WorkspaceError::from_legacy_message)??;
+        let current_frontier = capture.snapshot.frontier.clone();
 
         let store_key = CanonicalStoreId::local(ctx.store.canonical_store_root.clone()).as_key();
         let mut streams = self
             .store_streams
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stream = streams
-            .entry(store_key)
-            .or_insert_with(|| StoreEventStream::new(&ctx.store.workspace_id, self.event_replay_capacity));
-
-        let resume_ctx = CursorResumeContext {
-            mac_key: cursor_mac_key,
-            workspace_id: &ctx.store.workspace_id,
-            service_epoch: ctx.service_epoch,
-            stream_epoch: &stream.stream_epoch,
-            authenticated_actor_id: actor_id,
-            current_scope_digest_sha256: &current_scope_digest,
-            current_frontier,
-        };
-
-        match plan_bound_cursor_resume(&cursor, &resume_ctx, &stream.buffer)? {
-            CursorResumeDecision::Replay {
-                events,
-                next_cursor,
-            } => {
-                let filtered_events: Vec<Value> = events
-                    .into_iter()
-                    .filter_map(|ev| {
-                        filter_and_redact_event_for_caller(
-                            &ev,
-                            &ctx.verified_caller,
-                            request.module_filter.as_deref(),
-                        )
-                    })
-                    .collect();
-                let next_cursor_token = next_cursor.encode_token()?;
-                Ok(ResumeSubscriptionResponse::Replay {
-                    events: filtered_events,
-                    next_cursor_token,
-                    next_cursor,
-                })
-            }
-            CursorResumeDecision::ResetRequired {
-                reason,
-                current_frontier,
-                earliest_available_seq,
-                latest_seq,
-                fresh_cursor,
-            } => {
-                let fresh_cursor_token = fresh_cursor.encode_token()?;
-                Ok(ResumeSubscriptionResponse::ResetRequired {
-                    reason,
-                    current_frontier,
-                    earliest_available_seq,
-                    latest_seq,
-                    fresh_cursor_token,
-                    fresh_cursor,
-                })
-            }
+        if !streams.contains_key(&store_key) {
+            let loaded = StoreEventStream::open_or_load(
+                &ctx.store.canonical_store_root,
+                &ctx.store.workspace_id,
+                self.event_replay_capacity,
+            )?;
+            streams.insert(store_key.clone(), loaded);
         }
+        let stream = streams.get_mut(&store_key).ok_or_else(|| {
+            WorkspaceError::general("Store event stream missing after initialization")
+        })?;
+        let _ = stream.sync_committed_state(capture, self.clock.as_ref())?;
+
+        let response = resume_bounded_events(
+            stream,
+            &cursor,
+            cursor_mac_key,
+            &ctx.store.workspace_id,
+            ctx.service_epoch,
+            &ctx.verified_caller,
+            &effective_filter,
+            current_frontier,
+            request.max_events,
+            request.max_bytes,
+        )?;
+        leased.runtime().refresh_scope(leased.scope());
+        Ok(response)
     }
 }
 
