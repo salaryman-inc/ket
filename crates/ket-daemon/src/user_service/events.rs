@@ -2475,6 +2475,11 @@ fn project_wire_event_for_restricted_caller(
                 "baselineFrontier",
                 "localFrontier",
                 "oldestPreservedBase",
+                "targetFrontier",
+                "changeSetIds",
+                "patchIds",
+                "finalitySeparation",
+                "counterexample",
             ] {
                 payload.remove(hidden_key);
             }
@@ -3873,5 +3878,27 @@ pub(crate) fn resume_bounded_events(
             earliest_available_seq,
             latest_seq,
         })
+    }
+}
+
+#[cfg(test)]
+mod proposal_projection_tests {
+    use super::*;
+
+    #[test]
+    fn restricted_replay_preserves_review_status_without_revision_wide_evidence() {
+        let mut event = json!({
+            "type": "proposal.created",
+            "payload": {
+                "reviewStatus": "pending",
+                "targetFrontier": "private-frontier",
+                "changeSetIds": ["private-set"],
+                "patchIds": ["private-patch"],
+                "counterexample": "private-probe",
+                "finalitySeparation": {"localTentativeCount": 2}
+            }
+        });
+        project_wire_event_for_restricted_caller(&mut event, "workspace", "reader", "id", 1);
+        assert_eq!(event["payload"], json!({"reviewStatus": "pending"}));
     }
 }

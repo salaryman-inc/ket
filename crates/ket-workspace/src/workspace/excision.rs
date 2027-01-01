@@ -2159,6 +2159,28 @@ impl KetWorkspaceServer {
                 history.invalidate_goal();
             }
         }
+        let mut excised_approvers = BTreeSet::new();
+        if spec.scope == ExcisionScope::Actor {
+            let bad_actor = spec.bad_actor.as_str();
+            excised_approvers.insert(bad_actor.to_string());
+            if let Some(bad_pk) = self.keys.get(bad_actor).map(|k| k.public_key_b64.clone())
+            {
+                for (actor_name, key) in &self.keys.keys {
+                    if key.public_key_b64 == bad_pk {
+                        excised_approvers.insert(actor_name.clone());
+                    }
+                }
+            }
+        }
+        for prop in self.tracks.proposals.values_mut() {
+            for actor_name in &excised_approvers {
+                prop.remove_approvals_for(actor_name);
+            }
+        }
+        for hist in self.proposal_journal.values_mut() {
+            let _ = hist.remove_approvals_for_actors(&excised_approvers);
+        }
+        self.reevaluate_open_proposals("excision", &[]);
         if spec.scope == ExcisionScope::Actor {
             self.read_tracking.remove(&spec.bad_actor);
         }

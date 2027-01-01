@@ -8,6 +8,7 @@ use ket_core::{
     diff::{diff_filtered, public_node, DiffQuery},
     PatchCorrelation,
 };
+use ket_crypto::change_set::{ChangeSetEnvelope, MemberInclusionProof, RepositoryBinding};
 use ket_crypto::KeyRegistry;
 use std::io::{Read, Write};
 
@@ -29,6 +30,12 @@ struct Offer {
     patches: Vec<CausalPatch>,
     public_keys: BTreeMap<String, String>,
     goals: GoalRegistry,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    change_set_envelopes: Vec<ChangeSetEnvelope>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    inclusion_proofs: BTreeMap<String, MemberInclusionProof>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    patch_change_sets: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,12 +96,17 @@ impl Offer {
     }
 
     fn check_limits(&self) -> Result<(), String> {
-        if self.version != 1
+        if (self.version != 1 && self.version != 2)
+            || (self.version == 1
+                && (!self.change_set_envelopes.is_empty()
+                    || !self.inclusion_proofs.is_empty()
+                    || !self.patch_change_sets.is_empty()))
             || self.revision == 0
             || self.slug.trim().is_empty()
             || self.patches.is_empty()
             || self.patches.len() > MAX_PATCHES
             || self.patch_ids.len() != self.patches.len()
+            || self.change_set_envelopes.len() > MAX_PATCHES
             || self.goals.len() > MAX_PATCHES
             || self.public_keys.len() > MAX_PATCHES * 3 + 1
             || self.base.len()
@@ -244,6 +256,15 @@ impl ProposalReviewView<'_> {
             }
             included.push(id.clone());
         }
+        let mut envelopes_by_id: BTreeMap<&str, &ChangeSetEnvelope> = BTreeMap::new();
+        for env in &o.change_set_envelopes {
+            if envelopes_by_id.insert(env.change_set_id.as_str(), env).is_some() {
+                return Err("Duplicate change-set envelope in Proposal bundle".into());
+            }
+        }
+        let expected_repo =
+            RepositoryBinding::from_genesis_root(self.genesis_graph.merkle_root_hex())
+                .map_err(|e| e.to_string())?;
         let mut catalog = BTreeMap::new();
         for (id, p) in o.patch_ids.iter().zip(&o.patches) {
             if id != &p.id
@@ -253,26 +274,46 @@ impl ProposalReviewView<'_> {
                 || p.parents
                     .iter()
                     .any(|parent| !included.contains(parent) && !catalog.contains_key(parent))
-                || !keys
-                    .get(&p.author)
-                    .is_some_and(|k| verify_patch_signature(p, k))
             {
                 return Err("Invalid signed patch or missing causal dependency".into());
             }
-            let auth = p
-                .authorization
-                .as_ref()
-                .ok_or("Missing signed workspace binding")?;
-            if auth.workspace_id != self.workspace_id()
-                || auth.patch_digest_sha512 != patch_digest_sha512(p)?
-                || p.co_signed
-                    && !auth
-                        .cosigner_id
-                        .as_ref()
-                        .and_then(|c| keys.get(c))
-                        .is_some_and(|k| ket_crypto::verify_landing_approval(auth, k))
-            {
-                return Err("Invalid source landing evidence".into());
+            if let Some(cs_id) = o.patch_change_sets.get(id) {
+                let env = envelopes_by_id
+                    .get(cs_id.as_str())
+                    .ok_or("Missing change-set envelope for member patch")?;
+                let proof = o
+                    .inclusion_proofs
+                    .get(id)
+                    .ok_or("Missing Merkle inclusion proof for member patch")?;
+                KetWorkspaceServer::verify_external_change_set_member(
+                    p,
+                    env,
+                    proof,
+                    &expected_repo,
+                    &keys,
+                )?;
+            } else {
+                if !keys
+                    .get(&p.author)
+                    .is_some_and(|k| verify_patch_signature(p, k))
+                {
+                    return Err("Invalid signed patch or missing causal dependency".into());
+                }
+                let auth = p
+                    .authorization
+                    .as_ref()
+                    .ok_or("Missing signed workspace binding")?;
+                if auth.workspace_id != self.workspace_id()
+                    || auth.patch_digest_sha512 != patch_digest_sha512(p)?
+                    || p.co_signed
+                        && !auth
+                            .cosigner_id
+                            .as_ref()
+                            .and_then(|c| keys.get(c))
+                            .is_some_and(|k| ket_crypto::verify_landing_approval(auth, k))
+                {
+                    return Err("Invalid source landing evidence".into());
+                }
             }
             self.public_change(p, eff)?;
             catalog.insert(id.clone(), p.clone());
@@ -337,8 +378,9 @@ impl ProposalReviewView<'_> {
             .iter()
             .map(|p| {
                 let key = fingerprint(&o.public_keys[&p.author]);
+                let cs_id = o.patch_change_sets.get(&p.id);
                 json!({"patch":p.id,"author":p.author,"principal":p.principal,
-                "key":key,"goal":catalog[&p.id].goal_id})
+                "key":key,"goal":catalog[&p.id].goal_id,"changeSetId":cs_id})
             })
             .collect();
         let hidden = [&head, &result.graph]
@@ -466,12 +508,29 @@ impl KetWorkspaceServer {
         let mut actors = BTreeSet::from([signer.actor_id.clone()]);
         let mut goals = GoalRegistry::new();
         let mut patches = vec![];
+        let mut change_set_envelopes: Vec<ChangeSetEnvelope> = vec![];
+        let mut seen_cs_ids: BTreeSet<String> = BTreeSet::new();
+        let mut inclusion_proofs: BTreeMap<String, MemberInclusionProof> = BTreeMap::new();
+        let mut patch_change_sets: BTreeMap<String, String> = BTreeMap::new();
         for id in &revision.patch_ids {
             let p = &self.tracks.patch_catalog[id];
-            if !self.log.entries.iter().any(|e| &e.patch == p) {
+            if !self.has_active_committed_patch(id) {
                 return Err("Only admitted patches can be exported".into());
             }
             actors.insert(p.author.clone());
+            if let Ok(Some((_, entry))) = self.lookup_patch_membership(id) {
+                if let Some(env) = entry.envelope() {
+                    let (_, _, proof) = self.generate_member_inclusion_proof(id)?;
+                    patch_change_sets.insert(id.clone(), env.change_set_id.clone());
+                    inclusion_proofs.insert(id.clone(), proof);
+                    for cosig in &env.cosignatures {
+                        actors.insert(cosig.payload.cosigner_id.clone());
+                    }
+                    if seen_cs_ids.insert(env.change_set_id.clone()) {
+                        change_set_envelopes.push(env.clone());
+                    }
+                }
+            }
             if let Some(c) = p
                 .authorization
                 .as_ref()
@@ -508,8 +567,9 @@ impl KetWorkspaceServer {
             self.public_change(patch, &eff)?;
             base.push((id.clone(), digest(patch)?));
         }
+        let offer_version = if change_set_envelopes.is_empty() { 1 } else { 2 };
         let offer = Offer {
-            version: 1,
+            version: offer_version,
             genesis: self.genesis_graph.merkle_root_hex(),
             source: signer.actor_id.clone(),
             slug: slug.into(),
@@ -520,6 +580,9 @@ impl KetWorkspaceServer {
             patches,
             public_keys,
             goals,
+            change_set_envelopes,
+            inclusion_proofs,
+            patch_change_sets,
         };
         let signature = signer.sign_bytes(&offer.payload()?)?;
         let data = encode(&Bundle { offer, signature })?;

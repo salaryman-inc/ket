@@ -3137,6 +3137,13 @@ mod tests {
             nonce: "n-1".to_string(),
             timestamp: 100,
             signature: "sig".to_string(),
+            approval_version: None,
+            revision: None,
+            genesis_merkle_root_sha512: None,
+            selection_digest_sha512: None,
+            approver_cert_digest_sha256: None,
+            approver_public_key_sha512: None,
+            integration_context_digest_sha512: None,
         };
         let approved = mgr.record_proposal_approval("feat-1", rec).unwrap();
         assert!(approved.has_approval_for("staging"));
@@ -3154,6 +3161,13 @@ mod tests {
             nonce: "n-2".to_string(),
             timestamp: 101,
             signature: "sig2".to_string(),
+            approval_version: None,
+            revision: None,
+            genesis_merkle_root_sha512: None,
+            selection_digest_sha512: None,
+            approver_cert_digest_sha256: None,
+            approver_public_key_sha512: None,
+            integration_context_digest_sha512: None,
         };
         let approved_prod = mgr.record_proposal_approval("feat-1", prod_rec).unwrap();
         assert!(approved_prod.has_approval_for("prod"));
@@ -3178,6 +3192,13 @@ mod tests {
             nonce: "n-3".to_string(),
             timestamp: 102,
             signature: "sig3".to_string(),
+            approval_version: None,
+            revision: None,
+            genesis_merkle_root_sha512: None,
+            selection_digest_sha512: None,
+            approver_cert_digest_sha256: None,
+            approver_public_key_sha512: None,
+            integration_context_digest_sha512: None,
         };
         mgr.record_proposal_approval("feat-1", prod_rec_after).unwrap();
         assert_eq!(mgr.proposals["feat-1"].approvals.len(), 1);
@@ -3326,6 +3347,13 @@ mod tests {
                 nonce: "n-prod".to_string(),
                 timestamp: 200,
                 signature: "sig".to_string(),
+                approval_version: None,
+                revision: None,
+                genesis_merkle_root_sha512: None,
+                selection_digest_sha512: None,
+                approver_cert_digest_sha256: None,
+                approver_public_key_sha512: None,
+                integration_context_digest_sha512: None,
             },
         )
         .unwrap();
@@ -3349,6 +3377,13 @@ mod tests {
                 nonce: "n-bp".to_string(),
                 timestamp: 201,
                 signature: "sig".to_string(),
+                approval_version: None,
+                revision: None,
+                genesis_merkle_root_sha512: None,
+                selection_digest_sha512: None,
+                approver_cert_digest_sha256: None,
+                approver_public_key_sha512: None,
+                integration_context_digest_sha512: None,
             },
         )
         .unwrap();

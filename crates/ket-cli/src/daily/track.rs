@@ -576,10 +576,9 @@ fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Valu
             if ws.tracks.proposals.contains_key(&slug) {
                 return Err(format!("Proposal {slug} already exists"));
             }
+            ws.ensure_patch_catalog_hydrated()?;
             for id in &patches {
-                if !ws.log.entries.iter().any(|e| e.patch.id == *id)
-                    || ws.excised_patch_ids.contains(id)
-                {
+                if !ws.has_active_committed_patch(id) {
                     return Err(format!("Unknown or excised patch {id}"));
                 }
             }
@@ -627,8 +626,10 @@ fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Valu
             let mut args = json!({
                 "slug": slug,
                 "approverId": key.actor_id,
-                "expectedRevision":expected_revision,
             });
+            if let Some(revision) = expected_revision {
+                args["expectedRevision"] = json!(revision);
+            }
             if let Some(track) = target_track {
                 args["targetTrack"] = json!(track);
             }

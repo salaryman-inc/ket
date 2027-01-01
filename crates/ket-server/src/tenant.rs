@@ -4987,19 +4987,21 @@ impl TenantManager {
             )));
         }
         let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
+        let genesis_root_hex = base_graph.merkle_root_hex();
         let excised = std::mem::take(&mut repo.track_state.excised_patch_ids);
         let mut mgr = TrackManager::new(base_graph);
         mgr.restore_persisted_state(std::mem::take(&mut repo.track_state));
         let base_track = mgr.default_proposal_base(req.base_track.as_deref());
+        let mixed_entries = self.load_repo_mixed_audit_entries(&ns, &repo)?;
         if let Some(inv) = repo.inventory.as_ref().filter(|i| {
             !i.goals.is_empty() || mgr.patch_catalog.values().any(|p| p.goal_id.is_some())
         }) {
-            let entries = self.load_repo_audit_entries(&ns, &repo)?;
-            let patches: Vec<_> = entries
+            let owned_patches: Vec<CausalPatch> = mixed_entries
                 .iter()
-                .filter(|e| !excised.contains(&e.patch.id))
-                .map(|e| &e.patch)
+                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                .filter(|p| !excised.contains(&p.id))
                 .collect();
+            let patches: Vec<&CausalPatch> = owned_patches.iter().collect();
             inv.guard_selection(&req.patch_ids, &base_track, &patches, &mgr.base_graph)
                 .map_err(TenantError::BadRequest)?;
         }
@@ -5018,6 +5020,15 @@ impl TenantManager {
                 key_registry.register_public_key(actor, pk);
             }
         }
+        for (actor, pk) in &repo.enrolled_keys {
+            if key_registry.get(actor).is_none() {
+                key_registry.register_public_key(actor, pk);
+            }
+        }
+        let repo_binding = ket_crypto::change_set::RepositoryBinding::from_genesis_root(
+            genesis_root_hex,
+        )
+        .map_err(|e| TenantError::Internal(e.to_string()))?;
         let mut derived_authors = BTreeSet::new();
         for pid in &req.patch_ids {
             if repo.restrictions.held.contains_key(pid) {
@@ -5040,15 +5051,62 @@ impl TenantManager {
                     "Signer and author disagree for patch '{pid}'"
                 )));
             }
-            let key = key_registry.get(signer_id).ok_or_else(|| {
-                TenantError::Unauthorized(format!(
-                    "Missing public key for patch signer '{signer_id}' of '{pid}'"
-                ))
-            })?;
-            if !verify_patch_signature(patch, key) {
-                return Err(TenantError::Unauthorized(format!(
-                    "Invalid ML-DSA-87 signature on patch '{pid}'"
-                )));
+            let v2_entry = mixed_entries
+                .iter()
+                .find(|entry| entry.is_v2() && entry.find_member(pid).is_some());
+            if let Some(entry) = v2_entry {
+                match entry {
+                    ket_crypto::change_set::AuditLogEntry::V2(v2) => {
+                        let signed = ket_crypto::change_set::SignedChangeSet {
+                            envelope: v2.envelope.clone(),
+                            members: v2.members.clone(),
+                        };
+                        let empty_cosigners = BTreeMap::new();
+                        ket_crypto::change_set::verify_atomic_change_set_crypto(
+                            &signed,
+                            &repo_binding,
+                            &key_registry,
+                            None,
+                            &empty_cosigners,
+                            false,
+                            None,
+                        )
+                        .map_err(|e| {
+                            TenantError::Unauthorized(format!(
+                                "Invalid ML-DSA-87 change-set envelope for patch '{pid}': {e}"
+                            ))
+                        })?;
+                    }
+                    ket_crypto::change_set::AuditLogEntry::V2Shredded(shredded) => {
+                        let empty_cosigners = BTreeMap::new();
+                        ket_crypto::change_set::verify_envelope_crypto(
+                            &shredded.envelope,
+                            &repo_binding,
+                            &key_registry,
+                            None,
+                            &empty_cosigners,
+                            false,
+                            None,
+                        )
+                        .map_err(|e| {
+                            TenantError::Unauthorized(format!(
+                                "Invalid ML-DSA-87 shredded change-set envelope for patch '{pid}': {e}"
+                            ))
+                        })?;
+                    }
+                    ket_crypto::change_set::AuditLogEntry::V1(_) => {}
+                }
+            } else {
+                let key = key_registry.get(signer_id).ok_or_else(|| {
+                    TenantError::Unauthorized(format!(
+                        "Missing public key for patch signer '{signer_id}' of '{pid}'"
+                    ))
+                })?;
+                if !verify_patch_signature(patch, key) {
+                    return Err(TenantError::Unauthorized(format!(
+                        "Invalid ML-DSA-87 signature on patch '{pid}'"
+                    )));
+                }
             }
             derived_authors.insert(patch.author.clone());
         }
@@ -5160,6 +5218,7 @@ impl TenantManager {
             )));
         }
 
+        let mixed_entries = self.load_repo_mixed_audit_entries(&ns, &repo)?;
         if let Some(inv) = repo.inventory.as_ref().filter(|i| {
             !i.goals.is_empty()
                 || repo
@@ -5168,12 +5227,12 @@ impl TenantManager {
                     .values()
                     .any(|p| p.goal_id.is_some())
         }) {
-            let entries = self.load_repo_audit_entries(&ns, &repo)?;
-            let patches: Vec<_> = entries
+            let owned_patches: Vec<CausalPatch> = mixed_entries
                 .iter()
-                .filter(|e| !repo.track_state.excised_patch_ids.contains(&e.patch.id))
-                .map(|e| &e.patch)
+                .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+                .filter(|p| !repo.track_state.excised_patch_ids.contains(&p.id))
                 .collect();
+            let patches: Vec<&CausalPatch> = owned_patches.iter().collect();
             inv.guard_selection(
                 &proposal.patch_ids,
                 &target_track,
@@ -5374,30 +5433,109 @@ impl TenantManager {
             format!("proposal-approve:{ns}:{}", req.approver_id),
             req.nonce.clone(),
         );
+        let key_alias_conflict = all_authors.iter().any(|author| {
+            repo.enrolled_keys
+                .get(author)
+                .or_else(|| {
+                    repo.inventory
+                        .as_ref()
+                        .and_then(|inv| inv.public_keys.get(author))
+                })
+                .is_some_and(|pk| pk == &approver_key.public_key_b64)
+        });
+        if key_alias_conflict {
+            let msg = format!(
+                "COSIGNER_KEY_ALIAS_FORBIDDEN: Approver '{}' shares signing key with a proposal author",
+                req.approver_id
+            );
+            self.record_security_denial("capability_escalation", &req.approver_id, &msg, Some(ns));
+            return Err(TenantError::Forbidden(msg));
+        }
+
+        let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
+        let genesis_root_hex = base_graph.merkle_root_hex();
         let workspace_id = hosted_workspace_id(&caller.org, &caller.repo);
         let patch_ids_digest = proposal.patch_ids_digest();
-        let payload = canonical_proposal_approval_payload(
-            &workspace_id,
-            slug,
-            &target_track,
-            &proposal.base_frontier,
-            &patch_ids_digest,
-            &req.approver_id,
-            cert_id.as_deref(),
-            &req.nonce,
-            req.timestamp,
-        )
-        .map_err(TenantError::Internal)?;
-        if !approver_key.verify_bytes(&payload, &req.approver_signature) {
-            self.record_security_denial(
-                "invalid_signature",
+
+        let (v3_selection_opt, has_v2) =
+            build_hosted_proposal_selection(&proposal.patch_ids, &mixed_entries, &repo.track_state.patch_catalog);
+        let mut verified_v3_meta: Option<(String, String, Option<String>, String)> = None;
+        if let Some(ref selection) = v3_selection_opt {
+            if let Ok(sel_digest) = ket_crypto::change_set::proposal_selection_digest(selection) {
+                if let Ok(repo_binding) =
+                    ket_crypto::change_set::RepositoryBinding::from_genesis_root(
+                        genesis_root_hex.clone(),
+                    )
+                {
+                    let cert_digest = effective_cert.map(ket_crypto::cert_digest_sha256);
+                    let v3_payload = ket_crypto::change_set::ProposalApprovalV3Payload {
+                        approver_cert_digest_sha256: cert_digest.clone(),
+                        approver_cert_id: cert_id.clone(),
+                        approver_id: req.approver_id.clone(),
+                        base_frontier: proposal.base_frontier.clone(),
+                        genesis_merkle_root_sha512: repo_binding.genesis_merkle_root_sha512.clone(),
+                        nonce: req.nonce.clone(),
+                        protocol_version: ket_crypto::change_set::PROPOSAL_APPROVAL_V3_VERSION,
+                        revision: proposal.revision.unwrap_or(1),
+                        selection_digest_sha512: sel_digest.clone(),
+                        slug: slug.to_string(),
+                        target_track: target_track.clone(),
+                        timestamp: req.timestamp,
+                        workspace_id: repo_binding.workspace_id.clone(),
+                    };
+                    if let Ok(v3_bytes) =
+                        ket_crypto::change_set::proposal_approval_v3_signing_payload(&v3_payload)
+                    {
+                        if approver_key.verify_bytes(&v3_bytes, &req.approver_signature) {
+                            let pk_sha512 =
+                                ket_crypto::change_set::public_key_sha512_hex(&approver_key)
+                                    .map_err(|e| TenantError::Internal(e.to_string()))?;
+                            verified_v3_meta = Some((
+                                repo_binding.workspace_id,
+                                sel_digest,
+                                cert_digest,
+                                pk_sha512,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if verified_v3_meta.is_none() {
+            if has_v2 {
+                self.record_security_denial(
+                    "invalid_signature",
+                    &req.approver_id,
+                    "invalid proposal approval v3 ML-DSA-87 signature",
+                    Some(ns),
+                );
+                return Err(TenantError::Unauthorized(
+                    "invalid proposal approval v3 ML-DSA-87 signature".into(),
+                ));
+            }
+            let payload = canonical_proposal_approval_payload(
+                &workspace_id,
+                slug,
+                &target_track,
+                &proposal.base_frontier,
+                &patch_ids_digest,
                 &req.approver_id,
-                "invalid proposal approval ML-DSA-87 signature",
-                Some(ns),
-            );
-            return Err(TenantError::Unauthorized(
-                "invalid proposal approval ML-DSA-87 signature".into(),
-            ));
+                cert_id.as_deref(),
+                &req.nonce,
+                req.timestamp,
+            )
+            .map_err(TenantError::Internal)?;
+            if !approver_key.verify_bytes(&payload, &req.approver_signature) {
+                self.record_security_denial(
+                    "invalid_signature",
+                    &req.approver_id,
+                    "invalid proposal approval ML-DSA-87 signature",
+                    Some(ns),
+                );
+                return Err(TenantError::Unauthorized(
+                    "invalid proposal approval ML-DSA-87 signature".into(),
+                ));
+            }
         }
 
         if !self.claim_nonce(nonce_key, req.timestamp, now)? {
@@ -5408,20 +5546,49 @@ impl TenantManager {
             self.record_security_denial("replay_attack", &req.approver_id, &msg, Some(ns));
             return Err(TenantError::Unauthorized(msg));
         }
-        let record = ProposalApprovalRecord {
-            workspace_id,
-            slug: slug.to_string(),
-            target_track: target_track.clone(),
-            base_frontier: proposal.base_frontier,
-            patch_ids_digest,
-            approver_id: req.approver_id.clone(),
-            cert_id,
-            nonce: req.nonce.clone(),
-            timestamp: req.timestamp,
-            signature: req.approver_signature.clone(),
+        let record = if let Some((v3_ws_id, sel_digest, cert_digest, pk_sha512)) = verified_v3_meta
+        {
+            ProposalApprovalRecord {
+                workspace_id: v3_ws_id,
+                slug: slug.to_string(),
+                target_track: target_track.clone(),
+                base_frontier: proposal.base_frontier,
+                patch_ids_digest,
+                approver_id: req.approver_id.clone(),
+                cert_id,
+                nonce: req.nonce.clone(),
+                timestamp: req.timestamp,
+                signature: req.approver_signature.clone(),
+                approval_version: Some(3),
+                revision: Some(proposal.revision.unwrap_or(1)),
+                genesis_merkle_root_sha512: Some(genesis_root_hex),
+                selection_digest_sha512: Some(sel_digest),
+                approver_cert_digest_sha256: cert_digest,
+                approver_public_key_sha512: Some(pk_sha512),
+                integration_context_digest_sha512: None,
+            }
+        } else {
+            ProposalApprovalRecord {
+                workspace_id,
+                slug: slug.to_string(),
+                target_track: target_track.clone(),
+                base_frontier: proposal.base_frontier,
+                patch_ids_digest,
+                approver_id: req.approver_id.clone(),
+                cert_id,
+                nonce: req.nonce.clone(),
+                timestamp: req.timestamp,
+                signature: req.approver_signature.clone(),
+                approval_version: Some(2),
+                revision: proposal.revision,
+                genesis_merkle_root_sha512: None,
+                selection_digest_sha512: None,
+                approver_cert_digest_sha256: None,
+                approver_public_key_sha512: None,
+                integration_context_digest_sha512: None,
+            }
         };
 
-        let base_graph = self.load_repo_genesis_graph(&ns, &repo)?;
         let excised = std::mem::take(&mut repo.track_state.excised_patch_ids);
         let mut mgr = TrackManager::new(base_graph);
         mgr.restore_persisted_state(std::mem::take(&mut repo.track_state));
@@ -6658,6 +6825,95 @@ impl TenantManager {
         }
         Ok(out)
     }
+
+    pub(super) fn load_repo_mixed_audit_entries(
+        &self,
+        ns: &str,
+        repo: &RepoRecord,
+    ) -> Result<Vec<ket_crypto::change_set::AuditLogEntry>, TenantError> {
+        let Some(ref inv) = repo.inventory else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(inv.audit.len());
+        for hash in &inv.audit {
+            let key = format!("{hash}.json");
+            let bytes = self.objects.get_object(ns, &key)?.ok_or_else(|| {
+                TenantError::Internal(format!("Missing audit object '{hash}' in '{ns}'"))
+            })?;
+            let entry = ket_crypto::change_set::parse_audit_log_object(&bytes)
+                .map_err(TenantError::Internal)?;
+            out.push(entry);
+        }
+        Ok(out)
+    }
+}
+
+pub(super) fn build_hosted_proposal_selection(
+    patch_ids: &[String],
+    mixed_entries: &[ket_crypto::change_set::AuditLogEntry],
+    catalog: &BTreeMap<String, CausalPatch>,
+) -> (Option<ket_crypto::change_set::ProposalSelection>, bool) {
+    if patch_ids.is_empty() {
+        return (None, false);
+    }
+    let mut v2_meta: BTreeMap<String, (String, u32, String)> = BTreeMap::new();
+    for entry in mixed_entries {
+        match entry {
+            ket_crypto::change_set::AuditLogEntry::V2(v2) => {
+                for (idx, m) in v2.members.iter().enumerate() {
+                    if let Ok(d) = ket_crypto::change_set::member_patch_digest_hex(m) {
+                        v2_meta.insert(
+                            m.patch_id.clone(),
+                            (v2.envelope.change_set_id.clone(), idx as u32, d),
+                        );
+                    }
+                }
+            }
+            ket_crypto::change_set::AuditLogEntry::V2Shredded(shredded) => {
+                for (idx, m) in &shredded.retained_members {
+                    if let Ok(d) = ket_crypto::change_set::member_patch_digest_hex(m) {
+                        v2_meta.insert(
+                            m.patch_id.clone(),
+                            (shredded.envelope.change_set_id.clone(), *idx, d),
+                        );
+                    }
+                }
+            }
+            ket_crypto::change_set::AuditLogEntry::V1(_) => {}
+        }
+    }
+    let mut has_v2 = false;
+    let mut members = Vec::with_capacity(patch_ids.len());
+    for pid in patch_ids {
+        if let Some((cs_id, member_index, patch_digest_sha512)) = v2_meta.get(pid) {
+            has_v2 = true;
+            members.push(ket_crypto::change_set::ProposalSelectionMember {
+                change_set_id: cs_id.clone(),
+                member_index: *member_index,
+                patch_digest_sha512: patch_digest_sha512.clone(),
+                patch_id: pid.clone(),
+            });
+        } else if let Some(patch) = catalog.get(pid) {
+            let Ok(patch_digest_sha512) = ket_crypto::patch_digest_sha512(patch) else {
+                return (None, has_v2);
+            };
+            members.push(ket_crypto::change_set::ProposalSelectionMember {
+                change_set_id: format!("v1:{pid}"),
+                member_index: 0,
+                patch_digest_sha512,
+                patch_id: pid.clone(),
+            });
+        } else {
+            return (None, has_v2);
+        }
+    }
+    (
+        Some(ket_crypto::change_set::ProposalSelection {
+            members,
+            protocol_version: ket_crypto::change_set::PROTOCOL_VERSION,
+        }),
+        has_v2,
+    )
 }
 
 fn map_storage_error(err: StorageError) -> TenantError {

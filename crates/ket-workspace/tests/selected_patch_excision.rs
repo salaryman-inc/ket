@@ -602,6 +602,10 @@ fn whole_change_set_excision_and_transitive_dependencies_across_actors() {
         vec![],
     );
 
+    let staging = env.ws.tracks.tracks.get_mut("staging").unwrap();
+    staging.require_approval = true;
+    staging.allowed_builder_ids = vec!["pending-builder".into()];
+    env.ws.persist_all().unwrap();
     let prop_create = signed_rpc(
         &mut env.ws,
         "ket_proposal_create",

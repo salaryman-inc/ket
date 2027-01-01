@@ -19,6 +19,8 @@ pub(super) struct Decision {
     pub(super) submitted_ms: u64,
     proposer_cert: Option<String>,
     bases: BTreeMap<String, TrackState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    integration_contexts: BTreeMap<String, String>,
     inputs: String,
     custom: Option<String>,
     running: bool,
@@ -38,8 +40,26 @@ pub(super) struct Decision {
 impl Decision {
     pub(super) fn invalidate_review(&mut self) {
         self.bases.clear();
+        self.integration_contexts.clear();
         self.reviewed_ms = None;
         self.approval_sequence = None;
+    }
+
+    pub(super) fn has_stale_context(&self, current_digest: Option<&str>) -> bool {
+        let Some(current) = current_digest else {
+            return false;
+        };
+        self.integration_contexts
+            .values()
+            .any(|stored| stored != current)
+    }
+
+    pub(super) fn context_matches(&self, nonce: &str, current_digest: Option<&str>) -> bool {
+        match (self.integration_contexts.get(nonce), current_digest) {
+            (Some(stored), Some(current)) => stored == current,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
     }
     pub(super) const fn legacy(&self) -> bool {
         self.submitted_ms == 0
@@ -76,9 +96,16 @@ impl Decision {
         record: &ProposalApprovalRecord,
         track: &TrackState,
         sequence: u64,
+        integration_context_digest: Option<String>,
     ) {
         if record.target_track == track.name && record.base_frontier == track.frontier_label() {
             self.bases.insert(record.nonce.clone(), track.clone());
+            if let Some(digest) = integration_context_digest
+                .or_else(|| record.integration_context_digest_sha512.clone())
+            {
+                self.integration_contexts
+                    .insert(record.nonce.clone(), digest);
+            }
             self.approval_sequence.get_or_insert(sequence);
             self.reviewed_ms.get_or_insert_with(now_ms);
         }
@@ -122,23 +149,24 @@ impl KetWorkspaceServer {
             .filter(|base| self.tracks.review_applies(p, base, rec))
     }
 
-    pub(super) fn eligible_review(&self, p: &Proposal) -> Option<ProposalApprovalRecord> {
+    pub(in crate::workspace) fn eligible_review(&self, p: &Proposal) -> Option<ProposalApprovalRecord> {
         let (_, mut records) = self.revision_evidence(&p.slug)?;
+        let current_ctx = self.integration_context_digest(p, &p.base_track).ok();
+        let decision = &self.proposal_journal.get(&p.slug)?.decision;
         records
             .find(|r| {
                 self.reviewed_base(p, r).is_some()
+                    && decision.context_matches(&r.nonce, current_ctx.as_deref())
+                    && r.integration_context_digest_sha512
+                        .as_deref()
+                        .is_none_or(|stored| current_ctx.as_deref() == Some(stored))
                     && self.verify_stored_proposal_approval(p, &p.base_track, r)
             })
             .cloned()
     }
 
     pub(super) fn admitted(&self, p: &Proposal) -> bool {
-        p.patch_ids.iter().all(|id| {
-            !self.excised_patch_ids.contains(id)
-                && self.log.entries.iter().any(|e| {
-                    &e.patch.id == id && self.tracks.patch_catalog.get(id) == Some(&e.patch)
-                })
-        })
+        p.patch_ids.iter().all(|id| self.has_active_committed_patch(id))
     }
 
     fn proposal_gate(&self, p: &Proposal, h: &History) -> Result<(), &'static str> {
@@ -149,6 +177,10 @@ impl KetWorkspaceServer {
         }
         if self.guard_goals(&r.patch_ids, &p.base_track, None).is_err() {
             return Err("goal");
+        }
+        let constraints = self.evaluate_proposal_constraints(p, &p.base_track);
+        if !constraints.violations.is_empty() {
+            return Err("constraints");
         }
         if self.check_integration_revision(p, &p.base_track).is_err()
             || !p.clean
@@ -425,7 +457,8 @@ impl KetWorkspaceServer {
                 let Some(track) = self.tracks.tracks.get(&p.base_track) else {
                     return Err("Open Proposal has no destination Track".into());
                 };
-                let requires = track.require_approval;
+                let constraints = self.evaluate_proposal_constraints(&p, &p.base_track);
+                let requires = track.require_approval || constraints.is_subset_of_change_set;
                 let available = h.decision.custom.as_ref()
                     == self
                         .custom_verifier
@@ -595,11 +628,16 @@ impl KetWorkspaceServer {
             if !self.is_current_attempt(&p, attempt)? {
                 return Ok(());
             }
-            let result = self.evaluate_proposal(&p.slug);
+            let result = self.evaluate_proposal_with_scope(&p.slug);
             let _lock = self.lock_current()?;
             if self.is_current_attempt(&p, attempt)? {
-                if let Ok((verification, unavailable)) = result {
-                    self.record_verification(&p, &verification, unavailable)?;
+                if let Ok((verification, unavailable, scope)) = result {
+                    self.record_verification_with_scope(
+                        &p,
+                        &verification,
+                        unavailable,
+                        Some(&scope),
+                    )?;
                 } else {
                     let h = self.proposal_journal.get_mut(&p.slug).unwrap();
                     h.decision.running = false;
