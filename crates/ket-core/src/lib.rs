@@ -2,6 +2,7 @@ pub mod algebra;
 pub mod asset_context;
 pub mod binding;
 pub mod cache;
+pub mod cache_pool;
 pub mod config;
 pub mod events;
 pub mod explain;
@@ -40,10 +41,14 @@ pub use binding::{
     BindingSymbolStub, BINDING_CONTEXT_VERSION,
 };
 pub use cache::{
-    parse_byte_size_str, BaselineMemoryBreakdown, BoundedArcLru, CacheMetricsSnapshot,
-    HostedCacheBudgets, SearchReadTelemetry, TenantBoundedArcLru, WorkspaceCacheBudgets,
-    WorkspaceMemoryReport,
+    detect_host_ram_bytes, parse_byte_size_str, BaselineMemoryBreakdown, BoundedArcLru,
+    CacheHardLimits, CacheMetricsSnapshot, CachePressureLevel, CacheSlotId, HostMemoryTier,
+    HostedCacheBudgets, ResolvedWorkspaceCacheConfig, SearchReadTelemetry, TenantBoundedArcLru,
+    WorkspaceCacheBudgets, WorkspaceCacheMode, WorkspaceCachePoolSummary, WorkspaceMemoryReport,
+    LOCKED_WORKSPACE_CACHE_BUDGET_16GIB_BYTES, LOCKED_WORKSPACE_CACHE_BUDGET_32PLUS_GIB_BYTES,
+    LOCKED_WORKSPACE_CACHE_BUDGET_8GIB_BYTES,
 };
+pub use cache_pool::{AdmissionDecision, CacheReservation, SharedBoundedCache, WorkspaceCachePool};
 pub use config::{
     default_machine_config_path, default_user_settings_path, default_value as config_default_value,
     effective_values_map, find_descriptor as find_config_descriptor, format_byte_size,

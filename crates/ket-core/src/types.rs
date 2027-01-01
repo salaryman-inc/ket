@@ -826,6 +826,26 @@ pub struct SemanticNodeMeta {
     pub blob_ref: Option<Box<BlobRef>>,
 }
 
+#[inline]
+const fn malloc_chunk_bytes(payload_bytes: usize) -> usize {
+    if payload_bytes == 0 {
+        0
+    } else {
+        let with_header = payload_bytes.saturating_add(8);
+        let min_chunk = if with_header < 24 { 24 } else { with_header };
+        min_chunk.saturating_add(15) & !15
+    }
+}
+
+#[inline]
+fn shared_str_heap_bytes(s: &SharedStr) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    let count = s.strong_count().max(1);
+    malloc_chunk_bytes(16usize.saturating_add(s.len())).div_ceil(count)
+}
+
 impl SemanticNodeMeta {
     /// Extract lightweight metadata from a full [`SemanticNode`].
     pub fn from_node(node: &SemanticNode) -> Self {
@@ -917,125 +937,278 @@ impl SemanticNodeMeta {
         )
     }
 
-    /// Approximate heap byte cost for bounded cache accounting.
+    /// Approximate heap byte cost for bounded cache accounting (includes `Arc` and allocator chunk overhead).
     pub fn approx_heap_bytes(&self) -> usize {
-        let shared_str_cost = |s: &SharedStr| {
-            let count = s.strong_count().max(1);
-            (16 + s.len()).div_ceil(count)
-        };
-        let ext_imports_cost = if self.external_imports.is_empty() {
-            0
-        } else {
+        let mut bytes = malloc_chunk_bytes(std::mem::size_of::<Self>().saturating_add(16))
+            .saturating_add(malloc_chunk_bytes(self.id.capacity()))
+            .saturating_add(shared_str_heap_bytes(&self.module))
+            .saturating_add(malloc_chunk_bytes(self.name.capacity()))
+            .saturating_add(shared_str_heap_bytes(&self.language))
+            .saturating_add(self.file_path.as_ref().map_or(0, shared_str_heap_bytes))
+            .saturating_add(self.directive.as_ref().map_or(0, shared_str_heap_bytes))
+            .saturating_add(malloc_chunk_bytes(self.contract.signature.capacity()));
+
+        if self.previous_names.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.previous_names.capacity() * std::mem::size_of::<String>(),
+            ));
+            for pn in &self.previous_names {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(pn.capacity()));
+            }
+        }
+        if self.contract.behavior_tags.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.contract.behavior_tags.capacity() * std::mem::size_of::<String>(),
+            ));
+            for tag in &self.contract.behavior_tags {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(tag.capacity()));
+            }
+        }
+        if self.contract.signature_spans.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.contract.signature_spans.capacity() * std::mem::size_of::<SymbolSpanRef>(),
+            ));
+            for span in &self.contract.signature_spans {
+                if let SymbolRefTarget::Node { ref node_id } = span.target {
+                    bytes = bytes.saturating_add(shared_str_heap_bytes(node_id));
+                }
+            }
+        }
+        if self.edges.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.edges.capacity() * std::mem::size_of::<Edge>(),
+            ));
+            for edge in &self.edges {
+                bytes = bytes.saturating_add(shared_str_heap_bytes(&edge.to));
+            }
+        }
+        if !self.external_imports.is_empty() {
             let count = self.external_imports.strong_count().max(1);
-            (16 + self.external_imports.len() * 40).div_ceil(count)
-        };
-        160 + self.id.len()
-            + shared_str_cost(&self.module)
-            + self.name.len()
-            + shared_str_cost(&self.language)
-            + self.file_path.as_ref().map_or(0, shared_str_cost)
-            + self.directive.as_ref().map_or(0, shared_str_cost)
-            + self.contract.signature.len()
-            + self.contract.behavior_tags.len() * 24
-            + self.contract.signature_spans.len() * 40
-            + self.edges.len() * 24
-            + ext_imports_cost
-            + self.body_refs.len() * 20
-            + self.previous_names.len() * 24
+            let mut ext_total = malloc_chunk_bytes(
+                16usize.saturating_add(
+                    self.external_imports.len() * std::mem::size_of::<ExternalImport>(),
+                ),
+            );
+            for imp in &self.external_imports {
+                ext_total = ext_total
+                    .saturating_add(shared_str_heap_bytes(&imp.specifier))
+                    .saturating_add(shared_str_heap_bytes(&imp.clause));
+            }
+            bytes = bytes.saturating_add(ext_total.div_ceil(count));
+        }
+        if self.body_refs.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.body_refs.capacity() * std::mem::size_of::<SharedStr>(),
+            ));
+            for r in &self.body_refs {
+                bytes = bytes.saturating_add(shared_str_heap_bytes(r));
+            }
+        }
+        if let Some(ref s) = self.confidentiality_scope {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(s.capacity()));
+        }
+        if let Some(ref s) = self.confidentiality_envelope_sha512 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(s.capacity()));
+        }
+        if self.secret_meta.is_some() {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(std::mem::size_of::<
+                crate::secrets::SecretMetaSummary,
+            >()));
+        }
+        if let Some(ref b) = self.blob_ref {
+            bytes = bytes.saturating_add(
+                malloc_chunk_bytes(std::mem::size_of::<BlobRef>())
+                    .saturating_add(malloc_chunk_bytes(b.sha512.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.media_type.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.tree_root.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.codec_id.capacity()))
+                    .saturating_add(
+                        b.chunk_manifest
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    ),
+            );
+        }
+        bytes
     }
 }
 
 impl SemanticNode {
     /// Approximate heap byte cost of this full [`SemanticNode`] for bounded cache accounting.
     pub fn approx_heap_bytes(&self) -> usize {
-        let mut bytes = std::mem::size_of::<Self>()
-            + self.id.capacity()
-            + self.module.len()
-            + self.name.capacity()
-            + self.language.len()
-            + self.body.capacity()
-            + self.file_path.as_ref().map_or(0, SharedStr::len)
-            + self.directive.as_ref().map_or(0, SharedStr::len)
-            + self.leading_trivia.as_ref().map_or(0, String::capacity)
-            + self.contract.signature.capacity();
-        for pn in &self.previous_names {
-            bytes = bytes.saturating_add(std::mem::size_of::<String>() + pn.capacity());
-        }
-        for tag in &self.contract.behavior_tags {
-            bytes = bytes.saturating_add(std::mem::size_of::<String>() + tag.capacity());
-        }
-        bytes = bytes.saturating_add(
-            self.contract.signature_spans.len() * std::mem::size_of::<SymbolSpanRef>(),
-        );
-        for span in &self.contract.signature_spans {
-            if let SymbolRefTarget::Node { ref node_id } = span.target {
-                bytes = bytes.saturating_add(node_id.len());
+        let mut bytes = malloc_chunk_bytes(std::mem::size_of::<Self>().saturating_add(16))
+            .saturating_add(malloc_chunk_bytes(self.id.capacity()))
+            .saturating_add(shared_str_heap_bytes(&self.module))
+            .saturating_add(malloc_chunk_bytes(self.name.capacity()))
+            .saturating_add(shared_str_heap_bytes(&self.language))
+            .saturating_add(malloc_chunk_bytes(self.body.capacity()))
+            .saturating_add(self.file_path.as_ref().map_or(0, shared_str_heap_bytes))
+            .saturating_add(self.directive.as_ref().map_or(0, shared_str_heap_bytes))
+            .saturating_add(
+                self.leading_trivia
+                    .as_ref()
+                    .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+            )
+            .saturating_add(malloc_chunk_bytes(self.contract.signature.capacity()));
+        if self.previous_names.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.previous_names.capacity() * std::mem::size_of::<String>(),
+            ));
+            for pn in &self.previous_names {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(pn.capacity()));
             }
         }
-        for edge in &self.edges {
-            bytes = bytes.saturating_add(std::mem::size_of::<Edge>() + edge.to.len());
+        if self.contract.behavior_tags.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.contract.behavior_tags.capacity() * std::mem::size_of::<String>(),
+            ));
+            for tag in &self.contract.behavior_tags {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(tag.capacity()));
+            }
         }
-        for imp in &self.external_imports {
-            bytes = bytes.saturating_add(
-                std::mem::size_of::<ExternalImport>()
-                    + imp.specifier.len()
-                    + imp.clause.len(),
+        if self.contract.signature_spans.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.contract.signature_spans.capacity() * std::mem::size_of::<SymbolSpanRef>(),
+            ));
+            for span in &self.contract.signature_spans {
+                if let SymbolRefTarget::Node { ref node_id } = span.target {
+                    bytes = bytes.saturating_add(shared_str_heap_bytes(node_id));
+                }
+            }
+        }
+        if self.edges.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.edges.capacity() * std::mem::size_of::<Edge>(),
+            ));
+            for edge in &self.edges {
+                bytes = bytes.saturating_add(shared_str_heap_bytes(&edge.to));
+            }
+        }
+        if !self.external_imports.is_empty() {
+            let count = self.external_imports.strong_count().max(1);
+            let mut ext_total = malloc_chunk_bytes(
+                16usize.saturating_add(
+                    self.external_imports.len() * std::mem::size_of::<ExternalImport>(),
+                ),
             );
+            for imp in &self.external_imports {
+                ext_total = ext_total
+                    .saturating_add(shared_str_heap_bytes(&imp.specifier))
+                    .saturating_add(shared_str_heap_bytes(&imp.clause));
+            }
+            bytes = bytes.saturating_add(ext_total.div_ceil(count));
         }
-        bytes = bytes.saturating_add(
-            self.symbol_spans.len() * std::mem::size_of::<SymbolSpanRef>(),
-        );
-        for span in &self.symbol_spans {
-            if let SymbolRefTarget::Node { ref node_id } = span.target {
-                bytes = bytes.saturating_add(node_id.len());
+        if self.symbol_spans.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.symbol_spans.capacity() * std::mem::size_of::<SymbolSpanRef>(),
+            ));
+            for span in &self.symbol_spans {
+                if let SymbolRefTarget::Node { ref node_id } = span.target {
+                    bytes = bytes.saturating_add(shared_str_heap_bytes(node_id));
+                }
             }
         }
-        bytes = bytes.saturating_add(
-            self.assumptions.capacity() * (std::mem::size_of::<Assumption>() + 64),
-        );
+        if self.assumptions.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.assumptions.capacity() * (std::mem::size_of::<Assumption>() + 64),
+            ));
+        }
         if let Some(ref b) = self.blob_ref {
             bytes = bytes.saturating_add(
-                std::mem::size_of::<BlobRef>()
-                    + b.sha512.capacity()
-                    + b.media_type.capacity()
-                    + b.tree_root.capacity()
-                    + b.codec_id.capacity()
-                    + b.chunk_manifest.as_ref().map_or(0, String::capacity),
+                malloc_chunk_bytes(std::mem::size_of::<BlobRef>())
+                    .saturating_add(malloc_chunk_bytes(b.sha512.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.media_type.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.tree_root.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.codec_id.capacity()))
+                    .saturating_add(
+                        b.chunk_manifest
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    ),
             );
         }
         if let Some(ref sm) = self.secret_metadata {
             bytes = bytes.saturating_add(
-                std::mem::size_of::<crate::secrets::SecretMetadata>()
-                    + sm.scope_id.capacity()
-                    + sm.key_name.capacity()
-                    + sm.description.as_ref().map_or(0, String::capacity)
-                    + sm.required_envs.len() * 32
-                    + sm.encrypted_values.len() * 256,
+                malloc_chunk_bytes(std::mem::size_of::<crate::secrets::SecretMetadata>())
+                    .saturating_add(malloc_chunk_bytes(sm.scope_id.capacity()))
+                    .saturating_add(malloc_chunk_bytes(sm.key_name.capacity()))
+                    .saturating_add(
+                        sm.description
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    )
+                    .saturating_add(sm.required_envs.len() * 48)
+                    .saturating_add(sm.encrypted_values.len() * 288),
             );
         }
         if let Some(ref conf) = self.confidentiality {
             bytes = bytes.saturating_add(
-                std::mem::size_of::<crate::secrets::ConfidentialityEnvelope>()
-                    + conf.scope_id.capacity()
-                    + conf.envelope.ciphertext_b64.capacity()
-                    + conf.envelope.envelope_sha512.capacity()
-                    + conf.envelope.nonce_b64.capacity()
-                    + conf.envelope.signature.as_ref().map_or(0, String::capacity),
+                malloc_chunk_bytes(std::mem::size_of::<crate::secrets::ConfidentialityEnvelope>())
+                    .saturating_add(malloc_chunk_bytes(conf.scope_id.capacity()))
+                    .saturating_add(malloc_chunk_bytes(conf.envelope.ciphertext_b64.capacity()))
+                    .saturating_add(malloc_chunk_bytes(conf.envelope.envelope_sha512.capacity()))
+                    .saturating_add(malloc_chunk_bytes(conf.envelope.nonce_b64.capacity()))
+                    .saturating_add(
+                        conf.envelope
+                            .signature
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    ),
             );
         }
         if let Some(ref layout) = self.source_layout {
             bytes = bytes.saturating_add(
-                std::mem::size_of::<SourceLayout>()
-                    + layout.prefix.capacity()
-                    + layout.suffix.capacity()
-                    + layout.file_header.as_ref().map_or(0, String::capacity)
-                    + layout.header_sep.as_ref().map_or(0, SharedStr::len)
-                    + layout.file_suffix.as_ref().map_or(0, SharedStr::len)
-                    + layout.module.as_ref().map_or(0, SharedStr::len)
-                    + layout.file_path.as_ref().map_or(0, SharedStr::len),
+                malloc_chunk_bytes(std::mem::size_of::<SourceLayout>())
+                    .saturating_add(malloc_chunk_bytes(layout.prefix.capacity()))
+                    .saturating_add(malloc_chunk_bytes(layout.suffix.capacity()))
+                    .saturating_add(
+                        layout
+                            .file_header
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    )
+                    .saturating_add(layout.header_sep.as_ref().map_or(0, shared_str_heap_bytes))
+                    .saturating_add(layout.file_suffix.as_ref().map_or(0, shared_str_heap_bytes))
+                    .saturating_add(layout.module.as_ref().map_or(0, shared_str_heap_bytes))
+                    .saturating_add(layout.file_path.as_ref().map_or(0, shared_str_heap_bytes))
+                    .saturating_add(
+                        layout
+                            .projection_digest
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    )
+                    .saturating_add(
+                        layout
+                            .node_projection_digest
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    ),
             );
-            for mid in &layout.module_node_ids {
-                bytes = bytes.saturating_add(std::mem::size_of::<SharedStr>() + mid.len());
+            if layout.module_node_ids.capacity() > 0 {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(
+                    layout.module_node_ids.capacity() * std::mem::size_of::<SharedStr>(),
+                ));
+                for mid in &layout.module_node_ids {
+                    bytes = bytes.saturating_add(shared_str_heap_bytes(mid));
+                }
+            }
+            if layout.import_deps.capacity() > 0 {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(
+                    layout.import_deps.capacity() * std::mem::size_of::<SourceImportDep>(),
+                ));
+                for dep in &layout.import_deps {
+                    bytes = bytes
+                        .saturating_add(shared_str_heap_bytes(&dep.node_id))
+                        .saturating_add(shared_str_heap_bytes(&dep.module))
+                        .saturating_add(dep.file_path.as_ref().map_or(0, shared_str_heap_bytes))
+                        .saturating_add(malloc_chunk_bytes(dep.name.capacity()))
+                        .saturating_add(
+                            dep.local_name
+                                .as_ref()
+                                .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                        )
+                        .saturating_add(dep.specifier.as_ref().map_or(0, shared_str_heap_bytes));
+                }
             }
         }
         bytes

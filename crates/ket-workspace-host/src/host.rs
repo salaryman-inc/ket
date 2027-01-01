@@ -106,6 +106,26 @@ pub trait HostedRuntime: Send + Sync + fmt::Debug + 'static {
         0
     }
 
+    /// Apply an aggregate-managed effective per-workspace cache pool ceiling in bytes
+    /// (clamped to the workspace's `#377` configured budget) and reclaim unpinned evictable
+    /// cache bytes immediately without disturbing dirty or authoritative state.
+    fn apply_aggregate_cache_cap(&self, _cap_bytes: Option<usize>) -> u64 {
+        0
+    }
+
+    /// Reclaim up to `target_bytes` from evictable in-memory caches under aggregate pressure
+    /// without unloading the workspace or disturbing dirty/authoritative/pinned state.
+    fn reclaim_evictable_cache_bytes(&self, _target_bytes: usize) -> u64 {
+        0
+    }
+
+    /// Non-evictable baseline bytes held by this workspace (excluding its evictable cache pool),
+    /// used when dividing `max_total_attributed_bytes` across resident workspaces so caches do
+    /// not crowd out baseline memory and trigger spurious whole-workspace unloads.
+    fn non_evictable_baseline_bytes(&self) -> u64 {
+        0
+    }
+
     /// Verify that the backing store is still accessible and has not been replaced on disk.
     fn validate_store_available(&self, _store_id: &CanonicalStoreId) -> Result<(), HostError> {
         Ok(())
@@ -602,6 +622,7 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
     /// Update the aggregate budget and scheduling configuration at runtime.
     pub fn set_aggregate_budget_config(&self, config: AggregateBudgetConfig) {
         self.scheduler.set_config(config);
+        let _ = self.rebalance_resident_cache_caps();
         self.notify_lifecycle_waiters();
     }
 
@@ -670,6 +691,7 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
             .policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+        let _ = self.rebalance_resident_cache_caps();
         self.notify_lifecycle_waiters();
     }
 
@@ -1053,6 +1075,7 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
                             }
                             self.touch_registry_access(store_id);
                             signal.complete(Ok(Arc::clone(&entry)));
+                            let _ = self.rebalance_resident_cache_caps();
                             self.evict_excess_memory_if_needed(Some(store_id));
                             self.notify_lifecycle_waiters();
                             let lease = lease_opt.expect("lease acquired when not shutting down");
@@ -1215,6 +1238,38 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
         report.reclaimed_bytes_estimate = report
             .reclaimed_bytes_estimate
             .saturating_add(worker_bytes_before.saturating_sub(worker_bytes_after));
+
+        if needed_bytes > 0 && report.reclaimed_bytes_estimate >= needed_bytes {
+            return report;
+        }
+
+        let _ = self.rebalance_resident_cache_caps();
+        for (slot, _) in self.collect_lru_resident_candidates(exempt_store) {
+            if needed_bytes > 0 && report.reclaimed_bytes_estimate >= needed_bytes {
+                break;
+            }
+            let entry_opt = {
+                let state = slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &state.residency {
+                    SlotResidency::Resident(entry) => Some(Arc::clone(entry)),
+                    _ => None,
+                }
+            };
+            if let Some(entry) = entry_opt {
+                let rem = if needed_bytes > 0 {
+                    usize::try_from(needed_bytes.saturating_sub(report.reclaimed_bytes_estimate))
+                        .unwrap_or(usize::MAX)
+                } else {
+                    usize::MAX
+                };
+                let freed = entry.runtime.reclaim_evictable_cache_bytes(rem);
+                report.reclaimed_bytes_estimate =
+                    report.reclaimed_bytes_estimate.saturating_add(freed);
+            }
+        }
 
         if needed_bytes > 0 && report.reclaimed_bytes_estimate >= needed_bytes {
             return report;
@@ -2103,6 +2158,8 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
         drop(unloaded_entry);
         if self.resident_count() == 0 {
             retired = retired.saturating_add(R::retire_standalone_idle_workers());
+        } else {
+            let _ = self.rebalance_resident_cache_caps();
         }
         let unload_us = unload_start.elapsed().as_micros() as u64;
 
@@ -2163,6 +2220,60 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
         Ok(())
     }
 
+    /// Recompute and apply aggregate-bounded per-workspace cache caps across all currently
+    /// resident repositories so `#377` per-workspace budgets never multiply past `#412`/`#423`
+    /// aggregate service limits. Returns total evictable cache bytes reclaimed.
+    pub fn rebalance_resident_cache_caps(&self) -> u64 {
+        let policy = self.policy();
+        let agg_cfg = self.scheduler.config();
+        let entries: Vec<Arc<ResidentEntry<R>>> = self
+            .collect_slots()
+            .into_iter()
+            .filter_map(|slot| {
+                let state = slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &state.residency {
+                    SlotResidency::Resident(entry) => Some(Arc::clone(entry)),
+                    _ => None,
+                }
+            })
+            .collect();
+        if entries.is_empty() {
+            return 0;
+        }
+        let total_baseline: u64 = entries
+            .iter()
+            .map(|e| {
+                e.runtime
+                    .non_evictable_baseline_bytes()
+                    .saturating_add(e.scope.cache().resident_bytes())
+            })
+            .fold(0u64, u64::saturating_add);
+        let attr_cache_headroom = policy
+            .max_total_attributed_bytes
+            .filter(|&p| p > 0)
+            .map(|p| p.saturating_sub(total_baseline));
+        let agg_cache_cap = (agg_cfg.aggregate_cache_bytes > 0).then_some(agg_cfg.aggregate_cache_bytes);
+        let agg_cap = match (attr_cache_headroom, agg_cache_cap) {
+            (Some(p), Some(a)) => Some(p.min(a)),
+            (Some(p), None) => Some(p),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let per_ws_cap = agg_cap.map(|cap| {
+            let share = cap / (entries.len() as u64);
+            usize::try_from(share).unwrap_or(usize::MAX)
+        });
+        let mut reclaimed = 0u64;
+        for entry in entries {
+            reclaimed =
+                reclaimed.saturating_add(entry.runtime.apply_aggregate_cache_cap(per_ws_cap));
+        }
+        reclaimed
+    }
+
     fn evict_excess_memory_if_needed(
         &self,
         exempt: Option<&CanonicalStoreId>,
@@ -2181,7 +2292,6 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
             return report;
         }
 
-        let candidates = self.collect_lru_resident_candidates(exempt);
         let mut total_bytes: u64 = self
             .collect_slots()
             .into_iter()
@@ -2203,11 +2313,41 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
             .fold(0u64, u64::saturating_add);
         let mut resident_total = self.resident_count();
 
+        if let Some(cap) = max_bytes {
+            if total_bytes > cap {
+                let mut excess = total_bytes.saturating_sub(cap);
+                let resident_entries: Vec<Arc<ResidentEntry<R>>> = self
+                    .collect_slots()
+                    .into_iter()
+                    .filter_map(|slot| {
+                        let state = slot
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match &state.residency {
+                            SlotResidency::Resident(entry) => Some(Arc::clone(entry)),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                for entry in resident_entries {
+                    if excess == 0 {
+                        break;
+                    }
+                    let target = usize::try_from(excess).unwrap_or(usize::MAX);
+                    let freed = entry.runtime.reclaim_evictable_cache_bytes(target);
+                    total_bytes = total_bytes.saturating_sub(freed);
+                    excess = excess.saturating_sub(freed);
+                }
+            }
+        }
+
         if max_bytes.is_some_and(|cap| total_bytes > cap) {
             let retired = R::retire_pressure_workers(usize::MAX);
             report.retired_workers = report.retired_workers.saturating_add(retired);
         }
 
+        let candidates = self.collect_lru_resident_candidates(exempt);
         for (slot, slot_bytes) in candidates {
             let over_count = max_resident.is_some_and(|cap| resident_total > cap);
             let over_bytes = max_bytes.is_some_and(|cap| total_bytes > cap);

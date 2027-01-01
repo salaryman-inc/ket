@@ -12,7 +12,7 @@ use crate::scope::{
     ScopedKeySet, ScopedPolicySet, ScopedStoreState, DEFAULT_SCOPED_CACHE_BUDGET_BYTES,
     DEFAULT_SCOPED_EVENT_BUFFER_CAPACITY,
 };
-use ket_core::{WorkspaceCacheBudgets, WorkspaceMemoryReport};
+use ket_core::{WorkspaceCacheBudgets, WorkspaceCacheMode, WorkspaceCachePool, WorkspaceMemoryReport};
 use ket_workspace::workspace::WorkspaceOpenSpec;
 use ket_workspace::{KetWorkspaceServer, McpProfile};
 use std::fmt;
@@ -37,6 +37,8 @@ pub struct LocalOpenOptions {
     pub key_home_override: Option<PathBuf>,
     /// Optional `#349` cache budget overrides applied immediately on open.
     pub cache_budgets: Option<WorkspaceCacheBudgets>,
+    /// Optional `#381` cache sharing mode override (`adaptive` vs `static`) applied on open.
+    pub cache_mode: Option<WorkspaceCacheMode>,
     /// Explicit unsafe witness flag (defaults to `false`; sandboxed).
     pub unsafe_unsandboxed_witnesses: bool,
     /// Per-repository scoped cache budget in bytes.
@@ -54,6 +56,7 @@ impl fmt::Debug for LocalOpenOptions {
             .field("read_only_review", &self.read_only_review)
             .field("key_home_override", &self.key_home_override)
             .field("cache_budgets", &self.cache_budgets)
+            .field("cache_mode", &self.cache_mode)
             .field(
                 "unsafe_unsandboxed_witnesses",
                 &self.unsafe_unsandboxed_witnesses,
@@ -72,6 +75,7 @@ impl Default for LocalOpenOptions {
             read_only_review: false,
             key_home_override: None,
             cache_budgets: None,
+            cache_mode: None,
             unsafe_unsandboxed_witnesses: false,
             scoped_cache_budget_bytes: DEFAULT_SCOPED_CACHE_BUDGET_BYTES,
             scoped_event_capacity: DEFAULT_SCOPED_EVENT_BUFFER_CAPACITY,
@@ -101,6 +105,12 @@ impl LocalOpenOptions {
         self
     }
 
+    /// Apply explicit `#381` cache sharing mode (`adaptive` vs `static`) on open.
+    pub const fn with_cache_mode(mut self, mode: WorkspaceCacheMode) -> Self {
+        self.cache_mode = Some(mode);
+        self
+    }
+
     /// Set the MCP profile applied when opening this workspace.
     pub const fn with_profile(mut self, profile: McpProfile) -> Self {
         self.profile = profile;
@@ -112,6 +122,7 @@ impl LocalOpenOptions {
 /// (strictly zero caller signing keys).
 pub struct LocalWorkspaceRuntime {
     workspace: Mutex<KetWorkspaceServer>,
+    cache_pool: Arc<WorkspaceCachePool>,
     store_key: String,
     store_root: PathBuf,
     source_dir: PathBuf,
@@ -133,6 +144,11 @@ impl LocalWorkspaceRuntime {
     /// Canonical `.ket/` store root directory.
     pub fn store_root(&self) -> &Path {
         &self.store_root
+    }
+
+    /// Per-workspace isolated [`WorkspaceCachePool`] owned by this runtime.
+    pub fn cache_pool(&self) -> Arc<WorkspaceCachePool> {
+        Arc::clone(&self.cache_pool)
     }
 
     /// Source directory associated with this workspace.
@@ -267,6 +283,9 @@ impl HostedRuntime for LocalWorkspaceRuntime {
         if let Some(budgets) = ctx.cache_budgets {
             ws.set_cache_budgets(budgets);
         }
+        if let Some(mode) = ctx.cache_mode {
+            ws.set_cache_mode(mode);
+        }
         ws.unsafe_unsandboxed_witnesses = ctx.unsafe_unsandboxed_witnesses;
         if ws.has_caller_signing_keys() {
             return Err(HostError::ActivationFailed {
@@ -284,8 +303,10 @@ impl HostedRuntime for LocalWorkspaceRuntime {
             fingerprint.workspace_id = Some(workspace_id.clone());
         }
 
+        let cache_pool = ws.cache_pool();
         Ok(Self {
             workspace: Mutex::new(ws),
+            cache_pool,
             store_key: store_id.as_key(),
             store_root: store_root.to_path_buf(),
             source_dir,
@@ -353,6 +374,19 @@ impl HostedRuntime for LocalWorkspaceRuntime {
 
     fn retire_standalone_idle_workers() -> usize {
         ket_workspace::worker_pool::retire_store_workers("standalone")
+    }
+
+    fn apply_aggregate_cache_cap(&self, cap_bytes: Option<usize>) -> u64 {
+        self.cache_pool.set_external_cap_bytes(cap_bytes)
+    }
+
+    fn reclaim_evictable_cache_bytes(&self, target_bytes: usize) -> u64 {
+        self.cache_pool.reclaim_bytes(target_bytes)
+    }
+
+    fn non_evictable_baseline_bytes(&self) -> u64 {
+        self.attributed_live_bytes()
+            .saturating_sub(self.cache_pool.summary().total_resident_bytes)
     }
 
     fn revoke_actor_runtime(&self, actor_id: &str) -> usize {

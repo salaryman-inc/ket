@@ -233,9 +233,12 @@ pub fn apply_sandbox_config(
     policy
 }
 
-/// Derive effective [`WorkspaceCacheBudgets`] honoring both `report` ceilings and per-cache env vars.
-pub(crate) fn cache_budgets_from_report(report: &EffectiveConfigReport) -> WorkspaceCacheBudgets {
-    let mut budgets = WorkspaceCacheBudgets::from_env();
+/// Derive effective [`ket_core::ResolvedWorkspaceCacheConfig`] honoring both `report`
+/// ceilings, `KET_WORKSPACE_CACHE_MODE`, and explicit per-cache env hard limits.
+pub(crate) fn cache_config_from_report(
+    report: &EffectiveConfigReport,
+) -> ket_core::ResolvedWorkspaceCacheConfig {
+    let mut resolved = WorkspaceCacheBudgets::from_env_resolved();
     if let Some(setting) = report.get("cache.totalBudgetBytes") {
         if setting.effective_scope != ConfigScope::Default {
             if let Some(total) = setting
@@ -243,18 +246,16 @@ pub(crate) fn cache_budgets_from_report(report: &EffectiveConfigReport) -> Works
                 .as_u64()
                 .and_then(|v| usize::try_from(v).ok())
             {
-                let mut scaled = WorkspaceCacheBudgets::from_total_memory_bytes(total);
-                scaled.verification_cache_bytes = budgets.verification_cache_bytes;
-                budgets = scaled;
+                resolved.apply_total_budget_bytes(total);
             }
         }
     }
     if let Some(setting) = report.get("cache.verificationBytes") {
         if setting.effective_scope != ConfigScope::Default {
             if let Some(ver) = setting.effective_value.as_u64() {
-                budgets.verification_cache_bytes = ver;
+                resolved.budgets.verification_cache_bytes = ver;
             }
         }
     }
-    budgets
+    resolved
 }

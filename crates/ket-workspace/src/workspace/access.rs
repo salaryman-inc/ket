@@ -106,9 +106,11 @@ impl VerifiedCertCache {
         let resident = (inner.entries.len() as u64).saturating_mul(entry_est);
         let budget = (inner.max_entries as u64).saturating_mul(entry_est);
         let total = inner.hits.saturating_add(inner.misses);
-        ket_core::CacheMetricsSnapshot {
+        let mut snap = ket_core::CacheMetricsSnapshot {
             name: "verified_certs".into(),
             budget_bytes: budget,
+            baseline_budget_bytes: budget,
+            hard_limit_bytes: Some(budget),
             resident_bytes: resident,
             pinned_resident_bytes: 0,
             pinned_evicted_bytes: 0,
@@ -132,7 +134,10 @@ impl VerifiedCertCache {
             reload_bytes: 0,
             reload_us_sum: 0,
             invalidations: inner.invalidations,
-        }
+            ..ket_core::CacheMetricsSnapshot::default()
+        };
+        snap.recompute_pressure();
+        snap
     }
 
     fn get(
