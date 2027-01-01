@@ -724,17 +724,15 @@ pub fn compute_exact_warmup_input_digest(
     hex::encode(h.finalize())
 }
 
+#[cfg(target_os = "linux")]
 fn current_thread_cpu_ns() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let content = fs::read_to_string("/proc/thread-self/schedstat").ok()?;
-        let exec_ns = content.split_whitespace().next()?.parse::<u64>().ok()?;
-        Some(exec_ns)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    let content = fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    content.split_whitespace().next()?.parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn current_thread_cpu_ns() -> Option<u64> {
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
