@@ -565,6 +565,10 @@ impl ServiceIpcHandler for MultiStoreHarness {
                 events,
                 next_cursor_token: next_cursor.encode_token()?,
                 next_cursor,
+                has_more: false,
+                truncated: false,
+                earliest_available_seq: slot.replay.earliest_available_seq(),
+                latest_seq: slot.replay.latest_seq(),
             }),
             CursorResumeDecision::ResetRequired {
                 reason,
@@ -1962,6 +1966,9 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
         request: resume_bound,
         cursor_token: cursor_token.clone(),
         module_filter: None,
+        filter: None,
+        max_events: None,
+        max_bytes: None,
     };
     let resumed = client_v1
         .resume_subscription(&resume_req, clock.as_ref())
@@ -2000,6 +2007,9 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
         request: wrong_ws_bound,
         cursor_token: cursor_token.clone(),
         module_filter: None,
+        filter: None,
+        max_events: None,
+        max_bytes: None,
     };
     assert_eq!(
         client_v1
@@ -2029,6 +2039,9 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
         request: tampered_bound,
         cursor_token: tampered_token,
         module_filter: None,
+        filter: None,
+        max_events: None,
+        max_bytes: None,
     };
     assert_eq!(
         client_v1
@@ -2133,6 +2146,9 @@ fn bound_subscription_cursors_resume_reject_confusion_and_roll_over_on_409_upgra
         request: upgrade_resume_bound,
         cursor_token,
         module_filter: None,
+        filter: None,
+        max_events: None,
+        max_bytes: None,
     };
     let rollover = client_v2
         .resume_subscription(&upgrade_resume, clock.as_ref())
@@ -2450,6 +2466,9 @@ fn incompatible_http_handshake_and_cursor_eviction_and_scope_change_fail_or_rese
         request: evicted_bound,
         cursor_token: evicted_token,
         module_filter: None,
+        filter: None,
+        max_events: None,
+        max_bytes: None,
     };
     let evicted_resp = client
         .resume_subscription(&evicted_req, clock.as_ref())
@@ -2491,6 +2510,9 @@ fn incompatible_http_handshake_and_cursor_eviction_and_scope_change_fail_or_rese
         request: narrowed_bound,
         cursor_token: recent_token,
         module_filter: Some("src/narrow/*".to_owned()),
+        filter: None,
+        max_events: None,
+        max_bytes: None,
     };
     let narrowed_resp = client
         .resume_subscription(&narrowed_req, clock.as_ref())
@@ -2725,6 +2747,9 @@ fn rejects_forbidden_host_origin_headers_stale_epoch_and_revoked_agent_cursor_re
         request: revoked_resume_bound,
         cursor_token,
         module_filter: Some("src/app/*".to_owned()),
+        filter: None,
+        max_events: None,
+        max_bytes: None,
     };
     let revoked_resume_err = agent_client_v2
         .resume_subscription(&revoked_resume, clock.as_ref())
@@ -2865,6 +2890,9 @@ fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_unde
         request: base_agent_bound.clone(),
         cursor_token: cursor_one.clone(),
         module_filter: Some("src/app/*".to_owned()),
+        filter: None,
+        max_events: None,
+        max_bytes: None,
         credential: dispatch_cred,
     };
     assert_eq!(
@@ -2900,6 +2928,9 @@ fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_unde
         request: base_agent_bound.clone(),
         cursor_token: cursor_one.clone(),
         module_filter: Some("src/app/*".to_owned()),
+        filter: None,
+        max_events: None,
+        max_bytes: None,
         credential: reconcile_cred.clone(),
     };
     assert_eq!(
@@ -2991,6 +3022,9 @@ fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_unde
         request: base_agent_bound.clone(),
         cursor_token: cursor_two,
         module_filter: Some("src/app/*".to_owned()),
+        filter: None,
+        max_events: None,
+        max_bytes: None,
         credential: resume_cred.clone(),
     };
     assert_eq!(
@@ -3004,6 +3038,9 @@ fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_unde
         request: base_agent_bound.clone(),
         cursor_token: cursor_one.clone(),
         module_filter: Some("src/app/sub/*".to_owned()),
+        filter: None,
+        max_events: None,
+        max_bytes: None,
         credential: resume_cred,
     };
     assert_eq!(
@@ -3086,6 +3123,9 @@ fn caller_proofs_bind_endpoint_route_and_all_outer_semantic_parameters_even_unde
         request: human_bound,
         cursor_token: cursor_one,
         module_filter: None,
+        filter: None,
+        max_events: None,
+        max_bytes: None,
         credential: human_dispatch_cred,
     };
     assert_eq!(

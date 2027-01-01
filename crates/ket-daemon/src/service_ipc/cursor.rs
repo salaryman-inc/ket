@@ -8,6 +8,7 @@
 
 use super::auth::validate_hex_token;
 use super::routing::{validate_caller_id, validate_workspace_id};
+use crate::workspace::valid_goal_id;
 use crate::{WorkspaceError, WorkspaceResult};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
 use base64::Engine as _;
@@ -16,12 +17,272 @@ use ket_crypto::{canonical_domain_payload, fast_sha256};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeSet;
 
 /// Wire schema version for [`BoundSubscriptionCursor`].
 pub const SUBSCRIPTION_CURSOR_SCHEMA_VERSION: u32 = 1;
 
+/// Maximum number of target entries permitted in any single [`SubscriptionFilter`] list.
+pub const MAX_SUBSCRIPTION_FILTER_ITEMS: usize = 64;
+
+/// Maximum character length permitted for any single [`SubscriptionFilter`] string entry.
+pub const MAX_SUBSCRIPTION_FILTER_PATTERN_LEN: usize = 256;
+
 const CURSOR_TOKEN_PREFIX: &str = "ket-cur-v1.";
 const CURSOR_MAC_DOMAIN: &[u8] = b"ket-ipc-cursor-v1:";
+
+/// High-level semantic event categories exposed through scoped local-service subscriptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticEventCategory {
+    /// Committed symbol additions, modifications, renames, moves, or removals (`symbol.*`).
+    Symbol,
+    /// Committed semantic graph edge, external import, or dependency manifest changes (`dependency.*`).
+    Dependency,
+    /// Committed finality transitions, witness/probe verifications, quarantines, and attestations.
+    Verification,
+    /// Committed proposal lifecycle updates (`proposal.*`).
+    Proposal,
+    /// Registered lens baseline drift transitions (`lens.drift`).
+    LensDrift,
+    /// Committed workspace Frontier advances and pending patch changes (`frontier.*`).
+    Frontier,
+    /// Superposition open/update/resolve/escalation transitions (`superposition.*`).
+    Superposition,
+    /// Goal metadata or policy transitions (`goal.*`).
+    Goal,
+    /// Track metadata or topology transitions (`track.*`, `tracks`).
+    Track,
+    /// Signed release creation or withdrawal (`release.*`).
+    Release,
+    /// Authorized security, excision, and access-policy change signals (`security.*`, `crl.*`).
+    Security,
+}
+
+impl SemanticEventCategory {
+    /// Return the canonical `snake_case` identifier for this semantic event category.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Symbol => "symbol",
+            Self::Dependency => "dependency",
+            Self::Verification => "verification",
+            Self::Proposal => "proposal",
+            Self::LensDrift => "lens_drift",
+            Self::Frontier => "frontier",
+            Self::Superposition => "superposition",
+            Self::Goal => "goal",
+            Self::Track => "track",
+            Self::Release => "release",
+            Self::Security => "security",
+        }
+    }
+
+    /// Derive the primary [`SemanticEventCategory`] for a canonical dot-separated event type.
+    pub fn from_event_type(event_type: &str) -> Option<Self> {
+        match event_type {
+            t if t.starts_with("symbol.") => Some(Self::Symbol),
+            t if t.starts_with("dependency.") => Some(Self::Dependency),
+            t if t.starts_with("verification.")
+                || t.starts_with("finality.")
+                || t.starts_with("attestation.")
+                || t == "proposal.verification" =>
+            {
+                Some(Self::Verification)
+            }
+            t if t.starts_with("proposal.") => Some(Self::Proposal),
+            t if t.starts_with("lens.") => Some(Self::LensDrift),
+            t if t.starts_with("frontier.") => Some(Self::Frontier),
+            t if t.starts_with("superposition.") || t == "superposition_escalated" => {
+                Some(Self::Superposition)
+            }
+            t if t.starts_with("goal.") => Some(Self::Goal),
+            t if t.starts_with("track.") || t == "tracks" => Some(Self::Track),
+            t if t.starts_with("release.") => Some(Self::Release),
+            t if t.starts_with("security.") || t.starts_with("crl.") => Some(Self::Security),
+            _ => None,
+        }
+    }
+
+    /// Return `true` when `event_type` belongs to this semantic event category.
+    ///
+    /// Note that `proposal.verification` matches both [`Self::Verification`] and
+    /// [`Self::Proposal`] so subscribers watching either verification or proposal events observe it.
+    pub fn matches_event_type(self, event_type: &str) -> bool {
+        if event_type == "proposal.verification" {
+            return matches!(self, Self::Verification | Self::Proposal);
+        }
+        Self::from_event_type(event_type) == Some(self)
+    }
+}
+
+/// Scoped filter selecting authorized semantic events on a per-user service subscription.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionFilter {
+    /// Optional module path or glob pattern (compatible with legacy `moduleFilter`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    /// Optional set of module path patterns (matches if any pattern matches).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub modules: BTreeSet<String>,
+    /// Optional set of symbol aliases (`module::name` or `name`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub symbols: BTreeSet<String>,
+    /// Optional set of semantic node IDs.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub node_ids: BTreeSet<String>,
+    /// Optional Goal ID filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    /// Optional Track name filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
+    /// Optional opaque lens identifier (`lens_<hex>`) for scoped lens drift events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_id: Option<String>,
+    /// Optional semantic event categories to include (empty means all authorized categories).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub categories: BTreeSet<SemanticEventCategory>,
+    /// Optional exact event type names or glob patterns (for example `"proposal.*"`, `"lens.drift"`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub event_types: BTreeSet<String>,
+}
+
+fn validate_filter_token(field: &str, value: &str) -> WorkspaceResult<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SUBSCRIPTION_FILTER_PATTERN_LEN
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains("..")
+    {
+        return Err(WorkspaceError::invalid_invocation(format!(
+            "Invalid subscription filter field '{field}'"
+        ))
+        .with_details(json!({
+            "kind": "invalid_subscription_filter",
+            "field": field,
+        })));
+    }
+    Ok(())
+}
+
+impl SubscriptionFilter {
+    /// Merge an optional [`SubscriptionFilter`] with the legacy `module_filter` parameter.
+    pub fn effective_with_legacy_module(
+        filter: Option<&Self>,
+        module_filter: Option<&str>,
+    ) -> Self {
+        let mut out = filter.cloned().unwrap_or_default();
+        if let Some(legacy) = module_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            if out.module.is_none() {
+                out.module = Some(legacy.to_owned());
+            } else if out.module.as_deref() != Some(legacy) {
+                out.modules.insert(legacy.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Return `true` when no filter constraints are configured.
+    pub const fn is_empty(&self) -> bool {
+        self.module.is_none()
+            && self.modules.is_empty()
+            && self.symbols.is_empty()
+            && self.node_ids.is_empty()
+            && self.goal_id.is_none()
+            && self.track.is_none()
+            && self.lens_id.is_none()
+            && self.categories.is_empty()
+            && self.event_types.is_empty()
+    }
+
+    /// Return `true` when this filter contains only the optional legacy `module` field.
+    pub const fn is_legacy_module_only(&self) -> bool {
+        self.modules.is_empty()
+            && self.symbols.is_empty()
+            && self.node_ids.is_empty()
+            && self.goal_id.is_none()
+            && self.track.is_none()
+            && self.lens_id.is_none()
+            && self.categories.is_empty()
+            && self.event_types.is_empty()
+    }
+
+    /// Return all module patterns configured on this filter (combining `module` and `modules`).
+    pub fn all_module_patterns(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(ref m) = self.module {
+            out.push(m.as_str());
+        }
+        for m in &self.modules {
+            if !out.contains(&m.as_str()) {
+                out.push(m.as_str());
+            }
+        }
+        out
+    }
+
+    /// Validate structural bounds and token syntax fail-closed.
+    pub fn validate(&self) -> WorkspaceResult<()> {
+        if let Some(ref m) = self.module {
+            validate_filter_token("module", m)?;
+        }
+        if let Some(ref gid) = self.goal_id {
+            validate_filter_token("goalId", gid)?;
+            if !valid_goal_id(gid.trim()) {
+                return Err(WorkspaceError::invalid_invocation(format!(
+                    "Invalid subscription filter goalId '{gid}'"
+                )));
+            }
+        }
+        if let Some(ref track) = self.track {
+            validate_filter_token("track", track)?;
+        }
+        if let Some(ref lens_id) = self.lens_id {
+            validate_filter_token("lensId", lens_id)?;
+            if lens_id.contains('/') || lens_id.contains('\\') {
+                return Err(WorkspaceError::invalid_invocation(
+                    "Subscription filter lensId must be an opaque lens identifier, not a filesystem path",
+                ));
+            }
+        }
+        for (field, set) in [
+            ("modules", &self.modules),
+            ("symbols", &self.symbols),
+            ("nodeIds", &self.node_ids),
+            ("eventTypes", &self.event_types),
+        ] {
+            if set.len() > MAX_SUBSCRIPTION_FILTER_ITEMS {
+                return Err(WorkspaceError::invalid_invocation(format!(
+                    "Subscription filter '{field}' exceeds max {MAX_SUBSCRIPTION_FILTER_ITEMS} entries"
+                )));
+            }
+            for item in set {
+                validate_filter_token(field, item)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Return `true` when `event_type` matches this filter's `categories` and `event_types` rules.
+    pub fn matches_event_type(&self, event_type: &str) -> bool {
+        if !self.categories.is_empty()
+            && !self
+                .categories
+                .iter()
+                .any(|cat| cat.matches_event_type(event_type))
+        {
+            return false;
+        }
+        if !self.event_types.is_empty() {
+            let patterns: Vec<String> = self.event_types.iter().cloned().collect();
+            if !ket_crypto::allows_pattern(&patterns, event_type) {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 /// Compute a deterministic SHA-256 scope digest binding subscription filters and effective
 /// agent policy fingerprint so capability changes trigger clean re-snapshotting on reconnect.
@@ -43,6 +304,36 @@ pub fn compute_subscription_scope_digest(
         input.extend_from_slice(filter.as_bytes());
     }
     hex::encode(fast_sha256(&input))
+}
+
+/// Compute a deterministic SHA-256 scope digest binding a full [`SubscriptionFilter`] and
+/// effective caller policy fingerprint.
+///
+/// Produces the exact same digest as [`compute_subscription_scope_digest`] whenever `filter`
+/// contains at most a legacy `module` filter.
+pub fn compute_subscription_scope_digest_for_filter(
+    workspace_id: &str,
+    actor_id: &str,
+    policy_fingerprint: &str,
+    filter: &SubscriptionFilter,
+) -> WorkspaceResult<String> {
+    if filter.is_legacy_module_only() {
+        return Ok(compute_subscription_scope_digest(
+            workspace_id,
+            actor_id,
+            policy_fingerprint,
+            filter.module.as_deref(),
+        ));
+    }
+    let body = json!({
+        "workspaceId": workspace_id,
+        "actorId": actor_id,
+        "policyFingerprint": policy_fingerprint,
+        "filter": filter,
+    });
+    let canonical = canonical_domain_payload(b"ket-ipc-sub-scope-v2:", &body)
+        .map_err(WorkspaceError::integrity_error)?;
+    Ok(hex::encode(fast_sha256(&canonical)))
 }
 
 /// Cryptographically integrity-tagged cursor binding an event subscription to its store,
@@ -213,6 +504,8 @@ pub enum CursorResetReason {
     },
     /// Subscriber's effective capability policy or filter scope changed since the cursor was issued.
     ScopeChanged,
+    /// Workspace history was rewritten by actor or probe excision; subscriber must reconcile cleanly.
+    HistoryExcised,
 }
 
 /// Result of validating a [`BoundSubscriptionCursor`] and planning resumption against a replay buffer.

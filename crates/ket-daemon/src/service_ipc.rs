@@ -39,12 +39,15 @@ pub mod routing;
 pub mod transport;
 
 pub use agent_auth::{
-    canonical_reconcile_proof_body, canonical_resume_proof_body, sign_dispatch_agent_credential,
+    canonical_reconcile_proof_body, canonical_resume_proof_body,
+    canonical_resume_proof_body_with_options, sign_dispatch_agent_credential,
     sign_dispatch_human_credential, sign_reconcile_agent_credential,
-    sign_reconcile_human_credential, sign_resume_agent_credential, sign_resume_human_credential,
-    AgentAccessRequest, AgentAuthorizer, AgentCredentialPresentation, AgentOperation,
-    CallerCredential, CallerProofRoute, HumanProofOfPossession, ServerOperationPolicy,
-    VerifiedAgentAuthority, VerifiedCallerAuthority, VerifiedHumanAuthority,
+    sign_reconcile_human_credential, sign_resume_agent_credential,
+    sign_resume_agent_credential_with_options, sign_resume_human_credential,
+    sign_resume_human_credential_with_options, AgentAccessRequest, AgentAuthorizer,
+    AgentCredentialPresentation, AgentOperation, CallerCredential, CallerProofRoute,
+    HumanProofOfPossession, ServerOperationPolicy, VerifiedAgentAuthority, VerifiedCallerAuthority,
+    VerifiedHumanAuthority,
 };
 pub use auth::{
     accept_handshake, build_handshake_request, discover_service_descriptor,
@@ -58,9 +61,10 @@ pub use auth::{
     SERVICE_DESCRIPTOR_FILE, SERVICE_DESCRIPTOR_LOCK_FILE, SERVICE_DESCRIPTOR_SCHEMA_VERSION,
 };
 pub use cursor::{
-    compute_subscription_scope_digest, plan_bound_cursor_resume, BoundSubscriptionCursor,
-    CursorResetReason, CursorResumeContext, CursorResumeDecision,
-    SUBSCRIPTION_CURSOR_SCHEMA_VERSION,
+    compute_subscription_scope_digest, compute_subscription_scope_digest_for_filter,
+    plan_bound_cursor_resume, BoundSubscriptionCursor, CursorResetReason, CursorResumeContext,
+    CursorResumeDecision, SemanticEventCategory, SubscriptionFilter, MAX_SUBSCRIPTION_FILTER_ITEMS,
+    MAX_SUBSCRIPTION_FILTER_PATTERN_LEN, SUBSCRIPTION_CURSOR_SCHEMA_VERSION,
 };
 pub use fencing::{
     wait_until_ready, BackendSelection, BoundedWaitPolicy, DrainReason, OwnershipCoordinator,

@@ -1,0 +1,2868 @@
+//! Durable per-store committed-state semantic event journal, scoped filtering, live
+//! permission redaction, and bounded backpressure replay for the optional per-user service (`#415`).
+//!
+//! All committed workspace transitions—symbols, dependencies, verifications, proposals,
+//! superpositions, goals, releases, security/excision changes, and registered lens drift—flow
+//! through one strictly ordered per-store journal (`.ket/service-events.json`, Level 4 leaf lock
+//! `.ket/service-events.lock`) mirrored into the store's MCP [`EventHub`] with identical
+//! `streamEpoch`, monotonic `seq`, and stable `eventId` values.
+
+use super::paths::refuse_symlink;
+use crate::server::{EventHub, EventRecord, EventScopeMetadata, LifecycleClock, Snapshot};
+use crate::service_ipc::{
+    compute_subscription_scope_digest_for_filter, plan_bound_cursor_resume, BoundSubscriptionCursor,
+    CursorResetReason, CursorResumeContext, CursorResumeDecision, ResumeSubscriptionResponse,
+    SemanticEventCategory, SubscriptionFilter, VerifiedCallerAuthority,
+};
+use crate::workspace::{
+    classify_node_read_access, compute_lens_drift, effective_file_path, finality_events,
+    load_lens_registry, valid_goal_id, KetWorkspaceServer, LensDriftReport, LensDriftState,
+    LocalLensManifest, NodeReadAccess,
+};
+use crate::{WorkspaceError, WorkspaceResult};
+use ket_core::{
+    event_types, EdgeKind, EventReplayBuffer, FrontierId, KetEvent, NodeId, SemanticGraph,
+    SemanticNode, KET_EVENT_SCHEMA_VERSION,
+};
+use ket_crypto::persistence::write_private;
+use ket_crypto::{allows_pattern, fast_sha256, CapabilityPolicy, CertScope};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+/// Schema version for `.ket/service-events.json`.
+pub const SERVICE_EVENTS_SCHEMA_VERSION: u32 = 1;
+
+/// Default bounded maximum number of events delivered in one `/v1/subscriptions/resume` batch.
+pub const DEFAULT_RESUME_MAX_EVENTS: usize = 64;
+
+/// Hard upper bound on `maxEvents` accepted by `/v1/subscriptions/resume`.
+pub const MAX_RESUME_MAX_EVENTS: usize = 256;
+
+/// Default bounded serialized byte budget for one `/v1/subscriptions/resume` batch.
+pub const DEFAULT_RESUME_MAX_BYTES: usize = 65_536;
+
+/// Minimum serialized byte budget accepted by `/v1/subscriptions/resume`.
+pub const MIN_RESUME_MAX_BYTES: usize = 512;
+
+/// Hard upper bound on `maxBytes` accepted by `/v1/subscriptions/resume`.
+pub const MAX_RESUME_MAX_BYTES: usize = 512_000;
+
+const SERVICE_EVENTS_FILE: &str = "service-events.json";
+const SERVICE_EVENTS_LOCK: &str = "service-events.lock";
+const LENS_MANIFEST_REL: &str = ".ket-lens/manifest.json";
+
+/// Compute a stable opaque lens identifier (`lens_<16 hex>`) that never leaks host paths.
+pub fn opaque_lens_id(workspace_id: &str, canonical_lens_path: &Path) -> String {
+    let mut input = Vec::new();
+    input.extend_from_slice(b"ket-lens-id-v1:");
+    input.extend_from_slice(workspace_id.as_bytes());
+    input.push(0);
+    input.extend_from_slice(canonical_lens_path.to_string_lossy().as_bytes());
+    let digest = fast_sha256(&input);
+    format!("lens_{}", hex::encode(&digest[..8]))
+}
+
+/// Persisted snapshot of one registered lens's drift state (free of filesystem paths or key paths).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LensDriftSnapshot {
+    pub lens_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tracks: Vec<String>,
+    pub report: LensDriftReport,
+}
+
+/// Per-node access classification metadata stored on events so confidentiality and opaque rules
+/// remain enforced even after a workspace unloads or a node is later removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredNodeAccess {
+    pub node_id: String,
+    pub symbol: String,
+    pub module: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidentiality_scope: Option<String>,
+    #[serde(default)]
+    pub is_opaque: bool,
+    #[serde(default)]
+    pub is_secret: bool,
+    #[serde(default)]
+    pub is_confidential: bool,
+}
+
+impl StoredNodeAccess {
+    fn from_node(node: &SemanticNode) -> Self {
+        let confidentiality_scope = node.confidentiality_scope().map(str::to_owned).or_else(|| {
+            node.secret_metadata
+                .as_ref()
+                .map(|m| m.scope_id.clone())
+        });
+        Self {
+            node_id: node.id.clone(),
+            symbol: format!("{}::{}", node.module, node.name),
+            module: node.module.to_string(),
+            confidentiality_scope,
+            is_opaque: node.is_opaque_scope(),
+            is_secret: node.kind.is_secret(),
+            is_confidential: node.is_confidential(),
+        }
+    }
+
+    fn permitted_for(&self, policy: &CapabilityPolicy, cert_scope: Option<&CertScope>) -> bool {
+        if !module_readable_by_caller(policy, cert_scope, &self.module) {
+            return false;
+        }
+        if self.is_opaque || self.is_secret {
+            if let Some(ref scope_id) = self.confidentiality_scope {
+                return policy.allows_secret_scope(scope_id);
+            }
+            return false;
+        }
+        true
+    }
+}
+
+/// Structured committed symbol change item stored in `symbol.changed` events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredSymbolChange {
+    pub change_kind: String,
+    pub access: StoredNodeAccess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_module: Option<String>,
+    #[serde(default)]
+    pub signature_changed: bool,
+    #[serde(default)]
+    pub contract_changed: bool,
+}
+
+/// Structured committed dependency change item stored in `dependency.changed` events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredDependencyChange {
+    pub change_kind: String,
+    pub edge_kind: String,
+    pub from: StoredNodeAccess,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<StoredNodeAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_specifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_clause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_name: Option<String>,
+}
+
+/// Serializable per-event scope metadata persisted alongside each [`StoredSemanticEvent`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredEventScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_frontier: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub changed_node_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_node_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub touched_symbols: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub touched_modules: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub touched_tracks: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub touched_goal_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub touched_proposals: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub touched_patch_ids: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_owner_actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lens_allowed_modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lens_allowed_tracks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_access: Vec<StoredNodeAccess>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_changes: Vec<StoredSymbolChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependency_changes: Vec<StoredDependencyChange>,
+    #[serde(default)]
+    pub history_rewritten: bool,
+    #[serde(default)]
+    pub access_changed: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub confidentiality_touched_modules: BTreeSet<String>,
+    #[serde(default)]
+    pub global_crl_or_policy_change: bool,
+}
+
+/// Durably persisted committed semantic event record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredSemanticEvent {
+    pub schema_version: u32,
+    pub seq: u64,
+    pub event_id: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub category: SemanticEventCategory,
+    pub workspace_id: String,
+    pub timestamp_unix_secs: u64,
+    pub frontier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merkle_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    pub payload: Value,
+    #[serde(default)]
+    pub scope: StoredEventScope,
+}
+
+impl StoredSemanticEvent {
+    /// Convert into an [`EventRecord`] for the unified MCP [`EventHub`].
+    pub(crate) fn to_event_record(&self) -> EventRecord {
+        let mut event = KetEvent {
+            schema_version: self.schema_version,
+            seq: self.seq,
+            event_id: self.event_id.clone(),
+            event_type: self.event_type.clone(),
+            timestamp_unix_secs: self.timestamp_unix_secs,
+            tenant: self.workspace_id.clone(),
+            actor_id: self.actor_id.clone(),
+            goal_id: self.goal_id.clone(),
+            session_id: None,
+            metadata: BTreeMap::new(),
+            payload: self.payload.clone(),
+        };
+        if event.schema_version == 0 {
+            event.schema_version = KET_EVENT_SCHEMA_VERSION;
+        }
+        let mut touched_lens_ids = BTreeSet::new();
+        if let Some(ref lid) = self.scope.lens_id {
+            touched_lens_ids.insert(lid.clone());
+        }
+        EventRecord {
+            event,
+            scope: EventScopeMetadata {
+                frontier: self.frontier.clone(),
+                previous_frontier: self.scope.previous_frontier.clone(),
+                changed_node_ids: self.scope.changed_node_ids.clone(),
+                removed_node_ids: self.scope.removed_node_ids.clone(),
+                touched_symbols: self.scope.touched_symbols.clone(),
+                touched_modules: self.scope.touched_modules.clone(),
+                touched_tracks: self.scope.touched_tracks.clone(),
+                touched_goal_ids: self.scope.touched_goal_ids.clone(),
+                touched_proposals: self.scope.touched_proposals.clone(),
+                touched_patch_ids: self.scope.touched_patch_ids.clone(),
+                touched_lens_ids,
+                history_rewritten: self.scope.history_rewritten,
+                access_changed: self.scope.access_changed,
+            },
+        }
+    }
+}
+
+/// Durable on-disk bounded event log state persisted at `<store_root>/.ket/service-events.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableEventLogState {
+    pub schema_version: u32,
+    pub workspace_id: String,
+    pub stream_epoch: String,
+    pub latest_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observed_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observed_frontier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observed_merkle_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_authority_fingerprint: Option<String>,
+    #[serde(default)]
+    pub last_excised_count: usize,
+    #[serde(default)]
+    pub last_lens_drifts: BTreeMap<String, LensDriftSnapshot>,
+    pub capacity: usize,
+    #[serde(default)]
+    pub events: Vec<StoredSemanticEvent>,
+}
+
+/// Read-only committed workspace capture acquired under Level 3 `.ket/lock` and released
+/// before acquiring Level 4 `.ket/service-events.lock`.
+pub(crate) struct CommittedWorkspaceCapture {
+    pub(crate) snapshot: Snapshot,
+    pub(crate) lens_drifts: BTreeMap<String, LensDriftSnapshot>,
+}
+
+/// Capture an immutable [`Snapshot`] and read-only registered lens drift snapshots under `.ket/lock`.
+pub(crate) fn capture_committed_workspace(
+    ws: &mut KetWorkspaceServer,
+) -> WorkspaceResult<CommittedWorkspaceCapture> {
+    let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
+    let snapshot = Snapshot::capture(ws).map_err(WorkspaceError::from_legacy_message)?;
+    let lens_drifts = capture_lens_drift_snapshots(ws);
+    Ok(CommittedWorkspaceCapture {
+        snapshot,
+        lens_drifts,
+    })
+}
+
+fn capture_lens_drift_snapshots(ws: &KetWorkspaceServer) -> BTreeMap<String, LensDriftSnapshot> {
+    let mut out = BTreeMap::new();
+    let Ok(registry) = load_lens_registry(&ws.store_root) else {
+        return out;
+    };
+    let workspace_id = ws.workspace_id();
+    let local_frontier = ws.repo.frontier_id();
+    for entry in registry.lenses {
+        let manifest_path = entry.path.join(LENS_MANIFEST_REL);
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let Ok(manifest) = LocalLensManifest::load(&entry.path) else {
+            continue;
+        };
+        let excision_predates_base = !ws.excised_patch_ids.is_empty()
+            && !ws.repo.frontier_snapshots.contains_key(&manifest.base_frontier)
+            && !ws.repo.frontier_tips.contains_key(&manifest.base_frontier);
+        let report = compute_lens_drift(&manifest, &local_frontier, excision_predates_base);
+        let lens_id = opaque_lens_id(&workspace_id, &entry.path);
+        let actor_id = manifest.actor_id.or(entry.actor_id);
+        let goal_id = manifest.goal_id.or(entry.goal_id);
+        out.insert(
+            lens_id.clone(),
+            LensDriftSnapshot {
+                lens_id,
+                actor_id,
+                goal_id,
+                allowed_modules: entry.allowed_modules,
+                allowed_tracks: entry.allowed_tracks,
+                report,
+            },
+        );
+    }
+    out
+}
+
+fn acquire_event_journal_lock(store_root: &Path) -> WorkspaceResult<File> {
+    let ket_dir = store_root.join(".ket");
+    fs::create_dir_all(&ket_dir)
+        .map_err(|e| WorkspaceError::from_io_error("Create .ket directory for service events", &e))?;
+    let lock_path = ket_dir.join(SERVICE_EVENTS_LOCK);
+    refuse_symlink(&lock_path)?;
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| WorkspaceError::from_io_error("Open .ket/service-events.lock", &e))?;
+    file.lock()
+        .map_err(|e| WorkspaceError::from_io_error("Lock .ket/service-events.lock", &e))?;
+    Ok(file)
+}
+
+fn event_journal_path(store_root: &Path) -> PathBuf {
+    store_root.join(".ket").join(SERVICE_EVENTS_FILE)
+}
+
+/// Unified per-store durable event journal and synchronized MCP [`EventHub`].
+pub(crate) struct StoreEventStream {
+    store_root: PathBuf,
+    workspace_id: String,
+    stream_epoch: String,
+    capacity: usize,
+    buffer: EventReplayBuffer<StoredSemanticEvent>,
+    event_hub: EventHub,
+    last_snapshot: Option<Snapshot>,
+    last_observed_revision: Option<String>,
+    last_observed_frontier: Option<String>,
+    last_observed_merkle_root: Option<String>,
+    last_authority_fingerprint: Option<String>,
+    last_excised_count: usize,
+    last_lens_drifts: BTreeMap<String, LensDriftSnapshot>,
+}
+
+impl StoreEventStream {
+    /// Load durable per-store event journal state from `<store_root>/.ket/service-events.json`
+    /// or initialize a fresh stream if none exists yet.
+    pub(crate) fn open_or_load(
+        store_root: &Path,
+        workspace_id: &str,
+        capacity: usize,
+    ) -> WorkspaceResult<Self> {
+        let cap = capacity.max(1);
+        let _lock = acquire_event_journal_lock(store_root)?;
+        let path = event_journal_path(store_root);
+        refuse_symlink(&path)?;
+
+        if path.is_file() {
+            let bytes = fs::read(&path)
+                .map_err(|e| WorkspaceError::from_io_error("Read .ket/service-events.json", &e))?;
+            if let Ok(state) = serde_json::from_slice::<DurableEventLogState>(&bytes) {
+                if state.schema_version == SERVICE_EVENTS_SCHEMA_VERSION
+                    && state.workspace_id == workspace_id
+                    && !state.stream_epoch.trim().is_empty()
+                {
+                    let persisted_pairs: Vec<(u64, StoredSemanticEvent)> =
+                        state.events.into_iter().map(|e| (e.seq, e)).collect();
+                    let buffer =
+                        EventReplayBuffer::from_persisted(cap, state.latest_seq, persisted_pairs);
+                    let hub_pairs: Vec<(u64, EventRecord)> = buffer
+                        .entries_snapshot()
+                        .into_iter()
+                        .map(|(seq, ev)| (seq, ev.to_event_record()))
+                        .collect();
+                    let event_hub = EventHub::from_persisted(
+                        workspace_id,
+                        state.stream_epoch.clone(),
+                        cap,
+                        buffer.latest_seq(),
+                        hub_pairs,
+                    );
+                    return Ok(Self {
+                        store_root: store_root.to_path_buf(),
+                        workspace_id: workspace_id.to_owned(),
+                        stream_epoch: state.stream_epoch,
+                        capacity: cap,
+                        buffer,
+                        event_hub,
+                        last_snapshot: None,
+                        last_observed_revision: state.last_observed_revision,
+                        last_observed_frontier: state.last_observed_frontier,
+                        last_observed_merkle_root: state.last_observed_merkle_root,
+                        last_authority_fingerprint: state.last_authority_fingerprint,
+                        last_excised_count: state.last_excised_count,
+                        last_lens_drifts: state.last_lens_drifts,
+                    });
+                }
+            }
+        }
+
+        let event_hub = EventHub::new(workspace_id, cap);
+        let stream_epoch = crate::service_ipc::random_hex(8)
+            .unwrap_or_else(|_| event_hub.stream_epoch().to_owned());
+        let synced_hub = EventHub::from_persisted(workspace_id, stream_epoch.clone(), cap, 0, Vec::new());
+        let stream = Self {
+            store_root: store_root.to_path_buf(),
+            workspace_id: workspace_id.to_owned(),
+            stream_epoch,
+            capacity: cap,
+            buffer: EventReplayBuffer::new(cap),
+            event_hub: synced_hub,
+            last_snapshot: None,
+            last_observed_revision: None,
+            last_observed_frontier: None,
+            last_observed_merkle_root: None,
+            last_authority_fingerprint: None,
+            last_excised_count: 0,
+            last_lens_drifts: BTreeMap::new(),
+        };
+        stream.persist_locked()?;
+        Ok(stream)
+    }
+
+    pub(crate) fn stream_epoch(&self) -> &str {
+        &self.stream_epoch
+    }
+
+    pub(crate) const fn event_hub(&self) -> &EventHub {
+        &self.event_hub
+    }
+
+    pub(crate) const fn buffer(&self) -> &EventReplayBuffer<StoredSemanticEvent> {
+        &self.buffer
+    }
+
+    pub(crate) fn cursor_window(&self) -> (String, u64, u64) {
+        (
+            self.stream_epoch.clone(),
+            self.buffer.earliest_available_seq(),
+            self.buffer.latest_seq(),
+        )
+    }
+
+    pub(crate) const fn has_baseline_snapshot(&self) -> bool {
+        self.last_snapshot.is_some()
+    }
+
+    pub(crate) const fn last_snapshot(&self) -> Option<&Snapshot> {
+        self.last_snapshot.as_ref()
+    }
+
+    fn persist_locked(&self) -> WorkspaceResult<()> {
+        let path = event_journal_path(&self.store_root);
+        refuse_symlink(&path)?;
+        let events: Vec<StoredSemanticEvent> = self
+            .buffer
+            .entries_snapshot()
+            .into_iter()
+            .map(|(_, ev)| ev)
+            .collect();
+        let state = DurableEventLogState {
+            schema_version: SERVICE_EVENTS_SCHEMA_VERSION,
+            workspace_id: self.workspace_id.clone(),
+            stream_epoch: self.stream_epoch.clone(),
+            latest_seq: self.buffer.latest_seq(),
+            last_observed_revision: self.last_observed_revision.clone(),
+            last_observed_frontier: self.last_observed_frontier.clone(),
+            last_observed_merkle_root: self.last_observed_merkle_root.clone(),
+            last_authority_fingerprint: self.last_authority_fingerprint.clone(),
+            last_excised_count: self.last_excised_count,
+            last_lens_drifts: self.last_lens_drifts.clone(),
+            capacity: self.capacity,
+            events,
+        };
+        let encoded = serde_json::to_vec(&state)
+            .map_err(|e| WorkspaceError::general(format!("Encode service-events.json: {e}")))?;
+        write_private(&path, &encoded, true).map_err(WorkspaceError::from_legacy_message)
+    }
+
+    fn append_event(&mut self, draft: DraftSemanticEvent, now_unix: u64) {
+        let workspace_id = self.workspace_id.clone();
+        let event_type = draft.event_type;
+        let category = draft.category;
+        let frontier = draft.frontier;
+        let merkle_root = draft.merkle_root;
+        let actor_id = draft.actor_id;
+        let goal_id = draft.goal_id;
+        let payload = draft.payload;
+        let scope = draft.scope;
+        let (_seq, stored) = self.buffer.push_with(|seq| {
+            let event_id = ket_core::generate_event_id(&workspace_id, seq, &event_type, now_unix);
+            StoredSemanticEvent {
+                schema_version: KET_EVENT_SCHEMA_VERSION,
+                seq,
+                event_id,
+                event_type,
+                category,
+                workspace_id,
+                timestamp_unix_secs: now_unix,
+                frontier,
+                merkle_root,
+                actor_id,
+                goal_id,
+                payload,
+                scope,
+            }
+        });
+        self.event_hub.push_persisted_record(stored.to_event_record());
+    }
+
+    /// Observe committed workspace state and emit strictly ordered semantic events for any
+    /// newly committed symbol, dependency, verification, proposal, superposition, goal, release,
+    /// security/excision, or lens drift transitions.
+    pub(crate) fn sync_committed_state(
+        &mut self,
+        capture: CommittedWorkspaceCapture,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<usize> {
+        let now_unix = clock.now_unix_secs();
+        let curr_merkle = capture.snapshot.graph.nodes.merkle_root_hex();
+        let mut drafts: Vec<DraftSemanticEvent> = Vec::new();
+        let mut state_changed = false;
+
+        if let Some(ref prev) = self.last_snapshot {
+            let prev_merkle = prev.graph.nodes.merkle_root_hex();
+            if prev.revision != capture.snapshot.revision
+                || prev_merkle != curr_merkle
+                || prev.authority_fingerprint != capture.snapshot.authority_fingerprint
+                || prev.excised != capture.snapshot.excised
+            {
+                derive_snapshot_diff_events(prev, &capture.snapshot, &mut drafts);
+                state_changed = true;
+            }
+        } else if let Some(ref prev_rev) = self.last_observed_revision {
+            if prev_rev != &capture.snapshot.revision
+                || self.last_observed_merkle_root.as_deref() != Some(curr_merkle.as_str())
+                || self.last_authority_fingerprint.as_deref()
+                    != Some(capture.snapshot.authority_fingerprint.as_str())
+                || self.last_excised_count != capture.snapshot.excised.len()
+            {
+                derive_reloaded_transition_events(
+                    self.last_observed_frontier.as_deref(),
+                    self.last_observed_merkle_root.as_deref(),
+                    self.last_authority_fingerprint.as_deref(),
+                    self.last_excised_count,
+                    &capture.snapshot,
+                    &mut drafts,
+                );
+                state_changed = true;
+            }
+        } else {
+            state_changed = true;
+        }
+
+        let lens_changed = derive_lens_drift_events(
+            &self.last_lens_drifts,
+            &capture.lens_drifts,
+            &capture.snapshot.frontier,
+            &curr_merkle,
+            &mut drafts,
+        );
+        if lens_changed {
+            state_changed = true;
+        }
+
+        let emitted = drafts.len();
+        if emitted > 0 || state_changed {
+            let _lock = acquire_event_journal_lock(&self.store_root)?;
+            for draft in drafts {
+                self.append_event(draft, now_unix);
+            }
+            self.last_observed_revision = Some(capture.snapshot.revision.clone());
+            self.last_observed_frontier = Some(capture.snapshot.frontier.clone());
+            self.last_observed_merkle_root = Some(curr_merkle);
+            self.last_authority_fingerprint = Some(capture.snapshot.authority_fingerprint.clone());
+            self.last_excised_count = capture.snapshot.excised.len();
+            self.last_lens_drifts = capture.lens_drifts;
+            self.persist_locked()?;
+        }
+        self.last_snapshot = Some(capture.snapshot);
+        Ok(emitted)
+    }
+}
+
+struct DraftSemanticEvent {
+    event_type: String,
+    category: SemanticEventCategory,
+    frontier: String,
+    merkle_root: Option<String>,
+    actor_id: Option<String>,
+    goal_id: Option<String>,
+    payload: Value,
+    scope: StoredEventScope,
+}
+
+fn is_dependency_manifest_name(file_path: &str) -> bool {
+    let base = Path::new(file_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_path);
+    matches!(
+        base,
+        "Cargo.toml"
+            | "Cargo.lock"
+            | "package.json"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "pyproject.toml"
+            | "requirements.txt"
+            | "poetry.lock"
+            | "uv.lock"
+            | "go.mod"
+            | "go.sum"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "Gemfile"
+            | "Gemfile.lock"
+    )
+}
+
+const fn edge_kind_str(kind: &EdgeKind) -> &'static str {
+    match kind {
+        EdgeKind::Calls => "calls",
+        EdgeKind::UsesType => "uses_type",
+        EdgeKind::Reads => "reads",
+        EdgeKind::Implements => "implements",
+        EdgeKind::UsesResource => "uses_resource",
+        EdgeKind::OrderedAfter => "ordered_after",
+        EdgeKind::EffectNet => "effect_net",
+        EdgeKind::EffectDb => "effect_db",
+        EdgeKind::EffectFs => "effect_fs",
+        EdgeKind::EffectEnv => "effect_env",
+        EdgeKind::References => "references",
+        EdgeKind::DerivedFrom => "derived_from",
+    }
+}
+
+fn index_nodes_into_scope(
+    curr: &Snapshot,
+    prev_graph: Option<&SemanticGraph>,
+    node_ids: impl IntoIterator<Item = NodeId>,
+    scope: &mut StoredEventScope,
+) {
+    let mut seen_access: BTreeSet<String> = scope
+        .node_access
+        .iter()
+        .map(|a| a.node_id.clone())
+        .collect();
+    for nid in node_ids {
+        let curr_node = curr.graph.get_node(&nid);
+        let prev_node = prev_graph.and_then(|g| g.get_node(&nid));
+        if let Some(node) = curr_node {
+            scope.changed_node_ids.insert(nid.clone());
+            scope.touched_modules.insert(node.module.to_string());
+            scope
+                .touched_symbols
+                .insert(format!("{}::{}", node.module, node.name));
+            scope.touched_symbols.insert(node.name.clone());
+            for old_name in &node.previous_names {
+                scope
+                    .touched_symbols
+                    .insert(format!("{}::{old_name}", node.module));
+                scope.touched_symbols.insert(old_name.clone());
+            }
+            if seen_access.insert(node.id.clone()) {
+                scope.node_access.push(StoredNodeAccess::from_node(node));
+            }
+        } else if prev_node.is_some() {
+            scope.removed_node_ids.insert(nid.clone());
+        }
+        if let Some(old) = prev_node {
+            scope.touched_modules.insert(old.module.to_string());
+            scope
+                .touched_symbols
+                .insert(format!("{}::{}", old.module, old.name));
+            scope.touched_symbols.insert(old.name.clone());
+            if seen_access.insert(old.id.clone()) {
+                scope.node_access.push(StoredNodeAccess::from_node(old));
+            }
+        }
+    }
+}
+
+fn index_patch_into_scope(
+    curr: &Snapshot,
+    prev: Option<&Snapshot>,
+    patch_id: &str,
+    scope: &mut StoredEventScope,
+) {
+    scope.touched_patch_ids.insert(patch_id.to_owned());
+    if let Some((_, tags)) = curr
+        .patch_meta
+        .get(patch_id)
+        .or_else(|| prev.and_then(|p| p.patch_meta.get(patch_id)))
+    {
+        if let Some(ref gid) = tags.goal_id {
+            scope.touched_goal_ids.insert(gid.clone());
+        }
+    }
+    let targets: Vec<NodeId> = curr
+        .patch_targets
+        .get(patch_id)
+        .or_else(|| prev.and_then(|p| p.patch_targets.get(patch_id)))
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    index_nodes_into_scope(curr, prev.map(|p| &p.graph), targets, scope);
+    let mut snaps: Vec<&Snapshot> = vec![curr];
+    if let Some(p) = prev {
+        snaps.push(p);
+    }
+    for snap in snaps {
+        if let Some(tracks) = snap.tracks["tracks"].as_array() {
+            for track in tracks {
+                let Some(name) = track["name"].as_str() else {
+                    continue;
+                };
+                if track["patchIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(patch_id)))
+                {
+                    scope.touched_tracks.insert(name.to_owned());
+                }
+            }
+        }
+        if let Some(proposals) = snap.tracks["proposals"].as_array() {
+            for prop in proposals {
+                if prop["patchIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(patch_id)))
+                {
+                    if let Some(slug) = prop["slug"].as_str() {
+                        scope.touched_proposals.insert(slug.to_owned());
+                    }
+                    if let Some(track) = prop["baseTrack"].as_str() {
+                        scope.touched_tracks.insert(track.to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn index_proposal_slug_into_scope(
+    curr: &Snapshot,
+    prev: Option<&Snapshot>,
+    slug: &str,
+    scope: &mut StoredEventScope,
+) {
+    scope.touched_proposals.insert(slug.to_owned());
+    let mut snaps: Vec<&Snapshot> = vec![curr];
+    if let Some(p) = prev {
+        snaps.push(p);
+    }
+    for snap in snaps {
+        if let Some(proposals) = snap.tracks["proposals"].as_array() {
+            for prop in proposals {
+                if prop["slug"].as_str() != Some(slug) {
+                    continue;
+                }
+                if let Some(track) = prop["baseTrack"].as_str() {
+                    scope.touched_tracks.insert(track.to_owned());
+                }
+                if let Some(patch_ids) = prop["patchIds"].as_array() {
+                    for pid in patch_ids.iter().filter_map(Value::as_str) {
+                        index_patch_into_scope(curr, prev, pid, scope);
+                    }
+                }
+            }
+        }
+        if let Some(goals) = snap.goals.as_array() {
+            for goal in goals {
+                if goal["proposalSlugs"]
+                    .as_array()
+                    .is_some_and(|slugs| slugs.iter().any(|s| s.as_str() == Some(slug)))
+                {
+                    if let Some(gid) = goal["goalId"].as_str() {
+                        scope.touched_goal_ids.insert(gid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn compute_symbol_and_dependency_diffs(
+    prev_graph: &SemanticGraph,
+    curr_graph: &SemanticGraph,
+    diff_node_ids: &BTreeSet<NodeId>,
+) -> (Vec<StoredSymbolChange>, Vec<StoredDependencyChange>) {
+    let mut symbol_changes = Vec::new();
+    let mut dep_changes = Vec::new();
+
+    for nid in diff_node_ids {
+        let prev_node = prev_graph.get_node(nid);
+        let curr_node = curr_graph.get_node(nid);
+
+        match (prev_node, curr_node) {
+            (None, Some(curr)) => {
+                let access = StoredNodeAccess::from_node(curr);
+                symbol_changes.push(StoredSymbolChange {
+                    change_kind: "added".to_owned(),
+                    access: access.clone(),
+                    previous_symbol: None,
+                    previous_module: None,
+                    signature_changed: true,
+                    contract_changed: true,
+                });
+                for edge in &curr.edges {
+                    let to_access = curr_graph
+                        .get_node(&edge.to)
+                        .or_else(|| prev_graph.get_node(&edge.to))
+                        .map(StoredNodeAccess::from_node);
+                    dep_changes.push(StoredDependencyChange {
+                        change_kind: "added".to_owned(),
+                        edge_kind: edge_kind_str(&edge.kind).to_owned(),
+                        from: access.clone(),
+                        to: to_access,
+                        external_specifier: if curr_graph.get_node(&edge.to).is_none() {
+                            Some(edge.to.to_string())
+                        } else {
+                            None
+                        },
+                        external_clause: None,
+                        manifest_name: None,
+                    });
+                }
+                for imp in &curr.external_imports {
+                    dep_changes.push(StoredDependencyChange {
+                        change_kind: "added".to_owned(),
+                        edge_kind: "external_import".to_owned(),
+                        from: access.clone(),
+                        to: None,
+                        external_specifier: Some(imp.specifier.to_string()),
+                        external_clause: Some(imp.clause.to_string()),
+                        manifest_name: None,
+                    });
+                }
+                if let Some(fp) = effective_file_path(curr) {
+                    if is_dependency_manifest_name(&fp) {
+                        let base = Path::new(&fp)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&fp)
+                            .to_owned();
+                        dep_changes.push(StoredDependencyChange {
+                            change_kind: "manifest_added".to_owned(),
+                            edge_kind: "manifest".to_owned(),
+                            from: access,
+                            to: None,
+                            external_specifier: None,
+                            external_clause: None,
+                            manifest_name: Some(base),
+                        });
+                    }
+                }
+            }
+            (Some(prev), None) => {
+                let access = StoredNodeAccess::from_node(prev);
+                symbol_changes.push(StoredSymbolChange {
+                    change_kind: "removed".to_owned(),
+                    access: access.clone(),
+                    previous_symbol: None,
+                    previous_module: None,
+                    signature_changed: true,
+                    contract_changed: true,
+                });
+                for edge in &prev.edges {
+                    let to_access = curr_graph
+                        .get_node(&edge.to)
+                        .or_else(|| prev_graph.get_node(&edge.to))
+                        .map(StoredNodeAccess::from_node);
+                    dep_changes.push(StoredDependencyChange {
+                        change_kind: "removed".to_owned(),
+                        edge_kind: edge_kind_str(&edge.kind).to_owned(),
+                        from: access.clone(),
+                        to: to_access,
+                        external_specifier: if curr_graph.get_node(&edge.to).is_none()
+                            && prev_graph.get_node(&edge.to).is_none()
+                        {
+                            Some(edge.to.to_string())
+                        } else {
+                            None
+                        },
+                        external_clause: None,
+                        manifest_name: None,
+                    });
+                }
+                for imp in &prev.external_imports {
+                    dep_changes.push(StoredDependencyChange {
+                        change_kind: "removed".to_owned(),
+                        edge_kind: "external_import".to_owned(),
+                        from: access.clone(),
+                        to: None,
+                        external_specifier: Some(imp.specifier.to_string()),
+                        external_clause: Some(imp.clause.to_string()),
+                        manifest_name: None,
+                    });
+                }
+                if let Some(fp) = effective_file_path(prev) {
+                    if is_dependency_manifest_name(&fp) {
+                        let base = Path::new(&fp)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&fp)
+                            .to_owned();
+                        dep_changes.push(StoredDependencyChange {
+                            change_kind: "manifest_removed".to_owned(),
+                            edge_kind: "manifest".to_owned(),
+                            from: access,
+                            to: None,
+                            external_specifier: None,
+                            external_clause: None,
+                            manifest_name: Some(base),
+                        });
+                    }
+                }
+            }
+            (Some(prev), Some(curr)) => {
+                let access = StoredNodeAccess::from_node(curr);
+                let change_kind = if prev.module != curr.module {
+                    "moved"
+                } else if prev.name != curr.name {
+                    "renamed"
+                } else {
+                    "modified"
+                };
+                let prev_sym = (prev.module != curr.module || prev.name != curr.name)
+                    .then(|| format!("{}::{}", prev.module, prev.name));
+                let prev_mod = (prev.module != curr.module).then(|| prev.module.to_string());
+                symbol_changes.push(StoredSymbolChange {
+                    change_kind: change_kind.to_owned(),
+                    access: access.clone(),
+                    previous_symbol: prev_sym,
+                    previous_module: prev_mod,
+                    signature_changed: prev.contract.signature != curr.contract.signature,
+                    contract_changed: prev.contract != curr.contract,
+                });
+
+                let prev_edges: BTreeSet<(String, &'static str)> = prev
+                    .edges
+                    .iter()
+                    .map(|e| (e.to.to_string(), edge_kind_str(&e.kind)))
+                    .collect();
+                let curr_edges: BTreeSet<(String, &'static str)> = curr
+                    .edges
+                    .iter()
+                    .map(|e| (e.to.to_string(), edge_kind_str(&e.kind)))
+                    .collect();
+
+                for (to_id, kind_str) in curr_edges.difference(&prev_edges) {
+                    let to_access = curr_graph
+                        .get_node(to_id)
+                        .or_else(|| prev_graph.get_node(to_id))
+                        .map(StoredNodeAccess::from_node);
+                    dep_changes.push(StoredDependencyChange {
+                        change_kind: "added".to_owned(),
+                        edge_kind: (*kind_str).to_owned(),
+                        from: access.clone(),
+                        to: to_access.clone(),
+                        external_specifier: to_access.is_none().then(|| to_id.clone()),
+                        external_clause: None,
+                        manifest_name: None,
+                    });
+                }
+                for (to_id, kind_str) in prev_edges.difference(&curr_edges) {
+                    let to_access = curr_graph
+                        .get_node(to_id)
+                        .or_else(|| prev_graph.get_node(to_id))
+                        .map(StoredNodeAccess::from_node);
+                    dep_changes.push(StoredDependencyChange {
+                        change_kind: "removed".to_owned(),
+                        edge_kind: (*kind_str).to_owned(),
+                        from: access.clone(),
+                        to: to_access.clone(),
+                        external_specifier: to_access.is_none().then(|| to_id.clone()),
+                        external_clause: None,
+                        manifest_name: None,
+                    });
+                }
+
+                let prev_imps: BTreeSet<(String, String)> = prev
+                    .external_imports
+                    .iter()
+                    .map(|i| (i.specifier.to_string(), i.clause.to_string()))
+                    .collect();
+                let curr_imps: BTreeSet<(String, String)> = curr
+                    .external_imports
+                    .iter()
+                    .map(|i| (i.specifier.to_string(), i.clause.to_string()))
+                    .collect();
+                for (spec, clause) in curr_imps.difference(&prev_imps) {
+                    dep_changes.push(StoredDependencyChange {
+                        change_kind: "added".to_owned(),
+                        edge_kind: "external_import".to_owned(),
+                        from: access.clone(),
+                        to: None,
+                        external_specifier: Some(spec.clone()),
+                        external_clause: Some(clause.clone()),
+                        manifest_name: None,
+                    });
+                }
+                for (spec, clause) in prev_imps.difference(&curr_imps) {
+                    dep_changes.push(StoredDependencyChange {
+                        change_kind: "removed".to_owned(),
+                        edge_kind: "external_import".to_owned(),
+                        from: access.clone(),
+                        to: None,
+                        external_specifier: Some(spec.clone()),
+                        external_clause: Some(clause.clone()),
+                        manifest_name: None,
+                    });
+                }
+
+                if let Some(fp) = effective_file_path(curr) {
+                    if is_dependency_manifest_name(&fp) && prev.body != curr.body {
+                        let base = Path::new(&fp)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&fp)
+                            .to_owned();
+                        dep_changes.push(StoredDependencyChange {
+                            change_kind: "manifest_modified".to_owned(),
+                            edge_kind: "manifest".to_owned(),
+                            from: access,
+                            to: None,
+                            external_specifier: None,
+                            external_clause: None,
+                            manifest_name: Some(base),
+                        });
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    (symbol_changes, dep_changes)
+}
+
+fn diff_track_names_between(curr: &Snapshot, prev: &Snapshot) -> BTreeSet<String> {
+    let mut prev_map: BTreeMap<&str, &Value> = BTreeMap::new();
+    if let Some(arr) = prev.tracks["tracks"].as_array() {
+        for t in arr {
+            if let Some(name) = t["name"].as_str() {
+                prev_map.insert(name, t);
+            }
+        }
+    }
+    let mut curr_map: BTreeMap<&str, &Value> = BTreeMap::new();
+    if let Some(arr) = curr.tracks["tracks"].as_array() {
+        for t in arr {
+            if let Some(name) = t["name"].as_str() {
+                curr_map.insert(name, t);
+            }
+        }
+    }
+    let mut changed = BTreeSet::new();
+    for (name, val) in &curr_map {
+        if prev_map.get(name) != Some(val) {
+            changed.insert((*name).to_owned());
+        }
+    }
+    for name in prev_map.keys() {
+        if !curr_map.contains_key(name) {
+            changed.insert((*name).to_owned());
+        }
+    }
+    changed
+}
+
+fn diff_goal_ids_between(curr: &Snapshot, prev: &Snapshot) -> BTreeSet<String> {
+    let mut prev_map: BTreeMap<&str, &Value> = BTreeMap::new();
+    if let Some(arr) = prev.goals.as_array() {
+        for g in arr {
+            if let Some(id) = g["goalId"].as_str() {
+                prev_map.insert(id, g);
+            }
+        }
+    }
+    let mut curr_map: BTreeMap<&str, &Value> = BTreeMap::new();
+    if let Some(arr) = curr.goals.as_array() {
+        for g in arr {
+            if let Some(id) = g["goalId"].as_str() {
+                curr_map.insert(id, g);
+            }
+        }
+    }
+    let mut changed = BTreeSet::new();
+    for (id, val) in &curr_map {
+        if prev_map.get(id) != Some(val) {
+            changed.insert((*id).to_owned());
+        }
+    }
+    for id in prev_map.keys() {
+        if !curr_map.contains_key(id) {
+            changed.insert((*id).to_owned());
+        }
+    }
+    changed
+}
+
+#[allow(clippy::too_many_lines)]
+fn derive_snapshot_diff_events(
+    prev: &Snapshot,
+    curr: &Snapshot,
+    out: &mut Vec<DraftSemanticEvent>,
+) {
+    let (latest_actor, latest_goal) = if curr.latest_patch_id == prev.latest_patch_id {
+        (None, None)
+    } else {
+        curr.latest_patch_id
+            .as_deref()
+            .and_then(|pid| curr.patch_meta.get(pid))
+            .map_or((None, None), |(actor, tags)| {
+                (Some(actor.clone()), tags.goal_id.clone())
+            })
+    };
+    let pending_id = curr
+        .pending_patch_ids
+        .iter()
+        .rev()
+        .find(|id| !prev.patch_meta.contains_key(*id))
+        .cloned();
+    let pending_meta = pending_id.as_deref().and_then(|id| curr.patch_meta.get(id));
+    let changed_tracks = diff_track_names_between(curr, prev);
+    let changed_goals = diff_goal_ids_between(curr, prev);
+    let curr_merkle = curr.graph.nodes.merkle_root_hex();
+    let prev_merkle = prev.graph.nodes.merkle_root_hex();
+    let diff_node_ids = if curr_merkle == prev_merkle {
+        BTreeSet::new()
+    } else {
+        prev.graph.diff_node_ids(&curr.graph)
+    };
+    let (symbol_changes, dep_changes) = if diff_node_ids.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        compute_symbol_and_dependency_diffs(&prev.graph, &curr.graph, &diff_node_ids)
+    };
+
+    for bundle in &curr.escalations {
+        if !prev.escalations.iter().any(|old| {
+            old["nodeId"] == bundle["nodeId"]
+                && old["createdAt"] == bundle["createdAt"]
+                && old["variants"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|v| &v["patchId"])
+                    .eq(bundle["variants"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|v| &v["patchId"]))
+        }) {
+            let mut scope = StoredEventScope {
+                previous_frontier: Some(prev.frontier.clone()),
+                ..StoredEventScope::default()
+            };
+            if let Some(nid) = bundle["nodeId"].as_str() {
+                index_nodes_into_scope(curr, Some(&prev.graph), [nid.to_owned()], &mut scope);
+            }
+            if let Some(variants) = bundle["variants"].as_array() {
+                for variant in variants {
+                    if let Some(pid) = variant["patchId"].as_str() {
+                        index_patch_into_scope(curr, Some(prev), pid, &mut scope);
+                    }
+                    if let Some(gid) = variant["goalId"].as_str() {
+                        scope.touched_goal_ids.insert(gid.to_owned());
+                    }
+                }
+            }
+            out.push(DraftSemanticEvent {
+                event_type: event_types::SUPERPOSITION_ESCALATED.to_owned(),
+                category: SemanticEventCategory::Superposition,
+                frontier: curr.frontier.clone(),
+                merkle_root: Some(curr_merkle.clone()),
+                actor_id: bundle["ownerActorId"].as_str().map(str::to_owned),
+                goal_id: None,
+                payload: bundle.clone(),
+                scope,
+            });
+        }
+    }
+
+    if curr.frontier != prev.frontier {
+        let mut scope = StoredEventScope {
+            previous_frontier: Some(prev.frontier.clone()),
+            ..StoredEventScope::default()
+        };
+        index_nodes_into_scope(
+            curr,
+            Some(&prev.graph),
+            diff_node_ids.iter().cloned(),
+            &mut scope,
+        );
+        scope.touched_tracks.extend(changed_tracks.iter().cloned());
+        scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+        for (pid, (_, tags)) in &curr.patch_meta {
+            if !prev.patch_meta.contains_key(pid) {
+                scope.touched_patch_ids.insert(pid.clone());
+                if let Some(ref gid) = tags.goal_id {
+                    scope.touched_goal_ids.insert(gid.clone());
+                }
+            }
+        }
+        if let Some(ref pid) = curr.latest_patch_id {
+            index_patch_into_scope(curr, Some(prev), pid, &mut scope);
+        }
+        out.push(DraftSemanticEvent {
+            event_type: event_types::FRONTIER_ADVANCED.to_owned(),
+            category: SemanticEventCategory::Frontier,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle.clone()),
+            actor_id: latest_actor.clone(),
+            goal_id: latest_goal.clone(),
+            payload: json!({
+                "frontier": curr.frontier,
+                "previousFrontier": prev.frontier,
+                "merkleRoot": curr_merkle,
+                "previousMerkleRoot": prev_merkle,
+                "tips": curr.tips,
+            }),
+            scope: scope.clone(),
+        });
+
+        if !symbol_changes.is_empty() {
+            let mut sym_scope = scope.clone();
+            sym_scope.symbol_changes = symbol_changes;
+            out.push(DraftSemanticEvent {
+                event_type: event_types::SYMBOL_CHANGED.to_owned(),
+                category: SemanticEventCategory::Symbol,
+                frontier: curr.frontier.clone(),
+                merkle_root: Some(curr_merkle.clone()),
+                actor_id: latest_actor.clone(),
+                goal_id: latest_goal.clone(),
+                payload: json!({
+                    "frontier": curr.frontier,
+                    "previousFrontier": prev.frontier,
+                    "merkleRoot": curr_merkle,
+                }),
+                scope: sym_scope,
+            });
+        }
+
+        if !dep_changes.is_empty() {
+            let mut dep_scope = StoredEventScope {
+                previous_frontier: Some(prev.frontier.clone()),
+                touched_tracks: scope.touched_tracks.clone(),
+                touched_goal_ids: scope.touched_goal_ids.clone(),
+                touched_patch_ids: scope.touched_patch_ids.clone(),
+                ..StoredEventScope::default()
+            };
+            for dep in &dep_changes {
+                dep_scope.changed_node_ids.insert(dep.from.node_id.clone());
+                dep_scope.touched_modules.insert(dep.from.module.clone());
+                dep_scope.touched_symbols.insert(dep.from.symbol.clone());
+                dep_scope.node_access.push(dep.from.clone());
+                if let Some(ref to) = dep.to {
+                    dep_scope.changed_node_ids.insert(to.node_id.clone());
+                    dep_scope.touched_modules.insert(to.module.clone());
+                    dep_scope.touched_symbols.insert(to.symbol.clone());
+                    dep_scope.node_access.push(to.clone());
+                }
+            }
+            dep_scope.dependency_changes = dep_changes;
+            out.push(DraftSemanticEvent {
+                event_type: event_types::DEPENDENCY_CHANGED.to_owned(),
+                category: SemanticEventCategory::Dependency,
+                frontier: curr.frontier.clone(),
+                merkle_root: Some(curr_merkle.clone()),
+                actor_id: latest_actor.clone(),
+                goal_id: latest_goal.clone(),
+                payload: json!({
+                    "frontier": curr.frontier,
+                    "previousFrontier": prev.frontier,
+                    "merkleRoot": curr_merkle,
+                }),
+                scope: dep_scope,
+            });
+        }
+    }
+
+    if curr.active_superpositions != prev.active_superpositions
+        || curr.active_causal_conflicts != prev.active_causal_conflicts
+    {
+        let prev_total = prev.active_superpositions.len() + prev.active_causal_conflicts.len();
+        let curr_total = curr.active_superpositions.len() + curr.active_causal_conflicts.len();
+        let event_type = if curr_total > prev_total {
+            event_types::SUPERPOSITION_OPENED
+        } else if curr_total == 0 && prev_total > 0 {
+            event_types::SUPERPOSITION_RESOLVED
+        } else {
+            event_types::SUPERPOSITION_UPDATED
+        };
+        let mut scope = StoredEventScope {
+            previous_frontier: Some(prev.frontier.clone()),
+            ..StoredEventScope::default()
+        };
+        let mut sup_node_ids = BTreeSet::new();
+        for sup in &curr.active_superpositions {
+            if !prev.active_superpositions.contains(sup) {
+                sup_node_ids.insert(sup.node_id.clone());
+                for variant in &sup.variants {
+                    index_patch_into_scope(curr, Some(prev), &variant.patch_id, &mut scope);
+                    if let Some(ref gid) = variant.goal_id {
+                        scope.touched_goal_ids.insert(gid.clone());
+                    }
+                }
+            }
+        }
+        for sup in &prev.active_superpositions {
+            if !curr.active_superpositions.contains(sup) {
+                sup_node_ids.insert(sup.node_id.clone());
+                for variant in &sup.variants {
+                    index_patch_into_scope(curr, Some(prev), &variant.patch_id, &mut scope);
+                    if let Some(ref gid) = variant.goal_id {
+                        scope.touched_goal_ids.insert(gid.clone());
+                    }
+                }
+            }
+        }
+        index_nodes_into_scope(curr, Some(&prev.graph), sup_node_ids, &mut scope);
+        scope.touched_tracks.extend(changed_tracks.iter().cloned());
+        out.push(DraftSemanticEvent {
+            event_type: event_type.to_owned(),
+            category: SemanticEventCategory::Superposition,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle.clone()),
+            actor_id: pending_meta
+                .map(|(a, _)| a.clone())
+                .or_else(|| latest_actor.clone()),
+            goal_id: pending_meta
+                .and_then(|(_, t)| t.goal_id.clone())
+                .or_else(|| latest_goal.clone()),
+            payload: json!({
+                "frontier": curr.frontier,
+            }),
+            scope,
+        });
+    }
+
+    if curr.frontier == prev.frontier && curr.pending_patch_ids != prev.pending_patch_ids {
+        let mut scope = StoredEventScope {
+            previous_frontier: Some(prev.frontier.clone()),
+            ..StoredEventScope::default()
+        };
+        if let Some(ref pid) = pending_id {
+            index_patch_into_scope(curr, Some(prev), pid, &mut scope);
+        }
+        scope.touched_tracks.extend(changed_tracks.iter().cloned());
+        out.push(DraftSemanticEvent {
+            event_type: event_types::FRONTIER_PENDING.to_owned(),
+            category: SemanticEventCategory::Frontier,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle.clone()),
+            actor_id: pending_meta.map(|(a, _)| a.clone()),
+            goal_id: pending_meta.and_then(|(_, t)| t.goal_id.clone()),
+            payload: json!({ "frontier": curr.frontier }),
+            scope,
+        });
+    }
+
+    for (kind, label, proof) in crate::releases::additions(&prev.releases, &curr.releases) {
+        out.push(DraftSemanticEvent {
+            event_type: kind.to_owned(),
+            category: SemanticEventCategory::Release,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle.clone()),
+            actor_id: Some(proof.issuer.clone()),
+            goal_id: None,
+            payload: json!({ "label": label, "frontier": curr.frontier }),
+            scope: StoredEventScope {
+                previous_frontier: Some(prev.frontier.clone()),
+                ..StoredEventScope::default()
+            },
+        });
+    }
+
+    let mut emitted_proposal_event = false;
+    if let Some(curr_events) = curr.tracks["emittedEvents"].as_array() {
+        let prev_len = prev.tracks["emittedEvents"].as_array().map_or(0, Vec::len);
+        if curr_events.len() > prev_len {
+            for ev in &curr_events[prev_len..] {
+                let name = match ev["kind"].as_str() {
+                    Some("created") => event_types::PROPOSAL_CREATED,
+                    Some("revised") => event_types::PROPOSAL_REVISED,
+                    Some("refreshed") => event_types::PROPOSAL_REFRESHED,
+                    Some("approved") => event_types::PROPOSAL_APPROVED,
+                    Some("integrated") => event_types::PROPOSAL_INTEGRATED,
+                    Some("deleted") => event_types::PROPOSAL_DELETED,
+                    _ => event_types::PROPOSAL_UPDATED,
+                };
+                let mut scope = StoredEventScope {
+                    previous_frontier: Some(prev.frontier.clone()),
+                    ..StoredEventScope::default()
+                };
+                if let Some(slug) = ev["slug"].as_str() {
+                    index_proposal_slug_into_scope(curr, Some(prev), slug, &mut scope);
+                }
+                if let Some(track) = ev["baseTrack"]
+                    .as_str()
+                    .or_else(|| ev["track"].as_str())
+                    .or_else(|| ev["toTrack"].as_str())
+                {
+                    scope.touched_tracks.insert(track.to_owned());
+                }
+                if let Some(gid) = ev["goalId"].as_str() {
+                    scope.touched_goal_ids.insert(gid.to_owned());
+                }
+                scope.touched_tracks.extend(changed_tracks.iter().cloned());
+                out.push(DraftSemanticEvent {
+                    event_type: name.to_owned(),
+                    category: SemanticEventCategory::Proposal,
+                    frontier: curr.frontier.clone(),
+                    merkle_root: Some(curr_merkle.clone()),
+                    actor_id: ev["actorId"]
+                        .as_str()
+                        .or_else(|| ev["approverId"].as_str())
+                        .or_else(|| ev["author"].as_str())
+                        .map(str::to_owned),
+                    goal_id: ev["goalId"].as_str().map(str::to_owned),
+                    payload: ev.clone(),
+                    scope,
+                });
+                emitted_proposal_event = true;
+            }
+        }
+    }
+
+    for (slug, curr_journal) in &curr.proposal_journal_events {
+        let prev_len = prev.proposal_journal_events.get(slug).map_or(0, Vec::len);
+        if curr_journal.len() > prev_len {
+            for ev in &curr_journal[prev_len..] {
+                let mut scope = StoredEventScope {
+                    previous_frontier: Some(prev.frontier.clone()),
+                    ..StoredEventScope::default()
+                };
+                index_proposal_slug_into_scope(curr, Some(prev), slug, &mut scope);
+                if let Some(ref gid) = ev.goal_id {
+                    scope.touched_goal_ids.insert(gid.clone());
+                }
+                if let Some(syms) = ev.payload["affectedSymbols"].as_array() {
+                    let node_ids: Vec<NodeId> = syms
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    index_nodes_into_scope(curr, Some(&prev.graph), node_ids, &mut scope);
+                }
+                let mut payload = ev.payload.clone();
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.entry("slug".to_owned()).or_insert_with(|| json!(slug));
+                    obj.entry("frontier".to_owned())
+                        .or_insert_with(|| json!(curr.frontier));
+                }
+                let category = SemanticEventCategory::from_event_type(&ev.event_type)
+                    .unwrap_or(SemanticEventCategory::Proposal);
+                out.push(DraftSemanticEvent {
+                    event_type: ev.event_type.clone(),
+                    category,
+                    frontier: curr.frontier.clone(),
+                    merkle_root: Some(curr_merkle.clone()),
+                    actor_id: ev.actor_id.clone(),
+                    goal_id: ev.goal_id.clone(),
+                    payload,
+                    scope,
+                });
+                emitted_proposal_event = true;
+            }
+        }
+    }
+
+    if !emitted_proposal_event
+        && curr.frontier == prev.frontier
+        && (curr.tracks != prev.tracks
+            || curr.proposal_feedback_count != prev.proposal_feedback_count)
+    {
+        let mut scope = StoredEventScope {
+            previous_frontier: Some(prev.frontier.clone()),
+            ..StoredEventScope::default()
+        };
+        scope.touched_tracks.extend(changed_tracks.iter().cloned());
+        scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+        out.push(DraftSemanticEvent {
+            event_type: event_types::PROPOSAL_UPDATED.to_owned(),
+            category: SemanticEventCategory::Proposal,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle.clone()),
+            actor_id: None,
+            goal_id: None,
+            payload: json!({
+                "frontier": curr.frontier,
+                "tracks": changed_tracks.iter().cloned().collect::<Vec<_>>(),
+            }),
+            scope,
+        });
+    }
+
+    if curr.frontier == prev.frontier && curr.goals != prev.goals {
+        let mut scope = StoredEventScope {
+            previous_frontier: Some(prev.frontier.clone()),
+            ..StoredEventScope::default()
+        };
+        scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+        out.push(DraftSemanticEvent {
+            event_type: event_types::GOAL_UPDATED.to_owned(),
+            category: SemanticEventCategory::Goal,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle.clone()),
+            actor_id: None,
+            goal_id: (changed_goals.len() == 1)
+                .then(|| changed_goals.iter().next().cloned())
+                .flatten(),
+            payload: json!({
+                "frontier": curr.frontier,
+                "goalIds": changed_goals.iter().cloned().collect::<Vec<_>>(),
+            }),
+            scope,
+        });
+    }
+
+    if let (Some(prev_q), Some(curr_q)) = (
+        prev.quarantined_patches.as_array(),
+        curr.quarantined_patches.as_array(),
+    ) {
+        if curr_q.len() > prev_q.len() {
+            for entry in &curr_q[prev_q.len()..] {
+                let mut scope = StoredEventScope {
+                    previous_frontier: Some(prev.frontier.clone()),
+                    ..StoredEventScope::default()
+                };
+                if let Some(pid) = entry["patchId"].as_str() {
+                    index_patch_into_scope(curr, Some(prev), pid, &mut scope);
+                }
+                out.push(DraftSemanticEvent {
+                    event_type: event_types::VERIFICATION_QUARANTINED.to_owned(),
+                    category: SemanticEventCategory::Verification,
+                    frontier: curr.frontier.clone(),
+                    merkle_root: Some(curr_merkle.clone()),
+                    actor_id: entry["author"].as_str().map(str::to_owned),
+                    goal_id: None,
+                    payload: json!({
+                        "frontier": curr.frontier,
+                        "patchId": entry["patchId"],
+                        "reason": entry["reason"],
+                    }),
+                    scope,
+                });
+            }
+        }
+    }
+
+    for (event_type, payload_json) in finality_events(&prev.finality, &curr.finality) {
+        let payload = serde_json::from_str::<Value>(&payload_json).unwrap_or(Value::Null);
+        let mut scope = StoredEventScope {
+            previous_frontier: Some(prev.frontier.clone()),
+            history_rewritten: event_type == event_types::FINALITY_EXCISED,
+            ..StoredEventScope::default()
+        };
+        let (actor_id, goal_id) = payload["patchId"].as_str().map_or((None, None), |pid| {
+            index_patch_into_scope(curr, Some(prev), pid, &mut scope);
+            curr.patch_meta
+                .get(pid)
+                .map_or((None, None), |(actor, tags)| {
+                    (Some(actor.clone()), tags.goal_id.clone())
+                })
+        });
+        out.push(DraftSemanticEvent {
+            event_type: event_type.to_owned(),
+            category: SemanticEventCategory::Verification,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle.clone()),
+            actor_id,
+            goal_id,
+            payload,
+            scope,
+        });
+    }
+
+    if curr.excised != prev.excised {
+        let mut scope = StoredEventScope {
+            previous_frontier: Some(prev.frontier.clone()),
+            history_rewritten: true,
+            ..StoredEventScope::default()
+        };
+        let newly_excised: Vec<String> = curr.excised.difference(&prev.excised).cloned().collect();
+        for pid in &newly_excised {
+            index_patch_into_scope(curr, Some(prev), pid, &mut scope);
+        }
+        index_nodes_into_scope(
+            curr,
+            Some(&prev.graph),
+            diff_node_ids.iter().cloned(),
+            &mut scope,
+        );
+        scope.touched_tracks.extend(changed_tracks.iter().cloned());
+        scope.touched_goal_ids.extend(changed_goals.iter().cloned());
+        out.push(DraftSemanticEvent {
+            event_type: event_types::SECURITY_EXCISION.to_owned(),
+            category: SemanticEventCategory::Security,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle.clone()),
+            actor_id: None,
+            goal_id: None,
+            payload: json!({
+                "frontier": curr.frontier,
+                "isGlobalReset": true,
+            }),
+            scope,
+        });
+    }
+
+    let mut conf_touched_modules = BTreeSet::new();
+    for nid in &diff_node_ids {
+        let prev_node = prev.graph.get_node_arc(nid);
+        let curr_node = curr.graph.get_node_arc(nid);
+        let prev_conf = prev_node.as_ref().map(|n| {
+            (
+                n.confidentiality_mode(),
+                n.confidentiality_scope().map(str::to_owned),
+            )
+        });
+        let curr_conf = curr_node.as_ref().map(|n| {
+            (
+                n.confidentiality_mode(),
+                n.confidentiality_scope().map(str::to_owned),
+            )
+        });
+        if prev_conf != curr_conf {
+            if let Some(n) = curr_node {
+                conf_touched_modules.insert(n.module.to_string());
+            }
+            if let Some(n) = prev_node {
+                conf_touched_modules.insert(n.module.to_string());
+            }
+        }
+    }
+    let confidentiality_changed = !conf_touched_modules.is_empty();
+    let authority_changed = curr.authority_fingerprint != prev.authority_fingerprint;
+    let same_frontier_merkle_changed = curr.frontier == prev.frontier && curr_merkle != prev_merkle;
+    if authority_changed || confidentiality_changed || same_frontier_merkle_changed {
+        let mut scope = StoredEventScope {
+            previous_frontier: Some(prev.frontier.clone()),
+            access_changed: true,
+            confidentiality_touched_modules: conf_touched_modules,
+            global_crl_or_policy_change: same_frontier_merkle_changed,
+            ..StoredEventScope::default()
+        };
+        index_nodes_into_scope(curr, Some(&prev.graph), diff_node_ids, &mut scope);
+        out.push(DraftSemanticEvent {
+            event_type: event_types::SECURITY_ACCESS_CHANGED.to_owned(),
+            category: SemanticEventCategory::Security,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle),
+            actor_id: None,
+            goal_id: None,
+            payload: json!({
+                "frontier": curr.frontier,
+                "isGlobalReset": true,
+            }),
+            scope,
+        });
+    }
+}
+
+fn derive_reloaded_transition_events(
+    prev_frontier: Option<&str>,
+    prev_merkle: Option<&str>,
+    prev_authority_fp: Option<&str>,
+    prev_excised_count: usize,
+    curr: &Snapshot,
+    out: &mut Vec<DraftSemanticEvent>,
+) {
+    let curr_merkle = curr.graph.nodes.merkle_root_hex();
+    let prev_graph = prev_frontier.and_then(|pf| curr.frontier_snapshots.get(pf));
+
+    if curr.excised.len() > prev_excised_count {
+        out.push(DraftSemanticEvent {
+            event_type: event_types::SECURITY_EXCISION.to_owned(),
+            category: SemanticEventCategory::Security,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle.clone()),
+            actor_id: None,
+            goal_id: None,
+            payload: json!({
+                "frontier": curr.frontier,
+                "isGlobalReset": true,
+            }),
+            scope: StoredEventScope {
+                previous_frontier: prev_frontier.map(str::to_owned),
+                history_rewritten: true,
+                ..StoredEventScope::default()
+            },
+        });
+    }
+
+    if prev_frontier.is_some_and(|pf| pf != curr.frontier)
+        || prev_merkle.is_some_and(|pm| pm != curr_merkle)
+    {
+        let diff_node_ids = prev_graph.map_or_else(BTreeSet::new, |bg| bg.diff_node_ids(&curr.graph));
+        let mut scope = StoredEventScope {
+            previous_frontier: prev_frontier.map(str::to_owned),
+            ..StoredEventScope::default()
+        };
+        index_nodes_into_scope(curr, prev_graph, diff_node_ids.iter().cloned(), &mut scope);
+        if let Some(ref pid) = curr.latest_patch_id {
+            index_patch_into_scope(curr, None, pid, &mut scope);
+        }
+        let (actor_id, goal_id) = curr
+            .latest_patch_id
+            .as_deref()
+            .and_then(|pid| curr.patch_meta.get(pid))
+            .map_or((None, None), |(a, t)| (Some(a.clone()), t.goal_id.clone()));
+
+        if prev_frontier.is_some_and(|pf| pf != curr.frontier) {
+            out.push(DraftSemanticEvent {
+                event_type: event_types::FRONTIER_ADVANCED.to_owned(),
+                category: SemanticEventCategory::Frontier,
+                frontier: curr.frontier.clone(),
+                merkle_root: Some(curr_merkle.clone()),
+                actor_id: actor_id.clone(),
+                goal_id: goal_id.clone(),
+                payload: json!({
+                    "frontier": curr.frontier,
+                    "previousFrontier": prev_frontier,
+                    "merkleRoot": curr_merkle,
+                    "previousMerkleRoot": prev_merkle,
+                    "tips": curr.tips,
+                }),
+                scope: scope.clone(),
+            });
+        }
+        if let Some(bg) = prev_graph {
+            let (sym_changes, dep_changes) =
+                compute_symbol_and_dependency_diffs(bg, &curr.graph, &diff_node_ids);
+            if !sym_changes.is_empty() {
+                let mut sym_scope = scope.clone();
+                sym_scope.symbol_changes = sym_changes;
+                out.push(DraftSemanticEvent {
+                    event_type: event_types::SYMBOL_CHANGED.to_owned(),
+                    category: SemanticEventCategory::Symbol,
+                    frontier: curr.frontier.clone(),
+                    merkle_root: Some(curr_merkle.clone()),
+                    actor_id: actor_id.clone(),
+                    goal_id: goal_id.clone(),
+                    payload: json!({
+                        "frontier": curr.frontier,
+                        "previousFrontier": prev_frontier,
+                        "merkleRoot": curr_merkle,
+                    }),
+                    scope: sym_scope,
+                });
+            }
+            if !dep_changes.is_empty() {
+                let mut dep_scope = StoredEventScope {
+                    previous_frontier: prev_frontier.map(str::to_owned),
+                    touched_tracks: scope.touched_tracks.clone(),
+                    touched_goal_ids: scope.touched_goal_ids.clone(),
+                    touched_patch_ids: scope.touched_patch_ids.clone(),
+                    ..StoredEventScope::default()
+                };
+                for dep in &dep_changes {
+                    dep_scope.changed_node_ids.insert(dep.from.node_id.clone());
+                    dep_scope.touched_modules.insert(dep.from.module.clone());
+                    dep_scope.touched_symbols.insert(dep.from.symbol.clone());
+                    dep_scope.node_access.push(dep.from.clone());
+                    if let Some(ref to) = dep.to {
+                        dep_scope.changed_node_ids.insert(to.node_id.clone());
+                        dep_scope.touched_modules.insert(to.module.clone());
+                        dep_scope.touched_symbols.insert(to.symbol.clone());
+                        dep_scope.node_access.push(to.clone());
+                    }
+                }
+                dep_scope.dependency_changes = dep_changes;
+                out.push(DraftSemanticEvent {
+                    event_type: event_types::DEPENDENCY_CHANGED.to_owned(),
+                    category: SemanticEventCategory::Dependency,
+                    frontier: curr.frontier.clone(),
+                    merkle_root: Some(curr_merkle.clone()),
+                    actor_id,
+                    goal_id,
+                    payload: json!({
+                        "frontier": curr.frontier,
+                        "previousFrontier": prev_frontier,
+                        "merkleRoot": curr_merkle,
+                    }),
+                    scope: dep_scope,
+                });
+            }
+        }
+    }
+
+    if prev_authority_fp.is_some_and(|fp| fp != curr.authority_fingerprint) {
+        out.push(DraftSemanticEvent {
+            event_type: event_types::SECURITY_ACCESS_CHANGED.to_owned(),
+            category: SemanticEventCategory::Security,
+            frontier: curr.frontier.clone(),
+            merkle_root: Some(curr_merkle),
+            actor_id: None,
+            goal_id: None,
+            payload: json!({
+                "frontier": curr.frontier,
+                "isGlobalReset": true,
+            }),
+            scope: StoredEventScope {
+                previous_frontier: prev_frontier.map(str::to_owned),
+                access_changed: true,
+                ..StoredEventScope::default()
+            },
+        });
+    }
+}
+
+fn derive_lens_drift_events(
+    prev: &BTreeMap<String, LensDriftSnapshot>,
+    curr: &BTreeMap<String, LensDriftSnapshot>,
+    current_frontier: &str,
+    curr_merkle: &str,
+    out: &mut Vec<DraftSemanticEvent>,
+) -> bool {
+    let mut changed = prev.len() != curr.len();
+    for (lens_id, snap) in curr {
+        let emit = match prev.get(lens_id) {
+            None => snap.report.drifted,
+            Some(old) => {
+                if old.report == snap.report {
+                    false
+                } else {
+                    changed = true;
+                    old.report.drifted || snap.report.drifted
+                }
+            }
+        };
+        if !prev.contains_key(lens_id) {
+            changed = true;
+        }
+        if emit {
+            let mut touched_modules = BTreeSet::new();
+            for m in &snap.allowed_modules {
+                touched_modules.insert(m.clone());
+            }
+            let mut touched_tracks = BTreeSet::new();
+            for t in &snap.allowed_tracks {
+                touched_tracks.insert(t.clone());
+            }
+            let mut touched_goal_ids = BTreeSet::new();
+            if let Some(ref gid) = snap.goal_id {
+                touched_goal_ids.insert(gid.clone());
+            }
+            let state_str = match snap.report.state {
+                LensDriftState::UpToDate => "up_to_date",
+                LensDriftState::Behind => "behind",
+                LensDriftState::PreservedBehind => "preserved_behind",
+                LensDriftState::Diverged => "diverged",
+            };
+            out.push(DraftSemanticEvent {
+                event_type: event_types::LENS_DRIFT.to_owned(),
+                category: SemanticEventCategory::LensDrift,
+                frontier: current_frontier.to_owned(),
+                merkle_root: Some(curr_merkle.to_owned()),
+                actor_id: snap.actor_id.clone(),
+                goal_id: snap.goal_id.clone(),
+                payload: json!({
+                    "lensId": lens_id,
+                    "state": state_str,
+                    "drifted": snap.report.drifted,
+                    "baselineFrontier": snap.report.baseline_frontier,
+                    "localFrontier": snap.report.local_frontier,
+                    "behindFrontiers": snap.report.behind_frontiers,
+                    "incomingChangesAvailable": snap.report.incoming_changes_available,
+                    "preservedNodeCount": snap.report.preserved_node_count,
+                    "preservedFileCount": snap.report.preserved_file_count,
+                    "oldestPreservedBase": snap.report.oldest_preserved_base,
+                    "excisionPredatesBase": snap.report.excision_predates_base,
+                    "goalId": snap.goal_id,
+                }),
+                scope: StoredEventScope {
+                    previous_frontier: Some(snap.report.baseline_frontier.clone()),
+                    touched_modules,
+                    touched_tracks,
+                    touched_goal_ids,
+                    lens_id: Some(lens_id.clone()),
+                    lens_owner_actor_id: snap.actor_id.clone(),
+                    lens_allowed_modules: snap.allowed_modules.clone(),
+                    lens_allowed_tracks: snap.allowed_tracks.clone(),
+                    ..StoredEventScope::default()
+                },
+            });
+        }
+    }
+    changed
+}
+
+fn caller_policy_and_scope(
+    verified: &VerifiedCallerAuthority,
+) -> (&CapabilityPolicy, Option<&CertScope>) {
+    match verified {
+        VerifiedCallerAuthority::Agent(agent) => (
+            &agent.effective_policy.policy,
+            agent
+                .effective_policy
+                .cert
+                .as_ref()
+                .and_then(|c| c.scope.as_ref()),
+        ),
+        VerifiedCallerAuthority::Human(human) => (&human.policy, None),
+    }
+}
+
+fn allows_module_pattern(patterns: &[String], module: &str) -> bool {
+    if allows_pattern(patterns, module) {
+        return true;
+    }
+    if module.contains("__") {
+        let slash = module.replace("__", "/");
+        if allows_pattern(patterns, &slash) {
+            return true;
+        }
+    }
+    if module.contains('/') {
+        let dunder = module.replace('/', "__");
+        if allows_pattern(patterns, &dunder) {
+            return true;
+        }
+    }
+    false
+}
+
+fn module_readable_by_caller(
+    policy: &CapabilityPolicy,
+    cert_scope: Option<&CertScope>,
+    module: &str,
+) -> bool {
+    policy.allows_read_module(module)
+        && cert_scope.is_none_or(|s| allows_module_pattern(&s.allowed_read_modules, module))
+}
+
+fn track_permitted_by_caller(cert_scope: Option<&CertScope>, track: &str) -> bool {
+    cert_scope.is_none_or(|s| allows_pattern(&s.allowed_tracks, track))
+}
+
+fn caller_has_wildcard_read(policy: &CapabilityPolicy, cert_scope: Option<&CertScope>) -> bool {
+    allows_pattern(&policy.allowed_read_modules, "*")
+        && cert_scope.is_none_or(|s| allows_pattern(&s.allowed_read_modules, "*"))
+}
+
+fn module_matches_filter(filter: &SubscriptionFilter, module: &str) -> bool {
+    let patterns = filter.all_module_patterns();
+    if patterns.is_empty() {
+        return true;
+    }
+    let owned: Vec<String> = patterns.into_iter().map(str::to_owned).collect();
+    allows_module_pattern(&owned, module)
+        || owned.iter().any(|p| module.starts_with(&format!("{p}__")))
+}
+
+fn symbol_or_node_matches_filter(
+    filter: &SubscriptionFilter,
+    node_id: &str,
+    symbol: &str,
+) -> bool {
+    if filter.symbols.is_empty() && filter.node_ids.is_empty() {
+        return true;
+    }
+    if filter.node_ids.contains(node_id) {
+        return true;
+    }
+    if filter.symbols.contains(symbol) {
+        return true;
+    }
+    if let Some((_, short_name)) = symbol.split_once("::") {
+        if filter.symbols.contains(short_name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Enforce live read/track/confidentiality scope on every target inside a [`SubscriptionFilter`]
+/// against `ws` at both `subscription.subscribe` and `/v1/subscriptions/resume`.
+pub(crate) fn enforce_subscription_filter_scope(
+    ws: &KetWorkspaceServer,
+    verified: &VerifiedCallerAuthority,
+    filter: &SubscriptionFilter,
+) -> WorkspaceResult<()> {
+    filter.validate()?;
+    let (policy, cert_scope) = caller_policy_and_scope(verified);
+    let actor_id = verified.actor_id();
+
+    if policy.allowed_read_modules.is_empty()
+        || cert_scope.is_some_and(|s| s.allowed_read_modules.is_empty())
+    {
+        return Err(WorkspaceError::permission_denied(format!(
+            "Actor '{actor_id}' has no permitted read modules for subscriptions"
+        ))
+        .with_details(json!({
+            "kind": "capability_denied",
+            "operation": "subscribe_events",
+        })));
+    }
+
+    for module_pat in filter.all_module_patterns() {
+        if !module_readable_by_caller(policy, cert_scope, module_pat) {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Actor '{actor_id}' lacks read permission to subscribe to module '{module_pat}'"
+            ))
+            .with_details(json!({
+                "kind": "capability_denied",
+                "operation": "subscribe_events",
+                "module": module_pat,
+            })));
+        }
+    }
+
+    if let Some(ref track) = filter.track {
+        if !track_permitted_by_caller(cert_scope, track) {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Actor '{actor_id}' lacks access to subscribe to track '{track}'"
+            ))
+            .with_details(json!({
+                "kind": "capability_denied",
+                "operation": "subscribe_events",
+                "track": track,
+            })));
+        }
+    }
+
+    if let Some(ref gid) = filter.goal_id {
+        if !valid_goal_id(gid) {
+            return Err(WorkspaceError::invalid_invocation(format!(
+                "Invalid goalId '{gid}'"
+            )));
+        }
+    }
+
+    for raw_ref in filter.symbols.iter().chain(filter.node_ids.iter()) {
+        if let Some((explicit_module, _)) = raw_ref.split_once("::") {
+            if !module_readable_by_caller(policy, cert_scope, explicit_module) {
+                return Err(WorkspaceError::permission_denied(format!(
+                    "Actor '{actor_id}' lacks read permission to subscribe to target '{raw_ref}'"
+                ))
+                .with_details(json!({
+                    "kind": "capability_denied",
+                    "operation": "subscribe_events",
+                    "module": explicit_module,
+                })));
+            }
+        }
+        let resolved_node = ws
+            .resolve_symbol_alias(raw_ref)
+            .and_then(|nid| ws.repo.graph.get_node(&nid))
+            .or_else(|| ws.repo.graph.get_node(raw_ref));
+        if let Some(node) = resolved_node {
+            if !module_readable_by_caller(policy, cert_scope, &node.module)
+                || classify_node_read_access(node, Some(policy)) == NodeReadAccess::Denied
+            {
+                return Err(WorkspaceError::permission_denied(format!(
+                    "Actor '{actor_id}' lacks read permission to subscribe to target '{raw_ref}'"
+                ))
+                .with_details(json!({
+                    "kind": "capability_denied",
+                    "operation": "subscribe_events",
+                })));
+            }
+        } else if raw_ref.split_once("::").is_none()
+            && !caller_has_wildcard_read(policy, cert_scope)
+        {
+            return Err(WorkspaceError::permission_denied(format!(
+                "Actor '{actor_id}' cannot subscribe to unresolved target '{raw_ref}' outside permitted modules"
+            ))
+            .with_details(json!({
+                "kind": "capability_denied",
+                "operation": "subscribe_events",
+            })));
+        }
+    }
+
+    Ok(())
+}
+
+fn lens_event_permitted_for_caller(
+    event: &StoredSemanticEvent,
+    verified: &VerifiedCallerAuthority,
+) -> bool {
+    let (policy, cert_scope) = caller_policy_and_scope(verified);
+    let caller_id = verified.actor_id();
+    let owner = event.scope.lens_owner_actor_id.as_deref();
+    if owner == Some(caller_id) {
+        return true;
+    }
+    let has_modules = !event.scope.lens_allowed_modules.is_empty();
+    let all_modules_readable = if has_modules {
+        event
+            .scope
+            .lens_allowed_modules
+            .iter()
+            .all(|m| module_readable_by_caller(policy, cert_scope, m))
+    } else {
+        caller_has_wildcard_read(policy, cert_scope)
+    };
+    let all_tracks_readable = event
+        .scope
+        .lens_allowed_tracks
+        .iter()
+        .all(|t| track_permitted_by_caller(cert_scope, t));
+    if !all_modules_readable || !all_tracks_readable {
+        return false;
+    }
+    match verified {
+        VerifiedCallerAuthority::Human(_) => true,
+        VerifiedCallerAuthority::Agent(_) => {
+            if owner.is_some() {
+                policy.can_manage_policy
+            } else {
+                caller_has_wildcard_read(policy, cert_scope)
+            }
+        }
+    }
+}
+
+/// Filter and redact one [`StoredSemanticEvent`] against live caller authority and `filter`.
+///
+/// Returns `None` when the event is unauthorized or does not match `filter`, ensuring
+/// restricted identities, paths, modules, nodes, edges, lenses, and unfiltered counts never leak.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn filter_and_redact_semantic_event(
+    event: &StoredSemanticEvent,
+    verified: &VerifiedCallerAuthority,
+    filter: &SubscriptionFilter,
+    stream_epoch: &str,
+) -> Option<Value> {
+    let (policy, cert_scope) = caller_policy_and_scope(verified);
+    let caller_id = verified.actor_id();
+    let wildcard_read = caller_has_wildcard_read(policy, cert_scope);
+
+    if !filter.matches_event_type(&event.event_type) {
+        return None;
+    }
+
+    if let Some(ref filter_goal) = filter.goal_id {
+        let hit = event.goal_id.as_deref() == Some(filter_goal.as_str())
+            || event.scope.touched_goal_ids.contains(filter_goal);
+        if !hit {
+            return None;
+        }
+    }
+
+    if let Some(ref filter_track) = filter.track {
+        if !event.scope.touched_tracks.contains(filter_track) {
+            return None;
+        }
+    }
+
+    if let Some(ref filter_lens_id) = filter.lens_id {
+        if event.scope.lens_id.as_deref() != Some(filter_lens_id.as_str()) {
+            return None;
+        }
+    }
+
+    if event.event_type == event_types::LENS_DRIFT {
+        if !lens_event_permitted_for_caller(event, verified) {
+            return None;
+        }
+        let module_patterns = filter.all_module_patterns();
+        if !module_patterns.is_empty() {
+            let matches_mod = if event.scope.lens_allowed_modules.is_empty() {
+                false
+            } else {
+                event
+                    .scope
+                    .lens_allowed_modules
+                    .iter()
+                    .any(|m| module_matches_filter(filter, m))
+            };
+            if !matches_mod {
+                return None;
+            }
+        }
+        if !filter.symbols.is_empty() || !filter.node_ids.is_empty() {
+            return None;
+        }
+        let mut payload = event.payload.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("path");
+            obj.remove("certFile");
+            obj.remove("keyFile");
+            if !wildcard_read && event.scope.lens_owner_actor_id.as_deref() != Some(caller_id) {
+                obj.remove("actorId");
+            }
+        }
+        let visible_actor = if event.scope.lens_owner_actor_id.as_deref() == Some(caller_id)
+            || wildcard_read
+        {
+            event.actor_id.clone()
+        } else {
+            None
+        };
+        return Some(build_wire_event_envelope(
+            event,
+            stream_epoch,
+            visible_actor,
+            &payload,
+        ));
+    }
+
+    if event.event_type == event_types::SYMBOL_CHANGED {
+        let mut visible_changes = Vec::new();
+        let mut affected_modules = BTreeSet::new();
+        let mut affected_nodes = BTreeSet::new();
+        let mut affected_symbols = BTreeSet::new();
+
+        for ch in &event.scope.symbol_changes {
+            if !ch.access.permitted_for(policy, cert_scope) {
+                continue;
+            }
+            if !module_matches_filter(filter, &ch.access.module) {
+                continue;
+            }
+            if !symbol_or_node_matches_filter(filter, &ch.access.node_id, &ch.access.symbol) {
+                continue;
+            }
+            let prev_mod_visible = ch
+                .previous_module
+                .as_deref()
+                .is_none_or(|pm| module_readable_by_caller(policy, cert_scope, pm));
+            let change_kind = if ch.change_kind == "moved" && !prev_mod_visible {
+                "added"
+            } else {
+                ch.change_kind.as_str()
+            };
+            let mut item = json!({
+                "changeKind": change_kind,
+                "nodeId": ch.access.node_id,
+                "symbol": ch.access.symbol,
+                "module": ch.access.module,
+                "signatureChanged": ch.signature_changed,
+                "contractChanged": ch.contract_changed,
+            });
+            if prev_mod_visible {
+                if let Some(ref ps) = ch.previous_symbol {
+                    item["previousSymbol"] = json!(ps);
+                }
+                if let Some(ref pm) = ch.previous_module {
+                    item["previousModule"] = json!(pm);
+                }
+            }
+            if ch.access.is_confidential {
+                item["redacted"] = json!(true);
+            }
+            affected_modules.insert(ch.access.module.clone());
+            affected_nodes.insert(ch.access.node_id.clone());
+            affected_symbols.insert(ch.access.symbol.clone());
+            visible_changes.push(item);
+        }
+        if visible_changes.is_empty() {
+            return None;
+        }
+        let mut payload = json!({
+            "frontier": event.frontier,
+            "previousFrontier": event.scope.previous_frontier,
+            "merkleRoot": event.merkle_root,
+            "changes": visible_changes,
+            "affectedModules": affected_modules.into_iter().collect::<Vec<_>>(),
+            "affectedNodes": affected_nodes.into_iter().collect::<Vec<_>>(),
+            "affectedSymbols": affected_symbols.into_iter().collect::<Vec<_>>(),
+        });
+        if let Some(ref gid) = event.goal_id {
+            payload["goalId"] = json!(gid);
+        }
+        let visible_actor = visible_actor_for_event(event, caller_id, wildcard_read);
+        return Some(build_wire_event_envelope(
+            event,
+            stream_epoch,
+            visible_actor,
+            &payload,
+        ));
+    }
+
+    if event.event_type == event_types::DEPENDENCY_CHANGED {
+        let mut visible_deps = Vec::new();
+        let mut affected_modules = BTreeSet::new();
+        let mut affected_nodes = BTreeSet::new();
+        let mut affected_symbols = BTreeSet::new();
+
+        for dep in &event.scope.dependency_changes {
+            if !dep.from.permitted_for(policy, cert_scope) {
+                continue;
+            }
+            if let Some(ref to) = dep.to {
+                if !to.permitted_for(policy, cert_scope) {
+                    continue;
+                }
+            }
+            let mod_hit = module_matches_filter(filter, &dep.from.module)
+                || dep
+                    .to
+                    .as_ref()
+                    .is_some_and(|to| module_matches_filter(filter, &to.module));
+            if !mod_hit {
+                continue;
+            }
+            let sym_hit = symbol_or_node_matches_filter(filter, &dep.from.node_id, &dep.from.symbol)
+                || dep
+                    .to
+                    .as_ref()
+                    .is_some_and(|to| symbol_or_node_matches_filter(filter, &to.node_id, &to.symbol));
+            if !sym_hit {
+                continue;
+            }
+            let mut item = json!({
+                "changeKind": dep.change_kind,
+                "edgeKind": dep.edge_kind,
+                "fromNodeId": dep.from.node_id,
+                "fromSymbol": dep.from.symbol,
+                "fromModule": dep.from.module,
+            });
+            if let Some(ref to) = dep.to {
+                item["toNodeId"] = json!(to.node_id);
+                item["toSymbol"] = json!(to.symbol);
+                item["toModule"] = json!(to.module);
+                affected_modules.insert(to.module.clone());
+                affected_nodes.insert(to.node_id.clone());
+                affected_symbols.insert(to.symbol.clone());
+            }
+            if let Some(ref spec) = dep.external_specifier {
+                item["externalSpecifier"] = json!(spec);
+            }
+            if let Some(ref clause) = dep.external_clause {
+                item["externalClause"] = json!(clause);
+            }
+            if let Some(ref manifest) = dep.manifest_name {
+                item["manifestName"] = json!(manifest);
+            }
+            affected_modules.insert(dep.from.module.clone());
+            affected_nodes.insert(dep.from.node_id.clone());
+            affected_symbols.insert(dep.from.symbol.clone());
+            visible_deps.push(item);
+        }
+        if visible_deps.is_empty() {
+            return None;
+        }
+        let mut payload = json!({
+            "frontier": event.frontier,
+            "previousFrontier": event.scope.previous_frontier,
+            "merkleRoot": event.merkle_root,
+            "dependencies": visible_deps,
+            "affectedModules": affected_modules.into_iter().collect::<Vec<_>>(),
+            "affectedNodes": affected_nodes.into_iter().collect::<Vec<_>>(),
+            "affectedSymbols": affected_symbols.into_iter().collect::<Vec<_>>(),
+        });
+        if let Some(ref gid) = event.goal_id {
+            payload["goalId"] = json!(gid);
+        }
+        let visible_actor = visible_actor_for_event(event, caller_id, wildcard_read);
+        return Some(build_wire_event_envelope(
+            event,
+            stream_epoch,
+            visible_actor,
+            &payload,
+        ));
+    }
+
+    if event.scope.history_rewritten || event.scope.access_changed {
+        if event.scope.access_changed && !event.scope.global_crl_or_policy_change {
+            let touches_readable = event
+                .scope
+                .confidentiality_touched_modules
+                .iter()
+                .any(|m| module_readable_by_caller(policy, cert_scope, m));
+            if !touches_readable && !wildcard_read {
+                return None;
+            }
+        }
+        return Some(build_wire_event_envelope(
+            event,
+            stream_epoch,
+            None,
+            &json!({
+                "frontier": event.frontier,
+                "isGlobalReset": true,
+            }),
+        ));
+    }
+
+    if !event.scope.touched_tracks.is_empty()
+        && !event
+            .scope
+            .touched_tracks
+            .iter()
+            .any(|t| track_permitted_by_caller(cert_scope, t))
+    {
+        return None;
+    }
+
+    let allowed_node_access: Vec<&StoredNodeAccess> = event
+        .scope
+        .node_access
+        .iter()
+        .filter(|na| na.permitted_for(policy, cert_scope))
+        .collect();
+    if !event.scope.node_access.is_empty() && allowed_node_access.is_empty() {
+        return None;
+    }
+
+    let allowed_modules: Vec<String> = if event.scope.node_access.is_empty() {
+        event
+            .scope
+            .touched_modules
+            .iter()
+            .filter(|m| module_readable_by_caller(policy, cert_scope, m))
+            .cloned()
+            .collect()
+    } else {
+        allowed_node_access
+            .iter()
+            .map(|na| na.module.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    if !event.scope.touched_modules.is_empty() && allowed_modules.is_empty() {
+        return None;
+    }
+
+    if !filter.all_module_patterns().is_empty()
+        && (allowed_modules.is_empty()
+            || !allowed_modules.iter().any(|m| module_matches_filter(filter, m)))
+    {
+        return None;
+    }
+
+    if !filter.symbols.is_empty() || !filter.node_ids.is_empty() {
+        let sym_hit = allowed_node_access
+            .iter()
+            .any(|na| symbol_or_node_matches_filter(filter, &na.node_id, &na.symbol));
+        if !sym_hit {
+            return None;
+        }
+    }
+
+    let allowed_tracks: Vec<String> = event
+        .scope
+        .touched_tracks
+        .iter()
+        .filter(|t| track_permitted_by_caller(cert_scope, t))
+        .cloned()
+        .collect();
+
+    let allowed_nodes: Vec<String> = allowed_node_access
+        .iter()
+        .filter(|na| {
+            module_matches_filter(filter, &na.module)
+                && symbol_or_node_matches_filter(filter, &na.node_id, &na.symbol)
+        })
+        .map(|na| na.node_id.clone())
+        .collect();
+    let allowed_symbols: Vec<String> = allowed_node_access
+        .iter()
+        .filter(|na| {
+            module_matches_filter(filter, &na.module)
+                && symbol_or_node_matches_filter(filter, &na.node_id, &na.symbol)
+        })
+        .map(|na| na.symbol.clone())
+        .collect();
+    let filtered_modules: Vec<String> = allowed_modules
+        .into_iter()
+        .filter(|m| module_matches_filter(filter, m))
+        .collect();
+
+    let payload = sanitize_generic_payload(
+        event,
+        &allowed_node_access,
+        &filtered_modules,
+        &allowed_nodes,
+        &allowed_symbols,
+        &allowed_tracks,
+        wildcard_read,
+        caller_id,
+    );
+    let visible_actor = visible_actor_for_event(event, caller_id, wildcard_read);
+
+    Some(build_wire_event_envelope(
+        event,
+        stream_epoch,
+        visible_actor,
+        &payload,
+    ))
+}
+
+fn visible_actor_for_event(
+    event: &StoredSemanticEvent,
+    caller_id: &str,
+    wildcard_read: bool,
+) -> Option<String> {
+    let raw = event.actor_id.as_deref()?;
+    if raw == caller_id || wildcard_read {
+        return Some(raw.to_owned());
+    }
+    if event.scope.node_access.iter().any(|na| na.is_opaque || na.is_secret) {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sanitize_generic_payload(
+    event: &StoredSemanticEvent,
+    allowed_access: &[&StoredNodeAccess],
+    allowed_modules: &[String],
+    allowed_nodes: &[String],
+    allowed_symbols: &[String],
+    allowed_tracks: &[String],
+    wildcard_read: bool,
+    caller_id: &str,
+) -> Value {
+    let mut obj = event
+        .payload
+        .as_object()
+        .cloned()
+        .unwrap_or_else(Map::new);
+
+    for secret_key in [
+        "privateKeyB64",
+        "sharedSecretHex",
+        "controlSecretHex",
+        "storeRoot",
+        "sourceDir",
+        "certFile",
+        "keyFile",
+    ] {
+        obj.remove(secret_key);
+    }
+
+    if !wildcard_read {
+        obj.remove("count");
+        obj.remove("causalConflictCount");
+        obj.remove("excisedPatchIds");
+        obj.remove("totalCount");
+        obj.remove("omittedCount");
+        if obj.get("actorId").and_then(Value::as_str).is_some_and(|a| a != caller_id)
+            && event.scope.node_access.iter().any(|na| na.is_opaque || na.is_secret)
+        {
+            obj.remove("actorId");
+        }
+    }
+
+    let allowed_node_set: BTreeSet<&str> = allowed_access.iter().map(|a| a.node_id.as_str()).collect();
+    if let Some(arr) = obj.get_mut("affectedSymbols").and_then(Value::as_array_mut) {
+        arr.retain(|v| v.as_str().is_some_and(|s| allowed_node_set.contains(s) || allowed_symbols.iter().any(|x| x == s)));
+    }
+    if let Some(arr) = obj.get_mut("tracks").and_then(Value::as_array_mut) {
+        arr.retain(|v| v.as_str().is_some_and(|t| allowed_tracks.iter().any(|x| x == t)));
+    }
+
+    if event.event_type == event_types::SUPERPOSITION_ESCALATED {
+        let any_confidential = allowed_access.iter().any(|a| a.is_confidential || a.is_secret);
+        if any_confidential {
+            obj.insert("renderedBase".to_owned(), json!("<REDACTED>"));
+            if let Some(variants) = obj.get_mut("variants").and_then(Value::as_array_mut) {
+                for variant in variants {
+                    if variant.get("code").is_some() {
+                        variant["code"] = json!("<REDACTED>");
+                    }
+                }
+            }
+        }
+    }
+
+    obj.entry("frontier".to_owned())
+        .or_insert_with(|| json!(event.frontier));
+    if !allowed_modules.is_empty() {
+        obj.insert("affectedModules".to_owned(), json!(allowed_modules));
+    }
+    if !allowed_nodes.is_empty() {
+        obj.insert("affectedNodes".to_owned(), json!(allowed_nodes));
+    }
+    if !allowed_symbols.is_empty() {
+        obj.insert("affectedSymbols".to_owned(), json!(allowed_symbols));
+    }
+    if !allowed_tracks.is_empty() {
+        obj.insert("affectedTracks".to_owned(), json!(allowed_tracks));
+    }
+    if let Some(ref gid) = event.goal_id {
+        obj.entry("goalId".to_owned()).or_insert_with(|| json!(gid));
+    }
+    Value::Object(obj)
+}
+
+fn build_wire_event_envelope(
+    event: &StoredSemanticEvent,
+    stream_epoch: &str,
+    visible_actor: Option<String>,
+    payload: &Value,
+) -> Value {
+    let mut envelope = json!({
+        "schemaVersion": event.schema_version,
+        "seq": event.seq,
+        "eventId": event.event_id,
+        "type": event.event_type,
+        "category": event.category,
+        "workspaceId": event.workspace_id,
+        "streamEpoch": stream_epoch,
+        "frontier": event.frontier,
+        "timestampUnixSecs": event.timestamp_unix_secs,
+        "timestampUnix": event.timestamp_unix_secs,
+        "payload": payload,
+    });
+    if let Some(obj) = envelope.as_object_mut() {
+        if let Some(ref mr) = event.merkle_root {
+            obj.insert("merkleRoot".to_owned(), json!(mr));
+        }
+        if let Some(actor) = visible_actor {
+            obj.insert("actorId".to_owned(), json!(actor));
+        }
+        if let Some(ref gid) = event.goal_id {
+            obj.insert("goalId".to_owned(), json!(gid));
+        }
+    }
+    envelope
+}
+
+/// Validate `cursor`, check excision/access resets, filter and redact events for `verified`
+/// and `effective_filter`, and apply bounded `max_events`/`max_bytes` backpressure with
+/// privacy-preserving look-ahead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resume_bounded_events(
+    stream: &StoreEventStream,
+    cursor: &BoundSubscriptionCursor,
+    cursor_mac_key: &[u8; 32],
+    workspace_id: &str,
+    service_epoch: u64,
+    verified: &VerifiedCallerAuthority,
+    effective_filter: &SubscriptionFilter,
+    current_frontier: FrontierId,
+    max_events: Option<usize>,
+    max_bytes: Option<usize>,
+) -> WorkspaceResult<ResumeSubscriptionResponse> {
+    let actor_id = verified.actor_id();
+    let current_scope_digest = compute_subscription_scope_digest_for_filter(
+        workspace_id,
+        actor_id,
+        verified.effective_policy_fingerprint(),
+        effective_filter,
+    )?;
+
+    let resume_ctx = CursorResumeContext {
+        mac_key: cursor_mac_key,
+        workspace_id,
+        service_epoch,
+        stream_epoch: stream.stream_epoch(),
+        authenticated_actor_id: actor_id,
+        current_scope_digest_sha256: &current_scope_digest,
+        current_frontier: current_frontier.clone(),
+    };
+
+    let earliest_available_seq = stream.buffer().earliest_available_seq();
+    let latest_seq = stream.buffer().latest_seq();
+
+    match plan_bound_cursor_resume(cursor, &resume_ctx, stream.buffer())? {
+        CursorResumeDecision::ResetRequired {
+            reason,
+            current_frontier,
+            earliest_available_seq,
+            latest_seq,
+            fresh_cursor,
+        } => {
+            let fresh_cursor_token = fresh_cursor.encode_token()?;
+            Ok(ResumeSubscriptionResponse::ResetRequired {
+                reason,
+                current_frontier,
+                earliest_available_seq,
+                latest_seq,
+                fresh_cursor_token,
+                fresh_cursor,
+            })
+        }
+        CursorResumeDecision::Replay { events, .. } => {
+            let (policy, cert_scope) = caller_policy_and_scope(verified);
+            for ev in &events {
+                if ev.scope.history_rewritten
+                    || ev.event_type == event_types::SECURITY_EXCISION
+                    || ev.event_type == event_types::FINALITY_EXCISED
+                {
+                    let fresh_cursor = BoundSubscriptionCursor::issue(
+                        cursor_mac_key,
+                        workspace_id,
+                        service_epoch,
+                        stream.stream_epoch(),
+                        actor_id,
+                        &current_scope_digest,
+                        latest_seq,
+                        current_frontier.clone(),
+                    )?;
+                    let fresh_cursor_token = fresh_cursor.encode_token()?;
+                    return Ok(ResumeSubscriptionResponse::ResetRequired {
+                        reason: CursorResetReason::HistoryExcised,
+                        current_frontier,
+                        earliest_available_seq,
+                        latest_seq,
+                        fresh_cursor_token,
+                        fresh_cursor,
+                    });
+                }
+                if ev.scope.access_changed {
+                    let touches_caller = ev.scope.global_crl_or_policy_change
+                        || ev
+                            .scope
+                            .confidentiality_touched_modules
+                            .iter()
+                            .any(|m| module_readable_by_caller(policy, cert_scope, m));
+                    if touches_caller {
+                        let fresh_cursor = BoundSubscriptionCursor::issue(
+                            cursor_mac_key,
+                            workspace_id,
+                            service_epoch,
+                            stream.stream_epoch(),
+                            actor_id,
+                            &current_scope_digest,
+                            latest_seq,
+                            current_frontier.clone(),
+                        )?;
+                        let fresh_cursor_token = fresh_cursor.encode_token()?;
+                        return Ok(ResumeSubscriptionResponse::ResetRequired {
+                            reason: CursorResetReason::ScopeChanged,
+                            current_frontier,
+                            earliest_available_seq,
+                            latest_seq,
+                            fresh_cursor_token,
+                            fresh_cursor,
+                        });
+                    }
+                }
+            }
+
+            let limit = max_events
+                .map_or(DEFAULT_RESUME_MAX_EVENTS, |v| v.clamp(1, MAX_RESUME_MAX_EVENTS));
+            let byte_budget = max_bytes
+                .map_or(DEFAULT_RESUME_MAX_BYTES, |v| v.clamp(MIN_RESUME_MAX_BYTES, MAX_RESUME_MAX_BYTES));
+
+            let mut delivered = Vec::new();
+            let mut delivered_bytes = 0usize;
+            let mut delivered_seq = cursor.seq;
+            let mut cap_reached = false;
+            let mut has_more = false;
+            let mut truncated = false;
+
+            for ev in &events {
+                let Some(wire_ev) = filter_and_redact_semantic_event(
+                    ev,
+                    verified,
+                    effective_filter,
+                    stream.stream_epoch(),
+                ) else {
+                    if !cap_reached {
+                        delivered_seq = ev.seq;
+                    }
+                    continue;
+                };
+
+                if cap_reached {
+                    has_more = true;
+                    truncated = true;
+                    break;
+                }
+
+                let ev_bytes = serde_json::to_vec(&wire_ev).map_or(0, |b| b.len());
+                if delivered.len() >= limit
+                    || (!delivered.is_empty() && delivered_bytes.saturating_add(ev_bytes) > byte_budget)
+                {
+                    has_more = true;
+                    truncated = true;
+                    break;
+                }
+
+                delivered_bytes = delivered_bytes.saturating_add(ev_bytes);
+                delivered_seq = ev.seq;
+                delivered.push(wire_ev);
+
+                if delivered.len() >= limit || delivered_bytes >= byte_budget {
+                    cap_reached = true;
+                }
+            }
+
+            let final_cursor_seq = if has_more { delivered_seq } else { latest_seq };
+            let next_cursor = BoundSubscriptionCursor::issue(
+                cursor_mac_key,
+                workspace_id,
+                service_epoch,
+                stream.stream_epoch(),
+                actor_id,
+                &current_scope_digest,
+                final_cursor_seq,
+                current_frontier,
+            )?;
+            let next_cursor_token = next_cursor.encode_token()?;
+            Ok(ResumeSubscriptionResponse::Replay {
+                events: delivered,
+                next_cursor_token,
+                next_cursor,
+                has_more,
+                truncated,
+                earliest_available_seq,
+                latest_seq,
+            })
+        }
+    }
+}

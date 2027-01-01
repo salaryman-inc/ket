@@ -32,10 +32,11 @@ use crate::server::{
 use crate::service_ipc::{
     compute_payload_digest_sha512, connect_or_select_backend, random_hex,
     AuthenticatedDispatchEnvelope, BoundServiceRequest, BoundedWaitPolicy, CallerBinding,
-    CanonicalStoreIdentity, DrainReason, NegotiationOffer, OwnershipCoordinator,
-    ReconcileReceiptRequest, ReconciliationOutcome, ResumeSubscriptionRequest,
-    ResumeSubscriptionResponse, SelectedBackendClient, ServiceHealthResponse, ServiceIpcClient,
-    ServiceModePolicy, StoreRequestBinding,
+    CanonicalStoreIdentity, CursorResetReason, DrainReason, NegotiationOffer,
+    OwnershipCoordinator, ReconcileReceiptRequest, ReconciliationOutcome,
+    ResumeSubscriptionRequest, ResumeSubscriptionResponse, SelectedBackendClient,
+    ServiceHealthResponse, ServiceIpcClient, ServiceModePolicy, StoreRequestBinding,
+    SubscriptionFilter,
 };
 use crate::workspace::{
     DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
@@ -43,13 +44,17 @@ use crate::workspace::{
     DaemonLandReconcileResponse, LensCheckEditReport, LensCheckEditRequest, LensCheckReport,
     LensPatchOutcome,
 };
-use crate::{generate_operation_id, WorkspaceError, WorkspaceResult, IPC_ERROR_PAYLOAD_HEADER};
+use crate::{
+    generate_operation_id, WorkspaceError, WorkspaceErrorCode, WorkspaceResult,
+    IPC_ERROR_PAYLOAD_HEADER,
+};
 use ket_core::CausalPatch;
 use ket_crypto::ShortLivedCert;
 use ket_workspace_host::{discover_local_store, DiscoveryTrigger, HostError, SweepReport};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -331,7 +336,39 @@ impl UserServiceClient {
         module_filter: Option<String>,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<SubscribeResponse> {
-        let req = SubscribeRequest { module_filter };
+        let req = SubscribeRequest {
+            module_filter,
+            filter: None,
+        };
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode subscribe request: {e}")))?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_SUBSCRIPTION_SUBSCRIBE,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!("Decode subscribe response: {e}"))
+        })
+    }
+
+    /// Open a new bound subscription cursor with a structured [`SubscriptionFilter`].
+    pub fn subscribe_filtered(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        filter: SubscriptionFilter,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<SubscribeResponse> {
+        filter.validate()?;
+        let module_filter = filter.is_legacy_module_only().then(|| filter.module.clone()).flatten();
+        let req = SubscribeRequest {
+            module_filter,
+            filter: Some(filter),
+        };
         let payload = serde_json::to_value(req)
             .map_err(|e| WorkspaceError::general(format!("Encode subscribe request: {e}")))?;
         let val = self.dispatch_operation(
@@ -370,6 +407,54 @@ impl UserServiceClient {
             request,
             cursor_token,
             module_filter,
+            filter: None,
+            max_events: None,
+            max_bytes: None,
+            credential,
+        };
+        self.ipc.resume_subscription(&req, clock)
+    }
+
+    /// Resume an existing bound subscription cursor with a structured [`SubscriptionFilter`]
+    /// and bounded `max_events`/`max_bytes` backpressure controls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_subscription_with_options(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        cursor_token: String,
+        filter: Option<SubscriptionFilter>,
+        max_events: Option<usize>,
+        max_bytes: Option<usize>,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<ResumeSubscriptionResponse> {
+        if let Some(ref f) = filter {
+            f.validate()?;
+        }
+        let module_filter = filter
+            .as_ref()
+            .filter(|f| f.is_legacy_module_only())
+            .and_then(|f| f.module.clone());
+        let request_id = generate_operation_id("sub").map_err(WorkspaceError::general)?;
+        let request =
+            self.build_bound_request(store, request_id, "subscription.resume", json!({}));
+        let credential = signer.sign_resume_with_options(
+            store,
+            &request,
+            &cursor_token,
+            module_filter.as_deref(),
+            filter.as_ref(),
+            max_events,
+            max_bytes,
+            clock,
+        )?;
+        let req = ResumeSubscriptionRequest {
+            request,
+            cursor_token,
+            module_filter,
+            filter,
+            max_events,
+            max_bytes,
             credential,
         };
         self.ipc.resume_subscription(&req, clock)
@@ -1055,5 +1140,245 @@ impl UserServiceClient {
         serde_json::from_slice(&resp_bytes).map_err(|e| {
             WorkspaceError::service_unavailable(format!("Decode control response ({path}): {e}"))
         })
+    }
+}
+
+const MAX_CONSUMER_SEEN_EVENT_IDS: usize = 4096;
+
+/// Observable freshness and authorization state of a [`ServiceEventConsumer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceConsumerState {
+    Uninitialized,
+    Synchronized,
+    Stale { reason: CursorResetReason },
+    Revoked { reason: String },
+}
+
+/// Outcome of one [`ServiceEventConsumer::poll_batch`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceEventBatch {
+    /// Delivered deduplicated authorized events in strictly increasing `seq` order.
+    Events {
+        events: Vec<Value>,
+        has_more: bool,
+        truncated: bool,
+        duplicates_ignored: usize,
+        earliest_available_seq: u64,
+        latest_seq: u64,
+    },
+    /// Gap, restart/upgrade rollover, excision, or policy/scope change requires client reconciliation.
+    ResetRequired {
+        reason: CursorResetReason,
+        current_frontier: String,
+        earliest_available_seq: u64,
+        latest_seq: u64,
+    },
+    /// Caller's credentials or permissions were revoked or denied live by the service.
+    Revoked { reason: String },
+}
+
+/// Idempotent client-side consumer for scoped, resumable per-user service semantic events.
+///
+/// Deduplicates duplicate deliveries across retries or reconnects by `(streamEpoch, seq)` and
+/// `eventId`, tracks explicit `Stale` and `Revoked` transitions, and supports bounded
+/// `max_events`/`max_bytes` backpressure pagination.
+#[derive(Debug, Clone)]
+pub struct ServiceEventConsumer {
+    filter: SubscriptionFilter,
+    state: ServiceConsumerState,
+    cursor_token: Option<String>,
+    stream_epoch: Option<String>,
+    last_seq: u64,
+    max_events: Option<usize>,
+    max_bytes: Option<usize>,
+    seen_event_ids: BTreeSet<String>,
+    seen_event_order: VecDeque<String>,
+    duplicates_ignored: usize,
+}
+
+impl ServiceEventConsumer {
+    /// Construct a new consumer for `filter`.
+    pub const fn new(filter: SubscriptionFilter) -> Self {
+        Self {
+            filter,
+            state: ServiceConsumerState::Uninitialized,
+            cursor_token: None,
+            stream_epoch: None,
+            last_seq: 0,
+            max_events: None,
+            max_bytes: None,
+            seen_event_ids: BTreeSet::new(),
+            seen_event_order: VecDeque::new(),
+            duplicates_ignored: 0,
+        }
+    }
+
+    /// Configure bounded `max_events` and `max_bytes` backpressure limits per batch.
+    #[must_use]
+    pub const fn with_bounds(
+        mut self,
+        max_events: Option<usize>,
+        max_bytes: Option<usize>,
+    ) -> Self {
+        self.max_events = max_events;
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Return the consumer's current freshness/authorization state.
+    pub const fn state(&self) -> &ServiceConsumerState {
+        &self.state
+    }
+
+    /// Return the current bound cursor token, if subscribed.
+    pub fn cursor_token(&self) -> Option<&str> {
+        self.cursor_token.as_deref()
+    }
+
+    /// Return the total number of duplicate event deliveries safely ignored.
+    pub const fn duplicates_ignored(&self) -> usize {
+        self.duplicates_ignored
+    }
+
+    /// Replace the stored cursor token (for testing retry/duplicate replay or gap recovery).
+    pub fn set_cursor_token(&mut self, token: String) {
+        self.cursor_token = Some(token);
+    }
+
+    /// Mark the consumer synchronized after completing client-side snapshot reconciliation.
+    pub fn mark_reconciled(&mut self) {
+        if matches!(self.state, ServiceConsumerState::Stale { .. }) {
+            self.state = ServiceConsumerState::Synchronized;
+        }
+    }
+
+    /// Open a fresh bound subscription cursor anchored at the store's latest committed state.
+    pub fn subscribe(
+        &mut self,
+        client: &UserServiceClient,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<SubscribeResponse> {
+        match client.subscribe_filtered(store, signer, self.filter.clone(), clock) {
+            Ok(resp) => {
+                self.cursor_token = Some(resp.cursor_token.clone());
+                self.stream_epoch = Some(resp.cursor.stream_epoch.clone());
+                self.last_seq = resp.cursor.seq;
+                self.state = ServiceConsumerState::Synchronized;
+                Ok(resp)
+            }
+            Err(err) => {
+                if err.code == WorkspaceErrorCode::PermissionDenied {
+                    self.state = ServiceConsumerState::Revoked {
+                        reason: err.message().to_owned(),
+                    };
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn record_unique_event(&mut self, ev: &Value) -> bool {
+        let Some(event_id) = ev.get("eventId").and_then(Value::as_str) else {
+            return true;
+        };
+        if !self.seen_event_ids.insert(event_id.to_owned()) {
+            self.duplicates_ignored = self.duplicates_ignored.saturating_add(1);
+            return false;
+        }
+        self.seen_event_order.push_back(event_id.to_owned());
+        while self.seen_event_order.len() > MAX_CONSUMER_SEEN_EVENT_IDS {
+            if let Some(old) = self.seen_event_order.pop_front() {
+                self.seen_event_ids.remove(&old);
+            }
+        }
+        true
+    }
+
+    /// Resume the bound subscription for one bounded batch, deduplicating replayed events.
+    pub fn poll_batch(
+        &mut self,
+        client: &UserServiceClient,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<ServiceEventBatch> {
+        let Some(token) = self.cursor_token.clone() else {
+            return Err(WorkspaceError::invalid_invocation(
+                "ServiceEventConsumer has no cursor token; call subscribe() first",
+            ));
+        };
+        let filter_arg = (!self.filter.is_empty()).then(|| self.filter.clone());
+        match client.resume_subscription_with_options(
+            store,
+            signer,
+            token,
+            filter_arg,
+            self.max_events,
+            self.max_bytes,
+            clock,
+        ) {
+            Ok(ResumeSubscriptionResponse::Replay {
+                events,
+                next_cursor_token,
+                next_cursor,
+                has_more,
+                truncated,
+                earliest_available_seq,
+                latest_seq,
+            }) => {
+                self.cursor_token = Some(next_cursor_token);
+                self.stream_epoch = Some(next_cursor.stream_epoch);
+                self.last_seq = next_cursor.seq;
+                self.state = ServiceConsumerState::Synchronized;
+
+                let before_dups = self.duplicates_ignored;
+                let mut unique = Vec::with_capacity(events.len());
+                for ev in events {
+                    if self.record_unique_event(&ev) {
+                        unique.push(ev);
+                    }
+                }
+                let batch_dups = self.duplicates_ignored.saturating_sub(before_dups);
+                Ok(ServiceEventBatch::Events {
+                    events: unique,
+                    has_more,
+                    truncated,
+                    duplicates_ignored: batch_dups,
+                    earliest_available_seq,
+                    latest_seq,
+                })
+            }
+            Ok(ResumeSubscriptionResponse::ResetRequired {
+                reason,
+                current_frontier,
+                earliest_available_seq,
+                latest_seq,
+                fresh_cursor_token,
+                fresh_cursor,
+            }) => {
+                self.cursor_token = Some(fresh_cursor_token);
+                self.stream_epoch = Some(fresh_cursor.stream_epoch);
+                self.last_seq = fresh_cursor.seq;
+                self.state = ServiceConsumerState::Stale {
+                    reason: reason.clone(),
+                };
+                Ok(ServiceEventBatch::ResetRequired {
+                    reason,
+                    current_frontier,
+                    earliest_available_seq,
+                    latest_seq,
+                })
+            }
+            Err(err) if err.code == WorkspaceErrorCode::PermissionDenied => {
+                let reason = err.message().to_owned();
+                self.state = ServiceConsumerState::Revoked {
+                    reason: reason.clone(),
+                };
+                Ok(ServiceEventBatch::Revoked { reason })
+            }
+            Err(err) => Err(err),
+        }
     }
 }

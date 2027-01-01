@@ -582,21 +582,30 @@ pub(crate) fn affected(uri: &str, event: &str) -> bool {
         return event == "goal.updated"
             || event.starts_with("frontier.")
             || event == "frontier"
+            || event.starts_with("symbol.")
+            || event.starts_with("dependency.")
+            || event.starts_with("verification.")
             || event.starts_with("finality.")
             || event.starts_with("proposal.")
+            || event.starts_with("lens.")
             || event.starts_with("superposition.")
             || event == ket_core::event_types::SUPERPOSITION_ESCALATED;
     }
     if uri.starts_with("ket://track/") {
         return event == "tracks"
+            || event.starts_with("track.")
             || event.starts_with("proposal.")
             || event.starts_with("frontier.")
             || event == "frontier"
+            || event.starts_with("verification.")
             || event.starts_with("finality.");
     }
     if uri.starts_with("ket://symbol/") {
         return event == "frontier"
             || event.starts_with("frontier.")
+            || event.starts_with("symbol.")
+            || event.starts_with("dependency.")
+            || event.starts_with("verification.")
             || event.starts_with("finality.")
             || event.starts_with("superposition.")
             || event == ket_core::event_types::SUPERPOSITION_ESCALATED
@@ -617,7 +626,12 @@ pub(crate) fn affected(uri: &str, event: &str) -> bool {
         "goal.updated" => uri == "ket://goals",
         e if e.starts_with("release.") => uri == "ket://releases",
         "tracks" => uri == "ket://tracks",
+        e if e.starts_with("track.") => uri == "ket://tracks",
         e if e.starts_with("frontier.") => uri != "ket://superpositions",
+        e if e.starts_with("symbol.") => matches!(uri, "ket://frontier" | "ket://status"),
+        e if e.starts_with("dependency.") => uri == "ket://status",
+        e if e.starts_with("verification.") => uri == "ket://status",
+        e if e.starts_with("lens.") => uri == "ket://status",
         e if e.starts_with("superposition.")
             || e == ket_core::event_types::SUPERPOSITION_ESCALATED =>
         {

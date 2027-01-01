@@ -112,6 +112,7 @@ struct ScopeFilter {
     symbols: BTreeSet<String>,
     node_ids: BTreeSet<NodeId>,
     module: Option<String>,
+    lens_id: Option<String>,
 }
 
 impl ScopeFilter {
@@ -171,6 +172,16 @@ impl ScopeFilter {
         {
             scope.module = Some(module.to_owned());
         }
+        if let Some(lens_id) = args["lensId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if lens_id.contains('/') || lens_id.contains('\\') || lens_id.contains("..") {
+                return Err(format!("Invalid lensId '{lens_id}'"));
+            }
+            scope.lens_id = Some(lens_id.to_owned());
+        }
         Ok(scope)
     }
 
@@ -180,6 +191,7 @@ impl ScopeFilter {
             && self.symbols.is_empty()
             && self.node_ids.is_empty()
             && self.module.is_none()
+            && self.lens_id.is_none()
     }
 
     fn resolve_target_node_ids(
@@ -347,6 +359,11 @@ impl ScopeFilter {
                 return false;
             }
         }
+        if let Some(ref lens_id) = self.lens_id {
+            if !record.scope.touched_lens_ids.contains(lens_id) {
+                return false;
+            }
+        }
         if !self.symbols.is_empty() || !self.node_ids.is_empty() {
             let hit = record
                 .scope
@@ -411,10 +428,29 @@ fn record_permitted_for_policy(
     record: &EventRecord,
     view: &Snapshot,
     policy: Option<&CapabilityPolicy>,
+    caller_actor_id: Option<&str>,
 ) -> bool {
     let Some(pol) = policy else {
         return true;
     };
+    if record.event.event_type == event_types::LENS_DRIFT {
+        if let (Some(owner), Some(caller)) = (record.event.actor_id.as_deref(), caller_actor_id) {
+            if owner == caller {
+                return true;
+            }
+            if !pol.can_manage_policy {
+                return false;
+            }
+        }
+        if !record.scope.touched_modules.is_empty() {
+            return record
+                .scope
+                .touched_modules
+                .iter()
+                .all(|m| pol.allows_read_module(m));
+        }
+        return allows_pattern(&pol.allowed_read_modules, "*");
+    }
     let all_nodes: Vec<&NodeId> = record
         .scope
         .changed_node_ids
@@ -689,6 +725,7 @@ fn query_fingerprint(
         "symbols": &scope.symbols,
         "nodeIds": &scope.node_ids,
         "module": &scope.module,
+        "lensId": &scope.lens_id,
         "sinceCursor": since_cursor,
         "sinceFrontier": since_frontier,
         "includeCode": include_code,
@@ -1172,6 +1209,8 @@ pub(crate) fn execute_changes(
     let mut goal_changes = Vec::new();
     let mut track_changes = Vec::new();
     let mut superposition_changes = Vec::new();
+    let mut dependency_changes = Vec::new();
+    let mut lens_drift_changes = Vec::new();
     let mut event_summaries = Vec::new();
     let mut events_truncated = false;
     let mut seen_event_ids = BTreeSet::new();
@@ -1184,7 +1223,12 @@ pub(crate) fn execute_changes(
             if !scope.record_matches(rec, &resolved_ids) {
                 continue;
             }
-            if !record_permitted_for_policy(rec, view, policy.as_ref()) {
+            if !record_permitted_for_policy(
+                rec,
+                view,
+                policy.as_ref(),
+                args["actorId"].as_str().map(str::trim),
+            ) {
                 continue;
             }
             if event_summaries.len() >= limit {
@@ -1194,6 +1238,7 @@ pub(crate) fn execute_changes(
             let summary = sanitize_event_for_policy(rec, view, policy.as_ref());
             let et = rec.event.event_type.as_str();
             if et.starts_with("finality.")
+                || et.starts_with("verification.")
                 || et == "proposal.verification"
                 || et.starts_with("attestation.")
             {
@@ -1201,6 +1246,12 @@ pub(crate) fn execute_changes(
             }
             if et.starts_with("proposal.") {
                 proposal_changes.push(summary.clone());
+            }
+            if et.starts_with("dependency.") {
+                dependency_changes.push(summary.clone());
+            }
+            if et.starts_with("lens.") {
+                lens_drift_changes.push(summary.clone());
             }
             if et == "goal.updated"
                 || (scope.goal_id.is_some()
@@ -1217,6 +1268,7 @@ pub(crate) fn execute_changes(
                 .as_ref()
                 .is_some_and(|t| rec.scope.touched_tracks.contains(t))
                 || et == "tracks"
+                || et.starts_with("track.")
             {
                 track_changes.push(summary.clone());
             }
@@ -1293,6 +1345,8 @@ pub(crate) fn execute_changes(
         "goalChanges": goal_changes,
         "trackChanges": track_changes,
         "superpositionChanges": superposition_changes,
+        "dependencyChanges": dependency_changes,
+        "lensDriftChanges": lens_drift_changes,
         "events": event_summaries,
         "eventsTruncated": events_truncated,
         "status": status,
