@@ -1441,7 +1441,32 @@ impl crate::Adapter for RustLanguageAdapter {
                     true,
                 )
                 .unwrap_or_else(|_| new_contract.signature.clone());
-                let sig_changed = old_resolved != new_resolved_norm;
+                let behavior_tags_changed = !input.behavior_tags.is_empty()
+                    && ex.contract.behavior_tags != input.behavior_tags;
+                let sig_semantically_same = !behavior_tags_changed
+                    && (old_resolved == new_resolved_norm || {
+                        let old_sem = crate::semantic_key::derive_for_parts(
+                            &ex.kind,
+                            ex.file_path.as_deref(),
+                            &ex.body,
+                            ex.leading_trivia.as_deref(),
+                            &ex.symbol_spans,
+                            ex.is_span_indexed(),
+                        );
+                        let new_sem = crate::semantic_key::derive_for_parts(
+                            &item.kind,
+                            ex.file_path.as_deref(),
+                            &item.body,
+                            item.leading_trivia.as_deref(),
+                            &symbol_spans,
+                            true,
+                        );
+                        old_sem
+                            .key()
+                            .zip(new_sem.key())
+                            .is_some_and(|(a, b)| a.signature_matches(b))
+                    });
+                let sig_changed = !sig_semantically_same;
                 let new_resolved = render_span_indexed(
                     &new_contract.signature,
                     &new_contract.signature_spans,

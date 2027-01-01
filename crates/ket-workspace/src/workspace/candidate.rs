@@ -886,24 +886,31 @@ impl KetWorkspaceServer {
             None => self.repo.causal_heads_at(&effective_base_frontier),
         };
 
+        let preserve_source = args["preserveSource"].as_bool().unwrap_or_else(|| {
+            args["projectionMode"]
+                .as_str()
+                .is_none_or(|mode| !mode.eq_ignore_ascii_case("personal"))
+        });
         let compile_start = Instant::now();
         let (preview_dir, compiled) = if is_check {
             let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
             let preview_store =
                 open_preview_chunk_store(self.object_store.chunk_store(), scratch.path());
-            let compiled = ket_lang::surgical::compile_change_specs(
+            let compiled = ket_lang::surgical::compile_change_specs_with_mode(
                 &self.registry,
                 &bind_graph,
                 &specs,
                 Some(&preview_store),
+                preserve_source,
             )?;
             (Some(scratch), compiled)
         } else {
-            let compiled = ket_lang::surgical::compile_change_specs(
+            let compiled = ket_lang::surgical::compile_change_specs_with_mode(
                 &self.registry,
                 &bind_graph,
                 &specs,
                 Some(self.object_store.chunk_store()),
+                preserve_source,
             )?;
             (None, compiled)
         };

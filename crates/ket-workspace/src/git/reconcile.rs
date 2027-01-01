@@ -3,6 +3,7 @@ use ket_core::{
     normalize_self_spans, remap_source_layout, remap_symbol_spans, GraphOp, NodeId, NodeKind,
     SemanticGraph, SemanticNode, SharedStr, SymbolRefTarget,
 };
+use ket_lang::LanguageRegistry;
 use std::collections::{BTreeMap, BTreeSet};
 
 type IdMap = BTreeMap<NodeId, NodeId>;
@@ -12,6 +13,7 @@ fn candidates<'a>(
     graph: &'a SemanticGraph,
     excluded: &BTreeSet<String>,
     pass: usize,
+    semantic_keys: &BTreeMap<&'a str, String>,
 ) -> BTreeMap<(SharedStr, u8, SharedStr, String), Option<&'a str>> {
     let mut index = BTreeMap::new();
     for n in graph.nodes.values() {
@@ -35,7 +37,9 @@ fn candidates<'a>(
             1 => (SharedStr::default(), n.name.clone()),
             2 => (
                 SharedStr::default(),
-                normalize_self_spans(&n.body, &n.symbol_spans, n.is_span_indexed()),
+                semantic_keys.get(n.id.as_str()).cloned().unwrap_or_else(|| {
+                    normalize_self_spans(&n.body, &n.symbol_spans, n.is_span_indexed())
+                }),
             ),
             3 => (
                 n.module.clone(),
@@ -90,16 +94,70 @@ fn remap_tokens(code: &str, ids: &IdMap) -> String {
     out
 }
 
+#[allow(dead_code)]
 pub(crate) fn align(
     base: &SemanticGraph,
     incoming: &SemanticGraph,
     reserved: &BTreeSet<String>,
 ) -> SemanticGraph {
+    align_with_registry(base, incoming, reserved, None)
+}
+
+fn build_semantic_key_map<'a>(
+    graph: &'a SemanticGraph,
+    excluded: &BTreeSet<String>,
+    registry: Option<&LanguageRegistry>,
+) -> BTreeMap<&'a str, String> {
+    let Some(reg) = registry else {
+        return BTreeMap::new();
+    };
+    let nodes: Vec<&SemanticNode> = graph
+        .nodes
+        .values()
+        .filter(|n| !excluded.contains(&n.id) && n.kind != NodeKind::Asset)
+        .collect();
+    if nodes.is_empty() {
+        return BTreeMap::new();
+    }
+    let outcomes = ket_lang::derive_nodes_semantic_keys(reg, &nodes);
+    let mut out = BTreeMap::new();
+    for (node, outcome) in nodes.into_iter().zip(outcomes) {
+        if let Some(key) = outcome.key() {
+            out.insert(
+                node.id.as_str(),
+                format!("sem:{}:{}:{}", key.language, key.parser_version, key.semantic_digest),
+            );
+        }
+    }
+    out
+}
+
+pub(crate) fn align_with_registry(
+    base: &SemanticGraph,
+    incoming: &SemanticGraph,
+    reserved: &BTreeSet<String>,
+    registry: Option<&LanguageRegistry>,
+) -> SemanticGraph {
     let mut ids = IdMap::new();
     let mut used = BTreeSet::new();
+    let empty_keys: BTreeMap<&str, String> = BTreeMap::new();
     for pass in 0..5 {
-        let old = candidates(base, &used, pass);
-        let new = candidates(incoming, &ids.keys().cloned().collect(), pass);
+        let excluded_new: BTreeSet<String> = ids.keys().cloned().collect();
+        let (old_keys, new_keys) = if pass == 2 {
+            (
+                build_semantic_key_map(base, &used, registry),
+                build_semantic_key_map(incoming, &excluded_new, registry),
+            )
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
+        let old = candidates(base, &used, pass, if pass == 2 { &old_keys } else { &empty_keys });
+        let new = candidates(
+            incoming,
+            &excluded_new,
+            pass,
+            if pass == 2 { &new_keys } else { &empty_keys },
+        );
         for (key, id) in new {
             if let (Some(raw), Some(Some(stable))) = (id, old.get(&key)) {
                 ids.insert(raw.to_string(), (*stable).to_string());
@@ -165,15 +223,34 @@ fn same(a: &SemanticNode, b: &SemanticNode) -> bool {
         && body_equal(a, b)
 }
 
+#[allow(dead_code)]
 pub(super) fn delta(
     base: &SemanticGraph,
     local: &SemanticGraph,
     incoming: &SemanticGraph,
 ) -> Result<Delta> {
+    delta_with_registry(base, local, incoming, None, &BTreeMap::new())
+}
+
+pub(super) fn delta_with_registry(
+    base: &SemanticGraph,
+    local: &SemanticGraph,
+    incoming: &SemanticGraph,
+    registry: Option<&LanguageRegistry>,
+    retained_contracts: &BTreeMap<String, ket_core::Contract>,
+) -> Result<Delta> {
     let mut delta = Delta::default();
     for old in base.nodes.values() {
         let id = &old.id;
         let current = local.get_node(id);
+        let normalized = current
+            .filter(|node| retained_contracts.get(id) == Some(&node.contract))
+            .map(|node| {
+                let mut comparable = node.clone();
+                comparable.contract = old.contract.clone();
+                comparable
+            });
+        let current = normalized.as_ref().or(current);
         let Some(new) = incoming.get_node(id) else {
             if let Some(n) = current {
                 if !same(n, old) {
@@ -220,13 +297,33 @@ pub(super) fn delta(
             });
         }
         if !body_equal(old, new) && !body_equal(cur, new) {
-            let op = GraphOp::ChangeContract {
-                node_id: id.clone(),
-                new_contract: new.contract.clone(),
-                new_body: new.body.clone(),
-                new_edges: new.edges.clone(),
-                new_symbol_spans: new.is_span_indexed().then(|| new.symbol_spans.clone()),
-                new_blob_ref: new.blob_ref.as_deref().cloned(),
+            let cosmetic_only_from_base =
+                registry.is_some_and(|reg| ket_lang::nodes_semantically_equal(reg, old, new));
+            if cosmetic_only_from_base && !body_equal(old, cur) {
+                continue;
+            }
+            let sig_unchanged = old.contract == new.contract
+                || (old.name == new.name
+                    && registry.is_some_and(|reg| {
+                        ket_lang::nodes_signatures_semantically_equal(reg, old, new)
+                    }));
+            let op = if sig_unchanged {
+                GraphOp::MutateBody {
+                    node_id: id.clone(),
+                    new_body: new.body.clone(),
+                    new_edges: new.edges.clone(),
+                    new_symbol_spans: new.is_span_indexed().then(|| new.symbol_spans.clone()),
+                    new_blob_ref: new.blob_ref.as_deref().cloned(),
+                }
+            } else {
+                GraphOp::ChangeContract {
+                    node_id: id.clone(),
+                    new_contract: new.contract.clone(),
+                    new_body: new.body.clone(),
+                    new_edges: new.edges.clone(),
+                    new_symbol_spans: new.is_span_indexed().then(|| new.symbol_spans.clone()),
+                    new_blob_ref: new.blob_ref.as_deref().cloned(),
+                }
             };
             if body_equal(old, cur) {
                 delta.clean.push(op);

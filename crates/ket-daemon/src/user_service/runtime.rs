@@ -10,7 +10,9 @@ use super::handler::{PreMutationHook, UserServiceHandler, DEFAULT_SERVICE_EVENT_
 use super::operations::{
     BackgroundSyncOfflineControlRequest, BackgroundSyncStatusResponse, DrainControlRequest,
     DrainControlResponse, RegisterStoreRequest, RegisterStoreResponse, ServiceStatusReport,
+    WarmupControlPolicyRequest, WarmupStatusResponse,
 };
+use super::speculative_warmup::{SpeculativeWarmupLimits, SpeculativeWarmupManager};
 use super::paths::{
     current_process_rss_bytes, ensure_private_state_dir, refuse_symlink, verify_private_file,
     SERVICE_CONTROL_FILE, SERVICE_REGISTRY_FILE, SERVICE_VERIFICATION_LEASES_FILE,
@@ -317,6 +319,8 @@ pub struct UserServiceConfig {
     pub respect_env_offline: bool,
     /// Optional injectable credential resolver for background `KetKeep` sync tests and integrations.
     pub background_sync_auth_provider: Option<BackgroundSyncAuthProvider>,
+    /// Optional resource limits override for opt-in speculative verification and cache warming (`#414`).
+    pub speculative_warmup_limits: Option<SpeculativeWarmupLimits>,
 }
 
 impl std::fmt::Debug for UserServiceConfig {
@@ -350,6 +354,7 @@ impl UserServiceConfig {
             offline: None,
             respect_env_offline: true,
             background_sync_auth_provider: None,
+            speculative_warmup_limits: None,
         }
     }
 }
@@ -361,6 +366,7 @@ struct ControlState {
     ipc_descriptor: ServiceEndpointDescriptor,
     handler: Arc<UserServiceHandler>,
     background_sync: Arc<BackgroundSyncManager>,
+    speculative_warmup: Arc<SpeculativeWarmupManager>,
     ipc_server: Arc<RwLock<Option<ServiceIpcServer>>>,
     shutdown_handle: ServiceShutdownHandle,
 }
@@ -372,6 +378,7 @@ pub struct UserServiceServer {
     control_descriptor: ServiceControlDescriptor,
     handler: Arc<UserServiceHandler>,
     background_sync: Arc<BackgroundSyncManager>,
+    speculative_warmup: Arc<SpeculativeWarmupManager>,
     ipc_server: Arc<RwLock<Option<ServiceIpcServer>>>,
     shutdown_handle: ServiceShutdownHandle,
     wait_policy: BoundedWaitPolicy,
@@ -440,6 +447,13 @@ impl UserServiceServer {
             config.background_sync_auth_provider,
             config.respect_env_offline,
         )?;
+        let speculative_warmup = SpeculativeWarmupManager::open(
+            config.state_dir.clone(),
+            Arc::clone(&host),
+            config.open_options.clone(),
+            Arc::clone(&config.clock),
+            config.speculative_warmup_limits,
+        )?;
         let handler = Arc::new(UserServiceHandler::new(
             Arc::clone(&host),
             config.open_options,
@@ -448,6 +462,7 @@ impl UserServiceServer {
             config.auto_stop_legacy_daemons,
         ));
         handler.set_background_sync(Arc::clone(&background_sync));
+        handler.set_speculative_warmup(Arc::clone(&speculative_warmup));
         let event_handler_weak = Arc::downgrade(&handler);
         let ws_handler_weak = Arc::downgrade(&handler);
         background_sync.set_hooks(
@@ -477,6 +492,7 @@ impl UserServiceServer {
             descriptor.service_id.clone(),
             descriptor.service_epoch,
         );
+        speculative_warmup.set_verification_coordinator(Arc::clone(&verification_coordinator));
         handler.set_verification_coordinator(verification_coordinator);
 
         let std_listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| {
@@ -530,6 +546,7 @@ impl UserServiceServer {
             ipc_descriptor: descriptor.clone(),
             handler: Arc::clone(&handler),
             background_sync: Arc::clone(&background_sync),
+            speculative_warmup: Arc::clone(&speculative_warmup),
             ipc_server: Arc::clone(&ipc_server_cell),
             shutdown_handle: shutdown_handle.clone(),
         });
@@ -572,6 +589,7 @@ impl UserServiceServer {
             control_descriptor,
             handler,
             background_sync,
+            speculative_warmup,
             ipc_server: ipc_server_cell,
             shutdown_handle,
             wait_policy: config.wait_policy,
@@ -610,6 +628,11 @@ impl UserServiceServer {
     /// Borrow the opt-in [`BackgroundSyncManager`].
     pub const fn background_sync(&self) -> &Arc<BackgroundSyncManager> {
         &self.background_sync
+    }
+
+    /// Borrow the opt-in [`SpeculativeWarmupManager`] (`#414`).
+    pub const fn speculative_warmup(&self) -> &Arc<SpeculativeWarmupManager> {
+        &self.speculative_warmup
     }
 
     /// Borrow the shared verification job coordinator (`#413`).
@@ -682,6 +705,7 @@ impl UserServiceServer {
             process_rss_bytes: current_process_rss_bytes(),
             host: self.handler.host().telemetry_report(),
             background_sync: self.background_sync.summary(),
+            speculative_warmup: self.speculative_warmup.summary(),
             worker_pool: worker_pool_telemetry(),
             verification_jobs: self.handler.verification_coordinator().telemetry_report(),
             event_driven_wait_mode: true,
@@ -714,6 +738,7 @@ impl UserServiceServer {
         mut self,
         policy: BoundedWaitPolicy,
     ) -> WorkspaceResult<OwnershipFenceRecord> {
+        self.speculative_warmup.shutdown();
         self.background_sync.shutdown();
         self.shutdown_control();
         let server = self
@@ -737,6 +762,7 @@ impl UserServiceServer {
         mut self,
         policy: BoundedWaitPolicy,
     ) -> WorkspaceResult<OwnershipFenceRecord> {
+        self.speculative_warmup.shutdown();
         self.background_sync.shutdown();
         self.shutdown_control();
         let server = self
@@ -756,6 +782,7 @@ impl UserServiceServer {
 
     /// Simulate an abrupt crash (dropping locks without updating `ownership.json`) for recovery tests.
     pub fn simulate_crash(mut self) {
+        self.speculative_warmup.shutdown();
         self.background_sync.shutdown();
         self.crashed = true;
         self.shutdown_control_leaving_stale();
@@ -881,6 +908,7 @@ impl UserServiceServer {
 
 impl Drop for UserServiceServer {
     fn drop(&mut self) {
+        self.speculative_warmup.shutdown();
         self.background_sync.shutdown();
         if self.crashed {
             return;
@@ -907,6 +935,8 @@ fn build_control_router(state: Arc<ControlState>) -> Router {
         .route("/control/disable", post(handle_control_disable))
         .route("/control/sync/status", get(handle_control_sync_status))
         .route("/control/sync/offline", post(handle_control_sync_offline))
+        .route("/control/warmup/status", get(handle_control_warmup_status))
+        .route("/control/warmup/policy", post(handle_control_warmup_policy))
         .layer(DefaultBodyLimit::max(MAX_CONTROL_BODY_BYTES))
         .with_state(state)
 }
@@ -1077,6 +1107,7 @@ async fn handle_control_status(
         process_rss_bytes: current_process_rss_bytes(),
         host: state.handler.host().telemetry_report(),
         background_sync: state.background_sync.summary(),
+        speculative_warmup: state.speculative_warmup.summary(),
         worker_pool: worker_pool_telemetry(),
         verification_jobs: state.handler.verification_coordinator().telemetry_report(),
         event_driven_wait_mode: true,
@@ -1143,6 +1174,66 @@ async fn handle_control_sync_offline(
             )
         }
         Err(err) => control_error_response(&state, "/control/sync/offline", Some(&nonce), &err),
+    }
+}
+
+async fn handle_control_warmup_status(
+    State(state): State<Arc<ControlState>>,
+    headers: HeaderMap,
+) -> Response {
+    let nonce = match check_control_auth(&state, &headers, "GET", "/control/warmup/status", &[]) {
+        Ok(n) => n,
+        Err(err) => return control_error_response(&state, "/control/warmup/status", None, &err),
+    };
+    let report = WarmupStatusResponse {
+        summary: state.speculative_warmup.summary(),
+        workspaces: state.speculative_warmup.list_all(),
+    };
+    let body = serde_json::to_vec(&report).unwrap_or_else(|_| b"{}".to_vec());
+    control_signed_response(
+        &state,
+        StatusCode::OK,
+        "/control/warmup/status",
+        &nonce,
+        body,
+        None,
+    )
+}
+
+async fn handle_control_warmup_policy(
+    State(state): State<Arc<ControlState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let nonce = match check_control_auth(&state, &headers, "POST", "/control/warmup/policy", &body)
+    {
+        Ok(n) => n,
+        Err(err) => return control_error_response(&state, "/control/warmup/policy", None, &err),
+    };
+    let req: WarmupControlPolicyRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return control_error_response(
+                &state,
+                "/control/warmup/policy",
+                Some(&nonce),
+                &WorkspaceError::invalid_invocation(format!("Invalid warmup policy JSON: {e}")),
+            );
+        }
+    };
+    match state.speculative_warmup.update_limits(req.limits) {
+        Ok(summary) => {
+            let bytes = serde_json::to_vec(&summary).unwrap_or_else(|_| b"{}".to_vec());
+            control_signed_response(
+                &state,
+                StatusCode::OK,
+                "/control/warmup/policy",
+                &nonce,
+                bytes,
+                None,
+            )
+        }
+        Err(err) => control_error_response(&state, "/control/warmup/policy", Some(&nonce), &err),
     }
 }
 

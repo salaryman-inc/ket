@@ -6,6 +6,10 @@
 use super::background_sync::{
     BackgroundSyncEventNotification, BackgroundSyncManager, BackgroundSyncPauseReason,
 };
+use super::speculative_warmup::{
+    compute_lens_files_digest, ForegroundActivityGuard, ScopedWarmupDiagnostics,
+    SpeculativeWarmupManager, WarmupTargetKind,
+};
 use super::events::{
     capture_committed_workspace, enforce_subscription_filter_scope, issue_subscription_response,
     resume_bounded_events, StoreEventStream,
@@ -36,7 +40,9 @@ use super::operations::{
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
     OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
-    OP_WORKSPACE_STATUS,
+    OP_WORKSPACE_STATUS, OP_WARMUP_DISABLE, OP_WARMUP_ENABLE, OP_WARMUP_NOTIFY_CHANGE,
+    OP_WARMUP_STATUS, OP_WARMUP_TRIGGER, WarmupDisableRequest, WarmupEnableRequest,
+    WarmupNotifyChangeRequest, WarmupNotifyChangeResponse, WarmupTriggerRequest,
 };
 use super::parity::{
     execute_checkout, execute_deps, execute_goal_policy, execute_goals_query, execute_inventory,
@@ -176,6 +182,7 @@ pub struct UserServiceHandler {
     cursor_mac_key: Mutex<Option<[u8; 32]>>,
     pre_mutation_hook: Mutex<Option<PreMutationHook>>,
     background_sync: Mutex<Option<Arc<BackgroundSyncManager>>>,
+    speculative_warmup: Mutex<Option<Arc<SpeculativeWarmupManager>>>,
     verification_coordinator: Mutex<Arc<SharedVerificationCoordinator>>,
 }
 
@@ -208,6 +215,7 @@ impl UserServiceHandler {
             cursor_mac_key: Mutex::new(None),
             pre_mutation_hook: Mutex::new(None),
             background_sync: Mutex::new(None),
+            speculative_warmup: Mutex::new(None),
             verification_coordinator: Mutex::new(SharedVerificationCoordinator::start(
                 SharedVerificationConfig::default(),
                 "uninitialized",
@@ -222,6 +230,38 @@ impl UserServiceHandler {
             .background_sync
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(manager);
+    }
+
+    /// Bind the per-user service's [`SpeculativeWarmupManager`] once initialized (`#414`).
+    pub fn set_speculative_warmup(&self, manager: Arc<SpeculativeWarmupManager>) {
+        *self
+            .speculative_warmup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(manager);
+    }
+
+    fn speculative_warmup_manager(&self) -> WorkspaceResult<Arc<SpeculativeWarmupManager>> {
+        self.speculative_warmup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                WorkspaceError::service_unavailable(
+                    "Speculative warmup manager is not initialized",
+                )
+            })
+    }
+
+    fn optional_speculative_warmup(&self) -> Option<Arc<SpeculativeWarmupManager>> {
+        self.speculative_warmup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn enter_foreground_activity(&self) -> Option<ForegroundActivityGuard> {
+        self.optional_speculative_warmup()
+            .map(|mgr| mgr.enter_foreground_activity())
     }
 
     fn background_sync_manager(&self) -> WorkspaceResult<Arc<BackgroundSyncManager>> {
@@ -332,6 +372,9 @@ impl UserServiceHandler {
         ws: &mut KetWorkspaceServer,
     ) {
         let _ = self.sync_store_events_from_workspace(store, ws);
+        if let Some(warmup) = self.optional_speculative_warmup() {
+            warmup.notify_semantic_change(store, &[]);
+        }
     }
 
     /// Borrow the underlying `#407` [`LocalWorkspaceHost`].
@@ -405,6 +448,9 @@ impl UserServiceHandler {
                 }
             }
         }
+        if let Some(warmup) = self.optional_speculative_warmup() {
+            let _ = warmup.check_pressure();
+        }
         report
     }
 
@@ -418,6 +464,9 @@ impl UserServiceHandler {
     ) -> RevocationCleanupReport {
         let store_id = CanonicalStoreId::local(store.canonical_store_root.clone());
         let store_key = store_id.as_key();
+        if let Some(warmup) = self.optional_speculative_warmup() {
+            warmup.revoke_actor(store, actor_id);
+        }
         let _ = self
             .verification_coordinator()
             .revoke_actor(&store_key, actor_id, trust_boundary_id);
@@ -1050,6 +1099,27 @@ impl UserServiceHandler {
                             report
                         }
                     };
+                    if let Some(warmup) = self.optional_speculative_warmup() {
+                        let canonical_lens = std::fs::canonicalize(&lens_dir)
+                            .unwrap_or_else(|_| lens_dir.clone());
+                        let files_digest = compute_lens_files_digest(&canonical_lens);
+                        let reused_evidence =
+                            report.verification.timings.evidence.checks_reused > 0;
+                        let _ = warmup.record_interactive_check(
+                            &ctx.store,
+                            &WarmupTargetKind::Lens {
+                                lens_dir: canonical_lens,
+                            },
+                            &worker_scope.trust_boundary_digest,
+                            &report.frontier,
+                            &policy_state_before,
+                            files_digest.as_deref(),
+                            None,
+                            against_frontier,
+                            options.fresh,
+                            reused_evidence,
+                        );
+                    }
                     let val = serde_json::to_value(report).map_err(|e| {
                         WorkspaceError::general(format!("Encode dry_check report: {e}"))
                     })?;
@@ -1885,7 +1955,7 @@ impl UserServiceHandler {
         let store_key = CanonicalStoreId::local(ctx.store.canonical_store_root.clone()).as_key();
         for attempt in 0..MAX_CHECK_INVALIDATION_RETRIES {
             self.revalidate_caller_live(ctx, leased, &worker_scope.trust_boundary_digest)?;
-            let (prepared, policy_state_before) = leased
+            let (prepared, policy_state_before, frontier_before, merkle_before) = leased
                 .runtime()
                 .with_workspace(|ws| {
                     if let Err(err) = enforce_mcp_tool_scope_on_workspace(
@@ -1898,9 +1968,11 @@ impl UserServiceHandler {
                     }
                     let _lock = ws.lock_current()?;
                     let fp = ws.verification_policy_state_fingerprint();
+                    let frontier = ws.repo.frontier_id();
+                    let merkle = ws.repo.graph.merkle_root_hex();
                     Ok(ws
                         .prepare_check_locked(arguments)
-                        .map(|p| (p, fp))
+                        .map(|p| (p, fp, frontier, merkle))
                         .map_err(WorkspaceError::from_legacy_message))
                 })
                 .map_err(WorkspaceError::from_legacy_message)??;
@@ -1958,6 +2030,35 @@ impl UserServiceHandler {
                     out
                 }
             };
+            let has_edit_args = ["code", "edits", "patch", "changes"]
+                .iter()
+                .any(|k| arguments.get(*k).is_some_and(|v| !v.is_null()));
+            if !has_edit_args {
+                if let Some(warmup) = self.optional_speculative_warmup() {
+                    let fresh = arguments
+                        .get("fresh")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let reused_evidence = out
+                        .pointer("/verification/timings/evidence/checksReused")
+                        .and_then(Value::as_u64)
+                        .or_else(|| out.pointer("/evidence/checksReused").and_then(Value::as_u64))
+                        .unwrap_or(0)
+                        > 0;
+                    let _ = warmup.record_interactive_check(
+                        &ctx.store,
+                        &WarmupTargetKind::Frontier,
+                        &worker_scope.trust_boundary_digest,
+                        &frontier_before,
+                        &policy_state_before,
+                        None,
+                        Some(&merkle_before),
+                        true,
+                        fresh,
+                        reused_evidence,
+                    );
+                }
+            }
             return Ok(out);
         }
         Err(WorkspaceError::stale_state(
@@ -3313,6 +3414,9 @@ impl ServiceIpcHandler for UserServiceHandler {
                 let _ = self
                     .verification_coordinator()
                     .revoke_actor(&store_key, credential.actor_id(), None);
+                if let Some(warmup) = self.optional_speculative_warmup() {
+                    warmup.revoke_actor(store, credential.actor_id());
+                }
                 let _ = self
                     .host
                     .revoke_actor(&store_id, credential.actor_id(), None);
@@ -3432,6 +3536,62 @@ impl ServiceIpcHandler for UserServiceHandler {
                     WorkspaceError::general(format!("Encode background sync submission: {e}"))
                 });
             }
+            OP_WARMUP_ENABLE => {
+                let req: WarmupEnableRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid warmup.enable request: {e}"
+                        ))
+                    })?;
+                let warmup = self.speculative_warmup_manager()?;
+                let entry = warmup.enable(
+                    &ctx.store,
+                    ctx.verified_caller.actor_id(),
+                    &worker_scope.trust_boundary_digest,
+                    req.policy,
+                )?;
+                return serde_json::to_value(entry)
+                    .map_err(|e| WorkspaceError::general(format!("Encode warmup.enable: {e}")));
+            }
+            OP_WARMUP_DISABLE => {
+                let req: WarmupDisableRequest =
+                    serde_json::from_value(request.payload.clone()).unwrap_or_default();
+                let warmup = self.speculative_warmup_manager()?;
+                let entry = warmup.disable(&ctx.store, req.clear_telemetry)?;
+                return serde_json::to_value(entry)
+                    .map_err(|e| WorkspaceError::general(format!("Encode warmup.disable: {e}")));
+            }
+            OP_WARMUP_STATUS => {
+                let warmup = self.speculative_warmup_manager()?;
+                let entry = warmup.status_for_store(&ctx.store);
+                return serde_json::to_value(entry)
+                    .map_err(|e| WorkspaceError::general(format!("Encode warmup.status: {e}")));
+            }
+            OP_WARMUP_TRIGGER => {
+                let req: WarmupTriggerRequest =
+                    serde_json::from_value(request.payload.clone()).unwrap_or_default();
+                let warmup = self.speculative_warmup_manager()?;
+                let entry = warmup.trigger(&ctx.store, req.lens_dir.as_deref(), req.immediate)?;
+                return serde_json::to_value(entry)
+                    .map_err(|e| WorkspaceError::general(format!("Encode warmup.trigger: {e}")));
+            }
+            OP_WARMUP_NOTIFY_CHANGE => {
+                let req: WarmupNotifyChangeRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid warmup.notify_change request: {e}"
+                        ))
+                    })?;
+                let warmup = self.speculative_warmup_manager()?;
+                let scheduled = warmup.notify_filesystem_change(
+                    &ctx.store,
+                    &req.lens_dir,
+                    &req.changed_paths,
+                )?;
+                return serde_json::to_value(WarmupNotifyChangeResponse { scheduled }).map_err(
+                    |e| WorkspaceError::general(format!("Encode warmup.notify_change: {e}")),
+                );
+            }
             OP_WORKSPACE_DIAGNOSTICS => {
                 let workspace_diag = self
                     .host
@@ -3447,10 +3607,16 @@ impl ServiceIpcHandler for UserServiceHandler {
                 let verify_diag = self
                     .verification_coordinator()
                     .scoped_diagnostics(&store_key, &worker_scope.trust_boundary_digest);
+                let warmup_diag = self
+                    .optional_speculative_warmup()
+                    .map_or_else(ScopedWarmupDiagnostics::default, |w| {
+                        w.scoped_diagnostics(&store_key, &worker_scope.trust_boundary_digest)
+                    });
                 let payload = ServiceWorkspaceDiagnostics {
                     workspace: workspace_diag,
                     workers: worker_diag,
                     verification_jobs: verify_diag,
+                    speculative_warmup: warmup_diag,
                 };
                 return serde_json::to_value(payload).map_err(|e| {
                     WorkspaceError::general(format!("Encode scoped workspace diagnostics: {e}"))
@@ -3458,6 +3624,8 @@ impl ServiceIpcHandler for UserServiceHandler {
             }
             _ => {}
         }
+
+        let _foreground_guard = self.enter_foreground_activity();
 
         let mutates = ctx.operation_policy.mutates_state;
         let records_receipt = mutates && operation_records_receipt(&request.operation, &request.payload);
@@ -3628,6 +3796,9 @@ impl ServiceIpcHandler for UserServiceHandler {
                 if let Some(revoked_actor) =
                     extract_revoked_actor_target(&request.operation, &request.payload)
                 {
+                    if let Some(warmup) = self.optional_speculative_warmup() {
+                        warmup.revoke_actor(&ctx.store, &revoked_actor);
+                    }
                     let _ = self
                         .verification_coordinator()
                         .revoke_actor(&store_key, &revoked_actor, None);
@@ -3637,6 +3808,9 @@ impl ServiceIpcHandler for UserServiceHandler {
                     let _ = self
                         .verification_coordinator()
                         .invalidate_store(&store_key, "workspace_mutated");
+                    if let Some(warmup) = self.optional_speculative_warmup() {
+                        warmup.notify_semantic_change(&ctx.store, &[]);
+                    }
                 }
                 leased.runtime().refresh_scope(leased.scope());
                 drop(leased);

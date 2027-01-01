@@ -16,6 +16,7 @@ pub mod path_safety;
 pub mod redaction;
 pub mod schema_change;
 pub mod secrets;
+pub mod semantic_key;
 pub mod solver;
 pub mod telemetry;
 pub mod tracks;
@@ -97,6 +98,13 @@ pub use info_flow::{
 pub use intern::{
     ArenaSpan, CompactStrArena, CompactStrArenaBuilder, InternerStats, NodeInternerStats,
     ScopedNodeInterner, ScopedStringInterner, SharedExternalImports, SharedStr,
+};
+pub use semantic_key::{
+    canonical_edge_set, compute_node_semantic_source_digest, compute_semantic_source_digest,
+    current_semantic_parser_version, node_depends_on_source_bytes_or_locations,
+    nodes_have_same_semantic_surface, text_depends_on_source_bytes_or_locations,
+    SemanticComparisonKey, SemanticKeyInput, SemanticKeyOutcome, RUST_SEMANTIC_PARSER_VERSION,
+    TS_SEMANTIC_PARSER_VERSION,
 };
 pub use merkle::{
     compute_root_from_shard_summaries, compute_shard_summary_from_leaves,
