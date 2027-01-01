@@ -7,10 +7,10 @@ use ket_crypto::{
 };
 use ket_daemon::server::{DaemonClient, DaemonLensSpawnRequest};
 use ket_daemon::{
-    check_lens_edit_offline, load_lens_registry, open_lens_for_actor, record_lens_file_read,
-    register_lens, unregister_lens, update_lens_conflicts_sidecar, validate_external_key_path,
-    write_atomic, KetWorkspaceServer, LensBinding, LensCheckEditReport, LensCheckEditRequest,
-    LensRecordReadReport, LensRegistryEntry, LocalLensManifest, McpProfile,
+    capture_lens_projection_snapshot_for_actor_id, check_lens_edit_offline, load_lens_registry,
+    record_lens_file_read, register_lens, unregister_lens, update_lens_conflicts_sidecar,
+    validate_external_key_path, write_atomic, KetWorkspaceServer, LensBinding, LensCheckEditReport,
+    LensCheckEditRequest, LensRecordReadReport, LensRegistryEntry, LocalLensManifest, McpProfile,
     DEFAULT_MAX_LENS_READ_ENTRIES,
 };
 use ket_lang::ProjectIgnores;
@@ -971,9 +971,6 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         };
         let cert_bytes = serde_json::to_vec_pretty(&cert).map_err(|e| e.to_string())?;
         write_atomic(&cert_path, &cert_bytes)?;
-        let effective_policy = ws
-            .effective_actor_policy(&args.actor)
-            .ok_or_else(|| format!("Failed to resolve effective policy for '{}'", args.actor))?;
         let binding = LensBinding {
             store_root: Some(canon_store.clone()),
             source_dir: Some(canon_source.clone()),
@@ -984,13 +981,8 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             key_file: Some(key_path.clone()),
             cert_file: Some(cert_path.clone()),
         };
-        ws.with_snapshot(|_| Ok(()))?;
-        let mut manifest = open_lens_for_actor(&ws, &canon_lens, &effective_policy, None)?;
-        manifest.apply_binding(binding);
-        {
-            let _lens_lock = ket_daemon::LensLock::acquire(&canon_lens)?;
-            manifest.save(&canon_lens)?;
-        }
+        let snapshot = capture_lens_projection_snapshot_for_actor_id(&mut ws, &args.actor, None)?;
+        let manifest = snapshot.materialize_lens(&canon_lens, Some(binding))?;
         (
             canon_source,
             canon_store,

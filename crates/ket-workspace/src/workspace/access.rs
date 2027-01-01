@@ -737,7 +737,7 @@ pub struct EffectivePolicy {
     pub cert: Option<ShortLivedCert>,
 }
 
-fn allows(patterns: &[String], value: &str) -> bool {
+pub(super) fn allows(patterns: &[String], value: &str) -> bool {
     allows_pattern(patterns, value)
 }
 
@@ -745,7 +745,7 @@ fn intersect_policies(a: &CapabilityPolicy, b: &CapabilityPolicy) -> CapabilityP
     intersect_capability_policies(a, b)
 }
 
-fn deny(reason: &str) -> AuthDecision {
+pub(super) fn deny(reason: &str) -> AuthDecision {
     AuthDecision::DeniedEscalation {
         reason: reason.into(),
     }
