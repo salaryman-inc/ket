@@ -701,7 +701,7 @@ impl OutboundHub {
             .closed
     }
 
-    fn finish(&self) {
+    pub(super) fn finish(&self) {
         let mut guard = self
             .state
             .lock()

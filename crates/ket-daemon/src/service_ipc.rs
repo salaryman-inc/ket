@@ -40,14 +40,15 @@ pub mod transport;
 
 pub use agent_auth::{
     canonical_reconcile_proof_body, canonical_resume_proof_body,
-    canonical_resume_proof_body_with_options, sign_dispatch_agent_credential,
-    sign_dispatch_human_credential, sign_reconcile_agent_credential,
-    sign_reconcile_human_credential, sign_resume_agent_credential,
-    sign_resume_agent_credential_with_options, sign_resume_human_credential,
-    sign_resume_human_credential_with_options, AgentAccessRequest, AgentAuthorizer,
-    AgentCredentialPresentation, AgentOperation, CallerCredential, CallerProofRoute,
-    HumanProofOfPossession, ServerOperationPolicy, VerifiedAgentAuthority, VerifiedCallerAuthority,
-    VerifiedHumanAuthority,
+    canonical_resume_proof_body_with_options, canonical_resume_proof_body_with_wait,
+    sign_dispatch_agent_credential, sign_dispatch_human_credential,
+    sign_reconcile_agent_credential, sign_reconcile_human_credential,
+    sign_resume_agent_credential, sign_resume_agent_credential_with_options,
+    sign_resume_agent_credential_with_wait, sign_resume_human_credential,
+    sign_resume_human_credential_with_options, sign_resume_human_credential_with_wait,
+    AgentAccessRequest, AgentAuthorizer, AgentCredentialPresentation, AgentOperation,
+    CallerCredential, CallerProofRoute, HumanProofOfPossession, ServerOperationPolicy,
+    VerifiedAgentAuthority, VerifiedCallerAuthority, VerifiedHumanAuthority,
 };
 pub use auth::{
     accept_handshake, build_handshake_request, discover_service_descriptor,
@@ -93,5 +94,5 @@ pub use transport::{
     connect_or_select_backend, AuthenticatedDispatchEnvelope, AuthenticatedRequestContext,
     DrainOutcome, ReconcileReceiptRequest, ResumeSubscriptionRequest, ResumeSubscriptionResponse,
     SelectedBackendClient, ServiceHealthResponse, ServiceIpcClient, ServiceIpcHandler,
-    ServiceIpcServer,
+    ServiceIpcServer, DEFAULT_RESUME_WAIT_TIMEOUT_MS, MAX_RESUME_WAIT_TIMEOUT_MS,
 };

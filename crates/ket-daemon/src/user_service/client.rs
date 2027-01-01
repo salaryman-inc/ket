@@ -534,6 +534,15 @@ impl UserServiceClient {
         })
     }
 
+    /// Return `true` when the connected per-user service negotiated authenticated bounded
+    /// blocking subscription delivery (`ServiceCapability::BlockingSubscriptionDelivery`).
+    pub fn supports_blocking_subscription_delivery(&self) -> bool {
+        self.ipc
+            .session()
+            .contract
+            .supports(&crate::service_ipc::ServiceCapability::BlockingSubscriptionDelivery)
+    }
+
     /// Resume an existing bound subscription cursor (`POST /v1/subscriptions/resume`).
     pub fn resume_subscription(
         &self,
@@ -560,6 +569,7 @@ impl UserServiceClient {
             filter: None,
             max_events: None,
             max_bytes: None,
+            wait_timeout_ms: None,
             credential,
         };
         self.ipc.resume_subscription(&req, clock)
@@ -578,6 +588,34 @@ impl UserServiceClient {
         max_bytes: Option<usize>,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<ResumeSubscriptionResponse> {
+        self.resume_subscription_blocking(
+            store,
+            signer,
+            cursor_token,
+            filter,
+            max_events,
+            max_bytes,
+            None,
+            clock,
+            None,
+        )
+    }
+
+    /// Resume an existing bound subscription cursor with optional bounded blocking wait
+    /// (`wait_timeout_ms`) and event-driven client cancellation (`cancel`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_subscription_blocking(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        cursor_token: String,
+        filter: Option<SubscriptionFilter>,
+        max_events: Option<usize>,
+        max_bytes: Option<usize>,
+        wait_timeout_ms: Option<u64>,
+        clock: &dyn LifecycleClock,
+        cancel: Option<&crate::workspace::SubscriberCancelSignal>,
+    ) -> WorkspaceResult<ResumeSubscriptionResponse> {
         if let Some(ref f) = filter {
             f.validate()?;
         }
@@ -588,7 +626,7 @@ impl UserServiceClient {
         let request_id = generate_operation_id("sub").map_err(WorkspaceError::general)?;
         let request =
             self.build_bound_request(store, request_id, "subscription.resume", json!({}));
-        let credential = signer.sign_resume_with_options(
+        let credential = signer.sign_resume_with_wait(
             store,
             &request,
             &cursor_token,
@@ -596,6 +634,7 @@ impl UserServiceClient {
             filter.as_ref(),
             max_events,
             max_bytes,
+            wait_timeout_ms,
             clock,
         )?;
         let req = ResumeSubscriptionRequest {
@@ -605,9 +644,10 @@ impl UserServiceClient {
             filter,
             max_events,
             max_bytes,
+            wait_timeout_ms,
             credential,
         };
-        self.ipc.resume_subscription(&req, clock)
+        self.ipc.resume_subscription_cancellable(&req, clock, cancel)
     }
 
     /// Fetch [`DaemonWorkspaceContext`] for `store`.
@@ -1533,20 +1573,49 @@ impl ServiceEventConsumer {
         signer: &CallerSigner,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<ServiceEventBatch> {
+        self.resume_batch_internal(client, store, signer, None, clock, None)
+    }
+
+    /// Block up to `wait_timeout_ms` on the per-user service for one bounded batch of newly
+    /// committed authorized events, deduplicating replayed events and supporting event-driven
+    /// client cancellation via `cancel`.
+    pub fn wait_batch(
+        &mut self,
+        client: &UserServiceClient,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        wait_timeout_ms: u64,
+        clock: &dyn LifecycleClock,
+        cancel: Option<&crate::workspace::SubscriberCancelSignal>,
+    ) -> WorkspaceResult<ServiceEventBatch> {
+        self.resume_batch_internal(client, store, signer, Some(wait_timeout_ms), clock, cancel)
+    }
+
+    fn resume_batch_internal(
+        &mut self,
+        client: &UserServiceClient,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        wait_timeout_ms: Option<u64>,
+        clock: &dyn LifecycleClock,
+        cancel: Option<&crate::workspace::SubscriberCancelSignal>,
+    ) -> WorkspaceResult<ServiceEventBatch> {
         let Some(token) = self.cursor_token.clone() else {
             return Err(WorkspaceError::invalid_invocation(
                 "ServiceEventConsumer has no cursor token; call subscribe() first",
             ));
         };
         let filter_arg = (!self.filter.is_empty()).then(|| self.filter.clone());
-        match client.resume_subscription_with_options(
+        match client.resume_subscription_blocking(
             store,
             signer,
             token,
             filter_arg,
             self.max_events,
             self.max_bytes,
+            wait_timeout_ms,
             clock,
+            cancel,
         ) {
             Ok(ResumeSubscriptionResponse::Replay {
                 events,

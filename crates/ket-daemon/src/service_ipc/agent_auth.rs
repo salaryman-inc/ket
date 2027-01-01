@@ -141,6 +141,34 @@ pub fn canonical_resume_proof_body_with_options(
     max_events: Option<usize>,
     max_bytes: Option<usize>,
 ) -> WorkspaceResult<Vec<u8>> {
+    canonical_resume_proof_body_with_wait(
+        store,
+        request,
+        cursor_token,
+        module_filter,
+        filter,
+        max_events,
+        max_bytes,
+        None,
+    )
+}
+
+/// Compute the canonical proof body for `POST /v1/subscriptions/resume` with blocking wait options.
+///
+/// Covers every semantic parameter including scoped filters, backpressure bounds, and optional
+/// bounded blocking wait timeout (`waitTimeoutMs`). Produces byte-identical output to
+/// [`canonical_resume_proof_body_with_options`] when `wait_timeout_ms` is `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_resume_proof_body_with_wait(
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    cursor_token: &str,
+    module_filter: Option<&str>,
+    filter: Option<&SubscriptionFilter>,
+    max_events: Option<usize>,
+    max_bytes: Option<usize>,
+    wait_timeout_ms: Option<u64>,
+) -> WorkspaceResult<Vec<u8>> {
     let mut body = json!({
         "route": "resume_subscription",
         "workspaceId": store.workspace_id,
@@ -162,6 +190,9 @@ pub fn canonical_resume_proof_body_with_options(
         }
         if let Some(bytes) = max_bytes {
             obj.insert("maxBytes".to_owned(), json!(bytes));
+        }
+        if let Some(wait_ms) = wait_timeout_ms {
+            obj.insert("waitTimeoutMs".to_owned(), json!(wait_ms));
         }
     }
     canonical_domain_payload(RESUME_PROOF_BODY_DOMAIN, &body)
@@ -596,7 +627,8 @@ pub fn sign_resume_human_credential_with_options(
     max_bytes: Option<usize>,
     clock: &dyn LifecycleClock,
 ) -> WorkspaceResult<CallerCredential> {
-    let body = canonical_resume_proof_body_with_options(
+    sign_resume_human_credential_with_wait(
+        human_key,
         store,
         request,
         cursor_token,
@@ -604,6 +636,35 @@ pub fn sign_resume_human_credential_with_options(
         filter,
         max_events,
         max_bytes,
+        None,
+        clock,
+    )
+}
+
+/// Sign a canonical human [`CallerCredential`] for `POST /v1/subscriptions/resume` binding the
+/// resume route, cursor, scoped filter, backpressure limits, and bounded blocking wait timeout.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_resume_human_credential_with_wait(
+    human_key: &ActorKeyPair,
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    cursor_token: &str,
+    module_filter: Option<&str>,
+    filter: Option<&SubscriptionFilter>,
+    max_events: Option<usize>,
+    max_bytes: Option<usize>,
+    wait_timeout_ms: Option<u64>,
+    clock: &dyn LifecycleClock,
+) -> WorkspaceResult<CallerCredential> {
+    let body = canonical_resume_proof_body_with_wait(
+        store,
+        request,
+        cursor_token,
+        module_filter,
+        filter,
+        max_events,
+        max_bytes,
+        wait_timeout_ms,
     )?;
     HumanProofOfPossession::sign_for_route(
         human_key,
@@ -657,7 +718,9 @@ pub fn sign_resume_agent_credential_with_options(
     max_bytes: Option<usize>,
     clock: &dyn LifecycleClock,
 ) -> WorkspaceResult<CallerCredential> {
-    let body = canonical_resume_proof_body_with_options(
+    sign_resume_agent_credential_with_wait(
+        subject_key,
+        cert,
         store,
         request,
         cursor_token,
@@ -665,6 +728,36 @@ pub fn sign_resume_agent_credential_with_options(
         filter,
         max_events,
         max_bytes,
+        None,
+        clock,
+    )
+}
+
+/// Sign a canonical agent [`CallerCredential`] for `POST /v1/subscriptions/resume` binding the
+/// resume route, cursor, scoped filter, backpressure limits, and bounded blocking wait timeout.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_resume_agent_credential_with_wait(
+    subject_key: &ActorKeyPair,
+    cert: ShortLivedCert,
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    cursor_token: &str,
+    module_filter: Option<&str>,
+    filter: Option<&SubscriptionFilter>,
+    max_events: Option<usize>,
+    max_bytes: Option<usize>,
+    wait_timeout_ms: Option<u64>,
+    clock: &dyn LifecycleClock,
+) -> WorkspaceResult<CallerCredential> {
+    let body = canonical_resume_proof_body_with_wait(
+        store,
+        request,
+        cursor_token,
+        module_filter,
+        filter,
+        max_events,
+        max_bytes,
+        wait_timeout_ms,
     )?;
     AgentCredentialPresentation::sign_for_route(
         subject_key,
@@ -1208,6 +1301,32 @@ impl AgentAuthorizer {
         })
     }
 
+    /// Revalidate a previously verified caller's live authority against `workspace` and return a
+    /// freshly updated [`VerifiedCallerAuthority`] reflecting any live policy changes.
+    ///
+    /// Fails closed on revocation, expiration, CA trust removal, role changes (human <-> agent
+    /// or cert pinning), public key rotation, workspace/repo scope removal, or capability denial
+    /// for `operation_policy`. Unlike [`Self::revalidate_verified_caller`], a pure capability
+    /// policy change where the caller remains authorized returns the refreshed authority so
+    /// blocking subscriptions can re-check filters and emit `CursorResetReason::ScopeChanged`
+    /// without leaking newly forbidden data.
+    pub fn revalidate_and_refresh_verified_caller(
+        workspace: &KetWorkspaceServer,
+        store: &CanonicalStoreIdentity,
+        verified: &VerifiedCallerAuthority,
+        operation_policy: &ServerOperationPolicy,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<VerifiedCallerAuthority> {
+        Self::revalidate_verified_caller_inner(
+            workspace,
+            store,
+            verified,
+            operation_policy,
+            clock,
+            false,
+        )
+    }
+
     /// Revalidate a previously verified caller's live authority against `workspace` before
     /// executing queued work or reusing a scoped worker.
     ///
@@ -1221,6 +1340,25 @@ impl AgentAuthorizer {
         operation_policy: &ServerOperationPolicy,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<()> {
+        let _ = Self::revalidate_verified_caller_inner(
+            workspace,
+            store,
+            verified,
+            operation_policy,
+            clock,
+            true,
+        )?;
+        Ok(())
+    }
+
+    fn revalidate_verified_caller_inner(
+        workspace: &KetWorkspaceServer,
+        store: &CanonicalStoreIdentity,
+        verified: &VerifiedCallerAuthority,
+        operation_policy: &ServerOperationPolicy,
+        clock: &dyn LifecycleClock,
+        fail_on_policy_change: bool,
+    ) -> WorkspaceResult<VerifiedCallerAuthority> {
         let live_workspace_id = workspace.workspace_id();
         if store.workspace_id != live_workspace_id {
             return Err(WorkspaceError::permission_denied(format!(
@@ -1289,7 +1427,7 @@ impl AgentAuthorizer {
                     })));
                 }
                 let live_fp = policy_fingerprint(Some(&live_effective.policy));
-                if live_fp != human.effective_policy_fingerprint {
+                if fail_on_policy_change && live_fp != human.effective_policy_fingerprint {
                     return Err(WorkspaceError::permission_denied(format!(
                         "Effective capability policy for human actor '{}' changed while queued",
                         human.actor_id
@@ -1304,6 +1442,15 @@ impl AgentAuthorizer {
                     &live_effective,
                     &operation_policy.required_operation,
                 )?;
+                Ok(VerifiedCallerAuthority::Human(Box::new(
+                    VerifiedHumanAuthority {
+                        actor_id: human.actor_id.clone(),
+                        public_key_b64: live_key.public_key_b64,
+                        workspace_id: live_workspace_id,
+                        effective_policy_fingerprint: live_fp,
+                        policy: live_effective.policy,
+                    },
+                )))
             }
             VerifiedCallerAuthority::Agent(agent) => {
                 let now = clock.now_unix_secs();
@@ -1379,7 +1526,7 @@ impl AgentAuthorizer {
                     }
                 }
                 let live_fp = agent_policy_fingerprint(&live_effective);
-                if live_fp != agent.effective_policy_fingerprint {
+                if fail_on_policy_change && live_fp != agent.effective_policy_fingerprint {
                     return Err(WorkspaceError::permission_denied(format!(
                         "Effective capability policy for agent '{}' changed while queued",
                         agent.actor_id
@@ -1395,9 +1542,20 @@ impl AgentAuthorizer {
                     &live_effective,
                     &operation_policy.required_operation,
                 )?;
+                Ok(VerifiedCallerAuthority::Agent(Box::new(
+                    VerifiedAgentAuthority {
+                        actor_id: agent.actor_id.clone(),
+                        cert_id: agent.cert_id.clone(),
+                        cert_digest_sha256: agent.cert_digest_sha256.clone(),
+                        verified_cert: agent.verified_cert.clone(),
+                        workspace_id: live_workspace_id,
+                        not_after: agent.not_after,
+                        effective_policy_fingerprint: live_fp,
+                        effective_policy: live_effective,
+                    },
+                )))
             }
         }
-        Ok(())
     }
 }
 

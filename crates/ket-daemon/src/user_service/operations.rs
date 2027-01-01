@@ -8,8 +8,8 @@ use super::background_sync::{
 use crate::service_ipc::{
     sign_dispatch_agent_credential, sign_dispatch_human_credential,
     sign_reconcile_agent_credential, sign_reconcile_human_credential,
-    sign_resume_agent_credential, sign_resume_agent_credential_with_options,
-    sign_resume_human_credential, sign_resume_human_credential_with_options, AgentOperation,
+    sign_resume_agent_credential, sign_resume_agent_credential_with_wait,
+    sign_resume_human_credential, sign_resume_human_credential_with_wait, AgentOperation,
     BoundServiceRequest, BoundSubscriptionCursor, CallerCredential, CanonicalStoreIdentity,
     DrainOutcome, DrainReason, ServerOperationPolicy, SubscriptionFilter,
 };
@@ -275,8 +275,36 @@ impl CallerSigner {
         max_bytes: Option<usize>,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<CallerCredential> {
+        self.sign_resume_with_wait(
+            store,
+            request,
+            cursor_token,
+            module_filter,
+            filter,
+            max_events,
+            max_bytes,
+            None,
+            clock,
+        )
+    }
+
+    /// Sign a route-bound [`CallerCredential`] for `POST /v1/subscriptions/resume` with scoped
+    /// filter, bounded backpressure options, and optional bounded blocking wait timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_resume_with_wait(
+        &self,
+        store: &CanonicalStoreIdentity,
+        request: &BoundServiceRequest<Value>,
+        cursor_token: &str,
+        module_filter: Option<&str>,
+        filter: Option<&SubscriptionFilter>,
+        max_events: Option<usize>,
+        max_bytes: Option<usize>,
+        wait_timeout_ms: Option<u64>,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<CallerCredential> {
         match self {
-            Self::Human(key) => sign_resume_human_credential_with_options(
+            Self::Human(key) => sign_resume_human_credential_with_wait(
                 key,
                 store,
                 request,
@@ -285,9 +313,10 @@ impl CallerSigner {
                 filter,
                 max_events,
                 max_bytes,
+                wait_timeout_ms,
                 clock,
             ),
-            Self::Agent { key, cert } => sign_resume_agent_credential_with_options(
+            Self::Agent { key, cert } => sign_resume_agent_credential_with_wait(
                 key,
                 (**cert).clone(),
                 store,
@@ -297,6 +326,7 @@ impl CallerSigner {
                 filter,
                 max_events,
                 max_bytes,
+                wait_timeout_ms,
                 clock,
             ),
         }

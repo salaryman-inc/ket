@@ -115,6 +115,8 @@ pub enum ServiceCapability {
     ClientSideSigning,
     /// Graceful drain signaling and bounded reconnect coordination during `#409` upgrades.
     UpgradeDrain,
+    /// Authenticated bounded blocking delivery on `POST /v1/subscriptions/resume` (`#521`).
+    BlockingSubscriptionDelivery,
     /// Forward-compatible custom or future capability tag.
     Custom(String),
 }
@@ -131,6 +133,7 @@ impl ServiceCapability {
             Self::HandoffFencing => "handoff_fencing",
             Self::ClientSideSigning => "client_side_signing",
             Self::UpgradeDrain => "upgrade_drain",
+            Self::BlockingSubscriptionDelivery => "blocking_subscription_delivery",
             Self::Custom(name) => name.as_str(),
         }
     }
@@ -157,6 +160,7 @@ impl ServiceCapability {
             "handoff_fencing" => Self::HandoffFencing,
             "client_side_signing" => Self::ClientSideSigning,
             "upgrade_drain" => Self::UpgradeDrain,
+            "blocking_subscription_delivery" => Self::BlockingSubscriptionDelivery,
             other => Self::Custom(other.to_owned()),
         })
     }
@@ -178,6 +182,7 @@ impl ServiceCapability {
     pub fn all_supported_v1() -> BTreeSet<Self> {
         let mut caps = Self::core_v1_set();
         caps.insert(Self::UpgradeDrain);
+        caps.insert(Self::BlockingSubscriptionDelivery);
         caps
     }
 }
@@ -229,7 +234,10 @@ impl NegotiationOffer {
         Self {
             protocol_range: ProtocolVersionRange::current(),
             required_capabilities: ServiceCapability::core_v1_set(),
-            optional_capabilities: BTreeSet::from([ServiceCapability::UpgradeDrain]),
+            optional_capabilities: BTreeSet::from([
+                ServiceCapability::UpgradeDrain,
+                ServiceCapability::BlockingSubscriptionDelivery,
+            ]),
             software_version: env!("CARGO_PKG_VERSION").to_owned(),
         }
     }

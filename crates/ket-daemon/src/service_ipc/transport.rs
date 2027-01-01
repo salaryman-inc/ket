@@ -5,7 +5,7 @@
 //! durable receipts, cursor binding, and bounded drain/handoff fencing.
 
 use super::agent_auth::{
-    canonical_reconcile_proof_body, canonical_resume_proof_body_with_options, AgentAccessRequest,
+    canonical_reconcile_proof_body, canonical_resume_proof_body_with_wait, AgentAccessRequest,
     AgentOperation, CallerCredential, CallerProofRoute, ServerOperationPolicy,
     VerifiedCallerAuthority,
 };
@@ -48,15 +48,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::net::{SocketAddr, TcpListener};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 const MAX_ACTIVE_SESSIONS: usize = 512;
 const MAX_IPC_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_CLIENT_HTTP_TIMEOUT_SECS: u64 = 10;
+
+/// Default bounded blocking wait duration (in milliseconds) for `POST /v1/subscriptions/resume`
+/// when a subscriber requests authenticated blocking delivery (`#521`).
+pub const DEFAULT_RESUME_WAIT_TIMEOUT_MS: u64 = 25_000;
+
+/// Hard upper bound (in milliseconds) on `waitTimeoutMs` accepted by
+/// `POST /v1/subscriptions/resume` so every wait remains strictly bounded and re-checks
+/// caller credentials periodically.
+pub const MAX_RESUME_WAIT_TIMEOUT_MS: u64 = 60_000;
 
 /// Health and readiness payload returned by `GET /v1/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +148,10 @@ pub struct ResumeSubscriptionRequest {
     /// Optional bounded maximum serialized byte budget for this replay batch (backpressure).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<usize>,
+    /// Optional bounded maximum blocking wait duration in milliseconds when no matching
+    /// events are immediately available (`None` or `Some(0)` returns immediately).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_timeout_ms: Option<u64>,
     /// Mandatory cryptographic credential proving caller authority (`Human` or `Agent`).
     pub credential: CallerCredential,
 }
@@ -459,6 +473,7 @@ struct ServerShared {
     replay_window: NonceReplayWindow,
     sessions: Mutex<SessionTable>,
     drain_gate: Arc<DrainGate>,
+    shutdown_tx: watch::Sender<bool>,
     handler: Arc<dyn ServiceIpcHandler>,
 }
 
@@ -528,6 +543,7 @@ impl ServiceIpcServer {
         let descriptor = identity.descriptor().clone();
         let registration = ServiceDescriptorRegistration::publish(&state_dir, &descriptor)?;
 
+        let (shutdown_tx, _) = watch::channel(false);
         let shared = Arc::new(ServerShared {
             bound_addr,
             identity,
@@ -536,6 +552,7 @@ impl ServiceIpcServer {
             replay_window: NonceReplayWindow::default_window(),
             sessions: Mutex::new(SessionTable::default()),
             drain_gate: Arc::new(DrainGate::default()),
+            shutdown_tx,
             handler,
         });
 
@@ -620,6 +637,7 @@ impl ServiceIpcServer {
             WorkspaceError::stale_state("Service owner lease has already been released")
         })?;
         self.shared.drain_gate.set_draining();
+        let _ = self.shared.shutdown_tx.send(true);
         let fence =
             self.coordinator
                 .begin_drain(lease, reason, policy, self.shared.clock.as_ref())?;
@@ -640,6 +658,7 @@ impl ServiceIpcServer {
         mut self,
         policy: BoundedWaitPolicy,
     ) -> WorkspaceResult<OwnershipFenceRecord> {
+        let _ = self.shared.shutdown_tx.send(true);
         let _ = self
             .shared
             .drain_gate
@@ -684,6 +703,7 @@ impl ServiceIpcServer {
     }
 
     fn shutdown_listener(&mut self) {
+        let _ = self.shared.shutdown_tx.send(true);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -1346,6 +1366,19 @@ async fn handle_resume(
             return signed_error_response(&err, &verified.session, &verified.nonce);
         }
     }
+    if let Some(wait_ms) = req.wait_timeout_ms {
+        if wait_ms > MAX_RESUME_WAIT_TIMEOUT_MS {
+            let err = WorkspaceError::invalid_invocation(format!(
+                "Subscription waitTimeoutMs ({wait_ms}) exceeds hard maximum {MAX_RESUME_WAIT_TIMEOUT_MS}"
+            ))
+            .with_details(json!({
+                "kind": "invalid_wait_timeout",
+                "waitTimeoutMs": wait_ms,
+                "maxWaitTimeoutMs": MAX_RESUME_WAIT_TIMEOUT_MS,
+            }));
+            return signed_error_response(&err, &verified.session, &verified.nonce);
+        }
+    }
     let effective_module_hint = req.module_filter.clone().or_else(|| {
         req.filter
             .as_ref()
@@ -1358,7 +1391,7 @@ async fn handle_resume(
         },
         canonical_repo_name: None,
     };
-    let proof_body = match canonical_resume_proof_body_with_options(
+    let proof_body = match canonical_resume_proof_body_with_wait(
         &store,
         &req.request,
         &req.cursor_token,
@@ -1366,6 +1399,7 @@ async fn handle_resume(
         req.filter.as_ref(),
         req.max_events,
         req.max_bytes,
+        req.wait_timeout_ms,
     ) {
         Ok(bytes) => bytes,
         Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),
@@ -1400,6 +1434,22 @@ async fn handle_resume(
         );
     }
 
+    let is_blocking_wait = req.wait_timeout_ms.unwrap_or(0) > 0;
+    let mut shutdown_rx = shared.shutdown_tx.subscribe();
+    if is_blocking_wait && *shutdown_rx.borrow() {
+        let err = WorkspaceError::service_unavailable(
+            "Per-user service is draining or shutting down; reconnect to resume subscription",
+        )
+        .with_details(json!({ "kind": "service_draining" }));
+        return signed_error_response(&err, &verified.session, &verified.nonce);
+    }
+
+    let cancel = crate::workspace::SubscriberCancelSignal::new();
+    let mut disconnect_guard = DisconnectCancelGuard {
+        cancel: cancel.clone(),
+        completed: false,
+    };
+
     let ctx = AuthenticatedRequestContext {
         session_id: verified.session.session_id.clone(),
         client_id: verified.session.client_id.clone(),
@@ -1410,14 +1460,39 @@ async fn handle_resume(
         store,
         verified_caller,
         operation_policy,
-        cancel: crate::workspace::SubscriberCancelSignal::new(),
+        cancel: cancel.clone(),
     };
 
-    match shared.handler.resume_subscription(
-        &ctx,
-        &req,
-        shared.identity.shared_secret_bytes(),
-    ) {
+    let handler = Arc::clone(&shared.handler);
+    let cursor_mac_key = *shared.identity.shared_secret_bytes();
+    let blocking_task = tokio::task::spawn_blocking(move || {
+        handler.resume_subscription(&ctx, &req, &cursor_mac_key)
+    });
+    let exec_result = if is_blocking_wait {
+        let cancel_on_shutdown = cancel;
+        tokio::pin!(blocking_task);
+        tokio::select! {
+            res = &mut blocking_task => res,
+            () = async move {
+                let _ = shutdown_rx.wait_for(|v| *v).await;
+                cancel_on_shutdown.cancel();
+            } => {
+                blocking_task.await
+            }
+        }
+    } else {
+        blocking_task.await
+    };
+    disconnect_guard.completed = true;
+
+    let result = match exec_result {
+        Ok(inner) => inner,
+        Err(e) => Err(WorkspaceError::general(format!(
+            "Service IPC subscription resume task failed: {e}"
+        ))),
+    };
+
+    match result {
         Ok(resp) => {
             let bytes = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
             signed_json_response(
@@ -1581,16 +1656,294 @@ impl ServiceIpcClient {
         req: &ResumeSubscriptionRequest,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<ResumeSubscriptionResponse> {
+        self.resume_subscription_cancellable(req, clock, None)
+    }
+
+    /// Resume a bound subscription cursor (`POST /v1/subscriptions/resume`) with optional
+    /// bounded blocking wait and event-driven client cancellation.
+    ///
+    /// When `req.wait_timeout_ms` is positive or `cancel` is supplied, uses a direct loopback
+    /// TCP connection whose socket is shut down immediately upon `cancel.cancel()`, aborting
+    /// any in-flight blocking wait cleanly without waiting for the socket timeout.
+    pub fn resume_subscription_cancellable(
+        &self,
+        req: &ResumeSubscriptionRequest,
+        clock: &dyn LifecycleClock,
+        cancel: Option<&crate::workspace::SubscriberCancelSignal>,
+    ) -> WorkspaceResult<ResumeSubscriptionResponse> {
         let body = serde_json::to_vec(req)
             .map_err(|e| WorkspaceError::general(format!("Encode resume request: {e}")))?;
-        self.call_signed_json(
-            "POST",
+        let wait_ms = req.wait_timeout_ms.unwrap_or(0);
+        if wait_ms == 0 && cancel.is_none() {
+            return self.call_signed_json(
+                "POST",
+                "/v1/subscriptions/resume",
+                &req.request.store.workspace_id,
+                &req.request.caller.caller_id,
+                &body,
+                clock,
+            );
+        }
+        let read_timeout = self
+            .timeout
+            .max(Duration::from_millis(wait_ms).saturating_add(Duration::from_secs(10)));
+        self.call_signed_post_cancellable(
             "/v1/subscriptions/resume",
             &req.request.store.workspace_id,
             &req.request.caller.caller_id,
             &body,
             clock,
+            read_timeout,
+            cancel,
         )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn call_signed_post_cancellable<T: DeserializeOwned>(
+        &self,
+        path_and_query: &str,
+        workspace_id: &str,
+        caller_id: &str,
+        body: &[u8],
+        clock: &dyn LifecycleClock,
+        read_timeout: Duration,
+        cancel: Option<&crate::workspace::SubscriberCancelSignal>,
+    ) -> WorkspaceResult<T> {
+        struct CancelSocketGuard(Arc<Mutex<Option<TcpStream>>>);
+        impl Drop for CancelSocketGuard {
+            fn drop(&mut self) {
+                *self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+
+        if cancel.is_some_and(crate::workspace::SubscriberCancelSignal::is_cancelled) {
+            return Err(
+                WorkspaceError::service_unavailable("Service IPC subscription wait cancelled")
+                    .with_details(json!({ "kind": "subscription_cancelled" })),
+            );
+        }
+
+        let host_port = self.addr.strip_prefix("http://").ok_or_else(|| {
+            WorkspaceError::service_unavailable(format!(
+                "Invalid loopback service IPC address '{}'",
+                self.addr
+            ))
+        })?;
+        let sock_addr: SocketAddr = host_port.parse().map_err(|e| {
+            WorkspaceError::service_unavailable(format!(
+                "Invalid loopback service IPC socket address '{host_port}': {e}"
+            ))
+        })?;
+
+        let timestamp_unix = clock.now_unix_secs();
+        let nonce = random_hex(16)?;
+        let mac_input = RequestMacInput {
+            method: "POST",
+            path_and_query,
+            body,
+            session_id: &self.session.session_id,
+            service_id: &self.session.service_id,
+            service_epoch: self.session.service_epoch,
+            protocol_version: self.session.contract.protocol_version,
+            workspace_id,
+            caller_id,
+            timestamp_unix,
+            nonce: &nonce,
+        };
+        let client_mac = self.session.key.sign_request(&mac_input)?;
+
+        let mut stream =
+            TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5)).map_err(|e| {
+                if cancel.is_some_and(crate::workspace::SubscriberCancelSignal::is_cancelled) {
+                    WorkspaceError::service_unavailable("Service IPC subscription wait cancelled")
+                        .with_details(json!({ "kind": "subscription_cancelled" }))
+                } else {
+                    WorkspaceError::service_unavailable(format!(
+                        "Service IPC {path_and_query}: {e}"
+                    ))
+                }
+            })?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_read_timeout(Some(read_timeout));
+
+        let _cancel_guard = if let Some(sig) = cancel {
+            let cloned = stream.try_clone().map_err(|e| {
+                WorkspaceError::service_unavailable(format!(
+                    "Clone loopback socket for cancellation ({path_and_query}): {e}"
+                ))
+            })?;
+            let slot = Arc::new(Mutex::new(Some(cloned)));
+            let slot_cb = Arc::clone(&slot);
+            sig.register_listener(Arc::new(move || {
+                let sock = slot_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(s) = sock {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+            }));
+            if sig.is_cancelled() {
+                let _ = stream.shutdown(Shutdown::Both);
+                return Err(
+                    WorkspaceError::service_unavailable("Service IPC subscription wait cancelled")
+                        .with_details(json!({ "kind": "subscription_cancelled" })),
+                );
+            }
+            Some(CancelSocketGuard(slot))
+        } else {
+            None
+        };
+
+        let header_block = format!(
+            "POST {path_and_query} HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             {HEADER_IPC_SESSION}: {}\r\n\
+             {HEADER_IPC_PROTOCOL}: {}\r\n\
+             {HEADER_IPC_SERVICE_EPOCH}: {}\r\n\
+             {HEADER_IPC_WORKSPACE_ID}: {workspace_id}\r\n\
+             {HEADER_IPC_CALLER_ID}: {caller_id}\r\n\
+             {HEADER_IPC_TIMESTAMP}: {timestamp_unix}\r\n\
+             {HEADER_IPC_NONCE}: {nonce}\r\n\
+             {HEADER_IPC_CLIENT_MAC}: {client_mac}\r\n\
+             \r\n",
+            body.len(),
+            self.session.session_id,
+            self.session.contract.protocol_version,
+            self.session.service_epoch,
+        );
+        let map_io = |e: std::io::Error| {
+            if cancel.is_some_and(crate::workspace::SubscriberCancelSignal::is_cancelled) {
+                WorkspaceError::service_unavailable("Service IPC subscription wait cancelled")
+                    .with_details(json!({ "kind": "subscription_cancelled" }))
+            } else {
+                WorkspaceError::service_unavailable(format!("Service IPC {path_and_query}: {e}"))
+            }
+        };
+        stream.write_all(header_block.as_bytes()).map_err(map_io)?;
+        stream.write_all(body).map_err(map_io)?;
+        stream.flush().map_err(map_io)?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        let n = reader.read_line(&mut status_line).map_err(map_io)?;
+        if n == 0 {
+            if cancel.is_some_and(crate::workspace::SubscriberCancelSignal::is_cancelled) {
+                return Err(
+                    WorkspaceError::service_unavailable("Service IPC subscription wait cancelled")
+                        .with_details(json!({ "kind": "subscription_cancelled" })),
+                );
+            }
+            return Err(WorkspaceError::service_unavailable(format!(
+                "Service IPC {path_and_query}: connection closed before response status"
+            )));
+        }
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .ok_or_else(|| {
+                WorkspaceError::service_unavailable(format!(
+                    "Malformed HTTP status line from service IPC ({path_and_query})"
+                ))
+            })?;
+
+        let mut headers = ureq::http::HeaderMap::new();
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        let mut header_count = 0usize;
+        loop {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).map_err(map_io)?;
+            if read == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            header_count += 1;
+            if header_count > 128 {
+                return Err(WorkspaceError::service_unavailable(
+                    "Excessive HTTP response headers from service IPC",
+                ));
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if let Some((name, val)) = trimmed.split_once(':') {
+                let name_trim = name.trim();
+                let val_trim = val.trim();
+                if name_trim.eq_ignore_ascii_case("content-length") {
+                    content_length = val_trim.parse::<usize>().ok();
+                } else if name_trim.eq_ignore_ascii_case("transfer-encoding")
+                    && val_trim.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+                if let (Ok(hn), Ok(hv)) = (
+                    ureq::http::header::HeaderName::from_bytes(name_trim.as_bytes()),
+                    ureq::http::header::HeaderValue::from_str(val_trim),
+                ) {
+                    headers.append(hn, hv);
+                }
+            }
+        }
+
+        let resp_bytes = if chunked {
+            read_chunked_http_body(&mut reader, MAX_IPC_BODY_BYTES).map_err(map_io)?
+        } else if let Some(len) = content_length {
+            if len > MAX_IPC_BODY_BYTES {
+                return Err(WorkspaceError::service_unavailable(format!(
+                    "Service IPC response body ({len} bytes) exceeds maximum {MAX_IPC_BODY_BYTES}"
+                )));
+            }
+            let mut buf = vec![0u8; len];
+            reader.read_exact(&mut buf).map_err(map_io)?;
+            buf
+        } else {
+            let mut buf = Vec::new();
+            reader
+                .take((MAX_IPC_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(map_io)?;
+            if buf.len() > MAX_IPC_BODY_BYTES {
+                return Err(WorkspaceError::service_unavailable(format!(
+                    "Service IPC response body exceeds maximum {MAX_IPC_BODY_BYTES} bytes"
+                )));
+            }
+            buf
+        };
+
+        let server_mac = headers
+            .get(HEADER_IPC_SERVER_MAC)
+            .and_then(|v| v.to_str().ok());
+        if let Some(mac_hex) = server_mac {
+            let verify_input = ResponseMacInput {
+                status,
+                body: &resp_bytes,
+                session_id: &self.session.session_id,
+                service_id: &self.session.service_id,
+                service_epoch: self.session.service_epoch,
+                request_nonce: &nonce,
+            };
+            self.session.key.verify_response(&verify_input, mac_hex)?;
+        } else if (200..300).contains(&status) {
+            return Err(WorkspaceError::permission_denied(
+                "Missing X-Ket-Ipc-Server-Mac on service response; possible spoofed endpoint",
+            )
+            .with_details(json!({ "kind": "missing_server_mac" })));
+        }
+
+        if !(200..300).contains(&status) {
+            return Err(decode_http_error(&headers, status, &resp_bytes));
+        }
+        serde_json::from_slice(&resp_bytes).map_err(|e| {
+            WorkspaceError::service_unavailable(format!(
+                "Decode service IPC response ({path_and_query}): {e}"
+            ))
+        })
     }
 
     fn build_agent(timeout: Duration) -> ureq::Agent {
@@ -1734,6 +2087,56 @@ impl ServiceIpcClient {
                 "Decode service IPC response ({path_and_query}): {e}"
             ))
         })
+    }
+}
+
+fn read_chunked_http_body<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Unexpected EOF reading HTTP chunk size",
+            ));
+        }
+        let size_hex = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Invalid HTTP chunk size '{size_hex}'"),
+            )
+        })?;
+        if chunk_len == 0 {
+            loop {
+                let mut trailer = String::new();
+                let tn = reader.read_line(&mut trailer)?;
+                if tn == 0 || trailer == "\r\n" || trailer == "\n" {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Chunked HTTP response exceeds maximum {max_bytes} bytes"),
+            ));
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader.read_exact(&mut out[start..])?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
     }
 }
 
