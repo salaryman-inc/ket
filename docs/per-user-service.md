@@ -35,6 +35,12 @@ Installing Ket (`packaging/install.sh`, `packaging/install.ps1`, Homebrew `packa
 | `ket service sync <enroll\|disable\|status\|list\|trigger\|offline>` | Manage explicitly enrolled per-repository KetKeep background synchronization (`#416`). Opt-in per `(repository, remote)` pair only; automatic publishing and working-file updates default to off. |
 | `ket service uninstall` | Drain and stop, release ownership, disable startup, remove the native OS unit/plist/task and service runtime metadata, and restore standalone mode. Preserves repositories, lenses, user configuration (non-service keys), and credentials (`$KET_HOME/keys`). |
 
+## Interrupted background submissions
+
+If a connection drops after KetKeep accepts a submission, the service can retry the same bundle on restart. KetKeep deduplicates requests from the same actor for the same repository, target and bundle. Disabling the enrollment or going offline pauses delivery.
+
+Retries using bearer credentials require the original token, even when a replacement token file declares the same actor ID. A changed token blocks that retry. Check the proposal in KetKeep before explicitly submitting again. Certificate-backed credentials can renew for the same actor.
+
 ## Ownership, Fail-Closed Semantics, and Crash vs. Intentional Stop
 
 When `service.mode = "service"` is active, `ket-daemon` is the **sole** local owner of workspace execution. Ket **never** silently falls back to embedded execution on failure:

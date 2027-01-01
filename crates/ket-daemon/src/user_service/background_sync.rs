@@ -15,7 +15,9 @@
 //!   user-private `0600` `<state_dir>/background-sync.json` across restarts and feed `#404`
 //!   freshness reports and `#415` semantic event subscribers.
 
-use super::paths::{redact_service_log_text, refuse_symlink, verify_private_file, SERVICE_BACKGROUND_SYNC_FILE};
+use super::paths::{
+    redact_service_log_text, refuse_symlink, verify_private_file, SERVICE_BACKGROUND_SYNC_FILE,
+};
 use crate::remote::{
     apply_background_refs_fast_forward, fetch_sync_refs_classified, is_http_remote, remote_config,
     submit_proposal_classified, valid_remote_name, validate_remote_http_url, BackgroundPullOutcome,
@@ -120,16 +122,18 @@ pub enum BackgroundSyncCredentialSource {
         env_var: String,
     },
     /// Read a bearer token (and optional JSON `expiresAtUnix` / `revoked`) from a private `0600` file.
-    TokenFile {
-        path: PathBuf,
-    },
+    TokenFile { path: PathBuf },
     /// Read a short-lived ML-DSA-87 certificate and its subject signing key from private files on disk.
     CertFiles {
         #[serde(rename = "certPath")]
         cert_path: PathBuf,
         #[serde(rename = "subjectKeyPath")]
         subject_key_path: PathBuf,
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "certChainPath")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "certChainPath"
+        )]
         cert_chain_path: Option<PathBuf>,
     },
     /// Resolve the cached `ket login` session under `KET_HOME/identities/...` for this remote.
@@ -354,7 +358,11 @@ pub enum BackgroundSyncState {
 pub enum BackgroundSyncPauseReason {
     Offline,
     CredentialExpired {
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "expiredAtUnix")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "expiredAtUnix"
+        )]
         expired_at_unix: Option<u64>,
         message: String,
     },
@@ -439,7 +447,11 @@ pub enum SubmissionDeliveryStatus {
     Pending,
     InFlight,
     Submitted {
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "remoteProposalSlug")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "remoteProposalSlug"
+        )]
         remote_proposal_slug: Option<String>,
         #[serde(rename = "submittedAtUnix")]
         submitted_at_unix: u64,
@@ -619,19 +631,14 @@ pub enum BackgroundSyncAuthResolution {
         reason: String,
     },
     /// Actor or certificate is revoked; halt syncing permanently without dialing.
-    Revoked {
-        reason: String,
-    },
+    Revoked { reason: String },
     /// Credentials are temporarily unavailable or misconfigured.
-    Unavailable {
-        reason: String,
-    },
+    Unavailable { reason: String },
 }
 
 /// Optional injectable credential resolver for custom credential backends and deterministic tests.
-pub type BackgroundSyncAuthProvider = Arc<
-    dyn Fn(&BackgroundSyncEnrollmentRecord, u64) -> BackgroundSyncAuthResolution + Send + Sync,
->;
+pub type BackgroundSyncAuthProvider =
+    Arc<dyn Fn(&BackgroundSyncEnrollmentRecord, u64) -> BackgroundSyncAuthResolution + Send + Sync>;
 
 /// Structured background sync semantic event dispatched into `#415` [`super::events::StoreEventStream`].
 #[derive(Debug, Clone)]
@@ -646,8 +653,7 @@ pub struct BackgroundSyncEventNotification {
 
 /// Callback invoked by [`BackgroundSyncManager`] to publish sync notifications and sync committed
 /// workspace changes into `#415` event streams.
-pub type BackgroundSyncEventSink =
-    Arc<dyn Fn(BackgroundSyncEventNotification) + Send + Sync>;
+pub type BackgroundSyncEventSink = Arc<dyn Fn(BackgroundSyncEventNotification) + Send + Sync>;
 
 /// Callback invoked after a verified remote fast-forward pull mutates a workspace so `#415`
 /// committed-state symbol, dependency, superposition, and lens drift events are recorded.
@@ -702,7 +708,9 @@ pub fn compute_submission_id(
 }
 
 /// Load `<state_dir>/background-sync.json` read-only without starting any service or network I/O.
-pub fn load_background_sync_state(state_dir: &Path) -> WorkspaceResult<PersistedBackgroundSyncState> {
+pub fn load_background_sync_state(
+    state_dir: &Path,
+) -> WorkspaceResult<PersistedBackgroundSyncState> {
     let path = state_dir.join(SERVICE_BACKGROUND_SYNC_FILE);
     refuse_symlink(&path)?;
     if !path.exists() {
@@ -1298,19 +1306,14 @@ impl BackgroundSyncManager {
         let now = self.clock.now_unix_secs();
         let (bound_actor, bound_has_verified_actor, bound_auth_fingerprint) =
             match self.resolve_auth_for_record(&rec_snapshot, now) {
-                BackgroundSyncAuthResolution::Valid {
-                    actor_id: Some(actor),
-                    ..
-                } => (actor, true, None),
-                BackgroundSyncAuthResolution::Valid {
-                    auth,
-                    actor_id: None,
-                    ..
-                } => (
-                    caller_actor_id.to_owned(),
-                    false,
-                    Some(auth_fingerprint(&auth)),
-                ),
+                BackgroundSyncAuthResolution::Valid { auth, actor_id, .. } => {
+                    let verified = has_certificate_identity(&auth, actor_id.as_deref());
+                    (
+                        actor_id.unwrap_or_else(|| caller_actor_id.to_owned()),
+                        verified,
+                        (!verified).then(|| auth_fingerprint(&auth)),
+                    )
+                }
                 _ => (caller_actor_id.to_owned(), false, None),
             };
 
@@ -1371,7 +1374,9 @@ impl BackgroundSyncManager {
                         });
                     }
                     SubmissionDeliveryStatus::Pending | SubmissionDeliveryStatus::InFlight => {
-                        if !rec.policy.auto_publish && !publish_now && !existing.explicitly_requested
+                        if !rec.policy.auto_publish
+                            && !publish_now
+                            && !existing.explicitly_requested
                         {
                             return Err(WorkspaceError::invalid_invocation(
                                 "Automatic publishing is disabled for this background sync enrollment; pass publishNow=true or re-enroll with autoPublish=true",
@@ -1591,7 +1596,8 @@ impl BackgroundSyncManager {
                 if let Some(due) = mono_due {
                     let now_mono = self.clock.now_monotonic();
                     if now_mono < due {
-                        let remaining = due.saturating_sub(now_mono).min(Duration::from_millis(100));
+                        let remaining =
+                            due.saturating_sub(now_mono).min(Duration::from_millis(100));
                         last_gen = wait_interruptible(wake, last_gen, remaining);
                         continue;
                     }
@@ -1603,7 +1609,8 @@ impl BackgroundSyncManager {
                             .last_backoff_ms
                             .unwrap_or(rec.policy.initial_backoff_ms)
                             .min(100);
-                        last_gen = wait_interruptible(wake, last_gen, Duration::from_millis(wait_ms));
+                        last_gen =
+                            wait_interruptible(wake, last_gen, Duration::from_millis(wait_ms));
                         continue;
                     }
                 }
@@ -1709,7 +1716,8 @@ impl BackgroundSyncManager {
         &self,
         rec: &BackgroundSyncEnrollmentRecord,
         kind: LeaseKind,
-    ) -> WorkspaceResult<ket_workspace_host::LeasedStore<ket_workspace_host::LocalWorkspaceRuntime>> {
+    ) -> WorkspaceResult<ket_workspace_host::LeasedStore<ket_workspace_host::LocalWorkspaceRuntime>>
+    {
         let store_id = CanonicalStoreId::local(rec.store_root.clone());
         let _ = self.host.register_store(
             store_id.clone(),
@@ -1738,9 +1746,12 @@ impl BackgroundSyncManager {
             if configured.url != rec.remote_url {
                 return Ok(Err(BackgroundSyncPauseReason::RemoteRemoved));
             }
-            if let Some(reason) =
-                check_workspace_revocation(ws, &rec.enrolled_by_actor_id, resolved_actor_id, resolved_cert_id)
-            {
+            if let Some(reason) = check_workspace_revocation(
+                ws,
+                &rec.enrolled_by_actor_id,
+                resolved_actor_id,
+                resolved_cert_id,
+            ) {
                 return Ok(Err(BackgroundSyncPauseReason::Revoked { message: reason }));
             }
             Ok(Ok(()))
@@ -1919,7 +1930,8 @@ impl BackgroundSyncManager {
                 if rec.policy.update_working_files {
                     if let Some(ref lens_dir) = rec.policy.target_lens_dir {
                         if lens_dir.join(".ket-lens").join("manifest.json").is_file() {
-                            if let Ok(snap) = ws.with_snapshot(LensProjectionSnapshot::capture_locked)
+                            if let Ok(snap) =
+                                ws.with_snapshot(LensProjectionSnapshot::capture_locked)
                             {
                                 lens_projection_snapshot = Some((snap, lens_dir.clone()));
                             }
@@ -2132,8 +2144,8 @@ impl BackgroundSyncManager {
                     } else {
                         BackgroundSyncState::Active
                     };
-                    let (updated_count, preserved_count) = updated_working_files
-                        .map_or((0usize, 0usize), |(u, p)| (u.len(), p.len()));
+                    let (updated_count, preserved_count) =
+                        updated_working_files.map_or((0usize, 0usize), |(u, p)| (u.len(), p.len()));
                     notifications.push(BackgroundSyncEventNotification {
                         store: store.clone(),
                         event_type: event_types::SYNC_UPDATED.to_owned(),
@@ -2270,7 +2282,10 @@ impl BackgroundSyncManager {
         rec: &BackgroundSyncEnrollmentRecord,
         stop_flag: &AtomicBool,
     ) -> bool {
-        if stop_flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) || self.is_offline() {
+        if stop_flag.load(Ordering::SeqCst)
+            || self.shutdown.load(Ordering::SeqCst)
+            || self.is_offline()
+        {
             return false;
         }
         let now = self.clock.now_unix_secs();
@@ -2477,10 +2492,7 @@ impl BackgroundSyncManager {
                     }
                 }
                 Err(io_err)
-                    if matches!(
-                        io_err.kind(),
-                        ErrorKind::TimedOut | ErrorKind::WouldBlock
-                    ) =>
+                    if matches!(io_err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
                 {
                     return false;
                 }
@@ -2695,11 +2707,7 @@ impl BackgroundSyncManager {
         }
     }
 
-    fn deliver_submission(
-        &self,
-        key: &str,
-        submission_id: &str,
-    ) -> WorkspaceResult<Option<Value>> {
+    fn deliver_submission(&self, key: &str, submission_id: &str) -> WorkspaceResult<Option<Value>> {
         let Some(_active_guard) =
             ActiveSubmissionGuard::try_acquire(&self.active_in_flight_submissions, submission_id)
         else {
@@ -2849,9 +2857,7 @@ impl BackgroundSyncManager {
                 return Ok(None);
             };
 
-            let effective_actor = resolved_actor
-                .as_deref()
-                .unwrap_or(enrolled_actor.as_str());
+            let effective_actor = resolved_actor.as_deref().unwrap_or(enrolled_actor.as_str());
             let actual_bundle_digest = hex::encode(Sha256::digest(bundle.as_bytes()));
             let expected_id = compute_submission_id(
                 &workspace_id,
@@ -2864,11 +2870,15 @@ impl BackgroundSyncManager {
                 && sub.actor_id == effective_actor
                 && (resolved_actor.is_none()
                     || resolved_actor.as_deref() == Some(sub.actor_id.as_str()));
+            let verified = auth.as_ref().is_some_and(|credential| {
+                has_certificate_identity(credential, resolved_actor.as_deref())
+            });
             let credential_binding_matches = if sub.bound_has_verified_actor {
-                resolved_actor.as_deref() == Some(sub.actor_id.as_str())
+                verified && resolved_actor.as_deref() == Some(sub.actor_id.as_str())
             } else if sub.bound_auth_fingerprint.is_some() {
-                resolved_actor.is_none() && auth_fp == sub.bound_auth_fingerprint
-            } else if sub.attempts > 0 || matches!(sub.delivery, SubmissionDeliveryStatus::InFlight) {
+                auth_fp == sub.bound_auth_fingerprint
+            } else if sub.attempts > 0 || matches!(sub.delivery, SubmissionDeliveryStatus::InFlight)
+            {
                 resolved_actor.is_none() && auth_fp.is_none()
             } else {
                 true
@@ -2900,7 +2910,7 @@ impl BackgroundSyncManager {
             let prev_bound_verified = sub.bound_has_verified_actor;
             let prev_bound_fp = sub.bound_auth_fingerprint.clone();
             if sub.attempts == 0 && !matches!(sub.delivery, SubmissionDeliveryStatus::InFlight) {
-                if resolved_actor.is_some() {
+                if verified {
                     sub.bound_has_verified_actor = true;
                     sub.bound_auth_fingerprint = None;
                 } else if sub.bound_auth_fingerprint.is_none() {
@@ -3065,9 +3075,8 @@ impl BackgroundSyncManager {
                                 sub.delivery = SubmissionDeliveryStatus::Pending;
                             }
                             _ => {
-                                sub.delivery = SubmissionDeliveryStatus::Rejected {
-                                    reason: safe_msg,
-                                };
+                                sub.delivery =
+                                    SubmissionDeliveryStatus::Rejected { reason: safe_msg };
                                 sub.pending_bundle = None;
                             }
                         }
@@ -3261,8 +3270,7 @@ impl BackgroundSyncManager {
                 rec.state = BackgroundSyncState::Retrying;
                 rec.paused_reason = None;
                 rec.cursor.last_backoff_ms = Some(backoff_ms);
-                rec.cursor.next_retry_at_unix =
-                    Some(now.saturating_add(backoff_ms.div_ceil(1000)));
+                rec.cursor.next_retry_at_unix = Some(now.saturating_add(backoff_ms.div_ceil(1000)));
                 let info = (
                     identity_from_record(rec),
                     rec.remote_name.clone(),
@@ -3406,6 +3414,14 @@ impl Drop for ActiveSubmissionGuard {
     }
 }
 
+fn has_certificate_identity(auth: &RemoteAuth, actor: Option<&str>) -> bool {
+    auth.bearer_token.is_none()
+        && auth
+            .cert
+            .as_ref()
+            .is_some_and(|cert| Some(cert.actor_id.as_str()) == actor)
+}
+
 fn auth_fingerprint(auth: &RemoteAuth) -> String {
     let mut input = Vec::new();
     input.extend_from_slice(b"ket-bg-auth-fp-v1:");
@@ -3478,7 +3494,9 @@ fn check_workspace_revocation(
     }
     if let Some(actor) = resolved_actor_id {
         if ws.access.revoked_actors.contains_key(actor) {
-            return Some(format!("Sync credential actor '{actor}' is revoked in workspace"));
+            return Some(format!(
+                "Sync credential actor '{actor}' is revoked in workspace"
+            ));
         }
     }
     if let Some(policy) = ws.policies.get(enrolled_by_actor_id) {

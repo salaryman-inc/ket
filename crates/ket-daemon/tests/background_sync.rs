@@ -64,8 +64,10 @@ fn init_repo_with_remote(
     .unwrap();
     open_human_lens(&ws.registry, &ws.repo.graph, root, &ws.repo.frontier_id()).unwrap();
     for (name, url) in remotes {
-        ws.remotes
-            .insert((*name).to_owned(), remote_config((*url).to_owned()).unwrap());
+        ws.remotes.insert(
+            (*name).to_owned(),
+            remote_config((*url).to_owned()).unwrap(),
+        );
     }
     ws.persist_all().unwrap();
     let identity = resolve_local_store_identity(root).unwrap();
@@ -237,13 +239,20 @@ impl Drop for MockKetKeepServer {
     }
 }
 
-async fn mock_sync_refs(State(state): State<Arc<MockKetKeepState>>, headers: HeaderMap) -> Response {
+async fn mock_sync_refs(
+    State(state): State<Arc<MockKetKeepState>>,
+    headers: HeaderMap,
+) -> Response {
     state.refs_calls.fetch_add(1, Ordering::SeqCst);
     let auth_hdr = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    state.observed_auth_headers.lock().unwrap().push(auth_hdr.clone());
+    state
+        .observed_auth_headers
+        .lock()
+        .unwrap()
+        .push(auth_hdr.clone());
     let mode = state.mode.lock().unwrap().clone();
     match mode {
         MockMode::Healthy {
@@ -456,8 +465,12 @@ fn no_unsolicited_network_activity_when_unenrolled_or_selective_enrollment() {
     let signer_a = CallerSigner::human(key_a).unwrap();
     let signer_b = CallerSigner::human(key_b).unwrap();
 
-    let _ = client.workspace_context(&store_a, &signer_a, clock.as_ref()).unwrap();
-    let _ = client.workspace_context(&store_b, &signer_b, clock.as_ref()).unwrap();
+    let _ = client
+        .workspace_context(&store_a, &signer_a, clock.as_ref())
+        .unwrap();
+    let _ = client
+        .workspace_context(&store_b, &signer_b, clock.as_ref())
+        .unwrap();
     let status = client.status().unwrap();
     assert_eq!(status.background_sync.enrolled_count, 0);
 
@@ -559,7 +572,12 @@ fn intermittent_connectivity_bounded_retry_backoff_and_recovery() {
 
     assert!(wait_until(Duration::from_secs(5), || {
         let st = client
-            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .background_sync_status(
+                &store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
             .unwrap();
         st.enrollments
             .first()
@@ -576,7 +594,12 @@ fn intermittent_connectivity_bounded_retry_backoff_and_recovery() {
     );
 
     let st_exhausted = client
-        .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+        .background_sync_status(
+            &store,
+            &signer,
+            &BackgroundSyncStatusRequest::default(),
+            clock.as_ref(),
+        )
         .unwrap();
     let entry = &st_exhausted.enrollments[0];
     assert_eq!(entry.cursor.consecutive_failures, 3);
@@ -609,13 +632,15 @@ fn intermittent_connectivity_bounded_retry_backoff_and_recovery() {
 
     let events = collect_all_sync_events(&mut consumer, &client, &store, &signer, clock.as_ref());
     assert!(
-        events.iter().any(|e| e["type"] == "sync.status"
-            && e["payload"]["state"] == "backoff_exhausted"),
+        events
+            .iter()
+            .any(|e| e["type"] == "sync.status" && e["payload"]["state"] == "backoff_exhausted"),
         "expected backoff_exhausted status event in {events:?}"
     );
     assert!(
-        events.iter().any(|e| e["type"] == "sync.status"
-            && e["payload"]["reason"] == "recovered"),
+        events
+            .iter()
+            .any(|e| e["type"] == "sync.status" && e["payload"]["reason"] == "recovered"),
         "expected recovered status event in {events:?}"
     );
 
@@ -665,7 +690,12 @@ fn offline_mode_pauses_zero_network_and_resumes_from_durable_cursor() {
 
     assert!(wait_until(Duration::from_secs(5), || {
         let st = client
-            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .background_sync_status(
+                &store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
             .unwrap();
         st.enrollments
             .first()
@@ -770,7 +800,12 @@ fn credential_expiry_blocks_dialing_locally_and_recovers_after_refresh() {
 
     assert!(wait_until(Duration::from_secs(5), || {
         let st = client
-            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .background_sync_status(
+                &store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
             .unwrap();
         st.enrollments
             .first()
@@ -851,7 +886,12 @@ fn credential_expiry_blocks_dialing_locally_and_recovers_after_refresh() {
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
         let st = client
-            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .background_sync_status(
+                &store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
             .unwrap();
         st.enrollments
             .first()
@@ -930,7 +970,12 @@ fn revocation_via_http_403_and_auth_provider_halts_without_retries() {
 
     assert!(wait_until(Duration::from_secs(5), || {
         let st = client
-            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .background_sync_status(
+                &store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
             .unwrap();
         st.enrollments
             .first()
@@ -960,7 +1005,12 @@ fn revocation_via_http_403_and_auth_provider_halts_without_retries() {
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
         let st = client
-            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .background_sync_status(
+                &store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
             .unwrap();
         st.enrollments
             .first()
@@ -1065,7 +1115,12 @@ fn disabling_sync_and_removing_remote_stop_network_immediately() {
         )
         .unwrap();
     let status = client
-        .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+        .background_sync_status(
+            &store,
+            &signer,
+            &BackgroundSyncStatusRequest::default(),
+            clock.as_ref(),
+        )
         .unwrap();
     assert!(!status.enrollments[0].enabled);
     assert_eq!(
@@ -1122,7 +1177,12 @@ fn service_restart_resumes_from_durable_cursor_and_deduplicates_submissions() {
 
     assert!(wait_until(Duration::from_secs(5), || {
         let st = client1
-            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .background_sync_status(
+                &store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
             .unwrap();
         st.enrollments
             .first()
@@ -1180,7 +1240,9 @@ fn service_restart_resumes_from_durable_cursor_and_deduplicates_submissions() {
     assert!(!dup_before_restart.submitted);
     assert_eq!(remote.state.submit_calls.load(Ordering::SeqCst), 1);
 
-    let _ = server1.stop_intentionally(BoundedWaitPolicy::default()).unwrap();
+    let _ = server1
+        .stop_intentionally(BoundedWaitPolicy::default())
+        .unwrap();
 
     #[cfg(unix)]
     {
@@ -1195,7 +1257,13 @@ fn service_restart_resumes_from_durable_cursor_and_deduplicates_submissions() {
     let persisted = load_background_sync_state(&state_dir).unwrap();
     assert_eq!(persisted.enrollments.len(), 1);
     assert_eq!(
-        persisted.enrollments.values().next().unwrap().cursor.last_event_seq,
+        persisted
+            .enrollments
+            .values()
+            .next()
+            .unwrap()
+            .cursor
+            .last_event_seq,
         Some(55)
     );
 
@@ -1283,13 +1351,20 @@ fn crashed_in_flight_submission_recovers_on_restart_and_honors_offline_and_disab
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
         let st = client1
-            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .background_sync_status(
+                &store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
             .unwrap();
         st.enrollments
             .first()
             .is_some_and(|e| e.state == BackgroundSyncState::Active)
     }));
-    let _ = server1.stop_intentionally(BoundedWaitPolicy::default()).unwrap();
+    let _ = server1
+        .stop_intentionally(BoundedWaitPolicy::default())
+        .unwrap();
 
     let bundle = "{\"signedProposal\":\"crashed-in-flight-bundle\"}";
     let bundle_digest = hex::encode(Sha256::digest(bundle.as_bytes()));
@@ -1339,7 +1414,12 @@ fn crashed_in_flight_submission_recovers_on_restart_and_honors_offline_and_disab
         "offline restart must not dispatch crashed InFlight submissions"
     );
     let st_offline = client2
-        .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+        .background_sync_status(
+            &store,
+            &signer,
+            &BackgroundSyncStatusRequest::default(),
+            clock.as_ref(),
+        )
         .unwrap();
     assert_eq!(st_offline.enrollments[0].pending_submissions, 1);
 
@@ -1377,7 +1457,12 @@ fn crashed_in_flight_submission_recovers_on_restart_and_honors_offline_and_disab
 
     assert!(wait_until(Duration::from_secs(5), || {
         let st = client2
-            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .background_sync_status(
+                &store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
             .unwrap();
         st.enrollments
             .first()
@@ -1395,7 +1480,10 @@ fn crashed_in_flight_submission_recovers_on_restart_and_honors_offline_and_disab
         .get(&submission_id)
         .unwrap();
     assert!(
-        matches!(recovered_rec.delivery, SubmissionDeliveryStatus::Submitted { .. }),
+        matches!(
+            recovered_rec.delivery,
+            SubmissionDeliveryStatus::Submitted { .. }
+        ),
         "expected recovered Submitted status, got {:?}",
         recovered_rec.delivery
     );
@@ -1475,7 +1563,9 @@ fn crashed_in_flight_submission_never_retries_across_actor_credential_or_remote_
                 clock.as_ref(),
             )
             .unwrap();
-        let _ = server1.stop_intentionally(BoundedWaitPolicy::default()).unwrap();
+        let _ = server1
+            .stop_intentionally(BoundedWaitPolicy::default())
+            .unwrap();
 
         let bundle = "{\"signedProposal\":\"actor-bound\"}";
         let bundle_digest = hex::encode(Sha256::digest(bundle.as_bytes()));
@@ -1549,7 +1639,14 @@ fn crashed_in_flight_submission_never_retries_across_actor_credential_or_remote_
             "crashed InFlight submission must never retry after actor change"
         );
         let after = load_background_sync_state(&state_dir).unwrap();
-        let sub = after.enrollments.values().next().unwrap().submissions.get(&sid).unwrap();
+        let sub = after
+            .enrollments
+            .values()
+            .next()
+            .unwrap()
+            .submissions
+            .get(&sid)
+            .unwrap();
         assert!(
             matches!(sub.delivery, SubmissionDeliveryStatus::Rejected { .. }),
             "expected Rejected after actor change, got {:?}",
@@ -1558,11 +1655,20 @@ fn crashed_in_flight_submission_never_retries_across_actor_credential_or_remote_
         let _ = server2.disable_and_release(BoundedWaitPolicy::default());
     }
 
-    {
+    for with_actor_label in [false, true] {
+        let token_dir = tempfile::tempdir_in(root).unwrap();
+        let root = token_dir.path();
         let state_dir = root.join("state-token");
         let key_home = root.join("keys-token");
         let token_path = root.join("opaque-token.txt");
-        write_private_file(&token_path, "tok-alice-account");
+        let token_file = |token: &str| {
+            if with_actor_label {
+                serde_json::json!({"token": token, "actorId": "alice"}).to_string()
+            } else {
+                token.to_owned()
+            }
+        };
+        write_private_file(&token_path, &token_file("tok-alice-account"));
         let remote = MockKetKeepServer::start(MockMode::Healthy {
             event_seq: 1,
             sse_event: None,
@@ -1618,7 +1724,9 @@ fn crashed_in_flight_submission_never_retries_across_actor_credential_or_remote_
         assert!(!outcome.submitted);
         assert_eq!(outcome.record.delivery, SubmissionDeliveryStatus::InFlight);
         let sid = outcome.submission_id;
-        let _ = server1.stop_intentionally(BoundedWaitPolicy::default()).unwrap();
+        let _ = server1
+            .stop_intentionally(BoundedWaitPolicy::default())
+            .unwrap();
 
         let calls_before_swap = remote.state.submit_calls.load(Ordering::SeqCst);
         remote.set_mode(MockMode::Healthy {
@@ -1626,7 +1734,7 @@ fn crashed_in_flight_submission_never_retries_across_actor_credential_or_remote_
             sse_event: None,
             required_bearer: None,
         });
-        write_private_file(&token_path, "tok-bob-different-account");
+        write_private_file(&token_path, &token_file("tok-bob-different-account"));
 
         let mut cfg2 = UserServiceConfig::new(&state_dir);
         cfg2.open_options.key_home_override = Some(key_home);
@@ -1651,7 +1759,14 @@ fn crashed_in_flight_submission_never_retries_across_actor_credential_or_remote_
             "crashed InFlight submission must never retry after opaque bearer token swap"
         );
         let after = load_background_sync_state(&state_dir).unwrap();
-        let sub = after.enrollments.values().next().unwrap().submissions.get(&sid).unwrap();
+        let sub = after
+            .enrollments
+            .values()
+            .next()
+            .unwrap()
+            .submissions
+            .get(&sid)
+            .unwrap();
         assert!(
             matches!(sub.delivery, SubmissionDeliveryStatus::Rejected { .. }),
             "expected Rejected after opaque token swap, got {:?}",
@@ -1820,7 +1935,12 @@ fn pre_dispatch_persistence_failure_fails_closed_with_zero_http_requests() {
         .unwrap();
     assert!(wait_until(Duration::from_secs(5), || {
         let st = client
-            .background_sync_status(&store, &signer, &BackgroundSyncStatusRequest::default(), clock.as_ref())
+            .background_sync_status(
+                &store,
+                &signer,
+                &BackgroundSyncStatusRequest::default(),
+                clock.as_ref(),
+            )
             .unwrap();
         st.enrollments
             .first()
@@ -1853,7 +1973,13 @@ fn pre_dispatch_persistence_failure_fails_closed_with_zero_http_requests() {
 
     let persisted = load_background_sync_state(&state_dir).unwrap();
     assert!(
-        persisted.enrollments.values().next().unwrap().submissions.is_empty(),
+        persisted
+            .enrollments
+            .values()
+            .next()
+            .unwrap()
+            .submissions
+            .is_empty(),
         "failed persistence must leave durable submissions unchanged"
     );
 
