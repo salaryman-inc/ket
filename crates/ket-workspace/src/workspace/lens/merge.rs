@@ -116,9 +116,8 @@ fn load_pack_entries(path: &Path) -> Option<Vec<(SourcePackKey, Vec<u8>)>> {
         file.seek(SeekFrom::Start(offset)).ok()?;
         let mut payload = vec![0u8; len as usize];
         file.read_exact(&mut payload).ok()?;
-        if ket_lang::text_merge::validate(&payload).is_ok() {
-            out.push((key, payload));
-        }
+        ket_lang::text_merge::validate(&payload).ok()?;
+        out.push((key, payload));
     }
     Some(out)
 }
@@ -158,7 +157,6 @@ fn read_cached_source(dir: &Path, key: &SourcePackKey) -> Option<String> {
             }
         }
     }
-    // Backward-compatible fallback for legacy per-node `.ket-lens/source/<sha512>` files.
     let legacy_path = cache.join(hex::encode(key));
     let (mut file, file_len) = open_regular_file(&legacy_path)?;
     if file_len > ket_lang::text_merge::MAX_BYTES as u64 {
@@ -275,15 +273,17 @@ pub(super) fn cache_sources(
     let compact = existing_packs.len() >= MAX_SOURCE_PACK_FILES;
     if compact {
         let mut seen: HashSet<SourcePackKey> = missing.iter().map(|(k, _)| *k).collect();
-        for pack_path in &existing_packs {
-            if let Some(entries) = load_pack_entries(pack_path) {
-                for (key, payload) in entries {
-                    if seen.insert(key) {
-                        missing.push((key, payload));
-                    }
+        existing_packs.retain(|pack_path| {
+            let Some(entries) = load_pack_entries(pack_path) else {
+                return false;
+            };
+            for (key, payload) in entries {
+                if seen.insert(key) {
+                    missing.push((key, payload));
                 }
             }
-        }
+            true
+        });
     }
 
     let pack_bytes = encode_source_pack(&mut missing)?;
@@ -577,7 +577,6 @@ mod source_pack_tests {
         assert_eq!(read_cached_source(dir.path(), &k1).as_deref(), Some(n1.body.as_str()));
         assert_eq!(read_cached_source(dir.path(), &k2).as_deref(), Some(n2.body.as_str()));
 
-        // Second call with identical keys writes zero additional pack files.
         cache_sources(dir.path(), &graph, &manifest).unwrap();
         let packs_after: Vec<_> = fs::read_dir(&cache_dir).unwrap().collect();
         assert_eq!(packs_after.len(), 1);
@@ -592,7 +591,6 @@ mod source_pack_tests {
         let manifest = make_manifest(&[&n1]);
         let k1 = cache_key_digest(&n1, &digest(&n1.body)).unwrap();
 
-        // Legacy per-node hex file is read and recognized as already cached.
         let cache_dir = dir.path().join(".ket-lens/source");
         fs::create_dir_all(&cache_dir).unwrap();
         let legacy_file = cache_dir.join(hex::encode(k1));
@@ -601,7 +599,6 @@ mod source_pack_tests {
         cache_sources(dir.path(), &graph, &manifest).unwrap();
         assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 1);
 
-        // Tampered pack files (bad magic, truncated header, bogus count) are safely ignored.
         fs::remove_file(&legacy_file).unwrap();
         fs::write(cache_dir.join("bad_magic.pack"), b"NOTVALID12345678").unwrap();
         let mut bogus_count = Vec::new();
@@ -609,6 +606,24 @@ mod source_pack_tests {
         bogus_count.extend_from_slice(&u32::MAX.to_le_bytes());
         fs::write(cache_dir.join("bogus_count.pack"), &bogus_count).unwrap();
         assert!(read_cached_source(dir.path(), &k1).is_none());
+    }
+
+    #[test]
+    fn compaction_keeps_packs_that_could_not_be_fully_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join(".ket-lens/source");
+        fs::create_dir_all(&cache).unwrap();
+        let unreadable = encode_source_pack(&mut vec![([1; SOURCE_PACK_KEY_LEN], vec![0xff])]).unwrap();
+        for i in 0..MAX_SOURCE_PACK_FILES {
+            fs::write(cache.join(format!("{i}.pack")), &unreadable).unwrap();
+        }
+        let node = make_node("n1", "alpha", "pub fn alpha() -> i32 { 1 }");
+        let mut graph = SemanticGraph::default();
+        graph.upsert_node(node.clone());
+        cache_sources(dir.path(), &graph, &make_manifest(&[&node])).unwrap();
+        for i in 0..MAX_SOURCE_PACK_FILES {
+            assert_eq!(fs::read(cache.join(format!("{i}.pack"))).unwrap(), unreadable);
+        }
     }
 
     #[test]
