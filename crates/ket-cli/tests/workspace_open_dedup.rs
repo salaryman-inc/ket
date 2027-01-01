@@ -1758,6 +1758,7 @@ fn warm_service_remote_sync_rejects_mismatched_manifest_reconciliation_and_daemo
                     track_heads: BTreeMap::new(),
                     required_plugins: BTreeMap::new(),
                     opaque_path_hashes: std::collections::BTreeSet::new(),
+                    format_activation: None,
                 };
                 let unrelated_manifest = inventory_manifest_digest(&unrelated_inv).unwrap();
                 let r1 = send_cb(RemoteSignRequest::SyncHead {

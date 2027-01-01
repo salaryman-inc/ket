@@ -4,6 +4,7 @@
 //! MCP Streamable HTTP dispatch, live SSE fanout, and SLSA v1.0 provenance export.
 
 mod advisory;
+mod change_set;
 pub(crate) mod intake;
 pub mod verifier;
 use crate::oidc::{CaError, CaService};
@@ -1170,6 +1171,8 @@ impl TenantManager {
             github_repository_id: None,
             enrolled_keys: BTreeMap::new(),
             enrolled_policies: BTreeMap::new(),
+            format_activation: None,
+            partial_sync_policy: ket_workspace::remote::change_set::PartialSyncDisclosurePolicy::default(),
             verifier: crate::tenant::verifier::Queue::default(),
             created_at: unix_now(),
         };
@@ -2212,6 +2215,26 @@ impl TenantManager {
                         "read access denied for restricted node object '{hash}'"
                     )));
                 }
+            } else if ket_crypto::change_set::inspect_audit_log_schema_version(&bytes)
+                .is_ok_and(|v| v == 2)
+            {
+                let entry = ket_crypto::change_set::parse_audit_log_object(&bytes)
+                    .map_err(TenantError::Internal)?;
+                let repo = self.metadata.get_repo(&caller.org, &caller.repo)?;
+                let allowed = repo.as_ref().is_some_and(|r| {
+                    self.v2_audit_entry_fully_permitted_for_policy(&ns, r, &entry, &policy)
+                });
+                if !allowed {
+                    self.record_security_denial(
+                        "read_access_denied",
+                        &caller.actor_id,
+                        &format!("restricted v2 change-set audit entry '{hash}' denied"),
+                        Some(ns),
+                    );
+                    return Err(TenantError::Forbidden(format!(
+                        "read access denied for restricted change-set audit entry '{hash}'; use authenticated /sync/partial"
+                    )));
+                }
             } else if let Ok(entry) = serde_json::from_slice::<LogEntry>(&bytes) {
                 let repo = self.metadata.get_repo(&caller.org, &caller.repo)?;
                 let graph = match repo {
@@ -2586,15 +2609,66 @@ impl TenantManager {
             }
         }
 
-        let filtered_inventory = repo.inventory.map(|mut inv| {
+        let filtered_inventory = repo.inventory.clone().map(|mut inv| {
             inv.goals.clear();
             inv.releases.clear();
+            let mut visible_patch_ids = BTreeSet::new();
+            let mut restricted_patch_ids = BTreeSet::new();
             inv.audit.retain(|hash| {
-                self.load_verified_json_object::<LogEntry>(&ns, hash)
-                    .is_ok_and(|entry| {
-                        Self::log_entry_is_permitted_for_policy(&entry, &latest_graph, &policy)
-                    })
+                let key = format!("{hash}.json");
+                let Ok(Some(raw)) = self.objects.get_object(&ns, &key) else {
+                    return false;
+                };
+                if sha384_hex(&raw) != *hash {
+                    return false;
+                }
+                match ket_crypto::change_set::parse_audit_log_object(&raw) {
+                    Ok(ket_crypto::change_set::AuditLogEntry::V1(entry)) => {
+                        if Self::log_entry_is_permitted_for_policy(&entry, &latest_graph, &policy) {
+                            visible_patch_ids.insert(entry.patch.id);
+                            true
+                        } else {
+                            restricted_patch_ids.insert(entry.patch.id);
+                            false
+                        }
+                    }
+                    Ok(v2_entry) => {
+                        if self.v2_audit_entry_fully_permitted_for_policy(
+                            &ns,
+                            &repo,
+                            &v2_entry,
+                            &policy,
+                        ) {
+                            visible_patch_ids.extend(v2_entry.patch_ids());
+                            true
+                        } else {
+                            restricted_patch_ids.extend(v2_entry.patch_ids());
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                }
             });
+            for tips in inv.frontier_tips.values_mut() {
+                tips.retain(|pid| visible_patch_ids.contains(pid));
+            }
+            inv.frontier_tips.retain(|_, tips| !tips.is_empty());
+            for heads in inv.track_heads.values_mut() {
+                heads.retain(|pid| visible_patch_ids.contains(pid));
+            }
+            inv.track_heads.retain(|_, heads| !heads.is_empty());
+            if let Ok(filtered_excisions) =
+                ket_workspace::remote::change_set::filter_excision_records_for_partial(
+                    &inv.excision_records,
+                    &visible_patch_ids,
+                    &restricted_patch_ids,
+                    &repo.partial_sync_policy,
+                )
+            {
+                inv.excision_records = filtered_excisions;
+            } else {
+                inv.excision_records.clear();
+            }
             inv
         });
 
@@ -2831,10 +2905,25 @@ impl TenantManager {
             return Err(TenantError::Unauthorized(msg));
         }
 
-        if req.inventory.version != 1 {
-            return Err(TenantError::BadRequest(
-                "unsupported Ket sync inventory version".into(),
-            ));
+        if !matches!(req.inventory.version, 1 | 2) {
+            return Err(TenantError::BadRequest(format!(
+                "UNSUPPORTED_PROTOCOL_VERSION: unsupported Ket sync inventory version {}",
+                req.inventory.version
+            )));
+        }
+        if let Err(err) = ket_workspace::remote::verify_format_activation_ratchet(
+            repo.inventory.as_ref().map(|inv| inv.version),
+            repo.format_activation.as_ref(),
+            req.inventory.version,
+            req.inventory.format_activation.as_ref(),
+        ) {
+            self.record_security_denial(
+                "protocol_downgrade",
+                &req.head.signer,
+                &err,
+                Some(ns),
+            );
+            return Err(TenantError::Forbidden(err));
         }
         let inv_bytes =
             serde_json::to_vec(&req.inventory).map_err(|e| TenantError::Internal(e.to_string()))?;
@@ -2938,10 +3027,12 @@ impl TenantManager {
             self.record_security_denial("capability_escalation", &req.head.signer, &msg, Some(ns));
             return Err(TenantError::Forbidden(msg));
         }
-        if !signer_key.verify_bytes(
-            format!("ket-sync-v1:{}", req.head.manifest).as_bytes(),
-            &req.head.signature,
-        ) {
+        let head_payload = ket_workspace::remote::sync_head_signing_payload(
+            req.inventory.version,
+            &req.head.manifest,
+        )
+        .map_err(TenantError::BadRequest)?;
+        if !signer_key.verify_bytes(&head_payload, &req.head.signature) {
             let msg = format!("invalid ML-DSA-87 HEAD signature for '{}'", req.head.signer);
             self.record_security_denial("invalid_signature", &req.head.signer, &msg, Some(ns));
             return Err(TenantError::Unauthorized(msg));
@@ -3044,6 +3135,34 @@ impl TenantManager {
             return Err(TenantError::BadRequest(
                 "inconsistent latest checkpoint metadata".into(),
             ));
+        }
+
+        if req.inventory.version == 2
+            || req.inventory.format_activation.is_some()
+            || repo.format_activation.is_some()
+        {
+            return self.commit_mixed_v2_sync_push(
+                caller,
+                &ns,
+                &org.policy,
+                repo,
+                expected_version,
+                expected_head_manifest,
+                &repo_policy,
+                repo_require_approval,
+                &allowed_tracks,
+                &allowed_modules,
+                &default_landing,
+                &crl,
+                &trusted_keys,
+                &historical_keys,
+                &verified_certs,
+                &all_certs_by_id,
+                req,
+                &inv_bytes,
+                prev_audit_len,
+                latest_cp,
+            );
         }
 
         let gated = |t: &ket_core::TrackState| {

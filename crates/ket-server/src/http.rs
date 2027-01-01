@@ -34,6 +34,9 @@ use ket_crypto::{
     ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
     ShortLivedCert,
 };
+use ket_workspace::remote::change_set::{
+    PartialChangeSetSyncRequest, PartialSyncDisclosurePolicy,
+};
 use ket_workspace::remote::{MissingChunksRequest, SyncPushRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -2287,6 +2290,88 @@ async fn sync_push(
     }
 }
 
+async fn sync_partial(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            false,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let req: PartialChangeSetSyncRequest = if body.is_empty() {
+            PartialChangeSetSyncRequest::default()
+        } else {
+            match parse_json_body(&body) {
+                Ok(r) => r,
+                Err(err) => return error_response(&err),
+            }
+        };
+        match state_clone.manager.get_partial_change_set_sync(&caller, &req) {
+            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
+async fn update_partial_sync_policy(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path((org, repo)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let state_clone = state.clone();
+    match run_blocking(&state, move || {
+        let caller = match authenticate_repo(
+            &state_clone,
+            &org,
+            &repo,
+            &method,
+            &uri,
+            &headers,
+            &body,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(err) => return error_response(&err),
+        };
+        let policy: PartialSyncDisclosurePolicy = match parse_json_body(&body) {
+            Ok(p) => p,
+            Err(err) => return error_response(&err),
+        };
+        match state_clone.manager.set_partial_sync_policy(&caller, policy) {
+            Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "policy": saved }))).into_response(),
+            Err(err) => error_response(&err),
+        }
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => error_response(&err),
+    }
+}
+
 /// Live authorization reuses the verified connection identity without replaying its proof.
 struct StreamIdentity {
     state: AppState,
@@ -3490,6 +3575,14 @@ fn build_router(state: AppState) -> Router {
             get(private_lenses).post(private_lenses),
         )
         .route("/v1/repos/{org}/{repo}/sync/pull", post(sync_pull))
+        .route(
+            "/v1/repos/{org}/{repo}/sync/partial",
+            post(sync_partial).get(sync_partial),
+        )
+        .route(
+            "/v1/repos/{org}/{repo}/partial-sync-policy",
+            put(update_partial_sync_policy),
+        )
         .route(
             "/v1/repos/{org}/{repo}/mcp",
             post(repo_mcp_post).get(repo_events).delete(repo_mcp_delete),
