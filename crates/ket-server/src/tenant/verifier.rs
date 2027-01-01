@@ -352,7 +352,8 @@ impl TenantManager {
         let mut response = json!({"ok":true,"protocol":"ket.verifier/v1"});
         let mut event = None;
         let mut integrated = None;
-        let mut invalidated_intake = Vec::new();
+        let mut is_external_intake = false;
+        let mut intake_wake_slugs = Vec::new();
         match action {
             "register" | "heartbeat" => {
                 if action == "heartbeat" && !repo.verifier.workers.contains_key(actor) {
@@ -423,12 +424,17 @@ impl TenantManager {
                 let slug = e.proposal.clone();
                 repo.verifier.jobs.get_mut(id).unwrap().proof = Some(a);
                 if let Some(slug) = slug {
+                    let external = repo.intake.items.contains_key(&slug);
+                    if external {
+                        is_external_intake = true;
+                        intake_wake_slugs.push(slug.clone());
+                    }
                     repo.intake.feedback(&slug, status);
                     let (did_integrate, invalidated) =
                         self.finish_verified_proposal(&mut repo, &slug)?;
                     if did_integrate {
                         integrated = Some(slug);
-                        invalidated_intake = invalidated;
+                        intake_wake_slugs.extend(invalidated);
                     }
                 }
             }
@@ -457,34 +463,39 @@ impl TenantManager {
                     payload,
                 ));
             }
-            staged_events.push(crate::outbox::PendingRepoEvent::public(
-                ns.clone(),
-                "proposal.verification",
-                Some(actor.clone()),
-                None,
-                data,
-            ));
+            if !is_external_intake {
+                staged_events.push(crate::outbox::PendingRepoEvent::public(
+                    ns.clone(),
+                    "proposal.verification",
+                    Some(actor.clone()),
+                    None,
+                    data,
+                ));
+            }
         }
         if let Some(slug) = integrated {
-            staged_events.push(crate::outbox::PendingRepoEvent::public(
-                ns.clone(),
-                ket_core::event_types::PROPOSAL_INTEGRATED,
-                None,
-                None,
-                json!({"slug": slug}),
-            ));
+            if !is_external_intake {
+                staged_events.push(crate::outbox::PendingRepoEvent::public(
+                    ns.clone(),
+                    ket_core::event_types::PROPOSAL_INTEGRATED,
+                    None,
+                    None,
+                    json!({"slug": slug}),
+                ));
+            }
         }
         let (_, committed_events) = self
             .metadata
-            .compare_and_swap_repo_with_events(
+            .compare_and_swap_repo_with_events_and_intake_wakes(
                 repo.version,
                 repo,
                 staged_events,
                 self.outbox_retention(),
+                intake_wake_slugs.clone(),
             )
             .map_err(map_storage_error)?;
         self.notify_committed_events(&committed_events);
-        self.notify_intake_slugs(&ns, &invalidated_intake);
+        self.notify_intake_slugs(&ns, &intake_wake_slugs);
         Ok(response)
     }
 

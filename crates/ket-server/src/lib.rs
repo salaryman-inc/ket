@@ -43,9 +43,9 @@ pub use otlp::{
     build_redacted_otlp_payload, export_otlp_traces_http, export_otlp_traces_http_with_redaction,
 };
 pub use outbox::{
-    DurableReplayPlan, EventOutboxMetricsSnapshot, OutboxRetention, OutboxStoreStats,
-    PendingRepoEvent, RepoEventScope, RepoEventWindow, RepoSseEvent,
-    DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
+    DurableReplayPlan, EventOutboxMetricsSnapshot, IntakeStreamMetricsSnapshot, IntakeWakeBatch,
+    OutboxRetention, OutboxStoreStats, PendingRepoEvent, RepoEventScope, RepoEventWindow,
+    RepoSseEvent, DEFAULT_OUTBOX_REPLAY_BATCH_SIZE, MAX_INTAKE_WAKE_ENTRIES_PER_REPO,
 };
 pub use storage::{
     build_s3_delete_objects_xml, content_md5_b64, escape_sql_like_literal, hash_bearer_token,

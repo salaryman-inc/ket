@@ -11,8 +11,8 @@ use crate::oidc::{CaError, CaService};
 pub(crate) use crate::outbox::policy_is_unrestricted_for_reads;
 pub use crate::outbox::RepoSseEvent;
 use crate::outbox::{
-    DurableReplayPlan, EventOutboxMetricsSnapshot, OutboxRetention, PendingRepoEvent,
-    RepoEventScope, DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
+    DurableReplayPlan, EventOutboxMetricsSnapshot, IntakeStreamMetricsSnapshot, OutboxRetention,
+    PendingRepoEvent, RepoEventScope, DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
 };
 use crate::plan::{
     compute_server_plan_digest, sha256_canonical_json, verify_server_plan,
@@ -63,6 +63,7 @@ use thiserror::Error;
 use tokio::sync::{broadcast, watch};
 
 const LIVE_BROADCAST_CAPACITY: usize = 128;
+const MAX_INTAKE_STREAMS_PER_REPO: usize = 32;
 const DEFAULT_INTAKE_FALLBACK_INTERVAL_MS: u64 = 5_000;
 const MIN_INTAKE_FALLBACK_INTERVAL_MS: u64 = 50;
 const MAX_INTAKE_FALLBACK_INTERVAL_MS: u64 = 60_000;
@@ -252,6 +253,7 @@ impl ket_workspace::security::SecuritySink for CollectingSecuritySink {
 
 struct RepoEventHubInner {
     last_relayed_seq: u64,
+    last_intake_wake_seq: u64,
     tx: broadcast::Sender<RepoSseEvent>,
 }
 
@@ -421,6 +423,11 @@ impl RepoEventHub {
         } else {
             0
         };
+        let initial_intake_wake = if !org.is_empty() && !repo.is_empty() {
+            metadata.latest_intake_wake_seq(&org, &repo).unwrap_or(0)
+        } else {
+            0
+        };
         let (tx, _) = broadcast::channel(LIVE_BROADCAST_CAPACITY);
         let _ = broadcast_capacity;
         Self {
@@ -432,10 +439,11 @@ impl RepoEventHub {
             org,
             repo,
             tenant,
-            intake_streams: Arc::new(tokio::sync::Semaphore::new(32)),
+            intake_streams: Arc::new(tokio::sync::Semaphore::new(MAX_INTAKE_STREAMS_PER_REPO)),
             intake_wake: Arc::new(IntakeWakeHub::new()),
             inner: Mutex::new(RepoEventHubInner {
                 last_relayed_seq: initial_latest,
+                last_intake_wake_seq: initial_intake_wake,
                 tx,
             }),
         }
@@ -456,6 +464,82 @@ impl RepoEventHub {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .tx
             .receiver_count()
+    }
+
+    fn active_intake_stream_count(&self) -> usize {
+        MAX_INTAKE_STREAMS_PER_REPO.saturating_sub(self.intake_streams.available_permits())
+    }
+
+    fn subscribe_intake_wake(&self, slug: &str) -> IntakeWakeSubscription {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.intake_wake.has_subscribers()
+            && !self.org.is_empty()
+            && !self.repo.is_empty()
+            && self.metadata.supports_fast_outbox_poll()
+        {
+            if let Ok(latest) = self.metadata.latest_intake_wake_seq(&self.org, &self.repo) {
+                guard.last_intake_wake_seq = latest;
+            }
+            if guard.tx.receiver_count() == 0 {
+                if let Ok((window, _)) = self.metadata.read_repo_events_after(
+                    &self.org,
+                    &self.repo,
+                    i64::MAX as u64,
+                    1,
+                ) {
+                    guard.last_relayed_seq = window.latest_seq;
+                }
+            }
+        }
+        self.intake_wake.subscribe(slug)
+    }
+
+    fn relay_intake_wakes_locked(
+        &self,
+        guard: &mut RepoEventHubInner,
+    ) -> Result<usize, StorageError> {
+        let batch = self.metadata.read_intake_wakes_after(
+            &self.org,
+            &self.repo,
+            guard.last_intake_wake_seq,
+        )?;
+        if batch.overflowed {
+            guard.last_intake_wake_seq = batch.latest_seq;
+            self.intake_wake.wake_repo();
+            return Ok(1);
+        }
+        if batch.latest_seq > guard.last_intake_wake_seq {
+            guard.last_intake_wake_seq = batch.latest_seq;
+        }
+        let mut woken = 0usize;
+        for slug in &batch.slugs {
+            self.intake_wake.wake_slug(slug);
+            woken += 1;
+        }
+        Ok(woken)
+    }
+
+    pub(crate) fn relay_intake_wakes(&self, active_only: bool) -> Result<usize, StorageError> {
+        if self.suppress_live_broadcast.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        if self.org.is_empty()
+            || self.repo.is_empty()
+            || !self.metadata.supports_fast_outbox_poll()
+        {
+            return Ok(0);
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active_only && !self.intake_wake.has_subscribers() {
+            return Ok(0);
+        }
+        self.relay_intake_wakes_locked(&mut guard)
     }
 
     fn last_relayed_seq(&self) -> u64 {
@@ -582,6 +666,9 @@ impl RepoEventHub {
             self.counters
                 .relayed
                 .fetch_add(relayed as u64, Ordering::Relaxed);
+        }
+        if watch_intake || (!active_only && self.metadata.supports_fast_outbox_poll()) {
+            self.relay_intake_wakes_locked(&mut guard)?;
         }
         Ok(relayed)
     }
@@ -1022,6 +1109,28 @@ impl TenantManager {
         self.intake_stream_reads.load(Ordering::Relaxed)
     }
 
+    /// Current number of active live intake SSE streams attached to this replica.
+    pub fn active_intake_stream_count(&self) -> u64 {
+        let hubs: Vec<Arc<RepoEventHub>> = self
+            .repo_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        hubs.iter().fold(0u64, |acc, hub| {
+            acc.saturating_add(hub.active_intake_stream_count() as u64)
+        })
+    }
+
+    /// Aggregate live intake SSE stream telemetry with no repository, slug, or actor identifiers.
+    pub fn intake_stream_metrics(&self) -> IntakeStreamMetricsSnapshot {
+        IntakeStreamMetricsSnapshot {
+            active_streams: self.active_intake_stream_count(),
+            stream_reads_total: self.intake_stream_read_count(),
+        }
+    }
+
     /// Manually relay pending committed outbox records for `<org>/<repo>` into the live channel.
     pub fn relay_repo_events(&self, org_id: &str, repo_name: &str) -> Result<usize, TenantError> {
         validate_identifier(org_id, "org")?;
@@ -1419,9 +1528,15 @@ impl TenantManager {
         mgr.apply_config(tracks).map_err(TenantError::BadRequest)?;
         repo.track_state = mgr.export_persisted_state();
         let invalidated = repo.invalidate_changed_submissions();
-        let committed = self
+        let (committed, _) = self
             .metadata
-            .compare_and_swap_repo(expected_version, repo)
+            .compare_and_swap_repo_with_events_and_intake_wakes(
+                expected_version,
+                repo,
+                Vec::new(),
+                self.outbox_retention(),
+                invalidated.clone(),
+            )
             .map_err(map_storage_error)?;
         self.notify_intake_slugs(&ns, &invalidated);
         Ok(committed)
@@ -4366,7 +4481,7 @@ impl TenantManager {
 
         let (_, committed_events) = self
             .metadata
-            .commit_sync_atomic_with_events(
+            .commit_sync_atomic_with_events_and_intake_wakes(
                 SyncCommit {
                     expected_version,
                     expected_head_manifest,
@@ -4375,6 +4490,7 @@ impl TenantManager {
                 },
                 staged_events,
                 self.outbox_retention(),
+                invalidated_intake.clone(),
             )
             .map_err(map_storage_error)?;
 
@@ -5323,11 +5439,12 @@ impl TenantManager {
         )];
         let (_, committed) = self
             .metadata
-            .compare_and_swap_repo_with_events(
+            .compare_and_swap_repo_with_events_and_intake_wakes(
                 expected_version,
                 repo,
                 staged,
                 self.outbox_retention(),
+                invalidated_intake.clone(),
             )
             .map_err(map_storage_error)?;
         self.notify_committed_events(&committed);
@@ -5780,45 +5897,53 @@ impl TenantManager {
             .map_err(TenantError::Forbidden)?;
         repo.track_state = mgr.into_persisted_state();
         repo.track_state.excised_patch_ids = excised;
+        let is_external_intake = repo.intake.items.contains_key(slug);
         repo.intake.feedback(slug, "approved");
         let (integrated, invalidated_intake) = self.finish_verified_proposal(&mut repo, slug)?;
         let mut staged = Vec::new();
-        if integrated {
+        if !is_external_intake {
+            if integrated {
+                staged.push(PendingRepoEvent::public(
+                    ns.clone(),
+                    event_types::PROPOSAL_INTEGRATED,
+                    None,
+                    None,
+                    json!({"slug": slug}),
+                ));
+            }
             staged.push(PendingRepoEvent::public(
                 ns.clone(),
-                event_types::PROPOSAL_INTEGRATED,
+                event_types::PROPOSAL_APPROVED,
+                Some(req.approver_id.clone()),
                 None,
-                None,
-                json!({"slug": slug}),
+                json!({
+                    "kind": "approved",
+                    "slug": prop.slug,
+                    "targetTrack": target_track,
+                    "approver": req.approver_id,
+                    "baseTrack": prop.base_track,
+                    "baseFrontier": prop.base_frontier,
+                    "patchIds": prop.patch_ids,
+                    "rebaseCount": prop.rebase_count,
+                }),
             ));
         }
-        staged.push(PendingRepoEvent::public(
-            ns.clone(),
-            event_types::PROPOSAL_APPROVED,
-            Some(req.approver_id.clone()),
-            None,
-            json!({
-                "kind": "approved",
-                "slug": prop.slug,
-                "targetTrack": target_track,
-                "approver": req.approver_id,
-                "baseTrack": prop.base_track,
-                "baseFrontier": prop.base_frontier,
-                "patchIds": prop.patch_ids,
-                "rebaseCount": prop.rebase_count,
-            }),
-        ));
+        let mut intake_wake_slugs = invalidated_intake;
+        if is_external_intake {
+            intake_wake_slugs.push(slug.to_owned());
+        }
         let (_, committed) = self
             .metadata
-            .compare_and_swap_repo_with_events(
+            .compare_and_swap_repo_with_events_and_intake_wakes(
                 expected_version,
                 repo,
                 staged,
                 self.outbox_retention(),
+                intake_wake_slugs.clone(),
             )
             .map_err(map_storage_error)?;
         self.notify_committed_events(&committed);
-        self.notify_intake_slugs(&ns, &invalidated_intake);
+        self.notify_intake_slugs(&ns, &intake_wake_slugs);
         Ok(prop)
     }
 
@@ -6858,7 +6983,7 @@ impl TenantManager {
     }
 
     pub(crate) fn subscribe_intake_wake(&self, ns: &str, slug: &str) -> IntakeWakeSubscription {
-        self.repo_event_hub(ns).intake_wake.subscribe(slug)
+        self.repo_event_hub(ns).subscribe_intake_wake(slug)
     }
 
     pub(crate) fn notify_intake_slugs(&self, ns: &str, slugs: &[String]) {
@@ -6872,8 +6997,17 @@ impl TenantManager {
             .get(ns)
             .cloned();
         if let Some(hub) = hub {
-            for slug in slugs {
-                hub.intake_wake.wake_slug(slug);
+            if self.metadata.supports_fast_outbox_poll() {
+                if let Err(e) = hub.relay_intake_wakes(false) {
+                    tracing::warn!(%e, tenant = %ns, "intake wake relay after commit failed");
+                    for slug in slugs {
+                        hub.intake_wake.wake_slug(slug);
+                    }
+                }
+            } else {
+                for slug in slugs {
+                    hub.intake_wake.wake_slug(slug);
+                }
             }
         }
     }

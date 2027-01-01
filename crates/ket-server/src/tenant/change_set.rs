@@ -1151,7 +1151,7 @@ impl TenantManager {
 
         let (_, committed_events) = self
             .metadata
-            .commit_sync_atomic_with_events(
+            .commit_sync_atomic_with_events_and_intake_wakes(
                 SyncCommit {
                     expected_version,
                     expected_head_manifest,
@@ -1160,6 +1160,7 @@ impl TenantManager {
                 },
                 staged_events,
                 self.outbox_retention(),
+                invalidated_intake.clone(),
             )
             .map_err(map_storage_error)?;
 
