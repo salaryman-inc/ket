@@ -1763,3 +1763,646 @@ fn execution_model_rejected_candidate_legacy_tentative_recovery_actor_excision_a
     );
     assert!(fsck(&store, false, None).unwrap().starts_with("OK."));
 }
+
+#[test]
+fn rejects_unrelated_sibling_quarantine_and_missing_digests_on_replicas_while_keeping_legacy_compatible() {
+    let mut env = setup_v2_env();
+    let id_a = find_node(&env.ws, "mod_a", "alpha");
+    let id_b = find_node(&env.ws, "mod_b", "beta");
+    let id_c = find_node(&env.ws, "mod_c", "gamma");
+    let id_d = find_node(&env.ws, "mod_d", "delta");
+    let id_e = find_node(&env.ws, "mod_e", "epsilon");
+    let id_f = find_node(&env.ws, "mod_f", "zeta");
+    let f0 = env.ws.repo.frontier_id();
+
+    let _cs1 = publish_cs(
+        &mut env.ws,
+        &env.alice,
+        None,
+        vec![
+            member_mutate(
+                "p_keep_a",
+                "alice",
+                &f0,
+                vec![],
+                &id_a,
+                "def alpha():\n    return 11\n",
+                vec![id_a.clone()],
+                vec![],
+                vec![],
+                false,
+            ),
+            member_mutate(
+                "p_bad_b",
+                "alice",
+                &f0,
+                vec![],
+                &id_b,
+                "def beta():\n    return 22\n",
+                vec![id_b.clone()],
+                vec![],
+                vec![],
+                false,
+            ),
+            member_mutate(
+                "p_unrelated_c",
+                "alice",
+                &f0,
+                vec![],
+                &id_c,
+                "def gamma():\n    return 33\n",
+                vec![id_c.clone()],
+                vec![],
+                vec![],
+                false,
+            ),
+        ],
+        vec![],
+    );
+
+    let f1 = env.ws.repo.frontier_id();
+    let _cs2 = publish_cs(
+        &mut env.ws,
+        &env.bob,
+        None,
+        vec![
+            member_mutate(
+                "p_mig_d",
+                "bob",
+                &f1,
+                vec![],
+                &id_d,
+                "def delta():\n    return 44\n",
+                vec![id_d.clone()],
+                vec![],
+                vec![],
+                false,
+            ),
+            member_mutate(
+                "p_mig_e",
+                "bob",
+                &f1,
+                vec![],
+                &id_e,
+                "def epsilon():\n    return 55\n",
+                vec![id_e.clone()],
+                vec![],
+                vec![],
+                false,
+            ),
+            member_mutate(
+                "p_unrelated_f",
+                "bob",
+                &f1,
+                vec![],
+                &id_f,
+                "def zeta():\n    return 66\n",
+                vec![id_f.clone()],
+                vec![],
+                vec![],
+                false,
+            ),
+        ],
+        vec![PersistentInvariant {
+            description: Some("delta and epsilon stay coupled".into()),
+            id: "mig-de".into(),
+            kind: PersistentInvariantKind::ApiMigration,
+            target_nodes: vec![id_d, id_e],
+        }],
+    );
+
+    let entries = env.ws.audit_entries().unwrap();
+    let digests_by_id: BTreeMap<String, String> = entries
+        .iter()
+        .flat_map(ket_crypto::change_set::AuditLogEntry::causal_patches)
+        .map(|p| {
+            let d = ket_crypto::patch_digest_sha512(&p).unwrap();
+            (p.id, d)
+        })
+        .collect();
+
+    let sign_record = |mut rec: remote::ExcisionSyncRecord| -> remote::ExcisionSyncRecord {
+        let target = rec.canonical_rpc_target();
+        let payload = ket_crypto::canonical_rpc_action_payload(
+            "ket_excise_actor",
+            &rec.workspace_id,
+            &rec.pre_excision_frontier,
+            &rec.signer_id,
+            &target,
+            &rec.nonce,
+            rec.timestamp,
+        )
+        .unwrap();
+        rec.signature = env.operator.sign_bytes(&payload).unwrap();
+        rec
+    };
+
+    let unrelated_q_rec = sign_record(remote::ExcisionSyncRecord {
+        epoch: 1,
+        workspace_id: env.ws.workspace_id(),
+        pre_excision_frontier: env.ws.repo.frontier_id(),
+        excised_actor: "@selected".into(),
+        excised_patch_ids: BTreeSet::from(["p_bad_b".to_string()]),
+        audit_entry_count: entries.len(),
+        audit_tip_hash: env.ws.audit_tip_hash(),
+        signer_id: "operator".into(),
+        nonce: "forged-unrelated-q-1".into(),
+        timestamp: 1_767_225_700,
+        scope: Some("selected_patches".into()),
+        reason: Some("Attempt smuggling unrelated sibling via quarantine".into()),
+        selected_patch_ids: BTreeSet::from(["p_bad_b".to_string()]),
+        excised_patch_digests: BTreeMap::from([
+            ("p_bad_b".into(), digests_by_id["p_bad_b"].clone()),
+            (
+                "p_unrelated_c".into(),
+                digests_by_id["p_unrelated_c"].clone(),
+            ),
+        ]),
+        unsafe_dependent_policy: Some("quarantine".into()),
+        quarantined_dependent_ids: BTreeSet::from(["p_unrelated_c".to_string()]),
+        ..Default::default()
+    });
+    let err1 = verify_excision_sync_records_mixed(
+        &env.ws.genesis_graph,
+        &entries,
+        1,
+        &[unrelated_q_rec],
+        &env.ws.keys,
+        |s| s == "operator",
+    )
+    .unwrap_err();
+    assert!(
+        err1.contains("ineligible patch 'p_unrelated_c'"),
+        "unexpected error: {err1}"
+    );
+
+    let smuggled_alongside_valid = sign_record(remote::ExcisionSyncRecord {
+        epoch: 1,
+        workspace_id: env.ws.workspace_id(),
+        pre_excision_frontier: env.ws.repo.frontier_id(),
+        excised_actor: "@selected".into(),
+        excised_patch_ids: BTreeSet::from(["p_mig_d".to_string()]),
+        audit_entry_count: entries.len(),
+        audit_tip_hash: env.ws.audit_tip_hash(),
+        signer_id: "operator".into(),
+        nonce: "forged-unrelated-q-2".into(),
+        timestamp: 1_767_225_701,
+        scope: Some("selected_patches".into()),
+        reason: Some("Smuggle unrelated zeta alongside valid mig partner".into()),
+        selected_patch_ids: BTreeSet::from(["p_mig_d".to_string()]),
+        excised_patch_digests: BTreeMap::from([
+            ("p_mig_d".into(), digests_by_id["p_mig_d"].clone()),
+            ("p_mig_e".into(), digests_by_id["p_mig_e"].clone()),
+            (
+                "p_unrelated_f".into(),
+                digests_by_id["p_unrelated_f"].clone(),
+            ),
+        ]),
+        unsafe_dependent_policy: Some("quarantine".into()),
+        quarantined_dependent_ids: BTreeSet::from([
+            "p_mig_e".to_string(),
+            "p_unrelated_f".to_string(),
+        ]),
+        ..Default::default()
+    });
+    let err2 = verify_excision_sync_records_mixed(
+        &env.ws.genesis_graph,
+        &entries,
+        1,
+        &[smuggled_alongside_valid],
+        &env.ws.keys,
+        |s| s == "operator",
+    )
+    .unwrap_err();
+    assert!(
+        err2.contains("ineligible patch 'p_unrelated_f'"),
+        "unexpected error: {err2}"
+    );
+
+    let missing_digests_rec = sign_record(remote::ExcisionSyncRecord {
+        epoch: 1,
+        workspace_id: env.ws.workspace_id(),
+        pre_excision_frontier: env.ws.repo.frontier_id(),
+        excised_actor: "@selected".into(),
+        excised_patch_ids: BTreeSet::from(["p_bad_b".to_string()]),
+        audit_entry_count: entries.len(),
+        audit_tip_hash: env.ws.audit_tip_hash(),
+        signer_id: "operator".into(),
+        nonce: "missing-digests-1".into(),
+        timestamp: 1_767_225_702,
+        scope: Some("selected_patches".into()),
+        reason: Some("Selected excision missing digest map".into()),
+        selected_patch_ids: BTreeSet::from(["p_bad_b".to_string()]),
+        excised_patch_digests: BTreeMap::new(),
+        ..Default::default()
+    });
+    let err3 = verify_excision_sync_records_mixed(
+        &env.ws.genesis_graph,
+        &entries,
+        1,
+        &[missing_digests_rec],
+        &env.ws.keys,
+        |s| s == "operator",
+    )
+    .unwrap_err();
+    assert!(
+        err3.contains("missing required excised_patch_digests"),
+        "unexpected error: {err3}"
+    );
+
+    let legacy_actor_rec = sign_record(remote::ExcisionSyncRecord {
+        epoch: 1,
+        workspace_id: env.ws.workspace_id(),
+        pre_excision_frontier: env.ws.repo.frontier_id(),
+        excised_actor: "alice".into(),
+        excised_patch_ids: BTreeSet::from([
+            "p_keep_a".to_string(),
+            "p_bad_b".to_string(),
+            "p_unrelated_c".to_string(),
+        ]),
+        audit_entry_count: entries.len(),
+        audit_tip_hash: env.ws.audit_tip_hash(),
+        signer_id: "operator".into(),
+        nonce: "legacy-actor-1".into(),
+        timestamp: 1_767_225_703,
+        ..Default::default()
+    });
+    let legacy_ok = verify_excision_sync_records_mixed(
+        &env.ws.genesis_graph,
+        &entries,
+        1,
+        &[legacy_actor_rec],
+        &env.ws.keys,
+        |s| s == "operator",
+    )
+    .unwrap();
+    assert_eq!(legacy_ok.len(), 3);
+
+    let prev = signed_rpc(
+        &mut env.ws,
+        "ket_excise_actor",
+        json!({
+            "requesterId": "operator",
+            "patchIds": ["p_bad_b"],
+            "reason": "Check server-side digest and quarantine mismatch rejection",
+            "dryRun": true,
+        }),
+        &env.operator,
+    );
+    assert_eq!(prev["ok"], true, "{prev}");
+    let mismatched_q = signed_rpc(
+        &mut env.ws,
+        "ket_excise_actor",
+        json!({
+            "requesterId": "operator",
+            "patchIds": ["p_bad_b"],
+            "reason": "Check server-side digest and quarantine mismatch rejection",
+            "planId": prev["planId"],
+            "quarantinedDependentIds": ["p_unrelated_c"],
+        }),
+        &env.operator,
+    );
+    assert_eq!(mismatched_q["status"], "stale_plan", "{mismatched_q}");
+    let mismatched_digest = signed_rpc(
+        &mut env.ws,
+        "ket_excise_actor",
+        json!({
+            "requesterId": "operator",
+            "patchIds": ["p_bad_b"],
+            "reason": "Check server-side digest and quarantine mismatch rejection",
+            "planId": prev["planId"],
+            "excisedPatchDigests": { "p_bad_b": "11".repeat(64) },
+        }),
+        &env.operator,
+    );
+    assert_eq!(mismatched_digest["status"], "stale_plan", "{mismatched_digest}");
+    assert!(env.ws.excision_records.is_empty());
+
+    let v1_dir = tempfile::tempdir().unwrap();
+    let v1_src = v1_dir.path().join("src");
+    let v1_home = v1_dir.path().join("home");
+    write_py_repo(&v1_src);
+    let (_, _, v1_op) = init_ket_workspace_in(&v1_src, "operator", Some(&v1_home)).unwrap();
+    let mut v1_ws =
+        KetWorkspaceServer::new_with_key_home(&v1_src, None, McpProfile::Full, Some(v1_home))
+            .unwrap();
+    let v1_alice = ActorKeyPair::generate("alice").unwrap();
+    v1_ws
+        .keys
+        .register_public_key("alice", &v1_alice.public_key_b64);
+    v1_ws
+        .policies
+        .insert("alice".into(), CapabilityPolicy::operator_full());
+    v1_ws.human_actors.insert("alice".into());
+    v1_ws.persist_all().unwrap();
+
+    let l1 = signed_land_v1(
+        &mut v1_ws,
+        json!({ "actorId": "alice", "module": "mod_a", "symbol": "alpha", "code": "def alpha():\n    return 71\n" }),
+        &v1_alice,
+    );
+    let l2 = signed_land_v1(
+        &mut v1_ws,
+        json!({ "actorId": "alice", "module": "mod_b", "symbol": "beta", "code": "def beta():\n    return 72\n" }),
+        &v1_alice,
+    );
+    let p1 = l1["patchId"].as_str().unwrap().to_string();
+    let p2 = l2["patchId"].as_str().unwrap().to_string();
+    let v1_entries = v1_ws.log.entries.try_as_slice().unwrap();
+    let d1 = ket_crypto::patch_digest_sha512(&v1_entries[0].patch).unwrap();
+    let d2 = ket_crypto::patch_digest_sha512(&v1_entries[1].patch).unwrap();
+
+    let sign_v1 = |mut rec: remote::ExcisionSyncRecord| -> remote::ExcisionSyncRecord {
+        let target = rec.canonical_rpc_target();
+        let payload = ket_crypto::canonical_rpc_action_payload(
+            "ket_excise_actor",
+            &rec.workspace_id,
+            &rec.pre_excision_frontier,
+            &rec.signer_id,
+            &target,
+            &rec.nonce,
+            rec.timestamp,
+        )
+        .unwrap();
+        rec.signature = v1_op.sign_bytes(&payload).unwrap();
+        rec
+    };
+
+    let v1_bad_q = sign_v1(remote::ExcisionSyncRecord {
+        epoch: 1,
+        workspace_id: v1_ws.workspace_id(),
+        pre_excision_frontier: v1_ws.repo.frontier_id(),
+        excised_actor: "@selected".into(),
+        excised_patch_ids: BTreeSet::from([p2.clone()]),
+        audit_entry_count: v1_entries.len(),
+        audit_tip_hash: v1_ws.audit_tip_hash(),
+        signer_id: "operator".into(),
+        nonce: "v1-bad-q".into(),
+        timestamp: 1_767_225_710,
+        scope: Some("selected_patches".into()),
+        reason: Some("Attempt v1 unrelated quarantine".into()),
+        selected_patch_ids: BTreeSet::from([p2.clone()]),
+        excised_patch_digests: BTreeMap::from([(p1.clone(), d1), (p2.clone(), d2)]),
+        unsafe_dependent_policy: Some("quarantine".into()),
+        quarantined_dependent_ids: BTreeSet::from([p1.clone()]),
+        ..Default::default()
+    });
+    assert!(
+        remote::verify_excision_sync_records(
+            &v1_ws.genesis_graph,
+            v1_entries,
+            1,
+            &[v1_bad_q],
+            &v1_ws.keys,
+            |s| s == "operator",
+        )
+        .unwrap_err()
+        .contains("ineligible patch"),
+        "v1 replica verification must reject unrelated quarantine"
+    );
+
+    let v1_missing_digests = sign_v1(remote::ExcisionSyncRecord {
+        epoch: 1,
+        workspace_id: v1_ws.workspace_id(),
+        pre_excision_frontier: v1_ws.repo.frontier_id(),
+        excised_actor: "@selected".into(),
+        excised_patch_ids: BTreeSet::from([p2.clone()]),
+        audit_entry_count: v1_entries.len(),
+        audit_tip_hash: v1_ws.audit_tip_hash(),
+        signer_id: "operator".into(),
+        nonce: "v1-no-digests".into(),
+        timestamp: 1_767_225_711,
+        scope: Some("selected_patches".into()),
+        reason: Some("Missing v1 digests".into()),
+        selected_patch_ids: BTreeSet::from([p2.clone()]),
+        ..Default::default()
+    });
+    assert!(
+        remote::verify_excision_sync_records(
+            &v1_ws.genesis_graph,
+            v1_entries,
+            1,
+            &[v1_missing_digests],
+            &v1_ws.keys,
+            |s| s == "operator",
+        )
+        .unwrap_err()
+        .contains("missing required excised_patch_digests"),
+        "v1 replica verification must require digests for selected excision"
+    );
+
+    let v1_legacy = sign_v1(remote::ExcisionSyncRecord {
+        epoch: 1,
+        workspace_id: v1_ws.workspace_id(),
+        pre_excision_frontier: v1_ws.repo.frontier_id(),
+        excised_actor: "alice".into(),
+        excised_patch_ids: BTreeSet::from([p1, p2]),
+        audit_entry_count: v1_entries.len(),
+        audit_tip_hash: v1_ws.audit_tip_hash(),
+        signer_id: "operator".into(),
+        nonce: "v1-legacy-ok".into(),
+        timestamp: 1_767_225_712,
+        ..Default::default()
+    });
+    assert_eq!(
+        remote::verify_excision_sync_records(
+            &v1_ws.genesis_graph,
+            v1_entries,
+            1,
+            &[v1_legacy],
+            &v1_ws.keys,
+            |s| s == "operator",
+        )
+        .unwrap()
+        .len(),
+        2
+    );
+}
+
+#[test]
+fn external_verifier_only_failure_blocks_quarantine_requires_explicit_additional_patch_ids_and_converges() {
+    let mut env = setup_v2_env();
+    let id_a = find_node(&env.ws, "mod_a", "alpha");
+    let id_b = find_node(&env.ws, "mod_b", "beta");
+    let id_c = find_node(&env.ws, "mod_c", "gamma");
+
+    env.ws.set_custom_verifier(Some(Arc::new(
+        |graph: &ket_core::SemanticGraph, _witnesses: &[Witness]| {
+            let alpha_upgraded = graph.find_by_name("alpha")[0].body.contains("return 100");
+            let beta_needs_alpha = graph.find_by_name("beta")[0].body.contains("return 200");
+            let failed = beta_needs_alpha && !alpha_upgraded;
+            VerificationResult {
+                ok: !failed,
+                type_errors: if failed {
+                    vec!["mod_b::beta requires upgraded alpha".into()]
+                } else {
+                    vec![]
+                },
+                witness_results: vec![],
+                timings: VerificationTimings::default(),
+                sandbox: None,
+            }
+        },
+    )));
+
+    let f0 = env.ws.repo.frontier_id();
+    let _cs = publish_cs(
+        &mut env.ws,
+        &env.alice,
+        None,
+        vec![
+            member_mutate(
+                "p_provider",
+                "alice",
+                &f0,
+                vec![],
+                &id_a,
+                "def alpha():\n    return 100\n",
+                vec![id_a.clone()],
+                vec![],
+                vec![],
+                false,
+            ),
+            member_mutate(
+                "p_consumer",
+                "alice",
+                &f0,
+                vec![],
+                &id_b,
+                "def beta():\n    return 200\n",
+                vec![id_b.clone()],
+                vec![],
+                vec![],
+                false,
+            ),
+            member_mutate(
+                "p_indep",
+                "alice",
+                &f0,
+                vec![],
+                &id_c,
+                "def gamma():\n    return 300\n",
+                vec![id_c.clone()],
+                vec![],
+                vec![],
+                false,
+            ),
+        ],
+        vec![],
+    );
+
+    let q_prev = signed_rpc(
+        &mut env.ws,
+        "ket_excise_actor",
+        json!({
+            "requesterId": "operator",
+            "patchIds": ["p_provider"],
+            "reason": "Attempt quarantine on external-verifier-only failure",
+            "unsafeDependentPolicy": "quarantine",
+            "dryRun": true,
+        }),
+        &env.operator,
+    );
+    assert_eq!(q_prev["ok"], true, "{q_prev}");
+    assert_eq!(q_prev["wouldBlock"], true);
+    assert_eq!(q_prev["unsafeDependents"], json!(["p_consumer"]));
+    assert_eq!(q_prev["plannedQuarantinedDependentIds"], json!([]));
+    assert_eq!(
+        q_prev["additionalRemovalsPlan"]["quarantineAlternativeSupported"],
+        false
+    );
+    assert_eq!(
+        q_prev["additionalRemovalsPlan"]["recommendedAdditionalPatchIds"],
+        json!(["p_consumer"])
+    );
+
+    let q_blocked = signed_rpc(
+        &mut env.ws,
+        "ket_excise_actor",
+        json!({
+            "requesterId": "operator",
+            "patchIds": ["p_provider"],
+            "reason": "Attempt quarantine on external-verifier-only failure",
+            "unsafeDependentPolicy": "quarantine",
+            "planId": q_prev["planId"],
+        }),
+        &env.operator,
+    );
+    assert_eq!(q_blocked["ok"], false, "{q_blocked}");
+    assert_eq!(q_blocked["status"], "excision_blocked");
+    assert!(env.ws.excision_records.is_empty());
+
+    let explicit_prev = signed_rpc(
+        &mut env.ws,
+        "ket_excise_actor",
+        json!({
+            "requesterId": "operator",
+            "patchIds": ["p_provider"],
+            "additionalPatchIds": ["p_consumer"],
+            "reason": "Explicitly authorize removing external-verifier dependent",
+            "dryRun": true,
+        }),
+        &env.operator,
+    );
+    assert_eq!(explicit_prev["ok"], true, "{explicit_prev}");
+    assert_eq!(explicit_prev["wouldBlock"], false);
+    assert_eq!(explicit_prev["additionalSelected"], json!(["p_consumer"]));
+    let explicit_exec = signed_rpc(
+        &mut env.ws,
+        "ket_excise_actor",
+        json!({
+            "requesterId": "operator",
+            "patchIds": ["p_provider"],
+            "additionalPatchIds": ["p_consumer"],
+            "reason": "Explicitly authorize removing external-verifier dependent",
+            "planId": explicit_prev["planId"],
+            "auditTipHash": explicit_prev["auditTipHash"],
+            "excisedPatchDigests": explicit_prev["excisedPatchDigests"],
+        }),
+        &env.operator,
+    );
+    assert_eq!(explicit_exec["ok"], true, "{explicit_exec}");
+    assert_eq!(env.ws.excision_records[0].excised_patch_digests.len(), 2);
+
+    let remote_dir = tempfile::tempdir().unwrap();
+    env.ws.persist_all().unwrap();
+    remote::push(&env.ws, remote_dir.path()).unwrap();
+
+    let replica_dir = tempfile::tempdir().unwrap();
+    let replica_src = replica_dir.path().join("src");
+    let replica_store = replica_dir.path().join("store");
+    write_py_repo(&replica_src);
+    let mut replica =
+        KetWorkspaceServer::new(&replica_src, Some(replica_store), McpProfile::Full).unwrap();
+    for kp in [&env.operator, &env.alice, &env.bob, &env.carol, &env.reviewer] {
+        replica
+            .keys
+            .register_public_key(&kp.actor_id, &kp.public_key_b64);
+        replica
+            .policies
+            .insert(kp.actor_id.clone(), CapabilityPolicy::operator_full());
+        replica.human_actors.insert(kp.actor_id.clone());
+    }
+    remote::pull(&mut replica, remote_dir.path()).unwrap();
+
+    assert_eq!(
+        replica.repo.graph.merkle_root_hex(),
+        env.ws.repo.graph.merkle_root_hex()
+    );
+    assert_eq!(replica.excised_patch_ids, env.ws.excised_patch_ids);
+    assert!(replica.repo.graph.get_node(&id_c).unwrap().body.contains("300"));
+    assert!(replica
+        .repo
+        .graph
+        .get_node(&id_a)
+        .unwrap()
+        .body
+        .contains("return 1"));
+    assert!(replica
+        .repo
+        .graph
+        .get_node(&id_b)
+        .unwrap()
+        .body
+        .contains("return 2"));
+}

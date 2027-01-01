@@ -2546,6 +2546,7 @@ fn build_expected_rpc_action_target(
             let patch_ids = parse_sorted("patchIds")?;
             let change_set_ids = parse_sorted("changeSetIds")?;
             let additional_patch_ids = parse_sorted("additionalPatchIds")?;
+            let quarantined_dependent_ids = parse_sorted("quarantinedDependentIds")?;
             let reason = args
                 .get("reason")
                 .and_then(serde_json::Value::as_str)
@@ -2565,6 +2566,7 @@ fn build_expected_rpc_action_target(
             let is_extended = has_selected
                 || reason.is_some()
                 || !additional_patch_ids.is_empty()
+                || !quarantined_dependent_ids.is_empty()
                 || unsafe_policy.is_some()
                 || plan_id.is_some();
             if is_extended {
@@ -2589,42 +2591,60 @@ fn build_expected_rpc_action_target(
                     target["additionalPatchIds"] = json!(additional_patch_ids);
                 }
                 if !dry_run {
-                    if let Some(digests_val) = prepared_target.get("excisedPatchDigests") {
-                        let map = digests_val.as_object().ok_or(
-                            "Prepared ket_excise_actor excisedPatchDigests must be an object",
-                        )?;
-                        let mut validated = serde_json::Map::new();
-                        for (pid, dval) in map {
-                            let d = dval
-                                .as_str()
-                                .filter(|s| is_sha512_hex(s))
-                                .ok_or("Prepared ket_excise_actor patch digest is not valid SHA-512 hex")?;
-                            validated.insert(pid.clone(), json!(d));
-                        }
-                        if !validated.is_empty() {
-                            target["excisedPatchDigests"] = serde_json::Value::Object(validated);
+                    let mut validated_digests = serde_json::Map::new();
+                    if let Some(digests_val) = args.get("excisedPatchDigests") {
+                        if !digests_val.is_null() {
+                            let map = digests_val.as_object().ok_or(
+                                "Client ket_excise_actor excisedPatchDigests must be an object",
+                            )?;
+                            for (pid, dval) in map {
+                                let pid_trimmed = pid.trim();
+                                if pid_trimmed.is_empty() {
+                                    return Err(
+                                        "Client ket_excise_actor excisedPatchDigests contains empty patch ID"
+                                            .into(),
+                                    );
+                                }
+                                let d = dval
+                                    .as_str()
+                                    .filter(|s| is_sha512_hex(s))
+                                    .ok_or("Client ket_excise_actor patch digest is not valid SHA-512 hex")?;
+                                validated_digests
+                                    .insert(pid_trimmed.to_string(), json!(d.to_ascii_lowercase()));
+                            }
                         }
                     }
-                    if let Some(q_val) = prepared_target.get("quarantinedDependentIds") {
+                    let requires_digests = has_selected
+                        || !additional_patch_ids.is_empty()
+                        || !quarantined_dependent_ids.is_empty();
+                    if requires_digests && validated_digests.is_empty() {
+                        return Err(
+                            "Client ket_excise_actor request missing required preview excisedPatchDigests"
+                                .into(),
+                        );
+                    }
+                    for required_pid in patch_ids
+                        .iter()
+                        .chain(additional_patch_ids.iter())
+                        .chain(quarantined_dependent_ids.iter())
+                    {
+                        if !validated_digests.contains_key(required_pid) {
+                            return Err(format!(
+                                "Client ket_excise_actor excisedPatchDigests missing digest for '{required_pid}'"
+                            ));
+                        }
+                    }
+                    if !validated_digests.is_empty() {
+                        target["excisedPatchDigests"] = serde_json::Value::Object(validated_digests);
+                    }
+                    if !quarantined_dependent_ids.is_empty() {
                         if unsafe_policy != Some("quarantine") {
-                            return Err("Prepared ket_excise_actor unexpectedly includes quarantinedDependentIds".into());
+                            return Err(
+                                "Client ket_excise_actor quarantinedDependentIds requires unsafeDependentPolicy='quarantine'"
+                                    .into(),
+                            );
                         }
-                        let arr = q_val.as_array().ok_or(
-                            "Prepared ket_excise_actor quarantinedDependentIds must be an array",
-                        )?;
-                        let mut qset = std::collections::BTreeSet::new();
-                        for item in arr {
-                            let qid = item
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .ok_or("Invalid quarantinedDependentIds entry")?;
-                            qset.insert(qid.to_string());
-                        }
-                        if !qset.is_empty() {
-                            target["quarantinedDependentIds"] =
-                                json!(qset.into_iter().collect::<Vec<_>>());
-                        }
+                        target["quarantinedDependentIds"] = json!(quarantined_dependent_ids);
                     }
                 }
                 if let Some(pol) = unsafe_policy {
@@ -2633,10 +2653,12 @@ fn build_expected_rpc_action_target(
                 if let Some(pid) = plan_id {
                     target["planId"] = json!(pid);
                 }
-                let audit_tip = prepared_target["auditTipHash"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or("Prepared ket_excise_actor target missing auditTipHash")?;
+                let audit_tip = args
+                    .get("auditTipHash")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Client ket_excise_actor request missing expected auditTipHash")?;
                 target["auditTipHash"] = json!(audit_tip);
             }
             Ok(target)
@@ -4602,5 +4624,194 @@ mod tests {
         if let Some(b2) = b2_opt {
             let _ = b2.stop_intentionally(BoundedWaitPolicy::default());
         }
+    }
+
+    #[test]
+    fn thin_client_excision_rejects_tampered_service_quarantine_digests_and_tip_before_signing() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let op_kp = ket_crypto::ActorKeyPair::generate("operator").unwrap();
+        let signer = CallerSigner::human(op_kp).unwrap();
+        let ws_id = format!("ket-ws-v1:{}", "ab".repeat(64));
+        let tip = "cd".repeat(64);
+        let digest_bad = "11".repeat(64);
+        let digest_mig = "22".repeat(64);
+        let digest_unrelated = "33".repeat(64);
+        let plan_id = "plan:0123456789abcdef01234567";
+        let nonce = "nonce-excise-check-1";
+        let timestamp = 1_767_225_800u64;
+
+        let make_prepared = |target: serde_json::Value| -> serde_json::Value {
+            let payload = ket_crypto::canonical_rpc_action_payload(
+                "ket_excise_actor",
+                &ws_id,
+                "F2",
+                "operator",
+                &target,
+                nonce,
+                timestamp,
+            )
+            .unwrap();
+            json!({
+                "ok": true,
+                "action": "ket_excise_actor",
+                "workspaceId": ws_id,
+                "frontier": "F2",
+                "actorId": "operator",
+                "nonce": nonce,
+                "timestamp": timestamp,
+                "target": target,
+                "canonicalPayloadB64": B64.encode(payload),
+            })
+        };
+
+        let client_args = json!({
+            "actorId": "@selected",
+            "requesterId": "operator",
+            "dryRun": false,
+            "patchIds": ["p_bad"],
+            "reason": "Quarantine coupled invariant partner",
+            "unsafeDependentPolicy": "quarantine",
+            "planId": plan_id,
+            "auditTipHash": tip,
+            "excisedPatchDigests": {
+                "p_bad": digest_bad,
+                "p_mig": digest_mig,
+            },
+            "quarantinedDependentIds": ["p_mig"],
+        });
+
+        let valid_target = json!({
+            "actorId": "@selected",
+            "scope": "selected_patches",
+            "reason": "Quarantine coupled invariant partner",
+            "patchIds": ["p_bad"],
+            "excisedPatchDigests": {
+                "p_bad": digest_bad,
+                "p_mig": digest_mig,
+            },
+            "unsafeDependentPolicy": "quarantine",
+            "quarantinedDependentIds": ["p_mig"],
+            "planId": plan_id,
+            "auditTipHash": tip,
+        });
+        let valid_prepared = make_prepared(valid_target.clone());
+        let (reconstructed, sig_field) = validate_and_reconstruct_prepared_action_payload(
+            "ket_excise_actor",
+            &ws_id,
+            &signer,
+            &client_args,
+            &valid_prepared,
+        )
+        .expect("matching preview-bound target must pass");
+        assert_eq!(sig_field, "requesterSignature");
+        assert!(!reconstructed.is_empty());
+
+        let mut smuggled_q_target = valid_target.clone();
+        smuggled_q_target["quarantinedDependentIds"] = json!(["p_mig", "p_unrelated"]);
+        smuggled_q_target["excisedPatchDigests"]["p_unrelated"] = json!(digest_unrelated);
+        let smuggled_q_prepared = make_prepared(smuggled_q_target);
+        let err_q = validate_and_reconstruct_prepared_action_payload(
+            "ket_excise_actor",
+            &ws_id,
+            &signer,
+            &client_args,
+            &smuggled_q_prepared,
+        )
+        .unwrap_err();
+        assert!(err_q.contains("does not match requested client arguments"), "{err_q}");
+
+        let no_q_args = json!({
+            "actorId": "@selected",
+            "requesterId": "operator",
+            "dryRun": false,
+            "patchIds": ["p_bad"],
+            "reason": "Excise only p_bad",
+            "unsafeDependentPolicy": "quarantine",
+            "planId": plan_id,
+            "auditTipHash": tip,
+            "excisedPatchDigests": {
+                "p_bad": digest_bad,
+            },
+        });
+        let unexpected_q_target = json!({
+            "actorId": "@selected",
+            "scope": "selected_patches",
+            "reason": "Excise only p_bad",
+            "patchIds": ["p_bad"],
+            "excisedPatchDigests": {
+                "p_bad": digest_bad,
+                "p_unrelated": digest_unrelated,
+            },
+            "unsafeDependentPolicy": "quarantine",
+            "quarantinedDependentIds": ["p_unrelated"],
+            "planId": plan_id,
+            "auditTipHash": tip,
+        });
+        let err_unexp_q = validate_and_reconstruct_prepared_action_payload(
+            "ket_excise_actor",
+            &ws_id,
+            &signer,
+            &no_q_args,
+            &make_prepared(unexpected_q_target),
+        )
+        .unwrap_err();
+        assert!(
+            err_unexp_q.contains("does not match requested client arguments"),
+            "{err_unexp_q}"
+        );
+
+        let mut tampered_digest_target = valid_target.clone();
+        tampered_digest_target["excisedPatchDigests"]["p_bad"] = json!("ff".repeat(64));
+        let err_digest = validate_and_reconstruct_prepared_action_payload(
+            "ket_excise_actor",
+            &ws_id,
+            &signer,
+            &client_args,
+            &make_prepared(tampered_digest_target),
+        )
+        .unwrap_err();
+        assert!(
+            err_digest.contains("does not match requested client arguments"),
+            "{err_digest}"
+        );
+
+        let mut tampered_tip_target = valid_target;
+        tampered_tip_target["auditTipHash"] = json!("ee".repeat(64));
+        let err_tip = validate_and_reconstruct_prepared_action_payload(
+            "ket_excise_actor",
+            &ws_id,
+            &signer,
+            &client_args,
+            &make_prepared(tampered_tip_target),
+        )
+        .unwrap_err();
+        assert!(
+            err_tip.contains("does not match requested client arguments"),
+            "{err_tip}"
+        );
+
+        let missing_digests_args = json!({
+            "actorId": "@selected",
+            "requesterId": "operator",
+            "dryRun": false,
+            "patchIds": ["p_bad"],
+            "reason": "Missing digests",
+            "planId": plan_id,
+            "auditTipHash": tip,
+        });
+        let err_missing = validate_and_reconstruct_prepared_action_payload(
+            "ket_excise_actor",
+            &ws_id,
+            &signer,
+            &missing_digests_args,
+            &valid_prepared,
+        )
+        .unwrap_err();
+        assert!(
+            err_missing.contains("missing required preview excisedPatchDigests"),
+            "{err_missing}"
+        );
     }
 }

@@ -2841,6 +2841,7 @@ fn verify_excision_digests_and_quarantine(
     genesis_graph: &SemanticGraph,
     patches: &[&CausalPatch],
     expected_excised: &BTreeSet<String>,
+    deterministic_quarantine_eligible: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
     if rec.excised_patch_ids != *expected_excised {
         return Err(format!(
@@ -2870,6 +2871,12 @@ fn verify_excision_digests_and_quarantine(
                     rec.epoch
                 ));
             }
+            if !deterministic_quarantine_eligible.contains(qid) {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} quarantines ineligible patch '{qid}': not supported by deterministic conflict or persistent-invariant evidence; explicitly authorize additionalPatchIds instead",
+                    rec.epoch
+                ));
+            }
         }
         let surviving_refs: Vec<&CausalPatch> = patches
             .iter()
@@ -2889,7 +2896,17 @@ fn verify_excision_digests_and_quarantine(
         }
     }
     let removed = rec.all_removed_patch_ids();
-    if !rec.excised_patch_digests.is_empty() {
+    let requires_complete_digests = rec.is_selected_scope()
+        || !rec.additional_excised_patch_ids.is_empty()
+        || !rec.quarantined_dependent_ids.is_empty()
+        || rec.has_extended_binding();
+    if requires_complete_digests && !removed.is_empty() && rec.excised_patch_digests.is_empty() {
+        return Err(format!(
+            "ExcisionSyncRecord epoch {} is missing required excised_patch_digests for removed patch IDs",
+            rec.epoch
+        ));
+    }
+    if requires_complete_digests || !rec.excised_patch_digests.is_empty() {
         let digest_keys: BTreeSet<String> = rec.excised_patch_digests.keys().cloned().collect();
         if digest_keys != removed {
             return Err(format!(
@@ -3094,8 +3111,23 @@ where
             }
             part.malicious.into_iter().chain(part.tainted).collect()
         };
-        let removed =
-            verify_excision_digests_and_quarantine(rec, genesis_graph, &patch_refs, &expected_excised)?;
+        let det_eligible = if rec.quarantined_dependent_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            crate::workspace::excision::compute_deterministic_quarantine_eligible_v1(
+                genesis_graph,
+                &patch_refs,
+                &all_excised,
+                &expected_excised,
+            )
+        };
+        let removed = verify_excision_digests_and_quarantine(
+            rec,
+            genesis_graph,
+            &patch_refs,
+            &expected_excised,
+            &det_eligible,
+        )?;
         all_excised.extend(removed);
     }
     Ok(all_excised)
@@ -3291,8 +3323,23 @@ where
             }
             part.malicious.into_iter().chain(part.tainted).collect()
         };
-        let removed =
-            verify_excision_digests_and_quarantine(rec, genesis_graph, &patch_refs, &expected_excised)?;
+        let det_eligible = if rec.quarantined_dependent_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            crate::workspace::excision::compute_deterministic_quarantine_eligible_mixed(
+                genesis_graph,
+                prefix,
+                &all_excised,
+                &expected_excised,
+            )
+        };
+        let removed = verify_excision_digests_and_quarantine(
+            rec,
+            genesis_graph,
+            &patch_refs,
+            &expected_excised,
+            &det_eligible,
+        )?;
         all_excised.extend(removed);
     }
     Ok(all_excised)

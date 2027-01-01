@@ -79,6 +79,9 @@ pub(crate) struct ExcisionTargetSpec {
     pub(crate) unsafe_dependent_policy: UnsafeDependentPolicy,
     pub(crate) unsafe_dependent_policy_explicit: Option<String>,
     pub(crate) plan_id: Option<String>,
+    pub(crate) expected_excised_patch_digests: Option<BTreeMap<String, String>>,
+    pub(crate) expected_quarantined_dependent_ids: Option<BTreeSet<String>>,
+    pub(crate) expected_audit_tip_hash: Option<String>,
     pub(crate) dry_run: bool,
     pub(crate) is_extended: bool,
 }
@@ -224,6 +227,327 @@ fn parse_optional_nonempty(args: &Value, key: &str) -> Result<Option<String>, St
     Ok(Some(trimmed.to_string()))
 }
 
+fn parse_optional_digest_map(
+    args: &Value,
+    key: &str,
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("{key} must be an object mapping patchId to SHA-512 hex digest"))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let pid = k.trim();
+        if pid.is_empty() {
+            return Err(format!("{key} must not contain empty patch IDs"));
+        }
+        let digest = v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| format!("{key}['{pid}'] must be a 128-character SHA-512 hex digest"))?;
+        out.insert(pid.to_string(), digest.to_ascii_lowercase());
+    }
+    Ok(Some(out))
+}
+
+fn parse_optional_string_set(args: &Value, key: &str) -> Result<Option<BTreeSet<String>>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    parse_string_set(args, key).map(Some)
+}
+
+fn replay_algebraic_graph(
+    genesis_graph: &SemanticGraph,
+    patches: &[&CausalPatch],
+) -> (SemanticGraph, BTreeMap<String, String>, BTreeSet<String>) {
+    let mut graph = genesis_graph.clone();
+    let mut last_writer_by_node: BTreeMap<String, String> = BTreeMap::new();
+    let mut replay_conflict_ids = BTreeSet::new();
+    for patch in patches {
+        let trial = apply_patch_set(&graph, std::slice::from_ref(*patch));
+        if !trial.structural_conflicts.is_empty()
+            || !trial.superpositions.is_empty()
+            || !trial.causal_conflicts.is_empty()
+        {
+            replay_conflict_ids.insert(patch.id.clone());
+        } else {
+            graph = trial.graph;
+            for op in &patch.mutates {
+                last_writer_by_node.insert(op.target_node_id().to_string(), patch.id.clone());
+            }
+        }
+    }
+    (graph, last_writer_by_node, replay_conflict_ids)
+}
+
+fn collect_deterministic_assumption_implicated(
+    pre_graph: &SemanticGraph,
+    post_graph: &SemanticGraph,
+    surviving: &[&CausalPatch],
+    last_writer_by_node: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let tip_ids: Vec<String> = surviving.iter().map(|p| p.id.clone()).collect();
+    let stale_conflicts = post_graph.collect_stale_assumption_conflicts(&tip_ids);
+    let mut implicated = BTreeSet::new();
+    for conflict in &stale_conflicts {
+        if pre_graph.check_assumption(&conflict.assumption).is_ok() {
+            let consumer_node_id = conflict
+                .patch_id
+                .strip_prefix("stale_consumer:")
+                .unwrap_or(match &conflict.assumption {
+                    Assumption::Contract { node_id, .. }
+                    | Assumption::BehaviorTag { node_id, .. } => node_id.as_str(),
+                    Assumption::Query { target, .. } => target.as_str(),
+                });
+            if let Some(writer) = last_writer_by_node.get(consumer_node_id) {
+                implicated.insert(writer.clone());
+            } else {
+                for patch in surviving {
+                    if patch_mutated_nodes(patch).contains(consumer_node_id) {
+                        implicated.insert(patch.id.clone());
+                    }
+                }
+            }
+        }
+    }
+    implicated
+}
+
+fn collect_deterministic_persistent_invariant_implicated(
+    audit_entries: &[AuditLogEntry],
+    pre_graph: &SemanticGraph,
+    post_graph: &SemanticGraph,
+    newly_excised: &BTreeSet<String>,
+    all_excluded: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut implicated = BTreeSet::new();
+    let removed_mutated_nodes: BTreeSet<String> = audit_entries
+        .iter()
+        .flat_map(AuditLogEntry::causal_patches)
+        .filter(|p| newly_excised.contains(&p.id))
+        .flat_map(|p| patch_mutated_nodes(&p))
+        .collect();
+    let pre_witness_ids: BTreeSet<String> = audit_entries
+        .iter()
+        .flat_map(AuditLogEntry::causal_patches)
+        .filter(|p| !all_excluded.contains(&p.id) || newly_excised.contains(&p.id))
+        .flat_map(|p| p.witnesses.into_iter().map(|w| w.id))
+        .collect();
+    let post_witness_ids: BTreeSet<String> = audit_entries
+        .iter()
+        .flat_map(AuditLogEntry::causal_patches)
+        .filter(|p| !all_excluded.contains(&p.id))
+        .flat_map(|p| p.witnesses.into_iter().map(|w| w.id))
+        .collect();
+
+    for entry in audit_entries {
+        let Some(env) = entry.envelope() else {
+            continue;
+        };
+        let invariants: &[PersistentInvariant] =
+            &env.header.application_constraints.persistent_invariants;
+        if invariants.is_empty() {
+            continue;
+        }
+        let cs_patches = entry.causal_patches();
+        let excised_in_cs: Vec<&CausalPatch> = cs_patches
+            .iter()
+            .filter(|p| all_excluded.contains(&p.id))
+            .collect();
+        let newly_removed_in_cs: Vec<&CausalPatch> = cs_patches
+            .iter()
+            .filter(|p| newly_excised.contains(&p.id))
+            .collect();
+        let surviving_in_cs: Vec<&CausalPatch> = cs_patches
+            .iter()
+            .filter(|p| !all_excluded.contains(&p.id))
+            .collect();
+        if surviving_in_cs.is_empty() {
+            continue;
+        }
+        let is_split = !excised_in_cs.is_empty() && !surviving_in_cs.is_empty();
+        let has_new_removal_in_cs = !newly_removed_in_cs.is_empty();
+
+        for inv in invariants {
+            if inv.target_nodes.is_empty() {
+                if is_split && has_new_removal_in_cs {
+                    for p in &surviving_in_cs {
+                        implicated.insert(p.id.clone());
+                    }
+                }
+                continue;
+            }
+            let target_set: BTreeSet<&str> = inv.target_nodes.iter().map(String::as_str).collect();
+            let surviving_touching_target: Vec<String> = surviving_in_cs
+                .iter()
+                .filter(|p| {
+                    let direct = patch_touched_nodes(p)
+                        .iter()
+                        .any(|nid| target_set.contains(nid.as_str()));
+                    let edge_dep = patch_mutated_nodes(p).iter().any(|nid| {
+                        pre_graph.get_node(nid).is_some_and(|n| {
+                            n.edges.iter().any(|e| target_set.contains(e.to.as_str()))
+                        })
+                    });
+                    direct || edge_dep
+                })
+                .map(|p| p.id.clone())
+                .collect();
+            let witness_removed = inv.kind == PersistentInvariantKind::Witness
+                && pre_witness_ids.contains(&inv.id)
+                && !post_witness_ids.contains(&inv.id);
+            let excised_touches_target = excised_in_cs.iter().any(|p| {
+                patch_touched_nodes(p)
+                    .iter()
+                    .any(|nid| target_set.contains(nid.as_str()))
+            });
+            let removed_touches_target = newly_removed_in_cs.iter().any(|p| {
+                patch_touched_nodes(p)
+                    .iter()
+                    .any(|nid| target_set.contains(nid.as_str()))
+            }) || inv
+                .target_nodes
+                .iter()
+                .any(|nid| removed_mutated_nodes.contains(nid));
+            let target_changed_or_missing = inv
+                .target_nodes
+                .iter()
+                .any(|nid| pre_graph.get_node(nid) != post_graph.get_node(nid));
+
+            if !removed_touches_target && !target_changed_or_missing && !witness_removed {
+                continue;
+            }
+            if excised_touches_target && surviving_touching_target.is_empty() && !witness_removed {
+                continue;
+            }
+            if surviving_touching_target.is_empty() {
+                if !has_new_removal_in_cs || witness_removed {
+                    for p in &surviving_in_cs {
+                        implicated.insert(p.id.clone());
+                    }
+                }
+            } else {
+                implicated.extend(surviving_touching_target);
+            }
+        }
+    }
+    implicated
+}
+
+/// Deterministically compute the exact set of surviving patch IDs eligible for
+/// quarantine on any offline replica given only `genesis_graph` and authenticated
+/// mixed v1/v2 `audit_entries` (replay conflicts, newly broken semantic assumptions,
+/// and declared `PersistentInvariant` violations, closed under causal `Depends` edges).
+pub(crate) fn compute_deterministic_quarantine_eligible_mixed(
+    genesis_graph: &SemanticGraph,
+    audit_entries: &[AuditLogEntry],
+    prior_removed: &BTreeSet<String>,
+    newly_excised: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let all_patches: Vec<CausalPatch> = audit_entries
+        .iter()
+        .flat_map(AuditLogEntry::causal_patches)
+        .collect();
+    let mut all_excluded = prior_removed.clone();
+    all_excluded.extend(newly_excised.iter().cloned());
+
+    let pre_refs: Vec<&CausalPatch> = all_patches
+        .iter()
+        .filter(|p| !prior_removed.contains(&p.id))
+        .collect();
+    let surviving_refs: Vec<&CausalPatch> = all_patches
+        .iter()
+        .filter(|p| !all_excluded.contains(&p.id))
+        .collect();
+
+    let (pre_graph, _, _) = replay_algebraic_graph(genesis_graph, &pre_refs);
+    let (post_graph, last_writer_by_node, mut implicated) =
+        replay_algebraic_graph(genesis_graph, &surviving_refs);
+
+    implicated.extend(collect_deterministic_assumption_implicated(
+        &pre_graph,
+        &post_graph,
+        &surviving_refs,
+        &last_writer_by_node,
+    ));
+    implicated.extend(collect_deterministic_persistent_invariant_implicated(
+        audit_entries,
+        &pre_graph,
+        &post_graph,
+        newly_excised,
+        &all_excluded,
+    ));
+
+    if implicated.is_empty() {
+        return BTreeSet::new();
+    }
+    let closure = ket_crypto::partition_selected(genesis_graph, &surviving_refs, &implicated);
+    let mut eligible: BTreeSet<String> = closure
+        .malicious
+        .into_iter()
+        .chain(closure.tainted)
+        .collect();
+    eligible.retain(|pid| !all_excluded.contains(pid));
+    eligible
+}
+
+/// Deterministically compute the exact set of surviving patch IDs eligible for
+/// quarantine on any offline replica over a v1-only audit log (replay conflicts and
+/// newly broken semantic assumptions, closed under causal `Depends` edges).
+pub(crate) fn compute_deterministic_quarantine_eligible_v1(
+    genesis_graph: &SemanticGraph,
+    patches: &[&CausalPatch],
+    prior_removed: &BTreeSet<String>,
+    newly_excised: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut all_excluded = prior_removed.clone();
+    all_excluded.extend(newly_excised.iter().cloned());
+
+    let pre_refs: Vec<&CausalPatch> = patches
+        .iter()
+        .copied()
+        .filter(|p| !prior_removed.contains(&p.id))
+        .collect();
+    let surviving_refs: Vec<&CausalPatch> = patches
+        .iter()
+        .copied()
+        .filter(|p| !all_excluded.contains(&p.id))
+        .collect();
+
+    let (pre_graph, _, _) = replay_algebraic_graph(genesis_graph, &pre_refs);
+    let (post_graph, last_writer_by_node, mut implicated) =
+        replay_algebraic_graph(genesis_graph, &surviving_refs);
+
+    implicated.extend(collect_deterministic_assumption_implicated(
+        &pre_graph,
+        &post_graph,
+        &surviving_refs,
+        &last_writer_by_node,
+    ));
+
+    if implicated.is_empty() {
+        return BTreeSet::new();
+    }
+    let closure = ket_crypto::partition_selected(genesis_graph, &surviving_refs, &implicated);
+    let mut eligible: BTreeSet<String> = closure
+        .malicious
+        .into_iter()
+        .chain(closure.tainted)
+        .collect();
+    eligible.retain(|pid| !all_excluded.contains(pid));
+    eligible
+}
+
 fn patch_touched_nodes(patch: &CausalPatch) -> BTreeSet<String> {
     let mut nodes = BTreeSet::new();
     for op in &patch.mutates {
@@ -326,6 +650,11 @@ impl KetWorkspaceServer {
         let additional_patch_ids = parse_string_set(args, "additionalPatchIds")?;
         let reason = parse_optional_nonempty(args, "reason")?;
         let plan_id = parse_optional_nonempty(args, "planId")?;
+        let expected_excised_patch_digests =
+            parse_optional_digest_map(args, "excisedPatchDigests")?;
+        let expected_quarantined_dependent_ids =
+            parse_optional_string_set(args, "quarantinedDependentIds")?;
+        let expected_audit_tip_hash = parse_optional_nonempty(args, "auditTipHash")?;
         let dry_run = args["dryRun"].as_bool() == Some(true);
 
         let unsafe_dependent_policy_explicit =
@@ -394,6 +723,9 @@ impl KetWorkspaceServer {
             unsafe_dependent_policy,
             unsafe_dependent_policy_explicit,
             plan_id,
+            expected_excised_patch_digests,
+            expected_quarantined_dependent_ids,
+            expected_audit_tip_hash,
             dry_run,
             is_extended,
         })
@@ -1152,6 +1484,17 @@ impl KetWorkspaceServer {
             set.into_iter().collect()
         };
 
+        let deterministic_eligible = compute_deterministic_quarantine_eligible_mixed(
+            &self.genesis_graph,
+            &audit_entries,
+            &self.excised_patch_ids,
+            &record_excised_ids,
+        );
+        let all_unsafe_deterministically_eligible = !unsafe_dependents.is_empty()
+            && unsafe_dependents
+                .iter()
+                .all(|pid| deterministic_eligible.contains(pid));
+
         let mut quarantined_rebuilt = None;
         let mut quarantined_verification = None;
         let additional_removals_plan = if !replay.conflicts.is_empty() || !unsafe_dependents.is_empty() {
@@ -1172,7 +1515,7 @@ impl KetWorkspaceServer {
                 )?;
                 let clean = trial.conflicts.is_empty();
                 let rem = trial.conflicts.len();
-                if clean {
+                if clean && all_unsafe_deterministically_eligible {
                     quarantined_rebuilt = Some(trial.rebuilt);
                     quarantined_verification = trial.verification;
                 }
@@ -1184,7 +1527,7 @@ impl KetWorkspaceServer {
                 combined_excised_patch_ids: combined_excised.into_iter().collect(),
                 would_verify_cleanly,
                 remaining_conflict_count,
-                quarantine_alternative_supported: !unsafe_dependents.is_empty()
+                quarantine_alternative_supported: all_unsafe_deterministically_eligible
                     && would_verify_cleanly,
             })
         } else {
@@ -1445,6 +1788,51 @@ impl KetWorkspaceServer {
             BTreeSet::new()
         };
 
+        if let Some(ref expected_tip) = spec.expected_audit_tip_hash {
+            if expected_tip != &analysis.audit_tip_hash {
+                return Ok(json!({
+                    "ok": false,
+                    "status": "stale_plan",
+                    "code": "STALE_PLAN",
+                    "reason": format!(
+                        "Stale excision auditTipHash '{expected_tip}': live auditTipHash is '{}'",
+                        analysis.audit_tip_hash
+                    ),
+                    "currentPlanId": analysis.plan_id,
+                    "currentFrontier": analysis.pre_excision_frontier,
+                    "currentAuditTipHash": analysis.audit_tip_hash,
+                }));
+            }
+        }
+        if !spec.dry_run {
+            if let Some(ref expected_digests) = spec.expected_excised_patch_digests {
+                if expected_digests != &analysis.excised_patch_digests {
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "stale_plan",
+                        "code": "STALE_PLAN",
+                        "reason": "Excision patch digests no longer match the live excision plan",
+                        "currentPlanId": analysis.plan_id,
+                        "currentFrontier": analysis.pre_excision_frontier,
+                        "currentAuditTipHash": analysis.audit_tip_hash,
+                    }));
+                }
+            }
+            if let Some(ref expected_q) = spec.expected_quarantined_dependent_ids {
+                if expected_q != &quarantined_ids {
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "stale_plan",
+                        "code": "STALE_PLAN",
+                        "reason": "Expected quarantined dependents no longer match the live excision plan",
+                        "currentPlanId": analysis.plan_id,
+                        "currentFrontier": analysis.pre_excision_frontier,
+                        "currentAuditTipHash": analysis.audit_tip_hash,
+                    }));
+                }
+            }
+        }
+
         let target = Self::build_excision_rpc_target(&spec, &analysis, &quarantined_ids);
         let sig = args["requesterSignature"]
             .as_str()
@@ -1516,6 +1904,18 @@ impl KetWorkspaceServer {
                     json!(analysis.invariant_conflicts),
                 );
                 obj.insert("unsafeDependents".into(), json!(analysis.unsafe_dependents));
+                let planned_quarantined: Vec<&str> = if spec.unsafe_dependent_policy
+                    == UnsafeDependentPolicy::Quarantine
+                    && analysis.quarantined_rebuilt.is_some()
+                {
+                    analysis.unsafe_dependents.iter().map(String::as_str).collect()
+                } else {
+                    Vec::new()
+                };
+                obj.insert(
+                    "plannedQuarantinedDependentIds".into(),
+                    json!(planned_quarantined),
+                );
                 obj.insert(
                     "additionalRemovalsPlan".into(),
                     json!(analysis.additional_removals_plan),

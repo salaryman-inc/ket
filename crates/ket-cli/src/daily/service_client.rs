@@ -775,11 +775,115 @@ fn select_service_for_explicit_creds(
     }
 }
 
+struct PreviewExciseBinding {
+    audit_tip_hash: String,
+    excised_patch_digests: serde_json::Map<String, Value>,
+    quarantined_dependent_ids: Vec<String>,
+}
+
+fn validate_preview_excise_binding(
+    args: &ExciseArgs,
+    preview: &Value,
+    expected_log_tip: &str,
+) -> Result<PreviewExciseBinding, String> {
+    let audit_tip_hash = preview["auditTipHash"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Excision preview missing auditTipHash")?
+        .to_string();
+    if !expected_log_tip.is_empty() && audit_tip_hash != expected_log_tip {
+        return Err("Excision preview auditTipHash disagrees with workspace plan state".into());
+    }
+    let collect_ids = |key: &str| -> Result<BTreeSet<String>, String> {
+        let Some(val) = preview.get(key) else {
+            return Ok(BTreeSet::new());
+        };
+        if val.is_null() {
+            return Ok(BTreeSet::new());
+        }
+        let arr = val
+            .as_array()
+            .ok_or_else(|| format!("Excision preview field '{key}' must be an array"))?;
+        let mut out = BTreeSet::new();
+        for item in arr {
+            let s = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("Excision preview field '{key}' contains invalid ID"))?;
+            out.insert(s.to_string());
+        }
+        Ok(out)
+    };
+    let mut expected_excised = collect_ids("malicious")?;
+    expected_excised.extend(collect_ids("tainted")?);
+    let planned_quarantined = collect_ids("plannedQuarantinedDependentIds")?;
+    let unsafe_dependents = collect_ids("unsafeDependents")?;
+    if !planned_quarantined.is_empty() {
+        if args.unsafe_dependents.as_deref() != Some("quarantine") {
+            return Err(
+                "Excision preview included plannedQuarantinedDependentIds without --unsafe-dependents quarantine"
+                    .into(),
+            );
+        }
+        let conflicts_empty = preview["invariantConflicts"]
+            .as_array()
+            .is_none_or(Vec::is_empty);
+        if conflicts_empty {
+            return Err(
+                "Excision preview included plannedQuarantinedDependentIds with zero invariantConflicts"
+                    .into(),
+            );
+        }
+        for qid in &planned_quarantined {
+            if !unsafe_dependents.contains(qid) || expected_excised.contains(qid) {
+                return Err(format!(
+                    "Excision preview plannedQuarantinedDependentIds contains unexpected patch '{qid}'"
+                ));
+            }
+        }
+    }
+    let mut expected_all = expected_excised;
+    expected_all.extend(planned_quarantined.iter().cloned());
+
+    let digests_obj = preview["excisedPatchDigests"]
+        .as_object()
+        .ok_or("Excision preview missing excisedPatchDigests map")?;
+    let mut validated_digests = serde_json::Map::new();
+    for (pid, dval) in digests_obj {
+        let digest = dval
+            .as_str()
+            .filter(|s| s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| format!("Excision preview contains invalid SHA-512 digest for '{pid}'"))?;
+        validated_digests.insert(pid.clone(), json!(digest.to_ascii_lowercase()));
+    }
+    let digest_keys: BTreeSet<String> = validated_digests.keys().cloned().collect();
+    if digest_keys != expected_all {
+        return Err(
+            "Excision preview excisedPatchDigests keys do not match preview excised and quarantined patch IDs"
+                .into(),
+        );
+    }
+    let has_selected = !args.patches.is_empty() || !args.change_sets.is_empty();
+    if has_selected && validated_digests.is_empty() {
+        return Err("Selected excision preview has empty excisedPatchDigests".into());
+    }
+
+    Ok(PreviewExciseBinding {
+        audit_tip_hash,
+        excised_patch_digests: validated_digests,
+        quarantined_dependent_ids: planned_quarantined.into_iter().collect(),
+    })
+}
+
 fn build_service_excise_args(
     args: &ExciseArgs,
     requester_id: &str,
     dry_run: bool,
     plan_id: Option<&str>,
+    audit_tip_hash: Option<&str>,
+    binding: Option<&PreviewExciseBinding>,
 ) -> Value {
     let has_selected = !args.patches.is_empty() || !args.change_sets.is_empty();
     let actor_target = if has_selected {
@@ -813,6 +917,20 @@ fn build_service_excise_args(
     }
     if let Some(pid) = plan_id {
         payload["planId"] = json!(pid);
+    }
+    if let Some(tip) = audit_tip_hash {
+        if !tip.is_empty() {
+            payload["auditTipHash"] = json!(tip);
+        }
+    }
+    if let Some(b) = binding {
+        payload["auditTipHash"] = json!(b.audit_tip_hash);
+        if !b.excised_patch_digests.is_empty() {
+            payload["excisedPatchDigests"] = Value::Object(b.excised_patch_digests.clone());
+        }
+        if !b.quarantined_dependent_ids.is_empty() {
+            payload["quarantinedDependentIds"] = json!(b.quarantined_dependent_ids);
+        }
     }
     payload
 }
@@ -856,12 +974,25 @@ fn run_excise_service(
     {
         return Err(format!("No patches by {actor_target}"));
     }
+    let log_tip = plan_state_resp["logTip"].as_str().unwrap_or("");
+    let frontier = plan_state_resp["frontier"].as_str().unwrap_or("F0");
+    let is_extended = has_selected
+        || args.reason.is_some()
+        || !args.additional_patches.is_empty()
+        || args.unsafe_dependents.is_some();
     let mut preview = call_signed_tool_via_service(
         &client,
         &store,
         &signer,
         "ket_excise_actor",
-        build_service_excise_args(args, signer.actor_id(), true, None),
+        build_service_excise_args(
+            args,
+            signer.actor_id(),
+            true,
+            None,
+            is_extended.then_some(log_tip),
+            None,
+        ),
     )?;
     if preview["ok"] != true {
         if let Some(ws_err) = ket_daemon::WorkspaceError::from_tool_payload(&preview) {
@@ -872,8 +1003,11 @@ fn run_excise_service(
             .unwrap_or("Actor excision rejected")
             .into());
     }
-    let log_tip = plan_state_resp["logTip"].as_str().unwrap_or("");
-    let frontier = plan_state_resp["frontier"].as_str().unwrap_or("F0");
+    let preview_binding = if is_extended {
+        Some(validate_preview_excise_binding(args, &preview, log_tip)?)
+    } else {
+        None
+    };
     let plan_id = preview["planId"].as_str().map_or_else(
         || {
             let canonical_plan_state = json!({
@@ -958,17 +1092,20 @@ fn run_excise_service(
         .into_tagged_string());
     }
 
-    let pin_plan = (has_selected
-        || args.reason.is_some()
-        || !args.additional_patches.is_empty()
-        || args.unsafe_dependents.is_some())
-    .then_some(plan_id.as_str());
+    let pin_plan = is_extended.then_some(plan_id.as_str());
     let mut result = call_signed_tool_via_service(
         &client,
         &store,
         &signer,
         "ket_excise_actor",
-        build_service_excise_args(args, signer.actor_id(), false, pin_plan),
+        build_service_excise_args(
+            args,
+            signer.actor_id(),
+            false,
+            pin_plan,
+            None,
+            preview_binding.as_ref(),
+        ),
     )?;
     if result["ok"] != true {
         if result["status"] == "stale_plan" {

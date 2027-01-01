@@ -39,7 +39,7 @@ pub use revisions::SubmissionWorker;
 use revisions::ProposalJournal;
 mod discovery;
 mod edit;
-mod excision;
+pub(crate) mod excision;
 pub use excision::{
     AdditionalRemovalsPlan, CosignatureImpact, InvariantConflict, ProposalApprovalImpact,
     UnaffectedSiblingGroup,

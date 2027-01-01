@@ -880,6 +880,9 @@ fn build_excise_tool_args(
     requester_id: &str,
     dry_run: bool,
     plan_id: Option<&str>,
+    audit_tip_hash: Option<&str>,
+    excised_patch_digests: Option<&Value>,
+    quarantined_dependent_ids: Option<&Value>,
 ) -> Value {
     let has_selected = !args.patches.is_empty() || !args.change_sets.is_empty();
     let actor_target = if has_selected {
@@ -914,6 +917,21 @@ fn build_excise_tool_args(
     if let Some(pid) = plan_id {
         payload["planId"] = json!(pid);
     }
+    if let Some(tip) = audit_tip_hash {
+        if !tip.is_empty() {
+            payload["auditTipHash"] = json!(tip);
+        }
+    }
+    if let Some(digests) = excised_patch_digests {
+        if digests.as_object().is_some_and(|m| !m.is_empty()) {
+            payload["excisedPatchDigests"] = digests.clone();
+        }
+    }
+    if let Some(qids) = quarantined_dependent_ids {
+        if qids.as_array().is_some_and(|a| !a.is_empty()) {
+            payload["quarantinedDependentIds"] = qids.clone();
+        }
+    }
     payload
 }
 
@@ -944,10 +962,23 @@ pub(super) fn excise(ws: &mut KetWorkspaceServer, args: &super::ExciseArgs) -> R
         }
     }
     let (key, cert) = load_key_and_cert(ws, args.key_file.clone(), args.cert_file.clone())?;
+    let is_extended = has_selected
+        || args.reason.is_some()
+        || !args.additional_patches.is_empty()
+        || args.unsafe_dependents.is_some();
+    let initial_tip = ws.audit_tip_hash();
     let mut preview = call_signed_tool(
         ws,
         "ket_excise_actor",
-        build_excise_tool_args(args, &key.actor_id, true, None),
+        build_excise_tool_args(
+            args,
+            &key.actor_id,
+            true,
+            None,
+            is_extended.then_some(initial_tip.as_str()),
+            None,
+            None,
+        ),
         &key,
         cert.as_ref(),
     )?;
@@ -1048,18 +1079,17 @@ pub(super) fn excise(ws: &mut KetWorkspaceServer, args: &super::ExciseArgs) -> R
         .into_tagged_string());
     }
 
-    let pin_plan = (has_selected
-        || args.reason.is_some()
-        || !args.additional_patches.is_empty()
-        || args.unsafe_dependents.is_some())
-    .then_some(plan_id.as_str());
-    let mut result = call_signed_tool(
-        ws,
-        "ket_excise_actor",
-        build_excise_tool_args(args, &key.actor_id, false, pin_plan),
-        &key,
-        cert.as_ref(),
-    )?;
+    let pin_plan = is_extended.then_some(plan_id.as_str());
+    let exec_args = build_excise_tool_args(
+        args,
+        &key.actor_id,
+        false,
+        pin_plan,
+        is_extended.then_some(log_tip.as_str()),
+        is_extended.then(|| &preview["excisedPatchDigests"]),
+        is_extended.then(|| &preview["plannedQuarantinedDependentIds"]),
+    );
+    let mut result = call_signed_tool(ws, "ket_excise_actor", exec_args, &key, cert.as_ref())?;
     if result["ok"] != true {
         if result["status"] == "stale_plan" {
             return Err(CliError::stale_plan(
