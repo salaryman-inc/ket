@@ -121,9 +121,10 @@ pub use semantic_key::{
     TS_SEMANTIC_PARSER_VERSION,
 };
 pub use merkle::{
-    compute_root_from_shard_summaries, compute_shard_summary_from_leaves, default_sha512,
-    GraphReadTelemetry, MerkleBacking, MerkleInclusionProof, MerkleNodeMap, MerkleShardLeaf,
-    MerkleShardSummary, MerkleValue, PersistentMap, PrehashedMerkleEntry, Sha512Fn,
+    compute_root_from_shard_summaries, compute_shard_summary_from_leaves,
+    compute_single_leaf_hash_with, default_sha512, hash_key_merkle_with, GraphReadTelemetry,
+    MerkleBacking, MerkleInclusionProof, MerkleNodeMap, MerkleShardLeaf, MerkleShardSummary,
+    MerkleValue, PersistentMap, PrehashedMerkleEntry, Sha512Fn,
 };
 pub use migration::{
     BilingualMigrationTracker, BilingualNode, DataWitness, EquivalenceEvidence, LivePairState,
