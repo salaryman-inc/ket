@@ -648,7 +648,7 @@ impl KetWorkspaceServer {
 
         let parents = match parse_explicit_parents(args)? {
             Some(explicit) => explicit,
-            None => self.repo.tip_patch_ids_at(&effective_base_frontier),
+            None => self.repo.causal_heads_at(&effective_base_frontier),
         };
 
         let compile_start = Instant::now();
