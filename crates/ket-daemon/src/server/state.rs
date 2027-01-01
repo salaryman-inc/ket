@@ -103,14 +103,14 @@ fn generate_stream_epoch() -> String {
 }
 
 /// Per-workspace monotonic `KetEvent` hub with bounded replay ring buffer and live broadcast.
-pub(super) struct EventHub {
+pub(crate) struct EventHub {
     tenant: String,
     stream_epoch: String,
     inner: Mutex<EventHubInner>,
 }
 
 impl EventHub {
-    pub(super) fn new(tenant: impl Into<String>, replay_capacity: usize) -> Self {
+    pub(crate) fn new(tenant: impl Into<String>, replay_capacity: usize) -> Self {
         let capacity = replay_capacity.max(1);
         let (tx, _) = broadcast::channel(capacity.max(MIN_BROADCAST_CAPACITY));
         Self {
@@ -124,11 +124,11 @@ impl EventHub {
         }
     }
 
-    pub(super) fn stream_epoch(&self) -> &str {
+    pub(crate) fn stream_epoch(&self) -> &str {
         &self.stream_epoch
     }
 
-    pub(super) fn cursor_window(&self) -> (String, u64, u64) {
+    pub(crate) fn cursor_window(&self) -> (String, u64, u64) {
         let guard = self
             .inner
             .lock()
@@ -325,7 +325,7 @@ fn approx_json_bytes(val: &Value) -> usize {
 
 /// A structurally shared graph and its matching metadata, published as one unit.
 /// Reads never acquire the solver's workspace mutex or the cross-process file lock.
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
     proposal_feedback_count: usize,
     view_cache: Mutex<BoundedArcLru<SnapshotViewKind, Value>>,
     pub(super) pending_patch_ids: Vec<String>,
@@ -362,7 +362,7 @@ pub(super) struct Snapshot {
     pub(super) active_superpositions: Vec<SuperpositionNode>,
     escalations: Vec<Value>,
     node_provenance: BTreeMap<NodeId, NodeChangeProvenance>,
-    pub(super) revision: String,
+    pub(crate) revision: String,
 }
 
 const fn op_kind_name(op: &GraphOp) -> &'static str {
@@ -666,7 +666,7 @@ fn build_ui_state(
 }
 
 impl Snapshot {
-    pub(super) fn capture(ws: &KetWorkspaceServer) -> Result<Self, String> {
+    pub(crate) fn capture(ws: &KetWorkspaceServer) -> Result<Self, String> {
         let tracks = ws.tracks_full_snapshot_json();
         let frontier = ws.repo.frontier_id();
         let tips = ws.repo.tip_patch_ids_at(&frontier);
@@ -1134,7 +1134,7 @@ impl Snapshot {
         changed
     }
 
-    pub(super) fn changes(&self, previous: &Self, events: &EventHub) {
+    pub(crate) fn changes(&self, previous: &Self, events: &EventHub) {
         let (latest_actor, latest_correlation) = if self.latest_patch_id == previous.latest_patch_id
         {
             (None, None)

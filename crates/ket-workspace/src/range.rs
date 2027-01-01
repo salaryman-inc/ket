@@ -362,8 +362,17 @@ impl<'a> History<'a> {
 
 impl KetWorkspaceServer {
     pub fn range_diff(&self, query: &DiffQuery) -> Result<RangeDiff, String> {
-        let history = self.history()?;
         let policy = self.history_policy()?;
+        self.range_diff_for_policy(query, &policy)
+    }
+
+    /// Compute a range diff under an explicit caller [`ket_crypto::CapabilityPolicy`].
+    pub fn range_diff_for_policy(
+        &self,
+        query: &DiffQuery,
+        policy: &ket_crypto::CapabilityPolicy,
+    ) -> Result<RangeDiff, String> {
+        let history = self.history()?;
         let redaction = self.redaction_snapshot();
         let read = |n: &SemanticNode| {
             self.check_text_path(n.file_path.as_deref().ok_or("opaque")?)

@@ -6,16 +6,16 @@ use std::path::Path;
 #[derive(clap::Args)]
 pub(crate) struct Args {
     /// File, symbol, or FROM..TO range
-    target: Option<String>,
+    pub(super) target: Option<String>,
     /// Display format for local superpositions
     #[arg(long, value_enum)]
-    format: Option<DiffFormat>,
+    pub(super) format: Option<DiffFormat>,
     /// Compare recorded operations and identities before interpretation.
     #[arg(long)]
-    recorded: bool,
+    pub(super) recorded: bool,
     /// Summarize range changes without hunks
     #[arg(long)]
-    stat: bool,
+    pub(super) stat: bool,
 }
 
 fn label(s: &Surface) -> String {

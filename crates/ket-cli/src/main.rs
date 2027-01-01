@@ -874,17 +874,21 @@ fn land_via_user_service(
                 .unwrap_or_else(|| {
                     ket_daemon::generate_operation_id("land").unwrap_or_else(|_| "land-op".into())
                 });
-            client
-                .land_with_options(
-                    store,
-                    caller_signer,
-                    batch_request_id,
-                    &patch,
-                    cert.as_ref(),
-                    fresh,
-                    &clock,
-                )
-                .map_err(cli_contract::map_workspace_err)
+            match service::submit_land_with_recovery(
+                client,
+                store,
+                caller_signer,
+                &batch_request_id,
+                &patch,
+                cert.as_ref(),
+                fresh,
+            ) {
+                Ok((outcome, was_reconciled)) => {
+                    reconciled_any |= was_reconciled;
+                    Ok(outcome)
+                }
+                Err(err) => Err(err),
+            }
         };
 
         match outcome_result {
@@ -1985,9 +1989,17 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 ket_crypto::schema::decode::<ket_crypto::ActorKeyPair>(&raw)?
             } else {
                 let root = daily::work_dir(store)?;
-                service::fail_closed_if_service_enabled("sign", Some(&root), None)?;
-                let ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)?;
-                daily::signer(&ws)?
+                if service::effective_service_mode(Some(&root), None)?
+                    == ket_daemon::service_ipc::ServiceModePolicy::Enabled
+                {
+                    let (_, caller_signer) = service::resolve_caller_signer_for_store(
+                        &root, None, None, None, None,
+                    )?;
+                    service::caller_key_and_cert_json(&caller_signer)?.0
+                } else {
+                    let ws = KetWorkspaceServer::new(&root, None, McpProfile::Full)?;
+                    daily::signer(&ws)?
+                }
             };
             let sig = key.sign_bytes(&bytes)?;
             if cli_contract::is_json() {
@@ -2079,11 +2091,49 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 work_dir,
                 store,
             } = *args;
-            service::fail_closed_if_service_enabled(
-                "open",
-                Some(store.as_deref().unwrap_or(&src_dir)),
+            let open_store_root = store.as_deref().unwrap_or(&src_dir);
+            if let service::SelectedStoreBackend::PerUserService {
+                client: svc_client,
+                store: canonical_store,
+                signer: caller_signer,
+            } = service::select_backend_for_store(
+                open_store_root,
                 Some(&work_dir),
-            )?;
+                None,
+                None,
+                None,
+            )? {
+                let abs_work = if work_dir.is_absolute() {
+                    work_dir.clone()
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| e.to_string())?
+                        .join(&work_dir)
+                };
+                let resp = svc_client
+                    .open_lens(
+                        &canonical_store,
+                        &caller_signer,
+                        &ket_daemon::user_service::LensOpenRequest { work_dir: abs_work },
+                        &ket_daemon::SystemClock::new(),
+                    )
+                    .map_err(cli_contract::map_workspace_err)?;
+                if cli_contract::is_json() {
+                    cli_contract::emit_json_value(&resp)?;
+                } else if !cli_contract::is_quiet() {
+                    println!(
+                        "Opened local Lens at {} ({} files @ {})",
+                        work_dir.display(),
+                        resp["files"].as_u64().unwrap_or(0),
+                        resp["baseFrontier"].as_str().unwrap_or("F0")
+                    );
+                    println!(
+                        "Next: edit files in {} and run `ket check` or `ket land`.",
+                        work_dir.display()
+                    );
+                }
+                return Ok(());
+            }
             let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
             let (registry, graph, frontier, store_root, source_dir) = ws.with_snapshot(|ws| {
                 Ok((
@@ -2536,23 +2586,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     signer: caller_signer,
                 } = service_backend
                 {
-                    let loaded_manifest = discovered_lens
-                        .as_ref()
-                        .map(|l| l.manifest.clone())
-                        .or_else(|| {
-                            has_lens
-                                .then(|| ket_daemon::LocalLensManifest::load(lens_dir).ok())
-                                .flatten()
-                        });
-                    let effective_cert = cert_file
-                        .as_deref()
-                        .or_else(|| {
-                            loaded_manifest
-                                .as_ref()
-                                .and_then(|m| m.cert_file.as_deref())
-                        })
-                        .map(daily::load_cert_from_file)
-                        .transpose()?;
+                    let effective_cert = service::caller_cert(&caller_signer);
                     let effective_actor = actor
                         .or_else(|| Some(caller_signer.actor_id().to_owned()));
                     let dry_req = ket_daemon::user_service::DryCheckRequest {
@@ -2960,7 +2994,25 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
             );
         }
         Commands::Metrics { store_dir } => {
-            service::fail_closed_if_service_enabled("metrics", Some(&store_dir), None)?;
+            if let service::SelectedStoreBackend::PerUserService {
+                client: svc_client,
+                store: canonical_store,
+                signer: caller_signer,
+            } = service::select_backend_for_store(&store_dir, None, None, None, None)?
+            {
+                let summary = svc_client
+                    .workspace_metrics(
+                        &canonical_store,
+                        &caller_signer,
+                        &ket_daemon::SystemClock::new(),
+                    )
+                    .map_err(cli_contract::map_workspace_err)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
             let ws =
                 KetWorkspaceServer::new(&store_dir, Some(store_dir.clone()), McpProfile::Full)?;
             println!(
@@ -2998,14 +3050,34 @@ impl DepsArgs {
             .or_else(|| find_ket_workspace_root(Path::new(".")))
             .ok_or("No Ket workspace found. Run ket init first.")?;
         let dir = lens.map_or_else(|| root.clone(), |l| l.lens_root);
-        service::fail_closed_if_service_enabled(
-            "deps",
-            Some(store.as_deref().unwrap_or(&root)),
-            Some(&dir),
-        )?;
-        let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
+        let deps_store_root = store.as_deref().unwrap_or(&root);
         let sync = matches!(command, DepsCommand::Sync { .. });
         let frontier = matches!(command, DepsCommand::Sync { frontier: true });
+        if let service::SelectedStoreBackend::PerUserService {
+            client: svc_client,
+            store: canonical_store,
+            signer: caller_signer,
+        } = service::select_backend_for_store(deps_store_root, Some(&dir), None, None, None)?
+        {
+            let status = svc_client
+                .workspace_deps(
+                    &canonical_store,
+                    &caller_signer,
+                    &ket_daemon::user_service::WorkspaceDepsRequest {
+                        dir,
+                        sync,
+                        frontier,
+                    },
+                    &ket_daemon::SystemClock::new(),
+                )
+                .map_err(cli_contract::map_workspace_err)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
+            );
+            return Ok(());
+        }
+        let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
         let status = ws.with_snapshot(|ws| ws.dependencies(&dir, sync, frontier))?;
         println!(
             "{}",

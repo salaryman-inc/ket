@@ -2,6 +2,7 @@ mod goals;
 mod history;
 mod range;
 mod resolve;
+mod service_client;
 mod track;
 mod tree;
 
@@ -511,6 +512,54 @@ pub(crate) fn call_signed_tool(
     ws.call_tool(name, &args)
 }
 
+fn extract_command_creds(command: &Command) -> (Option<&Path>, Option<&Path>) {
+    match command {
+        Command::Security(args) => (args.key_file.as_deref(), args.cert_file.as_deref()),
+        Command::Excise(args) => (args.key_file.as_deref(), args.cert_file.as_deref()),
+        Command::Integrate(args) => (args.key_file.as_deref(), args.cert_file.as_deref()),
+        Command::Track {
+            action: Some(action),
+        } => match action.as_ref() {
+            track::Action::Create(a) => (a.key_file.as_deref(), a.cert_file.as_deref()),
+            track::Action::Update(a) => (a.key_file.as_deref(), a.cert_file.as_deref()),
+            track::Action::SetDefault(a) => (a.key_file.as_deref(), a.cert_file.as_deref()),
+            track::Action::Delete {
+                key_file,
+                cert_file,
+                ..
+            }
+            | track::Action::SetApproval {
+                key_file,
+                cert_file,
+                ..
+            } => (key_file.as_deref(), cert_file.as_deref()),
+            track::Action::Integrate(a) => (a.key_file.as_deref(), a.cert_file.as_deref()),
+            track::Action::Proposal { action } => extract_proposal_creds(action),
+            track::Action::List | track::Action::Show { .. } => (None, None),
+        },
+        Command::Proposal { action } => extract_proposal_creds(action),
+        _ => (None, None),
+    }
+}
+
+fn extract_proposal_creds(action: &track::Proposal) -> (Option<&Path>, Option<&Path>) {
+    match action {
+        track::Proposal::Approve {
+            key_file,
+            cert_file,
+            ..
+        } => (key_file.as_deref(), cert_file.as_deref()),
+        track::Proposal::Revise(a) => (a.target.key_file.as_deref(), a.target.cert_file.as_deref()),
+        track::Proposal::Verify(a) | track::Proposal::Withdraw(a) => {
+            (a.key_file.as_deref(), a.cert_file.as_deref())
+        }
+        track::Proposal::Reject(a) | track::Proposal::RequestChanges(a) => {
+            (a.target.key_file.as_deref(), a.target.cert_file.as_deref())
+        }
+        _ => (None, None),
+    }
+}
+
 pub(super) fn run(command: Command) -> Result<(), String> {
     if let Command::Resolve(args) = command {
         let lens_hint = args
@@ -542,11 +591,26 @@ pub(super) fn run(command: Command) -> Result<(), String> {
             Some(path) => path,
             None => work_dir(None)?,
         };
-        crate::service::fail_closed_if_service_enabled(
-            "resolve",
-            Some(store.as_deref().unwrap_or(&root)),
+        let resolve_store_root = store.as_deref().unwrap_or(&root);
+        if let crate::service::SelectedStoreBackend::PerUserService {
+            client,
+            store: canonical_store,
+            signer,
+        } = crate::service::select_backend_for_store(
+            resolve_store_root,
             lens_hint.as_ref().map(|l| l.lens_root.as_path()),
-        )?;
+            lens_hint.as_ref().map(|l| &l.manifest),
+            None,
+            None,
+        )? {
+            return service_client::run_resolve(
+                &client,
+                &canonical_store,
+                &signer,
+                &args,
+                lens_hint.as_ref(),
+            );
+        }
         let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
         return resolve::run(&mut ws, &args, lens_hint.as_ref());
     }
@@ -562,69 +626,27 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         resolve_workspace_context(None, None)?
     };
     let effective_store_root = store.as_deref().unwrap_or(&src);
-    if matches!(command, Command::Status) {
-        if let crate::service::SelectedStoreBackend::PerUserService {
-            client,
-            store: canonical_store,
-            signer,
-        } = crate::service::select_backend_for_store(
+    let (explicit_key, explicit_cert) = extract_command_creds(&command);
+    if let crate::service::SelectedStoreBackend::PerUserService {
+        client,
+        store: canonical_store,
+        signer,
+    } = crate::service::select_backend_for_store(
+        effective_store_root,
+        Some(&lens_dir),
+        manifest.as_ref(),
+        explicit_key,
+        explicit_cert,
+    )? {
+        return service_client::run_daily_command(
             effective_store_root,
-            Some(&lens_dir),
+            &lens_dir,
             manifest.as_ref(),
-            None,
-            None,
-        )? {
-            let status = client
-                .workspace_status(
-                    &canonical_store,
-                    &signer,
-                    json!({}),
-                    &ket_daemon::SystemClock::new(),
-                )
-                .map_err(crate::cli_contract::map_workspace_err)?;
-            if crate::cli_contract::is_json() {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
-                );
-            } else if !crate::cli_contract::is_quiet() {
-                let frontier = status["frontier"].as_str().unwrap_or("F0");
-                let nodes = status["nodeCount"].as_u64().unwrap_or(0);
-                let pending = status["pendingPatches"]
-                    .as_array()
-                    .map_or(0, Vec::len);
-                let superpositions = status["activeSuperpositions"]
-                    .as_array()
-                    .map_or(0, Vec::len);
-                println!(
-                    "Frontier {frontier} (nodes={nodes}, pending={pending}, superpositions={superpositions}, backend=per-user-service)"
-                );
-            }
-            return Ok(());
-        }
-    }
-    if !matches!(command, Command::Status) {
-        let cmd_name = match &command {
-            Command::Goal { .. } => "goal",
-            Command::Diff(_) => "diff",
-            Command::Inventory { .. } => "inventory",
-            Command::Log => "log",
-            Command::Show { .. } => "show",
-            Command::Resolve(_) => "resolve",
-            Command::Revert { .. } => "revert",
-            Command::Checkout(_) => "checkout",
-            Command::Track { .. } => "track",
-            Command::Proposal { .. } => "proposal",
-            Command::Integrate(_) => "integrate",
-            Command::Security(_) => "security",
-            Command::Excise(_) => "excise",
-            Command::Status => "status",
-        };
-        crate::service::fail_closed_if_service_enabled(
-            cmd_name,
-            Some(effective_store_root),
-            Some(&lens_dir),
-        )?;
+            &client,
+            &canonical_store,
+            &signer,
+            command,
+        );
     }
     let inspection = match &command {
         Command::Diff(_)

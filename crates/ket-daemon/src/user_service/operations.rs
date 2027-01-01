@@ -49,6 +49,44 @@ pub const OP_MCP_RPC: &str = "mcp.rpc";
 pub const OP_MCP_TOOL_CALL: &str = "mcp.tool_call";
 /// Open a bound subscription cursor for incremental event replay (`SubscribeRequest`).
 pub const OP_SUBSCRIPTION_SUBSCRIBE: &str = "subscription.subscribe";
+/// Inspect local lens status or local diff (`LensInspectRequest`).
+pub const OP_LENS_INSPECT: &str = "lens.inspect";
+/// Compute range diff between two semantic refs (`RangeDiffRequest`).
+pub const OP_RANGE_DIFF: &str = "workspace.range_diff";
+/// Export one page of dependency inventory (`InventoryRequest`).
+pub const OP_WORKSPACE_INVENTORY: &str = "workspace.inventory";
+/// Inspect verified signed audit log or single revision (`WorkspaceLogRequest`).
+pub const OP_WORKSPACE_LOG: &str = "workspace.log";
+/// Inspect or export a frontier, track, or release (`WorkspaceCheckoutRequest`).
+pub const OP_WORKSPACE_CHECKOUT: &str = "workspace.checkout";
+/// Summarize workspace telemetry metrics.
+pub const OP_WORKSPACE_METRICS: &str = "workspace.metrics";
+/// Query Goal views (`ket goal list` / `ket goal show`).
+pub const OP_WORKSPACE_GOALS: &str = "workspace.goals";
+/// Update workspace Goal enforcement policy (`ket goal policy`).
+pub const OP_GOAL_POLICY: &str = "goal.policy";
+/// Switch the Goal bound to a local lens manifest (`ket goal switch`).
+pub const OP_LENS_SWITCH_GOAL: &str = "lens.switch_goal";
+/// Open and project a new local human lens (`ket open`).
+pub const OP_LENS_OPEN: &str = "lens.open";
+/// List active registered lenses (`ket lens list`).
+pub const OP_LENS_LIST: &str = "lens.list";
+/// Preview or close a local lens directory (`ket lens close`).
+pub const OP_LENS_CLOSE: &str = "lens.close";
+/// Inspect an active superposition and optional source extraction (`ket resolve` preflight).
+pub const OP_SUPERPOSITION_INSPECT: &str = "superposition.inspect";
+/// Refresh a local lens manifest after a superposition resolves.
+pub const OP_LENS_REFRESH_AFTER_RESOLVE: &str = "lens.refresh_after_resolve";
+/// Prepare a verified unsigned inverse patch (`ket revert <patch>`).
+pub const OP_REVERT_PREPARE: &str = "workspace.revert.prepare";
+/// Execute proposal bundle export/import/review/reject/admit/submit preflight.
+pub const OP_PROPOSAL_BUNDLE: &str = "proposal.bundle";
+/// Inspect or synchronize local dependency environments (`ket deps`).
+pub const OP_WORKSPACE_DEPS: &str = "workspace.deps";
+/// Inspect or configure named repository remotes (`ket remote`).
+pub const OP_WORKSPACE_REMOTES: &str = "workspace.remotes";
+/// Fetch lightweight plan preflight state for `ket track delete` / `ket excise`.
+pub const OP_WORKSPACE_PLAN_STATE: &str = "workspace.plan_state";
 
 /// Client-side cryptographic identity used strictly inside the caller process to sign
 /// per-request ML-DSA-87 proof-of-possession credentials. Private keys NEVER cross IPC.
@@ -214,12 +252,121 @@ pub fn classify_service_operation(
 ) -> WorkspaceResult<ServerOperationPolicy> {
     let canonical_repo_name = canonical_repo_name_for_store(store);
     match operation {
-        OP_WORKSPACE_CONTEXT | OP_WORKSPACE_STATUS | OP_WORKSPACE_DRY_CHECK => {
+        OP_WORKSPACE_CONTEXT
+        | OP_WORKSPACE_STATUS
+        | OP_WORKSPACE_DRY_CHECK
+        | OP_LENS_INSPECT
+        | OP_RANGE_DIFF
+        | OP_WORKSPACE_INVENTORY
+        | OP_WORKSPACE_LOG
+        | OP_WORKSPACE_CHECKOUT
+        | OP_WORKSPACE_METRICS
+        | OP_WORKSPACE_GOALS
+        | OP_LENS_LIST
+        | OP_SUPERPOSITION_INSPECT
+        | OP_WORKSPACE_PLAN_STATE => Ok(ServerOperationPolicy {
+            mutates_state: false,
+            required_operation: AgentOperation::ReadStatus,
+            canonical_repo_name,
+        }),
+        OP_LENS_OPEN
+        | OP_LENS_SWITCH_GOAL
+        | OP_LENS_REFRESH_AFTER_RESOLVE
+        | OP_LENS_LAND_SUBMIT
+        | OP_LENS_LAND_RECONCILE
+        | OP_LENS_SYNC_WORKTREE => Ok(ServerOperationPolicy {
+            mutates_state: true,
+            required_operation: AgentOperation::LandLens,
+            canonical_repo_name,
+        }),
+        OP_REVERT_PREPARE
+        | OP_LENS_LAND_PREPARE
+        | OP_LENS_LAND_PATCH
+        | OP_LENS_LAND_CLEAN_RESOLUTION => Ok(ServerOperationPolicy {
+            mutates_state: false,
+            required_operation: AgentOperation::LandLens,
+            canonical_repo_name,
+        }),
+        OP_LENS_CLOSE => {
+            let dry_run = payload
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let revoke = payload
+                .get("revoke")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Ok(ServerOperationPolicy {
-                mutates_state: false,
-                required_operation: AgentOperation::ReadStatus,
+                mutates_state: !dry_run,
+                required_operation: if revoke {
+                    AgentOperation::ManagePolicy
+                } else {
+                    AgentOperation::LandLens
+                },
                 canonical_repo_name,
             })
+        }
+        OP_GOAL_POLICY | OP_LENS_SPAWN => Ok(ServerOperationPolicy {
+            mutates_state: true,
+            required_operation: AgentOperation::ManagePolicy,
+            canonical_repo_name,
+        }),
+        OP_PROPOSAL_BUNDLE => {
+            let action = payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match action {
+                "signed_data" | "export" | "review_bundle" => Ok(ServerOperationPolicy {
+                    mutates_state: false,
+                    required_operation: AgentOperation::ReadStatus,
+                    canonical_repo_name,
+                }),
+                "import" | "reject_bundle" | "admit" => Ok(ServerOperationPolicy {
+                    mutates_state: true,
+                    required_operation: AgentOperation::LandLens,
+                    canonical_repo_name,
+                }),
+                other => Err(WorkspaceError::invalid_invocation(format!(
+                    "Unsupported proposal.bundle action '{other}'"
+                ))),
+            }
+        }
+        OP_WORKSPACE_DEPS => {
+            let sync = payload
+                .get("sync")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(ServerOperationPolicy {
+                mutates_state: sync,
+                required_operation: if sync {
+                    AgentOperation::LandLens
+                } else {
+                    AgentOperation::ReadStatus
+                },
+                canonical_repo_name,
+            })
+        }
+        OP_WORKSPACE_REMOTES => {
+            let action = payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match action {
+                "list" => Ok(ServerOperationPolicy {
+                    mutates_state: false,
+                    required_operation: AgentOperation::ReadStatus,
+                    canonical_repo_name,
+                }),
+                "add" | "set_url" | "remove" => Ok(ServerOperationPolicy {
+                    mutates_state: true,
+                    required_operation: AgentOperation::ManagePolicy,
+                    canonical_repo_name,
+                }),
+                other => Err(WorkspaceError::invalid_invocation(format!(
+                    "Unsupported workspace.remotes action '{other}'"
+                ))),
+            }
         }
         OP_WORKSPACE_CHECK_EDIT => {
             let required_operation = payload
@@ -236,25 +383,6 @@ pub fn classify_service_operation(
                 canonical_repo_name,
             })
         }
-        OP_LENS_LAND_PREPARE
-        | OP_LENS_LAND_PATCH
-        | OP_LENS_LAND_CLEAN_RESOLUTION => Ok(ServerOperationPolicy {
-            mutates_state: false,
-            required_operation: AgentOperation::LandLens,
-            canonical_repo_name,
-        }),
-        OP_LENS_LAND_SUBMIT | OP_LENS_LAND_RECONCILE | OP_LENS_SYNC_WORKTREE => {
-            Ok(ServerOperationPolicy {
-                mutates_state: true,
-                required_operation: AgentOperation::LandLens,
-                canonical_repo_name,
-            })
-        }
-        OP_LENS_SPAWN => Ok(ServerOperationPolicy {
-            mutates_state: true,
-            required_operation: AgentOperation::ManagePolicy,
-            canonical_repo_name,
-        }),
         OP_REMOTE_SYNC => Ok(ServerOperationPolicy {
             mutates_state: true,
             required_operation: AgentOperation::SyncRemote,
@@ -311,10 +439,52 @@ pub fn classify_service_operation(
                     let args = params.get("arguments").unwrap_or(&Value::Null);
                     classify_mcp_tool(tool, args, canonical_repo_name)
                 }
-                "initialize" | "ping" | "tools/list" | "prompts/list" | "prompts/get" => {
+                "initialize"
+                | "ping"
+                | "tools/list"
+                | "prompts/list"
+                | "prompts/get"
+                | "resources/list"
+                | "resources/templates/list"
+                | "resources/unsubscribe" => Ok(ServerOperationPolicy {
+                    mutates_state: false,
+                    required_operation: AgentOperation::ReadStatus,
+                    canonical_repo_name,
+                }),
+                "resources/read" | "resources/subscribe" => {
+                    let params = payload.get("params").ok_or_else(|| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "mcp.rpc {method} requires params"
+                        ))
+                    })?;
+                    let uri = params
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| {
+                            WorkspaceError::invalid_invocation(format!(
+                                "mcp.rpc {method} requires params.uri"
+                            ))
+                        })?;
+                    let required_operation = if method == "resources/subscribe" {
+                        let module_hint = uri
+                            .strip_prefix("ket://symbol/")
+                            .and_then(|rest| rest.split_once("::").map(|(m, _)| m.to_owned()));
+                        AgentOperation::SubscribeEvents {
+                            module: module_hint,
+                        }
+                    } else if let Some(rest) = uri.strip_prefix("ket://symbol/") {
+                        rest.split_once("::").map_or(AgentOperation::ReadStatus, |(m, _)| {
+                            AgentOperation::ReadModule {
+                                module: m.to_owned(),
+                            }
+                        })
+                    } else {
+                        AgentOperation::ReadStatus
+                    };
                     Ok(ServerOperationPolicy {
                         mutates_state: false,
-                        required_operation: AgentOperation::ReadStatus,
+                        required_operation,
                         canonical_repo_name,
                     })
                 }
@@ -341,7 +511,19 @@ pub fn classify_service_operation(
 /// through [`crate::service_ipc::DurableReceiptStore::begin_or_reconcile_with_workspace`].
 pub fn operation_records_receipt(operation: &str, payload: &Value) -> bool {
     match operation {
-        OP_LENS_LAND_SUBMIT | OP_LENS_SPAWN | OP_REMOTE_SYNC => true,
+        OP_LENS_LAND_SUBMIT | OP_LENS_SPAWN | OP_REMOTE_SYNC | OP_GOAL_POLICY => true,
+        OP_LENS_CLOSE => !payload
+            .get("dryRun")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        OP_PROPOSAL_BUNDLE => matches!(
+            payload.get("action").and_then(Value::as_str),
+            Some("import" | "reject_bundle" | "admit")
+        ),
+        OP_WORKSPACE_REMOTES => matches!(
+            payload.get("action").and_then(Value::as_str),
+            Some("add" | "set_url" | "remove")
+        ),
         OP_MCP_TOOL_CALL => {
             let Some(tool) = payload.get("name").and_then(Value::as_str) else {
                 return false;

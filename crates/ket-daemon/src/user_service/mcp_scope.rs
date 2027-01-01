@@ -1050,11 +1050,15 @@ pub(crate) fn enforce_mcp_tool_scope_on_workspace(
             let target_track = optional_non_empty_string_field(obj, "targetTrack", tool)?
                 .map_or_else(|| ws.default_landing_track(), str::to_owned);
             check_track_scope(actor_id, cert_scope, &target_track)?;
-            enforce_edit_or_batch_scope(ws, actor_id, policy, cert_scope, obj, tool)?;
+            if obj.get("reconcileOnly").and_then(Value::as_bool) != Some(true) {
+                enforce_edit_or_batch_scope(ws, actor_id, policy, cert_scope, obj, tool)?;
+            }
         }
         "ket_resolve" | "ket_resolve_superposition" => {
             ensure_non_empty_write_scope(actor_id, policy, cert_scope)?;
-            check_edit_target_object(ws, actor_id, policy, cert_scope, obj, tool, true)?;
+            if obj.get("reconcileOnly").and_then(Value::as_bool) != Some(true) {
+                check_edit_target_object(ws, actor_id, policy, cert_scope, obj, tool, true)?;
+            }
         }
         "ket_migration_status" => {
             ensure_non_empty_read_scope(actor_id, policy, cert_scope)?;
@@ -1331,4 +1335,308 @@ pub(crate) fn enforce_check_edit_scope(
         None,
         false,
     )
+}
+
+fn decode_uri_component_simple(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Refine stateless policy for `resources/read` and `resources/subscribe` against the live graph.
+pub(crate) fn refine_mcp_resource_policy_with_workspace(
+    ws: &KetWorkspaceServer,
+    method: &str,
+    params: &Value,
+    policy: &mut ServerOperationPolicy,
+) {
+    let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+        return;
+    };
+    let resolved_module = if let Some(node_id) = uri.strip_prefix("ket://node/") {
+        ws.repo
+            .graph
+            .get_node(node_id)
+            .map(|n| n.module.to_string())
+    } else if let Some(sym_raw) = uri.strip_prefix("ket://symbol/") {
+        let sym = decode_uri_component_simple(sym_raw);
+        resolve_symbol_or_node_targets(ws, &sym)
+            .into_iter()
+            .next()
+            .map(|n| n.module.to_string())
+            .or_else(|| sym.split_once("::").map(|(m, _)| m.to_owned()))
+    } else {
+        None
+    };
+    if let Some(module) = resolved_module {
+        policy.required_operation = if method == "resources/subscribe" {
+            AgentOperation::SubscribeEvents {
+                module: Some(module),
+            }
+        } else {
+            AgentOperation::ReadModule { module }
+        };
+    }
+}
+
+/// Bind `actorId` and verified certificate fields on MCP `resources/*` requests to `verified`,
+/// rejecting any conflicting or forged caller identity fail-closed.
+pub(crate) fn bind_and_validate_mcp_resource_caller(
+    method: &str,
+    params: &mut Value,
+    verified: &VerifiedCallerAuthority,
+) -> WorkspaceResult<()> {
+    if params.is_null() {
+        *params = json!({});
+    }
+    let obj = params.as_object_mut().ok_or_else(|| {
+        WorkspaceError::invalid_invocation(format!(
+            "MCP {method} params must be a JSON object"
+        ))
+    })?;
+    let verified_actor = verified.actor_id();
+    if let Some(raw) = obj.get("actorId") {
+        let Some(claimed) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(WorkspaceError::permission_denied(format!(
+                "MCP {method} actorId must be a non-empty string matching authenticated caller '{verified_actor}'"
+            )));
+        };
+        if claimed != verified_actor {
+            return Err(WorkspaceError::permission_denied(format!(
+                "MCP {method} actorId '{claimed}' does not match authenticated caller '{verified_actor}'"
+            ))
+            .with_details(json!({
+                "kind": "identity_confusion",
+                "method": method,
+                "claimedActorId": claimed,
+                "verifiedActorId": verified_actor,
+            })));
+        }
+    }
+    obj.insert("actorId".to_owned(), json!(verified_actor));
+
+    match verified {
+        VerifiedCallerAuthority::Agent(agent) => {
+            if let Some(val) = obj.get("cert").filter(|v| !v.is_null()) {
+                let cert: ShortLivedCert = serde_json::from_value(val.clone()).map_err(|e| {
+                    WorkspaceError::permission_denied(format!(
+                        "MCP {method} cert is invalid: {e}"
+                    ))
+                })?;
+                if cert.cert_id != agent.cert_id
+                    || cert.actor_id != agent.actor_id
+                    || cert_digest_sha256(&cert) != agent.cert_digest_sha256
+                {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "MCP {method} cert '{}' does not match authenticated agent certificate '{}'",
+                        cert.cert_id, agent.cert_id
+                    ))
+                    .with_details(json!({
+                        "kind": "identity_confusion",
+                        "method": method,
+                    })));
+                }
+            }
+            if let Some(cert_ref) = obj.get("certRef").filter(|v| !v.is_null()) {
+                let ref_id = cert_ref.get("certId").and_then(Value::as_str);
+                let ref_digest = cert_ref.get("certDigest").and_then(Value::as_str);
+                if ref_id != Some(agent.cert_id.as_str())
+                    || ref_digest != Some(agent.cert_digest_sha256.as_str())
+                {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "MCP {method} certRef does not match authenticated agent certificate '{}'",
+                        agent.cert_id
+                    )));
+                }
+            }
+            obj.remove("certRef");
+            if let Some(ref verified_cert) = agent.effective_policy.cert {
+                let cert_val = serde_json::to_value(verified_cert).map_err(|e| {
+                    WorkspaceError::general(format!("Encode verified agent certificate: {e}"))
+                })?;
+                obj.insert("cert".to_owned(), cert_val);
+            }
+        }
+        VerifiedCallerAuthority::Human(_) => {
+            for field in ["cert", "certRef"] {
+                if obj.get(field).is_some_and(|v| !v.is_null()) {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Enrolled human caller '{verified_actor}' cannot supply agent field '{field}' in '{method}'"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Enforce live read/track/confidentiality scope for MCP `resources/read` and `resources/subscribe`.
+pub(crate) fn enforce_mcp_resource_scope_on_workspace(
+    ws: &KetWorkspaceServer,
+    verified: &VerifiedCallerAuthority,
+    method: &str,
+    params: &Value,
+) -> WorkspaceResult<()> {
+    let uri = params
+        .get("uri")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            WorkspaceError::invalid_invocation(format!("MCP {method} requires params.uri"))
+        })?;
+    let actor_id = verified.actor_id();
+    let (policy, cert_scope) = caller_policy_and_scope(verified);
+    ensure_non_empty_read_scope(actor_id, policy, cert_scope)?;
+
+    if let Some(node_id) = uri.strip_prefix("ket://node/") {
+        check_symbol_or_node_ref_scope(ws, actor_id, policy, cert_scope, node_id, false)?;
+    } else if let Some(sym_raw) = uri.strip_prefix("ket://symbol/") {
+        let sym = decode_uri_component_simple(sym_raw);
+        check_symbol_or_node_ref_scope(ws, actor_id, policy, cert_scope, &sym, false)?;
+    } else if let Some(track_raw) = uri.strip_prefix("ket://track/") {
+        let track = decode_uri_component_simple(track_raw);
+        check_track_scope(actor_id, cert_scope, &track)?;
+    }
+    Ok(())
+}
+
+/// Filter and redact a replayed service event for `verified` and optional `module_filter` so
+/// disjoint agents never observe restricted modules, nodes, tracks, or sensitive payloads.
+pub(crate) fn filter_and_redact_event_for_caller(
+    event: &Value,
+    verified: &VerifiedCallerAuthority,
+    module_filter: Option<&str>,
+) -> Option<Value> {
+    let (policy, cert_scope) = caller_policy_and_scope(verified);
+    let actor_id = verified.actor_id();
+    let payload = event.get("payload").unwrap_or(&Value::Null);
+    let is_global_reset = payload
+        .get("isGlobalReset")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if is_global_reset {
+        return Some(json!({
+            "seq": event["seq"],
+            "type": event["type"],
+            "workspaceId": event["workspaceId"],
+            "timestampUnix": event["timestampUnix"],
+            "payload": {
+                "isGlobalReset": true,
+                "frontier": payload.get("frontier").cloned().unwrap_or(Value::Null),
+                "eventKind": payload.get("eventKind").cloned().unwrap_or_else(|| json!("security.access_changed")),
+            },
+        }));
+    }
+
+    let allows_mod = |m: &str| -> bool {
+        let filter_ok = module_filter.is_none_or(|f| allows_module_pattern(&[f.to_owned()], m));
+        filter_ok && check_read_module_scope(actor_id, policy, cert_scope, m).is_ok()
+    };
+
+    let raw_modules: Vec<String> = payload
+        .get("affectedModules")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+    let raw_tracks: Vec<String> = payload
+        .get("affectedTracks")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        });
+
+    let allowed_modules: Vec<String> = raw_modules
+        .iter()
+        .filter(|m| allows_mod(m))
+        .cloned()
+        .collect();
+    if !raw_modules.is_empty() && allowed_modules.is_empty() {
+        return None;
+    }
+
+    let allowed_tracks: Vec<String> = raw_tracks
+        .iter()
+        .filter(|t| check_track_scope(actor_id, cert_scope, t).is_ok())
+        .cloned()
+        .collect();
+    if !raw_tracks.is_empty() && allowed_tracks.is_empty() {
+        return None;
+    }
+
+    if raw_modules.is_empty() {
+        if let Some(mf) = module_filter {
+            if !allows_mod(mf) {
+                return None;
+            }
+        }
+    }
+
+    let mut sanitized_payload = serde_json::Map::new();
+    for key in [
+        "operation",
+        "tool",
+        "method",
+        "eventKind",
+        "frontier",
+        "goalId",
+    ] {
+        if let Some(v) = payload.get(key) {
+            if !v.is_null() {
+                sanitized_payload.insert(key.to_owned(), v.clone());
+            }
+        }
+    }
+    if !allowed_modules.is_empty() {
+        sanitized_payload.insert("affectedModules".to_owned(), json!(allowed_modules));
+    }
+    if !allowed_tracks.is_empty() {
+        sanitized_payload.insert("affectedTracks".to_owned(), json!(allowed_tracks));
+    }
+    if let Some(nodes) = payload.get("affectedNodes").and_then(Value::as_array) {
+        let filtered_nodes: Vec<Value> = nodes
+            .iter()
+            .filter(|n| {
+                n.as_str().is_some_and(|nid| {
+                    let mod_part = nid.split_once("::").map(|(m, _)| m);
+                    mod_part.map_or(
+                        raw_modules.is_empty() || !allowed_modules.is_empty(),
+                        allows_mod,
+                    )
+                })
+            })
+            .cloned()
+            .collect();
+        if !filtered_nodes.is_empty() {
+            sanitized_payload.insert("affectedNodes".to_owned(), json!(filtered_nodes));
+        }
+    }
+
+    Some(json!({
+        "seq": event["seq"],
+        "type": event["type"],
+        "workspaceId": event["workspaceId"],
+        "timestampUnix": event["timestampUnix"],
+        "payload": Value::Object(sanitized_payload),
+    }))
 }

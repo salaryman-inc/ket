@@ -770,7 +770,7 @@ fn paginate_items(
 }
 
 /// Execute `ket_changes` against an immutable [`Snapshot`] and [`EventHub`].
-pub(super) fn execute_changes(
+pub(crate) fn execute_changes(
     view: &Snapshot,
     events: &EventHub,
     args: &Value,

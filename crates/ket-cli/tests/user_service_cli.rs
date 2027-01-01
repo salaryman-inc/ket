@@ -658,14 +658,12 @@ fn enabled_service_mode_fails_closed_for_unsupported_direct_workspace_cli_comman
     );
 
     let repo_arg = repo.to_string_lossy().to_string();
-    let lens_arg = tmp.path().join("extra-lens").to_string_lossy().to_string();
+    let git_out_arg = tmp.path().join("git-out").to_string_lossy().to_string();
     for args in [
-        vec!["--json", "diff"],
-        vec!["--json", "log"],
-        vec!["--json", "metrics", &repo_arg],
-        vec!["--json", "open", &repo_arg, &lens_arg],
-        vec!["--json", "watch", "--once"],
-        vec!["--json", "lens", "list"],
+        vec!["--json", "gc"],
+        vec!["--json", "git-export", &repo_arg, &git_out_arg],
+        vec!["--json", "witness", "list"],
+        vec!["--json", "migration", "status"],
     ] {
         let out = run_ket(&repo, &ket_home, &state_dir, &stub, &args);
         assert!(
@@ -691,5 +689,1226 @@ fn enabled_service_mode_fails_closed_for_unsupported_direct_workspace_cli_comman
     assert_ok(
         &run_ket(&repo, &ket_home, &state_dir, &stub, &["service", "uninstall"]),
         "ket service uninstall",
+    );
+}
+
+#[test]
+#[allow(clippy::similar_names)]
+fn parity_and_initialization_counts_across_standalone_and_enabled_service() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stub = StubContext::new(tmp.path());
+    let home_standalone = tmp.path().join("home-standalone");
+    let state_standalone = tmp.path().join("state-standalone");
+    let repo_standalone = tmp.path().join("repo-standalone");
+    let home_service = tmp.path().join("home-service");
+    let state_service = tmp.path().join("state-service");
+    let repo_service = tmp.path().join("repo-service");
+    fs::create_dir_all(&home_standalone).unwrap();
+    fs::create_dir_all(&home_service).unwrap();
+
+    init_cli_repo(&repo_standalone, &home_standalone, &state_standalone, &stub, "compute");
+    init_cli_repo(&repo_service, &home_service, &state_service, &stub, "compute");
+
+    let reviewer_key = ActorKeyPair::generate("reviewer-human").unwrap();
+    let reviewer_key_file = tmp.path().join("reviewer.key.json");
+    fs::write(&reviewer_key_file, serde_json::to_vec(&reviewer_key).unwrap()).unwrap();
+    for (repo_dir, home_dir) in [
+        (&repo_standalone, &home_standalone),
+        (&repo_service, &home_service),
+    ] {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            repo_dir,
+            None,
+            McpProfile::Full,
+            Some(home_dir.clone()),
+        )
+        .unwrap();
+        ws.keys
+            .register_public_key(&reviewer_key.actor_id, &reviewer_key.public_key_b64);
+        ws.human_actors.insert(reviewer_key.actor_id.clone());
+        ws.policies.insert(
+            reviewer_key.actor_id.clone(),
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["*".to_owned()],
+                can_approve_proposals: true,
+                can_approve_tracks: vec!["*".to_owned()],
+                can_manage_policy: true,
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.persist_all().unwrap();
+    }
+
+    assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &["--json", "service", "install"],
+        ),
+        "install service for parity test",
+    );
+
+    let run_both = |args: &[&str], label: &str| -> (Value, Value) {
+        let out_sa = run_ket(&repo_standalone, &home_standalone, &state_standalone, &stub, args);
+        let out_sv = run_ket(&repo_service, &home_service, &state_service, &stub, args);
+        assert_eq!(
+            out_sa.status.code(),
+            out_sv.status.code(),
+            "exit code mismatch for {label}"
+        );
+        let s_sa = assert_ok(&out_sa, &format!("standalone {label}"));
+        let s_sv = assert_ok(&out_sv, &format!("service {label}"));
+        (
+            serde_json::from_str(&s_sa).unwrap(),
+            serde_json::from_str(&s_sv).unwrap(),
+        )
+    };
+
+    let (st_sa, st_sv) = run_both(&["--json", "status"], "initial status");
+    assert_eq!(st_sa["frontier"], st_sv["frontier"]);
+    assert_eq!(st_sa["workingBase"], st_sv["workingBase"]);
+    assert_eq!(st_sa["clean"], st_sv["clean"]);
+    assert_eq!(st_sa["files"], st_sv["files"]);
+
+    fs::write(
+        repo_standalone.join("math_ops.py"),
+        "def compute(n):\n    return n + 10\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_service.join("math_ops.py"),
+        "def compute(n):\n    return n + 10\n",
+    )
+    .unwrap();
+
+    let (diff_sa, diff_sv) = run_both(&["--json", "diff"], "local diff");
+    assert_eq!(diff_sa["frontier"], diff_sv["frontier"]);
+    assert_eq!(diff_sa["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        diff_sa["files"][0]["path"],
+        diff_sv["files"][0]["path"]
+    );
+    assert_eq!(
+        diff_sa["files"][0]["unifiedDiff"],
+        diff_sv["files"][0]["unifiedDiff"]
+    );
+
+    let (chk_local_sa, chk_local_sv) = run_both(&["--json", "check", "--local"], "check --local");
+    assert_eq!(chk_local_sa["ok"], true);
+    assert_eq!(chk_local_sv["ok"], true);
+    assert_eq!(chk_local_sa["checkedAgainstFrontier"], false);
+    assert_eq!(chk_local_sv["checkedAgainstFrontier"], false);
+
+    let (chk_fr_sa, chk_fr_sv) = run_both(&["--json", "check"], "check frontier");
+    assert_eq!(chk_fr_sa["ok"], true);
+    assert_eq!(chk_fr_sv["ok"], true);
+    assert_eq!(chk_fr_sa["checkedAgainstFrontier"], true);
+    assert_eq!(chk_fr_sv["checkedAgainstFrontier"], true);
+
+    let (land_sa, land_sv) = run_both(&["--json", "land", "-m", "bump to 10"], "land F1");
+    assert_eq!(land_sa["ok"], true);
+    assert_eq!(land_sv["ok"], true);
+    assert_eq!(land_sa["frontier"], "F1");
+    assert_eq!(land_sv["frontier"], "F1");
+    let patch_sa = land_sa["landedPatches"][0].as_str().unwrap().to_owned();
+    let patch_sv = land_sv["landedPatches"][0].as_str().unwrap().to_owned();
+
+    let (rdiff_sa, rdiff_sv) = run_both(&["--json", "diff", "F0..F1"], "range diff F0..F1");
+    assert_eq!(rdiff_sa["from"], rdiff_sv["from"]);
+    assert_eq!(rdiff_sa["to"], rdiff_sv["to"]);
+    assert_eq!(
+        rdiff_sa["changes"].as_array().unwrap().len(),
+        rdiff_sv["changes"].as_array().unwrap().len()
+    );
+
+    let (log_sa, log_sv) = run_both(&["--json", "log"], "log");
+    assert_eq!(log_sa["auditVerified"], true);
+    assert_eq!(log_sv["auditVerified"], true);
+    assert_eq!(
+        log_sa["entries"].as_array().unwrap().len(),
+        log_sv["entries"].as_array().unwrap().len()
+    );
+
+    let (show_sa, show_sv) = run_both(&["--json", "show", "F1"], "show F1");
+    assert_eq!(show_sa["entries"][0]["frontier"], "F1");
+    assert_eq!(show_sv["entries"][0]["frontier"], "F1");
+
+    let (co_sa, co_sv) = run_both(&["--json", "checkout", "F1"], "checkout inspect F1");
+    assert_eq!(co_sa["frontier"], co_sv["frontier"]);
+    assert_eq!(
+        co_sa["nodes"].as_array().unwrap().len(),
+        co_sv["nodes"].as_array().unwrap().len()
+    );
+
+    let (watch_sa, watch_sv) = run_both(&["--json", "watch", "--once"], "watch --once");
+    assert_eq!(watch_sa["frontier"], watch_sv["frontier"]);
+    assert_eq!(watch_sa["baseFrontier"], watch_sv["baseFrontier"]);
+
+    assert_ok(
+        &run_ket(
+            &repo_standalone,
+            &home_standalone,
+            &state_standalone,
+            &stub,
+            &["goal", "create", "g-1", "--title", "Goal One"],
+        ),
+        "standalone goal create",
+    );
+    assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &["goal", "create", "g-1", "--title", "Goal One"],
+        ),
+        "service goal create",
+    );
+    let (gl_sa, gl_sv) = run_both(&["goal", "list"], "goal list");
+    assert_eq!(gl_sa.as_array().unwrap().len(), 1);
+    assert_eq!(gl_sv.as_array().unwrap().len(), 1);
+
+    assert_ok(
+        &run_ket(
+            &repo_standalone,
+            &home_standalone,
+            &state_standalone,
+            &stub,
+            &["track", "create", "review-track", "--require-approval"],
+        ),
+        "standalone track create review-track",
+    );
+    assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &["track", "create", "review-track", "--require-approval"],
+        ),
+        "service track create review-track",
+    );
+
+    let prop_create_sa = assert_ok(
+        &run_ket(
+            &repo_standalone,
+            &home_standalone,
+            &state_standalone,
+            &stub,
+            &[
+                "proposal",
+                "create",
+                "p-1",
+                "--base",
+                "review-track",
+                &patch_sa,
+            ],
+        ),
+        "standalone proposal create",
+    );
+    let prop_create_sv = assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &[
+                "proposal",
+                "create",
+                "p-1",
+                "--base",
+                "review-track",
+                &patch_sv,
+            ],
+        ),
+        "service proposal create",
+    );
+    assert_eq!(
+        prop_create_sa, prop_create_sv,
+        "standalone and service proposal create outputs must match"
+    );
+
+    let (pi_sa, pi_sv) = run_both(&["proposal", "inspect", "p-1"], "proposal inspect");
+    assert_eq!(pi_sa["ok"], true);
+    assert_eq!(pi_sv["ok"], true);
+    let (pl_sa, pl_sv) = run_both(&["--json", "proposal", "list"], "proposal list");
+    assert_eq!(pl_sa["proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(pl_sv["proposals"].as_array().unwrap().len(), 1);
+
+    let reviewer_key_str = reviewer_key_file.to_str().unwrap();
+    assert_ok(
+        &run_ket(
+            &repo_standalone,
+            &home_standalone,
+            &state_standalone,
+            &stub,
+            &[
+                "proposal",
+                "request-changes",
+                "p-1",
+                "--expected-revision",
+                "1",
+                "--instructions",
+                "please verify",
+                "--key-file",
+                reviewer_key_str,
+            ],
+        ),
+        "standalone proposal request-changes",
+    );
+    assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &[
+                "proposal",
+                "request-changes",
+                "p-1",
+                "--expected-revision",
+                "1",
+                "--instructions",
+                "please verify",
+                "--key-file",
+                reviewer_key_str,
+            ],
+        ),
+        "service proposal request-changes",
+    );
+    assert_ok(
+        &run_ket(
+            &repo_standalone,
+            &home_standalone,
+            &state_standalone,
+            &stub,
+            &[
+                "proposal",
+                "revise",
+                "p-1",
+                "--expected-revision",
+                "1",
+                &patch_sa,
+            ],
+        ),
+        "standalone proposal revise",
+    );
+    assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &[
+                "proposal",
+                "revise",
+                "p-1",
+                "--expected-revision",
+                "1",
+                &patch_sv,
+            ],
+        ),
+        "service proposal revise",
+    );
+    assert_ok(
+        &run_ket(
+            &repo_standalone,
+            &home_standalone,
+            &state_standalone,
+            &stub,
+            &["proposal", "verify", "p-1", "--expected-revision", "2"],
+        ),
+        "standalone proposal verify",
+    );
+    assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &["proposal", "verify", "p-1", "--expected-revision", "2"],
+        ),
+        "service proposal verify",
+    );
+    assert_ok(
+        &run_ket(
+            &repo_standalone,
+            &home_standalone,
+            &state_standalone,
+            &stub,
+            &[
+                "proposal",
+                "approve",
+                "p-1",
+                "--expected-revision",
+                "2",
+                "--key-file",
+                reviewer_key_str,
+            ],
+        ),
+        "standalone proposal approve",
+    );
+    assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &[
+                "proposal",
+                "approve",
+                "p-1",
+                "--expected-revision",
+                "2",
+                "--key-file",
+                reviewer_key_str,
+            ],
+        ),
+        "service proposal approve",
+    );
+    let (rt_sa, rt_sv) = run_both(
+        &["--json", "track", "show", "review-track"],
+        "track show review-track after approval",
+    );
+    assert_eq!(
+        rt_sa["track"]["patchIds"].as_array().unwrap().len(),
+        1,
+        "approved proposal must be integrated on review-track (standalone): {rt_sa}"
+    );
+    assert_eq!(
+        rt_sv["track"]["patchIds"].as_array().unwrap().len(),
+        1,
+        "approved proposal must be integrated on review-track (service): {rt_sv}"
+    );
+
+    let lens_sa = tmp.path().join("lens-sa");
+    let lens_sv = tmp.path().join("lens-sv");
+    let open_sa = assert_ok(
+        &run_ket(
+            &repo_standalone,
+            &home_standalone,
+            &state_standalone,
+            &stub,
+            &[
+                "--json",
+                "open",
+                repo_standalone.to_str().unwrap(),
+                lens_sa.to_str().unwrap(),
+            ],
+        ),
+        "standalone open lens",
+    );
+    let open_sv = assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &[
+                "--json",
+                "open",
+                repo_service.to_str().unwrap(),
+                lens_sv.to_str().unwrap(),
+            ],
+        ),
+        "service open lens",
+    );
+    let open_sa_j: Value = serde_json::from_str(&open_sa).unwrap();
+    let open_sv_j: Value = serde_json::from_str(&open_sv).unwrap();
+    assert_eq!(open_sa_j["baseFrontier"], open_sv_j["baseFrontier"]);
+
+    let spawn_sa = tmp.path().join("spawn-sa");
+    let spawn_sv = tmp.path().join("spawn-sv");
+    assert_ok(
+        &run_ket(
+            &repo_standalone,
+            &home_standalone,
+            &state_standalone,
+            &stub,
+            &[
+                "--json",
+                "lens",
+                "spawn",
+                "worker-1",
+                spawn_sa.to_str().unwrap(),
+                "--modules",
+                "math_ops",
+            ],
+        ),
+        "standalone lens spawn",
+    );
+    assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &[
+                "--json",
+                "lens",
+                "spawn",
+                "worker-1",
+                spawn_sv.to_str().unwrap(),
+                "--modules",
+                "math_ops",
+            ],
+        ),
+        "service lens spawn",
+    );
+
+    let (ll_sa, ll_sv) = run_both(&["--json", "lens", "list"], "lens list");
+    assert_eq!(
+        ll_sa["lenses"].as_array().unwrap().len(),
+        ll_sv["lenses"].as_array().unwrap().len()
+    );
+
+    let check_edit_sv = assert_ok(
+        &run_ket(
+            &spawn_sv,
+            &home_service,
+            &state_service,
+            &stub,
+            &[
+                "--json",
+                "lens",
+                "check-edit",
+                spawn_sv.join("math_ops.py").to_str().unwrap(),
+            ],
+        ),
+        "service lens check-edit",
+    );
+    let check_edit_sv_j: Value = serde_json::from_str(&check_edit_sv).unwrap();
+    assert_eq!(check_edit_sv_j["ok"], true);
+
+    let close_dry_sv: Value = serde_json::from_str(&assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &[
+                "--json",
+                "lens",
+                "close",
+                spawn_sv.to_str().unwrap(),
+                "--dry-run",
+                "--revoke",
+            ],
+        ),
+        "service lens close --dry-run",
+    ))
+    .unwrap();
+    let plan_id = close_dry_sv["planId"].as_str().unwrap();
+    let close_sv: Value = serde_json::from_str(&assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &[
+                "--json",
+                "lens",
+                "close",
+                spawn_sv.to_str().unwrap(),
+                "--plan",
+                plan_id,
+                "--revoke",
+            ],
+        ),
+        "service lens close --plan --revoke",
+    ))
+    .unwrap();
+    assert_eq!(close_sv["removed"], true);
+    assert_eq!(close_sv["revokedActor"], "worker-1");
+
+    let rev_sa: Value = serde_json::from_str(&assert_ok(
+        &run_ket(
+            &repo_standalone,
+            &home_standalone,
+            &state_standalone,
+            &stub,
+            &["--json", "revert", &patch_sa],
+        ),
+        "standalone revert",
+    ))
+    .unwrap();
+    let rev_sv: Value = serde_json::from_str(&assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &["--json", "revert", &patch_sv],
+        ),
+        "service revert",
+    ))
+    .unwrap();
+    assert_eq!(rev_sa["frontier"], "F2");
+    assert_eq!(rev_sv["frontier"], "F2");
+
+    let svc_status: Value = serde_json::from_str(&assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &["--json", "service", "status"],
+        ),
+        "service status initialization count",
+    ))
+    .unwrap();
+    let slots = svc_status["status"]["host"]["slots"].as_array().unwrap();
+    assert_eq!(slots.len(), 1, "expected 1 registered repo slot");
+    assert_eq!(
+        slots[0]["openCount"], 1,
+        "enabled per-user service must initialize the workspace exactly ONCE across all thin CLI commands: {svc_status}"
+    );
+    assert!(
+        !state_standalone.exists(),
+        "standalone mode must never touch per-user service state"
+    );
+
+    assert_ok(
+        &run_ket(
+            &repo_service,
+            &home_service,
+            &state_service,
+            &stub,
+            &["service", "disable"],
+        ),
+        "disable service after parity test",
+    );
+}
+
+#[test]
+fn mcp_thin_client_resources_notifications_restart_and_log_redaction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stub = StubContext::new(tmp.path());
+    let ket_home = tmp.path().join("home");
+    let state_dir = tmp.path().join("svc-state");
+    let repo = tmp.path().join("mcp-repo");
+    fs::create_dir_all(&ket_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("alpha.py"),
+        "def calcAlpha(x):\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("beta.py"),
+        "def calcBeta(y):\n    return y * 2\n",
+    )
+    .unwrap();
+
+    assert_ok(
+        &run_ket(
+            &repo,
+            &ket_home,
+            &state_dir,
+            &stub,
+            &["init", "--actor", "cli-human", "--tracks", "main"],
+        ),
+        "init mcp repo",
+    );
+
+    let ca_key = ActorKeyPair::generate("mcp-ca").unwrap();
+    let alpha_key = ActorKeyPair::generate("alpha-agent").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let alpha_cert = sign_cert(
+        &ca_key,
+        ShortLivedCert {
+            cert_id: "alpha-mcp-1".to_owned(),
+            actor_id: "alpha-agent".to_owned(),
+            issuer_id: ca_key.actor_id.clone(),
+            not_before: now - 60,
+            not_after: now + 600,
+            subject_public_key_b64: alpha_key.public_key_b64.clone(),
+            allowed_nodes: vec!["*".to_owned()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["alpha".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                allowed_tracks: vec!["main".to_owned()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: None,
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &repo,
+            None,
+            McpProfile::Full,
+            Some(ket_home.clone()),
+        )
+        .unwrap();
+        ws.add_trusted_ca(&ca_key.public_only());
+        ws.register_public_key_agent(
+            "alpha-agent",
+            &alpha_key.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.persist_all().unwrap();
+    }
+    let key_file = tmp.path().join("alpha.key.json");
+    let cert_file = tmp.path().join("alpha.cert.json");
+    fs::write(&key_file, serde_json::to_vec(&alpha_key).unwrap()).unwrap();
+    fs::write(&cert_file, serde_json::to_vec(&alpha_cert).unwrap()).unwrap();
+
+    assert_ok(
+        &run_ket(&repo, &ket_home, &state_dir, &stub, &["--json", "service", "install"]),
+        "install service for mcp test",
+    );
+
+    let mut serve_child = Command::new(ket_bin())
+        .current_dir(&repo)
+        .env("KET_HOME", &ket_home)
+        .env("HOME", &ket_home)
+        .env("KET_SERVICE_STATE_DIR", &state_dir)
+        .args([
+            "serve",
+            "--cert",
+            cert_file.to_str().unwrap(),
+            "--key",
+            key_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ket serve");
+
+    let mut stdin = serve_child.stdin.take().unwrap();
+    let stdout = serve_child.stdout.take().unwrap();
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<Value>();
+    let reader_handle = thread::spawn(move || {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                let _ = line_tx.send(val);
+            }
+        }
+    });
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"ket://symbol/alpha::calcAlpha"}})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ket://symbol/beta::calcBeta"}})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":4,"method":"resources/subscribe","params":{"uri":"ket://symbol/alpha::calcAlpha"}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut responses = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while responses.len() < 4 && std::time::Instant::now() < deadline {
+        if let Ok(msg) = line_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            if msg.get("id").is_some() {
+                responses.push(msg);
+            }
+        }
+    }
+    assert_eq!(responses.len(), 4, "expected 4 initial MCP responses: {responses:?}");
+    let r2 = responses.iter().find(|v| v["id"] == 2).unwrap();
+    assert!(r2["error"].is_null(), "alpha resource read should succeed: {r2}");
+    let r3 = responses.iter().find(|v| v["id"] == 3).unwrap();
+    assert!(
+        !r3["error"].is_null(),
+        "out-of-scope beta resource read must be denied: {r3}"
+    );
+    let r4 = responses.iter().find(|v| v["id"] == 4).unwrap();
+    assert!(r4["error"].is_null(), "alpha subscribe should succeed: {r4}");
+
+    thread::sleep(std::time::Duration::from_millis(200));
+
+    fs::write(
+        repo.join("alpha.py"),
+        "def calcAlpha(x):\n    return x + 42\n",
+    )
+    .unwrap();
+    assert_ok(
+        &run_ket(
+            &repo,
+            &ket_home,
+            &state_dir,
+            &stub,
+            &["--json", "land", "-m", "trigger resource notification"],
+        ),
+        "land alpha edit to trigger MCP notification",
+    );
+
+    let mut saw_resource_update = false;
+    let notif_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < notif_deadline {
+        if let Ok(msg) = line_rx.recv_timeout(std::time::Duration::from_millis(150)) {
+            if msg["method"] == "notifications/resources/updated"
+                && msg["params"]["uri"] == "ket://symbol/alpha::calcAlpha"
+            {
+                saw_resource_update = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_resource_update,
+        "expected live notifications/resources/updated push for ket://symbol/alpha::calcAlpha"
+    );
+
+    assert_ok(
+        &run_ket(
+            &repo,
+            &ket_home,
+            &state_dir,
+            &stub,
+            &["--json", "service", "restart"],
+        ),
+        "restart service while MCP session active",
+    );
+
+    let mut saw_reset_notif = false;
+    let reset_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < reset_deadline {
+        if let Ok(msg) = line_rx.recv_timeout(std::time::Duration::from_millis(150)) {
+            if msg["method"] == "notifications/resources/updated"
+                && msg["params"]["resetRequired"] == true
+            {
+                saw_reset_notif = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_reset_notif,
+        "expected resetRequired resource notification after service restart epoch rollover"
+    );
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ket_status","arguments":{}}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut saw_post_restart_reply = false;
+    let reply_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < reply_deadline {
+        if let Ok(msg) = line_rx.recv_timeout(std::time::Duration::from_millis(150)) {
+            if msg["id"] == 5 {
+                assert!(msg["error"].is_null(), "post-restart read should reconnect cleanly: {msg}");
+                saw_post_restart_reply = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_post_restart_reply, "expected post-restart MCP reply");
+
+    drop(stdin);
+    let _ = serve_child.wait();
+    let _ = reader_handle.join();
+
+    let log_file = state_dir.join("service.log");
+    let mut existing_log = fs::read_to_string(&log_file).unwrap_or_default();
+    existing_log.push_str("\n{\"privateKeyB64\":\"LEAKED_KEY_VALUE\"} Authorization: Bearer secret_tok_999\n");
+    fs::write(&log_file, existing_log).unwrap();
+    let logs_out = assert_ok(
+        &run_ket(&repo, &ket_home, &state_dir, &stub, &["service", "logs"]),
+        "ket service logs redaction",
+    );
+    assert!(!logs_out.contains("LEAKED_KEY_VALUE"));
+    assert!(!logs_out.contains("secret_tok_999"));
+    assert!(logs_out.contains(ket_core::REDACTED_SECRET_MARKER));
+
+    assert_ok(
+        &run_ket(&repo, &ket_home, &state_dir, &stub, &["service", "disable"]),
+        "disable service after mcp test",
+    );
+}
+
+#[test]
+fn disjoint_agents_diff_attenuation_and_superposition_resolve_via_enabled_service() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stub = StubContext::new(tmp.path());
+    let ket_home = tmp.path().join("home");
+    let state_dir = tmp.path().join("service-state");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&ket_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("alpha.py"),
+        "def calcAlpha(x):\n    return x + 1\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("beta.py"),
+        "def calcBeta(x):\n    return x * 2\n",
+    )
+    .unwrap();
+    assert_ok(
+        &run_ket(&repo, &ket_home, &state_dir, &stub, &["init"]),
+        "init disjoint repo",
+    );
+
+    let ca_key = ActorKeyPair::generate("disjoint-ca").unwrap();
+    let alpha_key_pair = ActorKeyPair::generate("alpha-agent").unwrap();
+    let beta_key_pair = ActorKeyPair::generate("beta-agent").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let alpha_cert_obj = sign_cert(
+        &ca_key,
+        ShortLivedCert {
+            cert_id: "alpha-disjoint-1".to_owned(),
+            actor_id: "alpha-agent".to_owned(),
+            issuer_id: ca_key.actor_id.clone(),
+            not_before: now - 60,
+            not_after: now + 600,
+            subject_public_key_b64: alpha_key_pair.public_key_b64.clone(),
+            allowed_nodes: vec!["*".to_owned()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["alpha".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                allowed_tracks: vec!["*".to_owned()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: None,
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    let beta_cert_obj = sign_cert(
+        &ca_key,
+        ShortLivedCert {
+            cert_id: "beta-disjoint-1".to_owned(),
+            actor_id: "beta-agent".to_owned(),
+            issuer_id: ca_key.actor_id.clone(),
+            not_before: now - 60,
+            not_after: now + 600,
+            subject_public_key_b64: beta_key_pair.public_key_b64.clone(),
+            allowed_nodes: vec!["*".to_owned()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["beta".to_owned()],
+                allowed_read_modules: vec!["beta".to_owned()],
+                allowed_tracks: vec!["*".to_owned()],
+                ..CertScope::default()
+            }),
+            issuer_cert_id: None,
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    {
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            &repo,
+            None,
+            McpProfile::Full,
+            Some(ket_home.clone()),
+        )
+        .unwrap();
+        ws.add_trusted_ca(&ca_key.public_only());
+        ws.register_public_key_agent(
+            "alpha-agent",
+            &alpha_key_pair.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["alpha".to_owned()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.register_public_key_agent(
+            "beta-agent",
+            &beta_key_pair.public_key_b64,
+            CapabilityPolicy {
+                allowed_nodes: vec!["*".to_owned()],
+                allowed_read_modules: vec!["beta".to_owned()],
+                ..CapabilityPolicy::default()
+            },
+        );
+        ws.persist_all().unwrap();
+    }
+    let alpha_key_path = tmp.path().join("alpha-disjoint.key.json");
+    let alpha_cert_path = tmp.path().join("alpha-disjoint.cert.json");
+    let beta_key_path = tmp.path().join("beta-disjoint.key.json");
+    let beta_cert_path = tmp.path().join("beta-disjoint.cert.json");
+    fs::write(&alpha_key_path, serde_json::to_vec(&alpha_key_pair).unwrap()).unwrap();
+    fs::write(&alpha_cert_path, serde_json::to_vec(&alpha_cert_obj).unwrap()).unwrap();
+    fs::write(&beta_key_path, serde_json::to_vec(&beta_key_pair).unwrap()).unwrap();
+    fs::write(&beta_cert_path, serde_json::to_vec(&beta_cert_obj).unwrap()).unwrap();
+
+    assert_ok(
+        &run_ket(&repo, &ket_home, &state_dir, &stub, &["--json", "service", "install"]),
+        "install service",
+    );
+
+    fs::write(
+        repo.join("alpha.py"),
+        "def calcAlpha(x):\n    return x + 10\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("beta.py"),
+        "def calcBeta(x):\n    return x * 20\n",
+    )
+    .unwrap();
+    assert_ok(
+        &run_ket(&repo, &ket_home, &state_dir, &stub, &["--json", "land", "-m", "both modules"]),
+        "land both modules F1",
+    );
+
+    let alpha_diff: Value = serde_json::from_str(&assert_ok(
+        &run_ket(
+            &repo,
+            &ket_home,
+            &state_dir,
+            &stub,
+            &[
+                "--json",
+                "diff",
+                "F0..F2",
+            ],
+        ),
+        "human range diff F0..F2",
+    ))
+    .unwrap();
+    assert_eq!(
+        alpha_diff["changes"].as_array().unwrap().len(),
+        2,
+        "human range diff should see both alpha and beta changes: {alpha_diff}"
+    );
+
+    let lens_a = tmp.path().join("human-lens-a");
+    let lens_b = tmp.path().join("human-lens-b");
+    assert_ok(
+        &run_ket(
+            &repo,
+            &ket_home,
+            &state_dir,
+            &stub,
+            &[
+                "--json",
+                "open",
+                repo.to_str().unwrap(),
+                lens_a.to_str().unwrap(),
+            ],
+        ),
+        "open human lens A",
+    );
+    assert_ok(
+        &run_ket(
+            &repo,
+            &ket_home,
+            &state_dir,
+            &stub,
+            &[
+                "--json",
+                "open",
+                repo.to_str().unwrap(),
+                lens_b.to_str().unwrap(),
+            ],
+        ),
+        "open human lens B",
+    );
+
+    fs::write(
+        lens_a.join("alpha.py"),
+        "def calcAlpha(x):\n    return x + 100\n",
+    )
+    .unwrap();
+    fs::write(
+        lens_b.join("alpha.py"),
+        "def calcAlpha(x):\n    return x + 200\n",
+    )
+    .unwrap();
+
+    assert_ok(
+        &run_ket(&lens_a, &ket_home, &state_dir, &stub, &["--json", "land", "-m", "lens A edit"]),
+        "land lens A edit",
+    );
+    let sup_out = run_ket(&lens_b, &ket_home, &state_dir, &stub, &["--json", "land", "-m", "lens B competing edit"]);
+    let sup_json: Value = serde_json::from_str(&String::from_utf8_lossy(&sup_out.stdout)).unwrap();
+    assert!(
+        sup_json["superpositions"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+            || sup_json["outcome"] == "superposition",
+        "expected superposition from competing lens edits: {sup_json}"
+    );
+
+    let resolved: Value = serde_json::from_str(&assert_ok(
+        &run_ket(
+            &repo,
+            &ket_home,
+            &state_dir,
+            &stub,
+            &[
+                "--json",
+                "resolve",
+                "alpha::calcAlpha",
+                "--take",
+                "1",
+                "-m",
+                "pick variant 1 via service",
+            ],
+        ),
+        "ket resolve via enabled service",
+    ))
+    .unwrap();
+    assert_eq!(resolved["ok"], true, "resolve should succeed: {resolved}");
+
+    let status_after: Value = serde_json::from_str(&assert_ok(
+        &run_ket(&repo, &ket_home, &state_dir, &stub, &["--json", "status"]),
+        "status after resolve",
+    ))
+    .unwrap();
+    assert!(
+        status_after["superpositions"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "superpositions should be cleared after service resolve: {status_after}"
+    );
+
+    let alpha_key = alpha_key_path.to_str().unwrap().to_owned();
+    let alpha_cert = alpha_cert_path.to_str().unwrap().to_owned();
+    let beta_key = beta_key_path.to_str().unwrap().to_owned();
+    let beta_cert = beta_cert_path.to_str().unwrap().to_owned();
+
+    let mut serve_alpha = Command::new(ket_bin())
+        .current_dir(&repo)
+        .env("KET_HOME", &ket_home)
+        .env("HOME", &ket_home)
+        .env("KET_SERVICE_STATE_DIR", &state_dir)
+        .args([
+            "serve",
+            ".",
+            "--backend",
+            "service",
+            "--key",
+            &alpha_key,
+            "--cert",
+            &alpha_cert,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn alpha serve");
+    let mut serve_beta = Command::new(ket_bin())
+        .current_dir(&repo)
+        .env("KET_HOME", &ket_home)
+        .env("HOME", &ket_home)
+        .env("KET_SERVICE_STATE_DIR", &state_dir)
+        .args([
+            "serve",
+            ".",
+            "--backend",
+            "service",
+            "--key",
+            &beta_key,
+            "--cert",
+            &beta_cert,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn beta serve");
+
+    let send_and_read = |child: &mut std::process::Child, reqs: &[Value]| -> Vec<Value> {
+        use std::io::BufRead;
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        for req in reqs {
+            writeln!(stdin, "{req}").unwrap();
+        }
+        stdin.flush().unwrap();
+        drop(stdin);
+        let reader = std::io::BufReader::new(stdout);
+        reader
+            .lines()
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+            .collect()
+    };
+
+    let alpha_resps = send_and_read(
+        &mut serve_alpha,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ket_read","arguments":{"symbol":"alpha::calcAlpha"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ket_read","arguments":{"symbol":"beta::calcBeta"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ket_edit","arguments":{"symbol":"beta::calcBeta","code":"def calcBeta(x):\n    return 0\n","intent":"cross-module write"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ket_status","arguments":{}}}),
+        ],
+    );
+    let beta_resps = send_and_read(
+        &mut serve_beta,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ket_read","arguments":{"symbol":"beta::calcBeta"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ket_read","arguments":{"symbol":"alpha::calcAlpha"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ket_edit","arguments":{"symbol":"beta::calcBeta","code":"def calcBeta(x):\n    return x * 30\n","intent":"beta own edit"}}}),
+        ],
+    );
+    let _ = serve_alpha.wait();
+    let _ = serve_beta.wait();
+
+    let a_ok = alpha_resps.iter().find(|v| v["id"] == 2).unwrap();
+    assert!(a_ok["error"].is_null() && a_ok["result"]["isError"] != true, "alpha read own module: {a_ok}");
+    let a_denied = alpha_resps.iter().find(|v| v["id"] == 3).unwrap();
+    assert!(!a_denied["error"].is_null() || a_denied["result"]["isError"] == true, "alpha denied beta module read: {a_denied}");
+    let a_write_denied = alpha_resps.iter().find(|v| v["id"] == 4).unwrap();
+    assert!(
+        !a_write_denied["error"].is_null() || a_write_denied["result"]["isError"] == true,
+        "alpha denied beta module write: {a_write_denied}"
+    );
+    let a_status = alpha_resps.iter().find(|v| v["id"] == 5).unwrap();
+    let a_status_text = a_status["result"]["content"][0]["text"].as_str().unwrap();
+    let a_status_val: Value = serde_json::from_str(a_status_text).unwrap();
+    assert_eq!(a_status_val["filtered"], true);
+    assert_eq!(a_status_val["nodeCount"], 1);
+    assert!(!a_status_text.contains("calcBeta"));
+
+    let b_ok = beta_resps.iter().find(|v| v["id"] == 2).unwrap();
+    assert!(b_ok["error"].is_null() && b_ok["result"]["isError"] != true, "beta read own module: {b_ok}");
+    let b_denied = beta_resps.iter().find(|v| v["id"] == 3).unwrap();
+    assert!(!b_denied["error"].is_null() || b_denied["result"]["isError"] == true, "beta denied alpha module: {b_denied}");
+    let b_edit = beta_resps.iter().find(|v| v["id"] == 4).unwrap();
+    assert!(
+        b_edit["error"].is_null() && b_edit["result"]["isError"] != true,
+        "beta local-signed edit on own module must succeed: {b_edit}"
+    );
+
+    assert_ok(
+        &run_ket(&repo, &ket_home, &state_dir, &stub, &["service", "disable"]),
+        "disable service",
     );
 }

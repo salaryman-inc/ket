@@ -35,12 +35,12 @@ pub(super) fn resolve_diff_format(explicit: Option<DiffFormat>) -> DiffFormat {
 #[derive(clap::Args)]
 pub(crate) struct Args {
     #[command(flatten)]
-    correlation: crate::CorrelationArgs,
+    pub(super) correlation: crate::CorrelationArgs,
     /// Node ID, symbol, `module::symbol` or competing patch ID
-    target: String,
+    pub(super) target: String,
     /// File containing one unified definition
     #[arg(long, conflicts_with_all = ["editor", "take", "from_lens", "from_file"])]
-    file: Option<PathBuf>,
+    pub(super) file: Option<PathBuf>,
     /// Extract the unified definition directly from the edited source file in a lens directory (defaults to current directory)
     #[arg(
         long,
@@ -51,7 +51,7 @@ pub(crate) struct Args {
     pub(super) from_lens: Option<PathBuf>,
     /// Extract the unified definition for this symbol from a multi-symbol source file
     #[arg(long, conflicts_with_all = ["editor", "take", "file", "from_lens"])]
-    from_file: Option<PathBuf>,
+    pub(super) from_file: Option<PathBuf>,
     /// Workspace source directory (needed when resolving from a detached lens directory)
     #[arg(long)]
     pub(super) src: Option<PathBuf>,
@@ -60,21 +60,21 @@ pub(crate) struct Args {
     pub(super) store: Option<PathBuf>,
     /// Edit a copy of the first variant with VISUAL or EDITOR
     #[arg(long, conflicts_with_all = ["take", "from_lens", "from_file", "file"])]
-    editor: bool,
+    pub(super) editor: bool,
     /// Select a variant by its displayed number (starting at 1)
     #[arg(long)]
-    take: Option<usize>,
+    pub(super) take: Option<usize>,
     /// Merge independent asset lines, requiring a choice for each conflicting hunk
     #[arg(long, conflicts_with_all = ["editor","take","file","from_lens","from_file"])]
-    merge: bool,
+    pub(super) merge: bool,
     /// In base order, choose 1, 2 or @FILE for each conflicting hunk (repeatable)
     #[arg(long, requires = "merge")]
-    hunk: Vec<String>,
+    pub(super) hunk: Vec<String>,
     /// Prompt interactively on a TTY to select a variant (automation should use --take, --from-lens, --from-file, --file, or --merge)
     #[arg(long, conflicts_with_all = ["editor", "take", "file", "from_lens", "from_file", "merge"])]
-    interactive: bool,
+    pub(super) interactive: bool,
     #[arg(short, long, default_value = "Resolve superposition")]
-    message: String,
+    pub(super) message: String,
 }
 
 pub(super) fn matches(s: &SuperpositionNode, target: &str) -> bool {

@@ -486,6 +486,16 @@ impl KetWorkspaceServer {
         let policy = self
             .effective_actor_policy(&signer.actor_id)
             .ok_or(UNAVAILABLE)?;
+        self.dependency_inventory_for_actor(q, &signer.actor_id, &policy)
+    }
+
+    /// Export one page of dependency inventory scoped to an authenticated caller and policy.
+    pub fn dependency_inventory_for_actor(
+        &self,
+        q: &Query,
+        actor_id: &str,
+        policy: &ket_crypto::CapabilityPolicy,
+    ) -> Result<Page, String> {
         let key = self.inventory_key()?;
         let registry = ket_lang::create_default_language_registry();
         let mut history = self.history()?;
@@ -496,8 +506,8 @@ impl KetWorkspaceServer {
             &Access {
                 key: &key,
                 namespace: "local",
-                actor: &signer.actor_id,
-                policy: &policy,
+                actor: actor_id,
+                policy,
                 current: &self.repo.graph,
                 opaque: &|path| self.superposition_policy.opaque_paths.contains(path),
             },

@@ -39,10 +39,9 @@ http-body = "1"
 rand_core.workspace = true
 ring.workspace = true
 subtle = "2"
-ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
-
-[dev-dependencies]
+similar = "2.7"
 tempfile.workspace = true
+ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 
 [lints]
 workspace = true

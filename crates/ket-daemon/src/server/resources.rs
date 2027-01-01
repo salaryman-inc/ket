@@ -18,7 +18,7 @@ const RESOURCES: &[(&str, &str)] = &[
     ("ket://drafts", "Recoverable session drafts"),
 ];
 
-pub(super) type Subscriptions = BTreeSet<String>;
+pub(crate) type Subscriptions = BTreeSet<String>;
 
 /// Optional metadata carried alongside an MCP `notifications/resources/updated` push.
 #[derive(Debug, Clone, Default)]
@@ -551,7 +551,7 @@ fn dispatch(
     Ok(json!({"contents":[{"uri":uri,"mimeType":"application/json","text":body.to_string()}]}))
 }
 
-pub(super) fn rpc(
+pub(crate) fn rpc(
     view: &Snapshot,
     events: Option<&EventHub>,
     req: &Value,
@@ -574,7 +574,7 @@ fn is_global_reset_event(event: &str) -> bool {
         || event.starts_with("crl.")
 }
 
-pub(super) fn affected(uri: &str, event: &str) -> bool {
+pub(crate) fn affected(uri: &str, event: &str) -> bool {
     if is_global_reset_event(event) {
         return true;
     }

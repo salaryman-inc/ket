@@ -8,65 +8,65 @@ use std::path::PathBuf;
 
 #[derive(Args)]
 pub(crate) struct CreateArgs {
-    name: String,
+    pub(super) name: String,
     /// Seed initial patches from an existing track instead of genesis
     #[arg(long = "from")]
-    from_track: Option<String>,
+    pub(super) from_track: Option<String>,
     /// Allowed upstream tracks in the integration DAG (comma-separated)
     #[arg(long, value_delimiter = ',')]
-    integrate_from: Vec<String>,
+    pub(super) integrate_from: Vec<String>,
     /// Require independent approval (approver != author)
     #[arg(long)]
-    require_approval: bool,
+    pub(super) require_approval: bool,
     /// Minimum verification attestation tier: `none`, `self_attested`, or `runner_attested`
     #[arg(long)]
-    min_verification_tier: Option<String>,
+    pub(super) min_verification_tier: Option<String>,
     /// Confidentiality secret scope (defaults to secrets/<name>; pass "none" to disable)
     #[arg(long)]
-    secret_scope: Option<String>,
+    pub(super) secret_scope: Option<String>,
     /// Protect track from accidental deletion
     #[arg(long)]
-    protected: bool,
+    pub(super) protected: bool,
     /// Initialize the configured secretScope in .ket/keyring.json immediately
     #[arg(long)]
-    init_secret_scope: bool,
+    pub(super) init_secret_scope: bool,
     #[arg(long)]
-    key_file: Option<PathBuf>,
+    pub(super) key_file: Option<PathBuf>,
     #[arg(long)]
-    cert_file: Option<PathBuf>,
+    pub(super) cert_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
 pub(crate) struct UpdateArgs {
-    name: String,
+    pub(super) name: String,
     #[arg(long, action = clap::ArgAction::Set)]
-    require_approval: Option<bool>,
+    pub(super) require_approval: Option<bool>,
     /// Comma-separated allowed upstream tracks (pass empty string "" to clear)
     #[arg(long)]
-    integrate_from: Option<String>,
+    pub(super) integrate_from: Option<String>,
     /// Minimum verification attestation tier: `none`, `self_attested`, or `runner_attested`
     #[arg(long)]
-    min_verification_tier: Option<String>,
+    pub(super) min_verification_tier: Option<String>,
     /// Confidentiality secret scope ("none" to disable, "default" for secrets/<name>)
     #[arg(long)]
-    secret_scope: Option<String>,
+    pub(super) secret_scope: Option<String>,
     #[arg(long, action = clap::ArgAction::Set)]
-    protected: Option<bool>,
+    pub(super) protected: Option<bool>,
     #[arg(long)]
-    key_file: Option<PathBuf>,
+    pub(super) key_file: Option<PathBuf>,
     #[arg(long)]
-    cert_file: Option<PathBuf>,
+    pub(super) cert_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
 pub(crate) struct SetDefaultArgs {
-    name: String,
+    pub(super) name: String,
     #[arg(long)]
-    proposal_base: Option<String>,
+    pub(super) proposal_base: Option<String>,
     #[arg(long)]
-    key_file: Option<PathBuf>,
+    pub(super) key_file: Option<PathBuf>,
     #[arg(long)]
-    cert_file: Option<PathBuf>,
+    pub(super) cert_file: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -118,103 +118,103 @@ pub(crate) enum Action {
 #[derive(Args)]
 pub(crate) struct Integrate {
     /// Source track or proposal:<slug>
-    from: String,
+    pub(super) from: String,
     /// Destination track
-    to: String,
+    pub(super) to: String,
     /// Optional explicit signing key for the integrating principal
     #[arg(long)]
-    key_file: Option<PathBuf>,
+    pub(super) key_file: Option<PathBuf>,
     /// Optional short-lived certificate for the integrating principal
     #[arg(long)]
-    cert_file: Option<PathBuf>,
+    pub(super) cert_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
 pub(crate) struct RevisionArgs {
-    slug: String,
+    pub(super) slug: String,
     #[arg(long)]
-    expected_revision: u64,
+    pub(super) expected_revision: u64,
     #[arg(long)]
-    key_file: Option<PathBuf>,
+    pub(super) key_file: Option<PathBuf>,
     #[arg(long)]
-    cert_file: Option<PathBuf>,
+    pub(super) cert_file: Option<PathBuf>,
 }
 
 #[derive(Args)]
 pub(crate) struct ReviseArgs {
     #[command(flatten)]
-    target: RevisionArgs,
+    pub(super) target: RevisionArgs,
     #[arg(long)]
-    base: Option<String>,
+    pub(super) base: Option<String>,
     #[arg(long)]
-    goal: Option<String>,
-    patches: Vec<String>,
+    pub(super) goal: Option<String>,
+    pub(super) patches: Vec<String>,
 }
 
 #[derive(Args)]
 pub(crate) struct ReviewArgs {
     #[command(flatten)]
-    target: RevisionArgs,
+    pub(super) target: RevisionArgs,
     #[arg(long)]
-    instructions: String,
+    pub(super) instructions: String,
 }
 
 #[derive(Args)]
 pub(crate) struct InspectArgs {
-    slug: String,
+    pub(super) slug: String,
     #[arg(long, default_value_t = 0)]
-    after: u64,
+    pub(super) after: u64,
     #[arg(long)]
-    diff_revision: Option<u64>,
+    pub(super) diff_revision: Option<u64>,
 }
 
 #[derive(Args)]
 pub(crate) struct Export {
-    slug: String,
+    pub(super) slug: String,
     #[arg(long)]
-    out: PathBuf,
+    pub(super) out: PathBuf,
 }
 
 #[derive(Args)]
 pub(crate) struct Import {
-    file: PathBuf,
+    pub(super) file: PathBuf,
     #[arg(long)]
-    target: String,
+    pub(super) target: String,
 }
 
 #[derive(Args)]
 pub(crate) struct Staged {
-    bundle: String,
+    pub(super) bundle: String,
     #[arg(long)]
-    target: String,
+    pub(super) target: String,
 }
 
 #[derive(Args)]
 pub(crate) struct Selection {
     #[command(flatten)]
-    staged: Staged,
+    pub(super) staged: Staged,
     #[arg(long = "patch")]
-    patches: Vec<String>,
+    pub(super) patches: Vec<String>,
 }
 
 #[derive(Args)]
 pub(crate) struct Admit {
     #[command(flatten)]
-    selection: Selection,
+    pub(super) selection: Selection,
     #[arg(long)]
-    expected_revision: Option<u64>,
+    pub(super) expected_revision: Option<u64>,
 }
 
 #[derive(Args)]
 pub(crate) struct Submit {
-    slug: String,
+    pub(super) slug: String,
     /// Configured remote name or hosted URL ending in /v1/repos/ORG/REPO
     #[arg(long)]
-    to: String,
+    pub(super) to: String,
     #[arg(long)]
-    target: String,
+    pub(super) target: String,
     #[command(flatten)]
-    auth: crate::bridge::RemoteAuthArgs,
+    pub(super) auth: crate::bridge::RemoteAuthArgs,
 }
 
 impl Proposal {

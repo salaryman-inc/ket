@@ -5,21 +5,40 @@
 
 use super::legacy::transition_legacy_daemon;
 use super::mcp_scope::{
-    bind_and_validate_dry_check, bind_and_validate_mcp_caller, enforce_check_edit_scope,
-    enforce_mcp_tool_scope_on_workspace, refine_mcp_operation_policy_with_workspace,
+    bind_and_validate_dry_check, bind_and_validate_mcp_caller,
+    bind_and_validate_mcp_resource_caller, enforce_check_edit_scope,
+    enforce_mcp_resource_scope_on_workspace, enforce_mcp_tool_scope_on_workspace,
+    filter_and_redact_event_for_caller, refine_mcp_operation_policy_with_workspace,
+    refine_mcp_resource_policy_with_workspace,
 };
 use super::operations::{
     classify_service_operation, operation_records_receipt, DryCheckRequest, LandSubmitRequest,
-    McpToolCallRequest, RegisterStoreResponse, SubscribeRequest, SubscribeResponse,
-    OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
-    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_SPAWN, OP_LENS_SYNC_WORKTREE,
-    OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_REMOTE_SYNC, OP_SUBSCRIPTION_SUBSCRIBE,
-    OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_STATUS,
+    McpToolCallRequest, RegisterStoreResponse, SubscribeRequest, SubscribeResponse, OP_GOAL_POLICY,
+    OP_LENS_CLOSE, OP_LENS_INSPECT, OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH,
+    OP_LENS_LAND_PREPARE, OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LIST, OP_LENS_OPEN,
+    OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
+    OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
+    OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
+    OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
+    OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY, OP_WORKSPACE_LOG,
+    OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES, OP_WORKSPACE_STATUS,
+};
+use super::parity::{
+    execute_checkout, execute_deps, execute_goal_policy, execute_goals_query, execute_inventory,
+    execute_lens_close, execute_lens_inspect, execute_lens_list, execute_lens_open,
+    execute_lens_refresh_after_resolve, execute_lens_switch_goal, execute_log, execute_metrics,
+    execute_plan_state, execute_proposal_bundle, execute_range_diff, execute_remotes,
+    execute_revert_prepare, execute_superposition_inspect, GoalPolicyRequest, GoalsQueryRequest,
+    InventoryRequest, LensCloseRequest, LensInspectRequest, LensOpenRequest,
+    LensRefreshAfterResolveRequest, LensSwitchGoalRequest, ProposalBundleRequest,
+    RangeDiffRequest, RevertPrepareRequest, SuperpositionInspectRequest, WorkspaceCheckoutRequest,
+    WorkspaceDepsRequest, WorkspaceLogRequest, WorkspacePlanStateRequest, WorkspaceRemotesRequest,
 };
 use crate::server::{
-    handle_json_rpc, CallbackRemoteSyncSigner, DaemonLensSpawnRequest, DaemonLensSpawnResponse,
-    DaemonRemoteSyncRequest, DaemonRemoteSyncResponse, DaemonSyncWorktreeRequest,
-    DaemonSyncWorktreeResponse, DaemonWorkspaceContext, LifecycleClock,
+    changes, handle_json_rpc, resources, CallbackRemoteSyncSigner, DaemonLensSpawnRequest,
+    DaemonLensSpawnResponse, DaemonRemoteSyncRequest, DaemonRemoteSyncResponse,
+    DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse, DaemonWorkspaceContext, EventHub,
+    LifecycleClock, Snapshot,
 };
 use crate::service_ipc::{
     compute_payload_digest_sha512, compute_subscription_scope_digest, plan_bound_cursor_resume,
@@ -55,14 +74,20 @@ use std::sync::{Arc, Mutex};
 struct StoreEventStream {
     stream_epoch: String,
     buffer: EventReplayBuffer<Value>,
+    event_hub: EventHub,
+    last_snapshot: Option<Snapshot>,
 }
 
 impl StoreEventStream {
-    fn new(capacity: usize) -> Self {
-        let stream_epoch = random_hex(8).unwrap_or_else(|_| "0000000000000000".to_owned());
+    fn new(workspace_id: &str, capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let event_hub = EventHub::new(workspace_id, cap);
+        let stream_epoch = random_hex(8).unwrap_or_else(|_| event_hub.stream_epoch().to_owned());
         Self {
             stream_epoch,
-            buffer: EventReplayBuffer::new(capacity.max(1)),
+            buffer: EventReplayBuffer::new(cap),
+            event_hub,
+            last_snapshot: None,
         }
     }
 }
@@ -340,7 +365,7 @@ impl UserServiceHandler {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stream = streams
             .entry(store_key)
-            .or_insert_with(|| StoreEventStream::new(self.event_replay_capacity));
+            .or_insert_with(|| StoreEventStream::new(&store.workspace_id, self.event_replay_capacity));
         let ws_id = store.workspace_id.clone();
         let event_type = event_type.to_owned();
         let now = self.clock.now_unix_secs();
@@ -363,12 +388,66 @@ impl UserServiceHandler {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stream = streams
             .entry(store_key)
-            .or_insert_with(|| StoreEventStream::new(self.event_replay_capacity));
+            .or_insert_with(|| StoreEventStream::new(&store.workspace_id, self.event_replay_capacity));
         (
             stream.stream_epoch.clone(),
             stream.buffer.earliest_available_seq(),
             stream.buffer.latest_seq(),
         )
+    }
+
+    fn execute_resource_rpc_with_stream(
+        &self,
+        store: &CanonicalStoreIdentity,
+        ws: &mut KetWorkspaceServer,
+        rpc_req: &Value,
+    ) -> WorkspaceResult<Value> {
+        let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
+        let snapshot = Snapshot::capture(ws).map_err(WorkspaceError::from_legacy_message)?;
+        let store_key = CanonicalStoreId::local(store.canonical_store_root.clone()).as_key();
+        let mut streams = self
+            .store_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stream = streams
+            .entry(store_key)
+            .or_insert_with(|| StoreEventStream::new(&store.workspace_id, self.event_replay_capacity));
+        if let Some(ref prev) = stream.last_snapshot {
+            if prev.revision != snapshot.revision {
+                snapshot.changes(prev, &stream.event_hub);
+            }
+        }
+        let mut subs = resources::Subscriptions::new();
+        let resp = resources::rpc(&snapshot, Some(&stream.event_hub), rpc_req, &mut subs);
+        stream.last_snapshot = Some(snapshot);
+        Ok(resp)
+    }
+
+    fn execute_changes_with_stream(
+        &self,
+        store: &CanonicalStoreIdentity,
+        ws: &mut KetWorkspaceServer,
+        args: &Value,
+    ) -> WorkspaceResult<Value> {
+        let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
+        let snapshot = Snapshot::capture(ws).map_err(WorkspaceError::from_legacy_message)?;
+        let store_key = CanonicalStoreId::local(store.canonical_store_root.clone()).as_key();
+        let mut streams = self
+            .store_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stream = streams
+            .entry(store_key)
+            .or_insert_with(|| StoreEventStream::new(&store.workspace_id, self.event_replay_capacity));
+        if let Some(ref prev) = stream.last_snapshot {
+            if prev.revision != snapshot.revision {
+                snapshot.changes(prev, &stream.event_hub);
+            }
+        }
+        let resp = changes::execute_changes(&snapshot, &stream.event_hub, args)
+            .map_err(WorkspaceError::from_legacy_message)?;
+        stream.last_snapshot = Some(snapshot);
+        Ok(resp)
     }
 
     fn receipt_store(store: &CanonicalStoreIdentity) -> DurableReceiptStore {
@@ -561,19 +640,37 @@ impl UserServiceHandler {
                         )));
                     }
                 }
-                let outcome = ws
-                    .land_signed_lens_with_options(req.patch, req.cert.as_ref(), req.fresh)
-                    .map_err(WorkspaceError::from_legacy_message)?;
-                let receipt_status = receipt_status_from_lens_outcome(&outcome, ws);
-                let val = serde_json::to_value(&outcome)
-                    .map_err(|e| WorkspaceError::general(format!("Encode land outcome: {e}")))?;
-                let event = json!({
-                    "operation": OP_LENS_LAND_SUBMIT,
-                    "frontier": ws.repo.frontier_id(),
-                    "requestId": request.request_id,
-                    "actorId": verified_actor,
-                });
-                Ok((val, Some(receipt_status), Some(event)))
+        let (affected_modules, affected_nodes) =
+            extract_patch_scope_metadata(ws, &req.patch);
+        let goal_id = req.patch.goal_id.clone();
+        let track = req
+            .patch
+            .authorization
+            .as_ref()
+            .map(|a| a.target_track.clone());
+        let outcome = ws
+            .land_signed_lens_with_options(req.patch, req.cert.as_ref(), req.fresh)
+            .map_err(WorkspaceError::from_legacy_message)?;
+        let receipt_status = receipt_status_from_lens_outcome(&outcome, ws);
+        let val = serde_json::to_value(&outcome)
+            .map_err(|e| WorkspaceError::general(format!("Encode land outcome: {e}")))?;
+        let event_kind = if matches!(outcome, LensPatchOutcome::Superposition { .. }) {
+            "superposition.opened"
+        } else {
+            "frontier.advanced"
+        };
+        let event = json!({
+            "operation": OP_LENS_LAND_SUBMIT,
+            "eventKind": event_kind,
+            "frontier": ws.repo.frontier_id(),
+            "requestId": request.request_id,
+            "actorId": verified_actor,
+            "goalId": goal_id,
+            "affectedModules": affected_modules,
+            "affectedNodes": affected_nodes,
+            "affectedTracks": track.into_iter().collect::<Vec<_>>(),
+        });
+        Ok((val, Some(receipt_status), Some(event)))
             }
             OP_LENS_LAND_RECONCILE => {
                 let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
@@ -848,20 +945,25 @@ impl UserServiceHandler {
                     &req.arguments,
                 )?;
                 if ctx.operation_policy.mutates_state {
-                    inject_operation_id(&mut req.arguments, &request.request_id);
+                    inject_operation_id(&req.name, &mut req.arguments, &request.request_id);
                 }
-                let out = ws
-                    .call_tool(&req.name, &req.arguments)
-                    .map_err(WorkspaceError::from_legacy_message)?;
+                let out = if req.name == "ket_changes" {
+                    self.execute_changes_with_stream(&ctx.store, ws, &req.arguments)?
+                } else {
+                    ws.call_tool(&req.name, &req.arguments)
+                        .map_err(WorkspaceError::from_legacy_message)?
+                };
                 let (receipt_status, event) = if ctx.operation_policy.mutates_state {
                     let status = receipt_status_from_tool_payload(&out, ws);
-                    let ev = json!({
-                        "operation": OP_MCP_TOOL_CALL,
-                        "tool": req.name,
-                        "frontier": ws.repo.frontier_id(),
-                        "requestId": request.request_id,
-                        "actorId": verified_actor,
-                    });
+                    let ev = build_mcp_tool_event(
+                        ws,
+                        OP_MCP_TOOL_CALL,
+                        &req.name,
+                        &req.arguments,
+                        &out,
+                        &request.request_id,
+                        verified_actor,
+                    );
                     (Some(status), Some(ev))
                 } else {
                     (None, None)
@@ -870,7 +972,41 @@ impl UserServiceHandler {
             }
             OP_MCP_RPC => {
                 let mut rpc_req = request.payload.clone();
-                if rpc_req.get("method").and_then(Value::as_str) == Some("tools/call") {
+                let method = rpc_req
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if method.starts_with("resources/") {
+                    if matches!(method.as_str(), "resources/read" | "resources/subscribe") {
+                        let params = rpc_req
+                            .as_object_mut()
+                            .ok_or_else(|| {
+                                WorkspaceError::invalid_invocation(
+                                    "mcp.rpc payload must be a JSON object",
+                                )
+                            })?
+                            .entry("params".to_owned())
+                            .or_insert_with(|| json!({}));
+                        bind_and_validate_mcp_resource_caller(
+                            &method,
+                            params,
+                            &ctx.verified_caller,
+                        )?;
+                        enforce_mcp_resource_scope_on_workspace(
+                            ws,
+                            &ctx.verified_caller,
+                            &method,
+                            params,
+                        )?;
+                    }
+                    let rpc_resp =
+                        self.execute_resource_rpc_with_stream(&ctx.store, ws, &rpc_req)?;
+                    return Ok((rpc_resp, None, None));
+                }
+                let mut called_tool_name: Option<String> = None;
+                let mut called_tool_args: Value = Value::Null;
+                if method == "tools/call" {
                     let params = rpc_req
                         .get_mut("params")
                         .and_then(Value::as_object_mut)
@@ -900,12 +1036,21 @@ impl UserServiceHandler {
                         args_val,
                     )?;
                     if ctx.operation_policy.mutates_state {
-                        inject_operation_id(args_val, &request.request_id);
+                        inject_operation_id(&tool_name, args_val, &request.request_id);
                     }
+                    called_tool_args = args_val.clone();
+                    called_tool_name = Some(tool_name);
                 }
                 let tools = ws.get_tool_definitions();
-                let rpc_resp =
-                    handle_json_rpc(&rpc_req, &tools, |name, args| ws.call_tool(name, args));
+                let rpc_resp = if called_tool_name.as_deref() == Some("ket_changes") {
+                    let store = &ctx.store;
+                    handle_json_rpc(&rpc_req, &tools, |_, args| {
+                        self.execute_changes_with_stream(store, ws, args)
+                            .map_err(|e| e.to_string())
+                    })
+                } else {
+                    handle_json_rpc(&rpc_req, &tools, |name, args| ws.call_tool(name, args))
+                };
                 let (receipt_status, event) = if ctx.operation_policy.mutates_state {
                     let inner_payload = rpc_resp
                         .pointer("/result/content/0/text")
@@ -925,18 +1070,254 @@ impl UserServiceHandler {
                     } else {
                         receipt_status_from_tool_payload(&inner_payload, ws)
                     };
-                    let ev = json!({
-                        "operation": OP_MCP_RPC,
-                        "method": rpc_req.get("method").and_then(Value::as_str).unwrap_or_default(),
-                        "frontier": ws.repo.frontier_id(),
-                        "requestId": request.request_id,
-                        "actorId": verified_actor,
-                    });
+                    let ev = build_mcp_tool_event(
+                        ws,
+                        OP_MCP_RPC,
+                        called_tool_name.as_deref().unwrap_or(&method),
+                        &called_tool_args,
+                        &inner_payload,
+                        &request.request_id,
+                        verified_actor,
+                    );
                     (Some(status), Some(ev))
                 } else {
                     (None, None)
                 };
                 Ok((rpc_resp, receipt_status, event))
+            }
+            OP_LENS_INSPECT => {
+                let req: LensInspectRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid lens.inspect request: {e}"
+                        ))
+                    })?;
+                let val = execute_lens_inspect(ws, &ctx.verified_caller, &req)?;
+                Ok((val, None, None))
+            }
+            OP_RANGE_DIFF => {
+                let req: RangeDiffRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.range_diff request: {e}"
+                        ))
+                    })?;
+                let val = execute_range_diff(ws, &ctx.verified_caller, &req)?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_INVENTORY => {
+                let req: InventoryRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.inventory request: {e}"
+                        ))
+                    })?;
+                let val = execute_inventory(ws, &ctx.verified_caller, &req)?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_LOG => {
+                let req: WorkspaceLogRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.log request: {e}"
+                        ))
+                    })?;
+                let val = execute_log(ws, &req)?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_CHECKOUT => {
+                let req: WorkspaceCheckoutRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.checkout request: {e}"
+                        ))
+                    })?;
+                let val = execute_checkout(ws, &req)?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_METRICS => {
+                let val = execute_metrics(ws)?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_GOALS => {
+                let req: GoalsQueryRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.goals request: {e}"
+                        ))
+                    })?;
+                let val = execute_goals_query(ws, &req)?;
+                Ok((val, None, None))
+            }
+            OP_GOAL_POLICY => {
+                let req: GoalPolicyRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid goal.policy request: {e}"
+                        ))
+                    })?;
+                let val = execute_goal_policy(ws, &req)?;
+                let frontier = ws.repo.frontier_id();
+                let status = MutationReceiptStatus::Committed {
+                    patch_id: None,
+                    frontier: frontier.clone(),
+                    log_index: None,
+                    patch_digest_sha512: None,
+                };
+                let ev = json!({
+                    "operation": OP_GOAL_POLICY,
+                    "eventKind": "goal.updated",
+                    "frontier": frontier,
+                });
+                Ok((val, Some(status), Some(ev)))
+            }
+            OP_LENS_SWITCH_GOAL => {
+                let req: LensSwitchGoalRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid lens.switch_goal request: {e}"
+                        ))
+                    })?;
+                let val = execute_lens_switch_goal(ws, &req)?;
+                Ok((val, None, None))
+            }
+            OP_LENS_OPEN => {
+                let req: LensOpenRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid lens.open request: {e}"
+                        ))
+                    })?;
+                let val = execute_lens_open(ws, &req)?;
+                Ok((val, None, None))
+            }
+            OP_LENS_LIST => {
+                let val = execute_lens_list(ws)?;
+                Ok((val, None, None))
+            }
+            OP_LENS_CLOSE => {
+                let req: LensCloseRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid lens.close request: {e}"
+                        ))
+                    })?;
+                let val = execute_lens_close(ws, &req)?;
+                if req.dry_run {
+                    Ok((val, None, None))
+                } else {
+                    let frontier = ws.repo.frontier_id();
+                    let status = MutationReceiptStatus::Committed {
+                        patch_id: None,
+                        frontier: frontier.clone(),
+                        log_index: None,
+                        patch_digest_sha512: None,
+                    };
+                    let ev = json!({
+                        "operation": OP_LENS_CLOSE,
+                        "eventKind": if req.revoke { "security.access_changed" } else { "lens.closed" },
+                        "isGlobalReset": req.revoke,
+                        "frontier": frontier,
+                    });
+                    Ok((val, Some(status), Some(ev)))
+                }
+            }
+            OP_SUPERPOSITION_INSPECT => {
+                let req: SuperpositionInspectRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid superposition.inspect request: {e}"
+                        ))
+                    })?;
+                let val = execute_superposition_inspect(ws, &ctx.verified_caller, &req)?;
+                Ok((val, None, None))
+            }
+            OP_LENS_REFRESH_AFTER_RESOLVE => {
+                let req: LensRefreshAfterResolveRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid lens.refresh_after_resolve request: {e}"
+                        ))
+                    })?;
+                let val = execute_lens_refresh_after_resolve(ws, &req)?;
+                Ok((val, None, None))
+            }
+            OP_REVERT_PREPARE => {
+                let req: RevertPrepareRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.revert.prepare request: {e}"
+                        ))
+                    })?;
+                let val = execute_revert_prepare(ws, &ctx.verified_caller, &req)?;
+                Ok((val, None, None))
+            }
+            OP_PROPOSAL_BUNDLE => {
+                let req: ProposalBundleRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid proposal.bundle request: {e}"
+                        ))
+                    })?;
+                let val = execute_proposal_bundle(ws, &req)?;
+                if ctx.operation_policy.mutates_state {
+                    let frontier = ws.repo.frontier_id();
+                    let status = MutationReceiptStatus::Committed {
+                        patch_id: None,
+                        frontier: frontier.clone(),
+                        log_index: None,
+                        patch_digest_sha512: None,
+                    };
+                    let ev = json!({
+                        "operation": OP_PROPOSAL_BUNDLE,
+                        "eventKind": "proposal.updated",
+                        "frontier": frontier,
+                    });
+                    Ok((val, Some(status), Some(ev)))
+                } else {
+                    Ok((val, None, None))
+                }
+            }
+            OP_WORKSPACE_DEPS => {
+                let req: WorkspaceDepsRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.deps request: {e}"
+                        ))
+                    })?;
+                let val = execute_deps(ws, &req)?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_REMOTES => {
+                let req: WorkspaceRemotesRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.remotes request: {e}"
+                        ))
+                    })?;
+                let val = execute_remotes(ws, &req)?;
+                if ctx.operation_policy.mutates_state {
+                    let frontier = ws.repo.frontier_id();
+                    let status = MutationReceiptStatus::Committed {
+                        patch_id: None,
+                        frontier,
+                        log_index: None,
+                        patch_digest_sha512: None,
+                    };
+                    Ok((val, Some(status), None))
+                } else {
+                    Ok((val, None, None))
+                }
+            }
+            OP_WORKSPACE_PLAN_STATE => {
+                let req: WorkspacePlanStateRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.plan_state request: {e}"
+                        ))
+                    })?;
+                let val = execute_plan_state(ws, &req)?;
+                Ok((val, None, None))
             }
             OP_SUBSCRIPTION_SUBSCRIBE => {
                 let _lock = ws.lock_current().map_err(WorkspaceError::from_legacy_message)?;
@@ -1027,6 +1408,16 @@ impl ServiceIpcHandler for UserServiceHandler {
             }
             _ => None,
         };
+        let mcp_resource_req = if request.operation == OP_MCP_RPC {
+            request
+                .payload
+                .get("method")
+                .and_then(Value::as_str)
+                .filter(|m| matches!(*m, "resources/read" | "resources/subscribe"))
+                .map(|m| (m, request.payload.get("params").unwrap_or(&Value::Null)))
+        } else {
+            None
+        };
         if let Some((tool, args)) = mcp_tool_and_args {
             let leased =
                 self.acquire_store_lease(store, LeaseKind::ReadSession, "classify-op", false)?;
@@ -1035,6 +1426,18 @@ impl ServiceIpcHandler for UserServiceHandler {
                 .with_workspace(|ws| {
                     let _lock = ws.lock_current()?;
                     refine_mcp_operation_policy_with_workspace(ws, tool, args, &mut policy);
+                    Ok(())
+                })
+                .map_err(WorkspaceError::from_legacy_message)?;
+            leased.runtime().refresh_scope(leased.scope());
+        } else if let Some((method, params)) = mcp_resource_req {
+            let leased =
+                self.acquire_store_lease(store, LeaseKind::ReadSession, "classify-op", false)?;
+            leased
+                .runtime()
+                .with_workspace(|ws| {
+                    let _lock = ws.lock_current()?;
+                    refine_mcp_resource_policy_with_workspace(ws, method, params, &mut policy);
                     Ok(())
                 })
                 .map_err(WorkspaceError::from_legacy_message)?;
@@ -1143,11 +1546,11 @@ impl ServiceIpcHandler for UserServiceHandler {
                 receipt,
                 from_commit_journal,
             } => {
-                return Ok(reconciled_replay_response(
+                return reconciled_replay_response(
                     &request.operation,
                     &receipt,
                     from_commit_journal,
-                ));
+                );
             }
             BeginMutationDecision::AlreadyInFlight { .. } => {
                 return Err(WorkspaceError::conflict(format!(
@@ -1301,7 +1704,7 @@ impl ServiceIpcHandler for UserServiceHandler {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stream = streams
             .entry(store_key)
-            .or_insert_with(|| StoreEventStream::new(self.event_replay_capacity));
+            .or_insert_with(|| StoreEventStream::new(&ctx.store.workspace_id, self.event_replay_capacity));
 
         let resume_ctx = CursorResumeContext {
             mac_key: cursor_mac_key,
@@ -1318,9 +1721,19 @@ impl ServiceIpcHandler for UserServiceHandler {
                 events,
                 next_cursor,
             } => {
+                let filtered_events: Vec<Value> = events
+                    .into_iter()
+                    .filter_map(|ev| {
+                        filter_and_redact_event_for_caller(
+                            &ev,
+                            &ctx.verified_caller,
+                            request.module_filter.as_deref(),
+                        )
+                    })
+                    .collect();
                 let next_cursor_token = next_cursor.encode_token()?;
                 Ok(ResumeSubscriptionResponse::Replay {
-                    events,
+                    events: filtered_events,
                     next_cursor_token,
                     next_cursor,
                 })
@@ -1412,14 +1825,29 @@ fn preflight_mutating_request_scope(
     }
 }
 
-fn inject_operation_id(args: &mut Value, request_id: &str) {
+fn inject_operation_id(tool: &str, args: &mut Value, request_id: &str) {
+    if !matches!(
+        tool,
+        "ket_edit" | "ket_land" | "ket_resolve" | "ket_resolve_superposition"
+    ) {
+        return;
+    }
     let Some(obj) = args.as_object_mut() else {
         return;
     };
-    let meta = obj.entry("metadata").or_insert_with(|| json!({}));
-    if let Some(map) = meta.as_object_mut() {
-        map.entry(OPERATION_ID_METADATA_KEY.to_owned())
-            .or_insert_with(|| json!(request_id));
+    if obj
+        .get("clientSignature")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return;
+    }
+    if obj
+        .get("operationId")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        obj.insert("operationId".to_owned(), json!(request_id));
     }
 }
 
@@ -1549,30 +1977,291 @@ fn reconciled_replay_response(
     operation: &str,
     receipt: &MutationReceipt,
     from_commit_journal: bool,
-) -> Value {
+) -> WorkspaceResult<Value> {
     if let Some(ref outcome) = receipt.outcome_json {
-        return outcome.clone();
+        return Ok(outcome.clone());
     }
     if operation == OP_LENS_LAND_SUBMIT {
-        if let MutationReceiptStatus::Committed {
-            patch_id: Some(ref pid),
-            ref frontier,
-            ..
-        } = receipt.status
-        {
-            return serde_json::to_value(LensPatchOutcome::Landed {
-                patch_id: pid.clone(),
-                frontier: frontier.clone(),
-            })
-            .unwrap_or_else(|_| json!({ "ok": true }));
+        match &receipt.status {
+            MutationReceiptStatus::Committed {
+                patch_id: Some(pid),
+                frontier,
+                ..
+            } => {
+                return serde_json::to_value(LensPatchOutcome::Landed {
+                    patch_id: pid.clone(),
+                    frontier: frontier.clone(),
+                })
+                .map_err(|e| WorkspaceError::general(format!("Encode reconciled land: {e}")));
+            }
+            MutationReceiptStatus::Superposition {
+                patch_id, frontier, ..
+            } => {
+                return serde_json::to_value(LensPatchOutcome::Superposition {
+                    patch_id: patch_id.clone(),
+                    frontier: frontier.clone(),
+                    superpositions: Vec::new(),
+                })
+                .map_err(|e| {
+                    WorkspaceError::general(format!("Encode reconciled superposition: {e}"))
+                });
+            }
+            MutationReceiptStatus::Quarantined {
+                patch_id,
+                reason,
+                frontier,
+            } => {
+                return serde_json::to_value(LensPatchOutcome::VerificationFailed {
+                    patch_id: patch_id.clone(),
+                    frontier: frontier.clone(),
+                    type_errors: Vec::new(),
+                    witness_results: Vec::new(),
+                    detail: Some(reason.clone()),
+                })
+                .map_err(|e| {
+                    WorkspaceError::general(format!("Encode reconciled quarantine: {e}"))
+                });
+            }
+            MutationReceiptStatus::Queued { patch_id, frontier } => {
+                return Err(WorkspaceError::stale_state(format!(
+                    "Reconciled lens.land.submit (operationId={}) was queued as patch '{}' at {} without landing",
+                    receipt.request_id, patch_id, frontier
+                ))
+                .with_details(json!({
+                    "operationId": receipt.request_id,
+                    "patchId": patch_id,
+                    "frontier": frontier,
+                    "status": "queued",
+                })));
+            }
+            MutationReceiptStatus::Failed {
+                error_code,
+                message,
+                retryable,
+            } => {
+                return Err(WorkspaceError::new(*error_code, message.clone()).with_details(json!({
+                    "operationId": receipt.request_id,
+                    "reconciled": true,
+                    "retryable": retryable,
+                })));
+            }
+            MutationReceiptStatus::Committed { patch_id: None, .. }
+            | MutationReceiptStatus::InFlight => {
+                return Err(WorkspaceError::stale_state(format!(
+                    "Uncertain outcome for operation '{}': receipt lacks committed patch outcome",
+                    receipt.request_id
+                ))
+                .with_details(json!({
+                    "operationId": receipt.request_id,
+                    "status": receipt.status,
+                })));
+            }
         }
     }
+    match &receipt.status {
+        MutationReceiptStatus::Committed {
+            patch_id,
+            frontier,
+            log_index,
+            patch_digest_sha512,
+        } => Ok(json!({
+            "ok": true,
+            "reconciled": true,
+            "fromCommitJournal": from_commit_journal,
+            "operationId": receipt.request_id,
+            "requestId": receipt.request_id,
+            "patchId": patch_id,
+            "frontier": frontier,
+            "logIndex": log_index,
+            "patchDigestSha512": patch_digest_sha512,
+            "status": receipt.status,
+        })),
+        MutationReceiptStatus::Superposition {
+            patch_id,
+            node_id,
+            frontier,
+        } => Ok(json!({
+            "ok": false,
+            "reconciled": true,
+            "fromCommitJournal": from_commit_journal,
+            "operationId": receipt.request_id,
+            "requestId": receipt.request_id,
+            "status": "superposition",
+            "patchId": patch_id,
+            "nodeId": node_id,
+            "frontier": frontier,
+            "reason": format!(
+                "Operation '{}' landed in a superposition on node '{}' at {}",
+                receipt.request_id, node_id, frontier
+            ),
+        })),
+        MutationReceiptStatus::Queued { patch_id, frontier } => Ok(json!({
+            "ok": false,
+            "queued": true,
+            "reconciled": true,
+            "fromCommitJournal": from_commit_journal,
+            "operationId": receipt.request_id,
+            "requestId": receipt.request_id,
+            "status": "queued",
+            "patchId": patch_id,
+            "frontier": frontier,
+            "reason": format!(
+                "Operation '{}' was queued as patch '{}' at {} without proven commit",
+                receipt.request_id, patch_id, frontier
+            ),
+        })),
+        MutationReceiptStatus::Quarantined {
+            patch_id,
+            reason,
+            frontier,
+        } => Ok(json!({
+            "ok": false,
+            "reconciled": true,
+            "fromCommitJournal": from_commit_journal,
+            "operationId": receipt.request_id,
+            "requestId": receipt.request_id,
+            "status": "quarantined",
+            "patchId": patch_id,
+            "frontier": frontier,
+            "reason": reason,
+        })),
+        MutationReceiptStatus::Failed {
+            error_code,
+            message,
+            retryable,
+        } => Err(WorkspaceError::new(*error_code, message.clone()).with_details(json!({
+            "operationId": receipt.request_id,
+            "reconciled": true,
+            "retryable": retryable,
+        }))),
+        MutationReceiptStatus::InFlight => Err(WorkspaceError::stale_state(format!(
+            "Uncertain outcome for operation '{}': mutation is still in flight",
+            receipt.request_id
+        ))
+        .with_details(json!({
+            "operationId": receipt.request_id,
+            "status": receipt.status,
+        }))),
+    }
+}
+
+fn extract_patch_scope_metadata(
+    ws: &KetWorkspaceServer,
+    patch: &ket_core::CausalPatch,
+) -> (Vec<String>, Vec<String>) {
+    let mut modules = std::collections::BTreeSet::new();
+    let mut nodes = std::collections::BTreeSet::new();
+    for op in &patch.mutates {
+        match op {
+            ket_core::GraphOp::AddNode { node } => {
+                modules.insert(node.module.to_string());
+                nodes.insert(node.id.clone());
+            }
+            ket_core::GraphOp::MoveNode {
+                node_id,
+                target_module,
+                ..
+            } => {
+                modules.insert(target_module.clone());
+                if let Some(existing) = ws.repo.graph.get_node(node_id) {
+                    modules.insert(existing.module.to_string());
+                }
+                nodes.insert(node_id.clone());
+            }
+            other => {
+                let nid = other.target_node_id();
+                if let Some(existing) = ws.repo.graph.get_node(nid) {
+                    modules.insert(existing.module.to_string());
+                }
+                nodes.insert(nid.to_owned());
+            }
+        }
+    }
+    (modules.into_iter().collect(), nodes.into_iter().collect())
+}
+
+fn build_mcp_tool_event(
+    ws: &KetWorkspaceServer,
+    operation: &str,
+    tool: &str,
+    args: &Value,
+    result: &Value,
+    request_id: &str,
+    verified_actor: &str,
+) -> Value {
+    let mut modules = std::collections::BTreeSet::new();
+    let mut nodes = std::collections::BTreeSet::new();
+    let mut tracks = std::collections::BTreeSet::new();
+
+    let mut collect_target = |obj: &Value| {
+        if let Some(m) = obj.get("module").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            modules.insert(m.to_owned());
+        }
+        if let Some(f) = obj.get("file").and_then(Value::as_str) {
+            if let Some(m) = super::operations::infer_module_from_file_path(f) {
+                modules.insert(m);
+            }
+        }
+        for key in ["nodeId", "symbol"] {
+            if let Some(raw) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Some(resolved) = ws.resolve_symbol_alias(raw) {
+                    if let Some(node) = ws.repo.graph.get_node(&resolved) {
+                        modules.insert(node.module.to_string());
+                        nodes.insert(node.id.clone());
+                        continue;
+                    }
+                }
+                if let Some((m, _)) = raw.split_once("::") {
+                    modules.insert(m.to_owned());
+                }
+                nodes.insert(raw.to_owned());
+            }
+        }
+        for key in ["targetTrack", "track", "baseTrack", "toTrack"] {
+            if let Some(t) = obj.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                tracks.insert(t.to_owned());
+            }
+        }
+    };
+
+    collect_target(args);
+    if let Some(changes) = args.get("changes").and_then(Value::as_array) {
+        for item in changes {
+            collect_target(item);
+        }
+    }
+
+    let is_global_reset = matches!(tool, "ket_excise_actor" | "ket_security_response");
+    let event_kind = if is_global_reset {
+        if tool == "ket_excise_actor" {
+            "security.excision"
+        } else {
+            "security.access_changed"
+        }
+    } else if result.get("status").and_then(Value::as_str) == Some("superposition") {
+        "superposition.opened"
+    } else if tool.starts_with("ket_proposal_") {
+        "proposal.updated"
+    } else if tool.starts_with("ket_track_") || tool == "ket_integrate" {
+        "tracks"
+    } else if tool.starts_with("ket_goal_") {
+        "goal.updated"
+    } else {
+        "frontier.advanced"
+    };
+
     json!({
-        "ok": true,
-        "reconciled": true,
-        "fromCommitJournal": from_commit_journal,
-        "requestId": receipt.request_id,
-        "status": receipt.status,
+        "operation": operation,
+        "tool": tool,
+        "eventKind": event_kind,
+        "isGlobalReset": is_global_reset,
+        "frontier": ws.repo.frontier_id(),
+        "requestId": request_id,
+        "actorId": verified_actor,
+        "goalId": args.get("goalId").cloned().unwrap_or(Value::Null),
+        "affectedModules": modules.into_iter().collect::<Vec<_>>(),
+        "affectedNodes": nodes.into_iter().collect::<Vec<_>>(),
+        "affectedTracks": tracks.into_iter().collect::<Vec<_>>(),
     })
 }
 

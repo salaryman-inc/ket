@@ -2047,6 +2047,11 @@ impl SemanticGraph {
         self.nodes.merkle_root_hex()
     }
 
+    /// Build a bounded `O(log_16 N)` cryptographic Merkle inclusion proof for `node_id`.
+    pub fn prove_node_inclusion(&self, node_id: &str) -> Option<crate::merkle::MerkleInclusionProof> {
+        self.nodes.prove_key(node_id)
+    }
+
     /// Insert or replace a node while maintaining persistent module, symbol-name,
     /// and reverse-edge indexes in `O(deg(v) log_16 N)`.
     pub fn upsert_node(&mut self, node: SemanticNode) {

@@ -6,11 +6,22 @@
 use super::operations::{
     CallerSigner, DrainControlRequest, DrainControlResponse, DryCheckRequest, LandSubmitRequest,
     McpToolCallRequest, RegisterStoreRequest, RegisterStoreResponse, ServiceStatusReport,
-    SubscribeRequest, SubscribeResponse, OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH,
-    OP_LENS_LAND_PREPARE, OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_SPAWN,
-    OP_LENS_SYNC_WORKTREE, OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_REMOTE_SYNC,
-    OP_SUBSCRIPTION_SUBSCRIBE, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT,
-    OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_STATUS,
+    SubscribeRequest, SubscribeResponse, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
+    OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
+    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LIST, OP_LENS_OPEN,
+    OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
+    OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
+    OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
+    OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
+    OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY, OP_WORKSPACE_LOG,
+    OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES, OP_WORKSPACE_STATUS,
+};
+use super::parity::{
+    GoalPolicyRequest, GoalsQueryRequest, InventoryRequest, LensCloseRequest, LensInspectRequest,
+    LensOpenRequest, LensRefreshAfterResolveRequest, LensSwitchGoalRequest, ProposalBundleRequest,
+    RangeDiffRequest, RevertPrepareRequest, RevertPrepareResponse, SuperpositionInspectRequest,
+    WorkspaceCheckoutRequest, WorkspaceDepsRequest, WorkspaceLogRequest, WorkspacePlanStateRequest,
+    WorkspaceRemotesRequest,
 };
 use super::runtime::{compute_control_mac, verify_control_mac, ServiceControlDescriptor};
 use crate::server::{
@@ -253,6 +264,21 @@ impl UserServiceClient {
         payload: Value,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<Value> {
+        self.dispatch_operation_with_timeout(store, signer, request_id, operation, payload, clock, None)
+    }
+
+    /// Dispatch a mutually authenticated operation with an optional per-request timeout override.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_operation_with_timeout(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        request_id: Option<String>,
+        operation: &str,
+        payload: Value,
+        clock: &dyn LifecycleClock,
+        timeout: Option<Duration>,
+    ) -> WorkspaceResult<Value> {
         let request_id = match request_id {
             Some(id) => id,
             None => generate_operation_id("svc").map_err(WorkspaceError::general)?,
@@ -263,7 +289,7 @@ impl UserServiceClient {
             request,
             credential,
         };
-        self.ipc.dispatch(&envelope, clock)
+        self.ipc.dispatch_with_timeout(&envelope, clock, timeout)
     }
 
     /// Reconcile an uncertain mutation via `POST /v1/receipts/reconcile` before any retry.
@@ -640,7 +666,279 @@ impl UserServiceClient {
         rpc_request: Value,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<Value> {
-        self.dispatch_operation(store, signer, request_id, OP_MCP_RPC, rpc_request, clock)
+        self.call_mcp_rpc_with_timeout(store, signer, request_id, rpc_request, clock, None)
+    }
+
+    /// Dispatch a JSON-RPC 2.0 MCP request with an optional per-request timeout override.
+    pub fn call_mcp_rpc_with_timeout(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        request_id: Option<String>,
+        rpc_request: Value,
+        clock: &dyn LifecycleClock,
+        timeout: Option<Duration>,
+    ) -> WorkspaceResult<Value> {
+        self.dispatch_operation_with_timeout(
+            store,
+            signer,
+            request_id,
+            OP_MCP_RPC,
+            rpc_request,
+            clock,
+            timeout,
+        )
+    }
+
+    /// Inspect local lens status or local diff (`ket status` / local `ket diff`).
+    pub fn lens_inspect(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &LensInspectRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode lens.inspect: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_LENS_INSPECT, payload, clock)
+    }
+
+    /// Compute range diff between two refs (`ket diff FROM..TO`).
+    pub fn range_diff(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &RangeDiffRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode range_diff: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_RANGE_DIFF, payload, clock)
+    }
+
+    /// Export one page of dependency inventory (`ket inventory`).
+    pub fn inventory(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &InventoryRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode inventory: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_WORKSPACE_INVENTORY, payload, clock)
+    }
+
+    /// Inspect verified signed audit log or one revision (`ket log` / `ket show`).
+    pub fn workspace_log(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WorkspaceLogRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode log: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_WORKSPACE_LOG, payload, clock)
+    }
+
+    /// Inspect or export a frontier, track, or release (`ket checkout`).
+    pub fn workspace_checkout(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WorkspaceCheckoutRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode checkout: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_WORKSPACE_CHECKOUT, payload, clock)
+    }
+
+    /// Fetch workspace telemetry summary (`ket metrics`).
+    pub fn workspace_metrics(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        self.dispatch_operation(store, signer, None, OP_WORKSPACE_METRICS, json!({}), clock)
+    }
+
+    /// Query workspace Goals (`ket goal list` / `ket goal show`).
+    pub fn workspace_goals(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &GoalsQueryRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode goals: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_WORKSPACE_GOALS, payload, clock)
+    }
+
+    /// Update workspace Goal policy (`ket goal policy`).
+    pub fn set_goal_policy(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        explicit: bool,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(GoalPolicyRequest { explicit })
+            .map_err(|e| WorkspaceError::general(format!("Encode goal.policy: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_GOAL_POLICY, payload, clock)
+    }
+
+    /// Bind an existing Goal to a local lens manifest (`ket goal switch`).
+    pub fn switch_lens_goal(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &LensSwitchGoalRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode lens.switch_goal: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_LENS_SWITCH_GOAL, payload, clock)
+    }
+
+    /// Open a local human lens (`ket open`).
+    pub fn open_lens(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &LensOpenRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode lens.open: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_LENS_OPEN, payload, clock)
+    }
+
+    /// List registered lenses (`ket lens list`).
+    pub fn list_lenses(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        self.dispatch_operation(store, signer, None, OP_LENS_LIST, json!({}), clock)
+    }
+
+    /// Preview or close a local lens (`ket lens close`).
+    pub fn close_lens(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &LensCloseRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode lens.close: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_LENS_CLOSE, payload, clock)
+    }
+
+    /// Inspect an active superposition target for client-signed `ket resolve`.
+    pub fn inspect_superposition(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &SuperpositionInspectRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode superposition.inspect: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_SUPERPOSITION_INSPECT, payload, clock)
+    }
+
+    /// Refresh a local lens manifest after `ket resolve` lands.
+    pub fn refresh_lens_after_resolve(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &LensRefreshAfterResolveRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode lens.refresh_after_resolve: {e}")))?;
+        self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_LENS_REFRESH_AFTER_RESOLVE,
+            payload,
+            clock,
+        )
+    }
+
+    /// Prepare a verified unsigned inverse patch for client-signed `ket revert`.
+    pub fn prepare_revert(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &RevertPrepareRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<RevertPrepareResponse> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode revert.prepare: {e}")))?;
+        let val = self.dispatch_operation(store, signer, None, OP_REVERT_PREPARE, payload, clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode revert.prepare: {e}")))
+    }
+
+    /// Execute a proposal bundle operation (`ket proposal export|import|review-bundle|...`).
+    pub fn proposal_bundle(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        request_id: Option<String>,
+        req: &ProposalBundleRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode proposal.bundle: {e}")))?;
+        self.dispatch_operation(store, signer, request_id, OP_PROPOSAL_BUNDLE, payload, clock)
+    }
+
+    /// Inspect or synchronize local dependency environments (`ket deps`).
+    pub fn workspace_deps(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WorkspaceDepsRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode workspace.deps: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_WORKSPACE_DEPS, payload, clock)
+    }
+
+    /// List or update named remotes (`ket remote`).
+    pub fn workspace_remotes(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WorkspaceRemotesRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode workspace.remotes: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_WORKSPACE_REMOTES, payload, clock)
+    }
+
+    /// Fetch lightweight plan preflight state (`ket track delete` / `ket excise`).
+    pub fn workspace_plan_state(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WorkspacePlanStateRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<Value> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode workspace.plan_state: {e}")))?;
+        self.dispatch_operation(store, signer, None, OP_WORKSPACE_PLAN_STATE, payload, clock)
     }
 
     fn control_call<B: Serialize, R: DeserializeOwned>(

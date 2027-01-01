@@ -10,6 +10,7 @@ pub mod legacy;
 mod mcp_scope;
 pub mod native;
 pub mod operations;
+pub mod parity;
 pub mod paths;
 pub mod runtime;
 
@@ -35,13 +36,25 @@ pub use operations::{
     canonical_repo_name_for_store, classify_service_operation, operation_records_receipt,
     CallerSigner, DrainControlRequest, DrainControlResponse, DryCheckRequest, LandSubmitRequest,
     McpToolCallRequest, RegisterStoreRequest, RegisterStoreResponse, ServiceStatusReport,
-    SubscribeRequest, SubscribeResponse, OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH,
-    OP_LENS_LAND_PREPARE, OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_SPAWN,
-    OP_LENS_SYNC_WORKTREE, OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_REMOTE_SYNC,
-    OP_SUBSCRIPTION_SUBSCRIBE, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT,
-    OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_STATUS,
+    SubscribeRequest, SubscribeResponse, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
+    OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
+    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LIST, OP_LENS_OPEN,
+    OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
+    OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
+    OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
+    OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
+    OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY, OP_WORKSPACE_LOG,
+    OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES, OP_WORKSPACE_STATUS,
+};
+pub use parity::{
+    GoalPolicyRequest, GoalsQueryRequest, InventoryRequest, LensCloseRequest, LensInspectRequest,
+    LensOpenRequest, LensRefreshAfterResolveRequest, LensSwitchGoalRequest, ProposalBundleRequest,
+    RangeDiffRequest, RevertPrepareRequest, RevertPrepareResponse, SuperpositionInspectRequest,
+    WorkspaceCheckoutRequest, WorkspaceDepsRequest, WorkspaceLogRequest, WorkspacePlanStateRequest,
+    WorkspaceRemotesRequest, MAX_REVERT_EVIDENCE_ENTRIES,
 };
 pub use paths::{
+    redact_diagnostic_text,
     current_process_rss_bytes, default_user_service_state_dir, ensure_private_state_dir,
     process_rss_bytes, redact_service_log_text, refuse_symlink, resolve_user_service_state_dir,
     verify_private_file, SERVICE_CONTROL_FILE, SERVICE_LIFECYCLE_LOCK_FILE, SERVICE_LOG_FILE,

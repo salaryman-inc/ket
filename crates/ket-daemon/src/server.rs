@@ -1,4 +1,4 @@
-mod changes;
+pub(crate) mod changes;
 mod descriptor;
 mod drafts;
 mod freshness;
@@ -7,11 +7,13 @@ mod lifecycle;
 mod mcp;
 mod prompts;
 mod resource_review;
-mod resources;
+pub(crate) mod resources;
 mod state;
 mod stdio;
 mod ui;
 mod upstream;
+
+pub(crate) use state::{EventHub, Snapshot};
 
 pub use descriptor::{
     DaemonClient, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth,
@@ -47,7 +49,6 @@ use freshness::{
     response_allows_notice, SessionWatermark,
 };
 use serde_json::{json, Value};
-use state::Snapshot;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
