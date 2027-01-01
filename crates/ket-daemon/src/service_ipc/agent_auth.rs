@@ -12,6 +12,7 @@
 //! [`ServerOperationPolicy`] rather than trusted from client flags.
 
 use super::auth::{random_hex, NonceReplayWindow};
+use super::cursor::SubscriptionFilter;
 use super::routing::{
     validate_caller_id, validate_workspace_id, BoundServiceRequest, CanonicalStoreIdentity,
 };
@@ -114,7 +115,33 @@ pub fn canonical_resume_proof_body(
     cursor_token: &str,
     module_filter: Option<&str>,
 ) -> WorkspaceResult<Vec<u8>> {
-    let body = json!({
+    canonical_resume_proof_body_with_options(
+        store,
+        request,
+        cursor_token,
+        module_filter,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Compute the domain-separated canonical proof body covering every semantic parameter of a
+/// `POST /v1/subscriptions/resume` request including scoped filters and backpressure bounds.
+///
+/// Produces byte-identical output to [`canonical_resume_proof_body`] when `filter`, `max_events`,
+/// and `max_bytes` are all `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_resume_proof_body_with_options(
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    cursor_token: &str,
+    module_filter: Option<&str>,
+    filter: Option<&SubscriptionFilter>,
+    max_events: Option<usize>,
+    max_bytes: Option<usize>,
+) -> WorkspaceResult<Vec<u8>> {
+    let mut body = json!({
         "route": "resume_subscription",
         "workspaceId": store.workspace_id,
         "storeFingerprint": store.store_fingerprint,
@@ -126,6 +153,17 @@ pub fn canonical_resume_proof_body(
         "moduleFilter": module_filter,
         "payload": request.payload,
     });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(f) = filter {
+            obj.insert("filter".to_owned(), serde_json::to_value(f).unwrap_or(Value::Null));
+        }
+        if let Some(limit) = max_events {
+            obj.insert("maxEvents".to_owned(), json!(limit));
+        }
+        if let Some(bytes) = max_bytes {
+            obj.insert("maxBytes".to_owned(), json!(bytes));
+        }
+    }
     canonical_domain_payload(RESUME_PROOF_BODY_DOMAIN, &body)
         .map_err(WorkspaceError::integrity_error)
 }
@@ -531,7 +569,42 @@ pub fn sign_resume_human_credential(
     module_filter: Option<&str>,
     clock: &dyn LifecycleClock,
 ) -> WorkspaceResult<CallerCredential> {
-    let body = canonical_resume_proof_body(store, request, cursor_token, module_filter)?;
+    sign_resume_human_credential_with_options(
+        human_key,
+        store,
+        request,
+        cursor_token,
+        module_filter,
+        None,
+        None,
+        None,
+        clock,
+    )
+}
+
+/// Sign a canonical human [`CallerCredential`] for `POST /v1/subscriptions/resume` binding the
+/// resume route, cursor, scoped filter, and backpressure limits.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_resume_human_credential_with_options(
+    human_key: &ActorKeyPair,
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    cursor_token: &str,
+    module_filter: Option<&str>,
+    filter: Option<&SubscriptionFilter>,
+    max_events: Option<usize>,
+    max_bytes: Option<usize>,
+    clock: &dyn LifecycleClock,
+) -> WorkspaceResult<CallerCredential> {
+    let body = canonical_resume_proof_body_with_options(
+        store,
+        request,
+        cursor_token,
+        module_filter,
+        filter,
+        max_events,
+        max_bytes,
+    )?;
     HumanProofOfPossession::sign_for_route(
         human_key,
         "POST",
@@ -555,7 +628,44 @@ pub fn sign_resume_agent_credential(
     module_filter: Option<&str>,
     clock: &dyn LifecycleClock,
 ) -> WorkspaceResult<CallerCredential> {
-    let body = canonical_resume_proof_body(store, request, cursor_token, module_filter)?;
+    sign_resume_agent_credential_with_options(
+        subject_key,
+        cert,
+        store,
+        request,
+        cursor_token,
+        module_filter,
+        None,
+        None,
+        None,
+        clock,
+    )
+}
+
+/// Sign a canonical agent [`CallerCredential`] for `POST /v1/subscriptions/resume` binding the
+/// resume route, cursor, scoped filter, and backpressure limits.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_resume_agent_credential_with_options(
+    subject_key: &ActorKeyPair,
+    cert: ShortLivedCert,
+    store: &CanonicalStoreIdentity,
+    request: &BoundServiceRequest<Value>,
+    cursor_token: &str,
+    module_filter: Option<&str>,
+    filter: Option<&SubscriptionFilter>,
+    max_events: Option<usize>,
+    max_bytes: Option<usize>,
+    clock: &dyn LifecycleClock,
+) -> WorkspaceResult<CallerCredential> {
+    let body = canonical_resume_proof_body_with_options(
+        store,
+        request,
+        cursor_token,
+        module_filter,
+        filter,
+        max_events,
+        max_bytes,
+    )?;
     AgentCredentialPresentation::sign_for_route(
         subject_key,
         cert,
@@ -1085,7 +1195,7 @@ impl AgentAuthorizer {
         enforce_operation_capability(&presentation.actor_id, &effective_policy, &access.operation)?;
 
         let cert_digest_sha256 = cert_digest_sha256(&presentation.cert);
-        let effective_policy_fingerprint = policy_fingerprint(Some(&effective_policy.policy));
+        let effective_policy_fingerprint = agent_policy_fingerprint(&effective_policy);
         Ok(VerifiedAgentAuthority {
             actor_id: presentation.actor_id.clone(),
             cert_id: presentation.cert.cert_id.clone(),
@@ -1268,7 +1378,7 @@ impl AgentAuthorizer {
                         }
                     }
                 }
-                let live_fp = policy_fingerprint(Some(&live_effective.policy));
+                let live_fp = agent_policy_fingerprint(&live_effective);
                 if live_fp != agent.effective_policy_fingerprint {
                     return Err(WorkspaceError::permission_denied(format!(
                         "Effective capability policy for agent '{}' changed while queued",
@@ -1434,4 +1544,23 @@ fn enforce_operation_capability(
         }
     }
     Ok(())
+}
+
+fn agent_policy_fingerprint(effective_policy: &EffectivePolicy) -> String {
+    let base_policy_fp = policy_fingerprint(Some(&effective_policy.policy));
+    if let Some(scope) = effective_policy.cert.as_ref().and_then(|c| c.scope.as_ref()) {
+        let scope_json = json!({
+            "base": base_policy_fp,
+            "allowedModules": scope.allowed_modules,
+            "allowedReadModules": scope.allowed_read_modules,
+            "allowedTracks": scope.allowed_tracks,
+            "allowedRepos": scope.allowed_repos,
+            "canApproveProposals": scope.can_approve_proposals,
+            "canApproveTracks": scope.can_approve_tracks,
+        });
+        let encoded = serde_json::to_vec(&scope_json).unwrap_or_default();
+        hex::encode(ket_crypto::fast_sha256(&encoded))[..16].to_owned()
+    } else {
+        base_policy_fp
+    }
 }

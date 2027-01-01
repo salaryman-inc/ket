@@ -710,26 +710,64 @@ fn is_safe_reconnect_mcp_request(msg: &Value) -> bool {
     )
 }
 
+fn decode_uri_component_for_match(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn service_event_matches_uri(uri: &str, event: &Value) -> bool {
     let payload = event.get("payload").unwrap_or(&Value::Null);
     if payload.get("isGlobalReset").and_then(Value::as_bool) == Some(true) {
         return true;
     }
-    let event_kind = payload
-        .get("eventKind")
+    let event_kind = event
+        .get("type")
         .and_then(Value::as_str)
-        .unwrap_or_else(|| event.get("type").and_then(Value::as_str).unwrap_or("frontier.advanced"));
+        .filter(|s| !s.starts_with("mcp.") && !s.starts_with("lens.land."))
+        .or_else(|| payload.get("eventKind").and_then(Value::as_str))
+        .unwrap_or("frontier.advanced");
+    if event_kind == "security.excision"
+        || event_kind == "security.access_changed"
+        || event_kind.starts_with("crl.")
+        || event_kind == "stream.reset"
+    {
+        return true;
+    }
     if let Some(node_id) = uri.strip_prefix("ket://node/") {
         if let Some(nodes) = payload.get("affectedNodes").and_then(Value::as_array) {
             if !nodes.is_empty() {
                 return nodes.iter().any(|n| n.as_str() == Some(node_id));
             }
         }
-        return event_kind.starts_with("frontier") || event_kind.starts_with("superposition");
+        return event_kind.starts_with("frontier.")
+            || event_kind.starts_with("symbol.")
+            || event_kind.starts_with("dependency.")
+            || event_kind.starts_with("superposition");
     }
-    if let Some(sym) = uri.strip_prefix("ket://symbol/") {
+    if let Some(sym_raw) = uri.strip_prefix("ket://symbol/") {
+        let sym = decode_uri_component_for_match(sym_raw);
+        if let Some(syms) = payload.get("affectedSymbols").and_then(Value::as_array) {
+            if !syms.is_empty() {
+                return syms.iter().any(|s| s.as_str() == Some(sym.as_str()));
+            }
+        }
         if let Some(nodes) = payload.get("affectedNodes").and_then(Value::as_array) {
-            if nodes.iter().any(|n| n.as_str() == Some(sym)) {
+            if nodes.iter().any(|n| n.as_str() == Some(sym.as_str())) {
                 return true;
             }
         }
@@ -740,27 +778,51 @@ fn service_event_matches_uri(uri: &str, event: &Value) -> bool {
                 }
             }
         }
-        return event_kind.starts_with("frontier") || event_kind.starts_with("superposition");
+        return event_kind.starts_with("frontier.")
+            || event_kind.starts_with("symbol.")
+            || event_kind.starts_with("dependency.")
+            || event_kind.starts_with("superposition");
     }
-    if let Some(goal_id) = uri.strip_prefix("ket://goal/") {
-        return payload.get("goalId").and_then(Value::as_str) == Some(goal_id)
-            || event_kind == "goal.updated";
+    if let Some(goal_raw) = uri.strip_prefix("ket://goal/") {
+        let goal_id = decode_uri_component_for_match(goal_raw);
+        return event.get("goalId").and_then(Value::as_str) == Some(goal_id.as_str())
+            || payload.get("goalId").and_then(Value::as_str) == Some(goal_id.as_str())
+            || payload
+                .get("goalIds")
+                .and_then(Value::as_array)
+                .is_some_and(|ids| ids.iter().any(|g| g.as_str() == Some(goal_id.as_str())));
     }
-    if let Some(track) = uri.strip_prefix("ket://track/") {
+    if let Some(track_raw) = uri.strip_prefix("ket://track/") {
+        let track = decode_uri_component_for_match(track_raw);
         if let Some(tracks) = payload.get("affectedTracks").and_then(Value::as_array) {
             if !tracks.is_empty() {
-                return tracks.iter().any(|t| t.as_str() == Some(track));
+                return tracks.iter().any(|t| t.as_str() == Some(track.as_str()));
             }
         }
-        return event_kind == "tracks" || event_kind.starts_with("proposal.");
+        if payload.get("baseTrack").and_then(Value::as_str) == Some(track.as_str())
+            || payload.get("toTrack").and_then(Value::as_str) == Some(track.as_str())
+        {
+            return true;
+        }
+        return event_kind == "tracks"
+            || event_kind.starts_with("track.")
+            || event_kind.starts_with("proposal.");
     }
     match uri {
-        "ket://frontier" => event_kind != "superposition.opened",
+        "ket://frontier" => {
+            event_kind.starts_with("frontier.") || event_kind.starts_with("symbol.")
+        }
         "ket://superpositions" => event_kind.starts_with("superposition"),
-        "ket://tracks" => event_kind == "tracks" || event_kind.starts_with("proposal."),
-        "ket://goals" => event_kind == "goal.updated" || event_kind.starts_with("frontier"),
+        "ket://tracks" => {
+            event_kind == "tracks"
+                || event_kind.starts_with("track.")
+                || event_kind.starts_with("proposal.")
+        }
+        "ket://goals" => event_kind == "goal.updated" || event_kind.starts_with("frontier."),
         "ket://releases" => event_kind.starts_with("release."),
-        "ket://drafts" => event_kind.starts_with("frontier") || event_kind.starts_with("superposition"),
+        "ket://drafts" => {
+            event_kind.starts_with("frontier.") || event_kind.starts_with("superposition")
+        }
         _ => true,
     }
 }
@@ -921,28 +983,38 @@ impl UserServiceMcpTransport {
                             events,
                             next_cursor_token,
                             next_cursor,
+                            has_more,
+                            ..
                         }) => {
                             cursor_token = Some(next_cursor_token);
                             if !events.is_empty() {
-                                let mut notified = BTreeSet::new();
+                                let mut counts: std::collections::BTreeMap<String, usize> =
+                                    std::collections::BTreeMap::new();
                                 for ev in &events {
                                     for uri in &active_subs {
                                         if service_event_matches_uri(uri, ev) {
-                                            notified.insert(uri.clone());
+                                            *counts.entry(uri.clone()).or_insert(0) += 1;
                                         }
                                     }
                                 }
-                                for uri in notified {
+                                for (uri, count) in counts {
+                                    let mut params = json!({
+                                        "uri": uri,
+                                        "cursorSeq": next_cursor.seq,
+                                        "streamEpoch": next_cursor.stream_epoch,
+                                    });
+                                    if count > 1 {
+                                        params["coalescedCount"] = json!(count);
+                                    }
                                     outbound.send_notification(&json!({
                                         "jsonrpc": "2.0",
                                         "method": "notifications/resources/updated",
-                                        "params": {
-                                            "uri": uri,
-                                            "cursorSeq": next_cursor.seq,
-                                            "streamEpoch": next_cursor.stream_epoch,
-                                        }
+                                        "params": params,
                                     }));
                                 }
+                            }
+                            if has_more {
+                                continue;
                             }
                         }
                         Ok(ResumeSubscriptionResponse::ResetRequired {
@@ -954,7 +1026,12 @@ impl UserServiceMcpTransport {
                             cursor_token = Some(fresh_cursor_token);
                             let reason_str = serde_json::to_value(reason)
                                 .ok()
-                                .and_then(|v| v.as_str().map(str::to_owned))
+                                .and_then(|v| {
+                                    v.get("kind")
+                                        .and_then(Value::as_str)
+                                        .or_else(|| v.as_str())
+                                        .map(str::to_owned)
+                                })
                                 .unwrap_or_else(|| "reset_required".to_owned());
                             for uri in &active_subs {
                                 outbound.send_notification(&json!({

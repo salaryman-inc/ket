@@ -5,6 +5,7 @@
 //! disabled installations 100% standalone with zero background processes.
 
 pub mod client;
+pub mod events;
 pub mod handler;
 pub mod legacy;
 mod mcp_scope;
@@ -15,8 +16,14 @@ pub mod paths;
 pub mod runtime;
 
 pub use client::{
-    connect_or_select_user_service, resolve_local_store_identity, UserServiceBackend,
-    UserServiceClient,
+    connect_or_select_user_service, resolve_local_store_identity, ServiceConsumerState,
+    ServiceEventBatch, ServiceEventConsumer, UserServiceBackend, UserServiceClient,
+};
+pub use events::{
+    opaque_lens_id, DurableEventLogState, LensDriftSnapshot, StoredDependencyChange,
+    StoredEventScope, StoredNodeAccess, StoredSemanticEvent, StoredSymbolChange,
+    DEFAULT_RESUME_MAX_BYTES, DEFAULT_RESUME_MAX_EVENTS, MAX_RESUME_MAX_BYTES,
+    MAX_RESUME_MAX_EVENTS, MIN_RESUME_MAX_BYTES, SERVICE_EVENTS_SCHEMA_VERSION,
 };
 pub use handler::{PreMutationHook, UserServiceHandler, DEFAULT_SERVICE_EVENT_REPLAY_CAPACITY};
 pub use ket_workspace_host::{

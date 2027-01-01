@@ -5,7 +5,7 @@
 //! durable receipts, cursor binding, and bounded drain/handoff fencing.
 
 use super::agent_auth::{
-    canonical_reconcile_proof_body, canonical_resume_proof_body, AgentAccessRequest,
+    canonical_reconcile_proof_body, canonical_resume_proof_body_with_options, AgentAccessRequest,
     AgentOperation, CallerCredential, CallerProofRoute, ServerOperationPolicy,
     VerifiedCallerAuthority,
 };
@@ -18,7 +18,7 @@ use super::auth::{
     HEADER_IPC_PROTOCOL, HEADER_IPC_SERVER_MAC, HEADER_IPC_SERVICE_EPOCH, HEADER_IPC_SESSION,
     HEADER_IPC_TIMESTAMP, HEADER_IPC_WORKSPACE_ID,
 };
-use super::cursor::{BoundSubscriptionCursor, CursorResetReason};
+use super::cursor::{BoundSubscriptionCursor, CursorResetReason, SubscriptionFilter};
 use super::fencing::{
     wait_until_ready, BackendSelection, BoundedWaitPolicy, DrainReason, OwnershipCoordinator,
     OwnershipFenceRecord, ProbeOutcome, ServiceModePolicy, ServiceOwnerLease,
@@ -126,9 +126,18 @@ pub struct ResumeSubscriptionRequest {
     pub request: BoundServiceRequest<Value>,
     /// Encoded `ket-cur-v1.<base64url>` cursor token to validate and resume.
     pub cursor_token: String,
-    /// Optional module filter enforced against live read authority.
+    /// Optional legacy module filter enforced against live read authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_filter: Option<String>,
+    /// Optional structured scoped filter for symbols, dependencies, verification, proposals, and lens drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SubscriptionFilter>,
+    /// Optional bounded maximum number of events delivered in this replay batch (backpressure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_events: Option<usize>,
+    /// Optional bounded maximum serialized byte budget for this replay batch (backpressure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
     /// Mandatory cryptographic credential proving caller authority (`Human` or `Agent`).
     pub credential: CallerCredential,
 }
@@ -147,6 +156,18 @@ pub enum ResumeSubscriptionResponse {
         /// Decoded cursor metadata for inspection.
         #[serde(rename = "nextCursor")]
         next_cursor: BoundSubscriptionCursor,
+        /// `true` when additional retained events follow `nextCursor` (slow-consumer backpressure).
+        #[serde(default, rename = "hasMore")]
+        has_more: bool,
+        /// `true` when this batch was capped by `maxEvents` or `maxBytes`.
+        #[serde(default)]
+        truncated: bool,
+        /// Earliest sequence currently retained in the store's bounded replay window.
+        #[serde(default, rename = "earliestAvailableSeq")]
+        earliest_available_seq: u64,
+        /// Latest sequence currently committed in the store's event stream.
+        #[serde(default, rename = "latestSeq")]
+        latest_seq: u64,
     },
     /// Clean re-snapshot required due to epoch rollover (`#409` upgrade), eviction, or scope change.
     ResetRequired {
@@ -1296,18 +1317,31 @@ async fn handle_resume(
         return signed_error_response(&err, &verified.session, &verified.nonce);
     }
 
+    if let Some(ref filter) = req.filter {
+        if let Err(err) = filter.validate() {
+            return signed_error_response(&err, &verified.session, &verified.nonce);
+        }
+    }
+    let effective_module_hint = req.module_filter.clone().or_else(|| {
+        req.filter
+            .as_ref()
+            .and_then(|f| f.module.clone().or_else(|| f.modules.iter().next().cloned()))
+    });
     let operation_policy = ServerOperationPolicy {
         mutates_state: false,
         required_operation: AgentOperation::SubscribeEvents {
-            module: req.module_filter.clone(),
+            module: effective_module_hint,
         },
         canonical_repo_name: None,
     };
-    let proof_body = match canonical_resume_proof_body(
+    let proof_body = match canonical_resume_proof_body_with_options(
         &store,
         &req.request,
         &req.cursor_token,
         req.module_filter.as_deref(),
+        req.filter.as_ref(),
+        req.max_events,
+        req.max_bytes,
     ) {
         Ok(bytes) => bytes,
         Err(err) => return signed_error_response(&err, &verified.session, &verified.nonce),

@@ -13,7 +13,7 @@ mod stdio;
 mod ui;
 mod upstream;
 
-pub(crate) use state::{EventHub, Snapshot};
+pub(crate) use state::{EventHub, EventRecord, EventScopeMetadata, Snapshot};
 
 pub use descriptor::{
     DaemonClient, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth,
