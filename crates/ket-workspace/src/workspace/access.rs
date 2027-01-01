@@ -1594,18 +1594,22 @@ impl KetWorkspaceServer {
         }
     }
 
-    /// Resolve the live [`EffectivePolicy`] for `actor_id` with optional short-lived certificate.
-    pub(crate) fn effective_policy_for_actor(
+    /// Restrict diagnostics to no modules if the caller's authority cannot be resolved.
+    pub(crate) fn diagnostic_policy_for_actor(
         &self,
         actor_id: &str,
         cert: Option<&ShortLivedCert>,
-    ) -> Result<EffectivePolicy, String> {
-        let cert_val = match cert {
-            Some(c) => serde_json::to_value(c).map_err(|e| e.to_string())?,
-            None => Value::Null,
-        };
-        self.resolve_actor_authority(actor_id, &cert_val)
-            .map(|(_, eff)| eff)
-            .map_err(|(reason, _)| reason)
+    ) -> CapabilityPolicy {
+        serde_json::to_value(cert)
+            .ok()
+            .and_then(|value| self.resolve_actor_authority(actor_id, &value).ok())
+            .map_or_else(
+                || CapabilityPolicy {
+                    allowed_nodes: Vec::new(),
+                    allowed_read_modules: Vec::new(),
+                    ..CapabilityPolicy::default()
+                },
+                |(_, effective)| effective.policy,
+            )
     }
 }

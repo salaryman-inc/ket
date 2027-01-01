@@ -4825,10 +4825,7 @@ pub fn land_human_lens_with_transport(
                 .repo
                 .select_witnesses_for_patches(&server.repo.graph, &patches)
         };
-        let actor_policy = server
-            .effective_policy_for_actor(actor_id, options.cert.as_ref())
-            .ok()
-            .map(|p| p.policy);
+        let actor_policy = Some(server.diagnostic_policy_for_actor(actor_id, options.cert.as_ref()));
         let target_track = options
             .target_track
             .clone()
@@ -6977,10 +6974,7 @@ fn prepare_dry_check_human_lens_locked(
                             diagnostics: None,
                         };
                         if !diag_opts.is_disabled() {
-                            let actor_policy = server
-                                .effective_policy_for_actor(actor, options.cert.as_ref())
-                                .ok()
-                                .map(|p| p.policy);
+                            let actor_policy = Some(server.diagnostic_policy_for_actor(actor, options.cert.as_ref()));
                             super::super::explain::attach_lens_check_diagnostics(
                                 &mut report,
                                 diag_opts,
@@ -7038,8 +7032,7 @@ fn prepare_dry_check_human_lens_locked(
                 options
                     .actor_id
                     .as_deref()
-                    .and_then(|a| server.effective_policy_for_actor(a, options.cert.as_ref()).ok())
-                    .map(|p| p.policy)
+                    .map(|a| server.diagnostic_policy_for_actor(a, options.cert.as_ref()))
             };
             Ok(PreparedLensDryCheck::NeedsVerification(Box::new(
                 DetachedLensDryCheckJob {
@@ -7113,10 +7106,7 @@ fn prepare_dry_check_human_lens_locked(
                                 diagnostics: None,
                             };
                             if !diag_opts.is_disabled() {
-                                let actor_policy = server
-                                    .effective_policy_for_actor(actor, effective_cert.as_ref())
-                                    .ok()
-                                    .map(|p| p.policy);
+                                let actor_policy = Some(server.diagnostic_policy_for_actor(actor, effective_cert.as_ref()));
                                 super::super::explain::attach_lens_check_diagnostics(
                                     &mut report,
                                     diag_opts,
@@ -7189,8 +7179,7 @@ fn prepare_dry_check_human_lens_locked(
             } else {
                 effective_actor
                     .as_deref()
-                    .and_then(|a| server.effective_policy_for_actor(a, effective_cert.as_ref()).ok())
-                    .map(|p| p.policy)
+                    .map(|a| server.diagnostic_policy_for_actor(a, effective_cert.as_ref()))
             };
             Ok(PreparedLensDryCheck::NeedsVerification(Box::new(
                 DetachedLensDryCheckJob {

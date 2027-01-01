@@ -877,41 +877,25 @@ fn match_absolute_host_path(input: &str, start: usize) -> Option<(usize, usize)>
         return None;
     }
     let rest = &input[start..];
-    let unix_prefixes = [
-        "/home/",
-        "/Users/",
-        "/root/",
-        "/tmp/",
-        "/var/tmp/",
-        "/var/folders/",
-        "/private/var/",
-        "/private/tmp/",
-        "/etc/",
-        "/opt/",
-        "/mnt/",
-        "/srv/",
-    ];
-    for prefix in unix_prefixes {
-        if rest.starts_with(prefix) {
-            let mut end = start + prefix.len();
-            while end < bytes.len() && !is_path_boundary(bytes[end]) {
-                end += 1;
-            }
-            return Some((start + prefix.len(), end));
-        }
-    }
-    if bytes.len() >= start + 3
+    let prefix_len = if rest.starts_with('/') && rest.len() > 1 && !is_path_boundary(bytes[start + 1]) {
+        1
+    } else if rest.starts_with(r"\\") {
+        2
+    } else if bytes.len() >= start + 3
         && bytes[start].is_ascii_alphabetic()
         && bytes[start + 1] == b':'
-        && (bytes[start + 2] == b'\\' || bytes[start + 2] == b'/')
+        && matches!(bytes[start + 2], b'\\' | b'/')
     {
-        let mut end = start + 3;
-        while end < bytes.len() && !is_path_boundary(bytes[end]) {
-            end += 1;
-        }
-        return Some((start + 3, end));
+        3
+    } else {
+        return None;
+    };
+    let quote = start.checked_sub(1).map(|i| bytes[i]).filter(|b| matches!(b, b'"' | b'\''));
+    let mut end = start + prefix_len;
+    while end < bytes.len() && !quote.map_or_else(|| is_path_boundary(bytes[end]), |q| bytes[end] == q) {
+        end += 1;
     }
-    None
+    Some((start + prefix_len, end))
 }
 
 /// Apply central secret/opaque redaction plus host-path scrubbing to a diagnostic string.
@@ -1320,6 +1304,16 @@ mod tests {
         assert!(exp.summary.contains(REDACTED_HOST_PATH_MARKER));
         assert!(exp.remediation[0].contains("src/app.py"));
         assert!(!exp.remediation[0].contains("/tmp/.tmpXYZ"));
+    }
+
+    #[test]
+    fn scrubs_custom_roots_and_quoted_network_paths() {
+        for input in ["/data/private/repo", r#""\\server\private share\repo""#, r#""C:\User Files\repo""#] {
+            let text = sanitize_host_paths(input);
+            assert!(text.contains(REDACTED_HOST_PATH_MARKER));
+            assert!(!text.contains("repo"));
+        }
+        assert_eq!(sanitize_host_paths("src/lib.rs"), "src/lib.rs");
     }
 
     #[test]
