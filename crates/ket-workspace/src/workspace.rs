@@ -4671,6 +4671,55 @@ impl KetWorkspaceServer {
         hex::encode(&h.finalize()[..32])
     }
 
+    /// Prewarm the non-authoritative in-memory search index from the live semantic graph
+    /// without mutating `.ket/state.json`, `.ket/log.jsonl`, or working files.
+    pub fn prewarm_search_index(&self) {
+        self.search_index.prewarm_from_graph(&self.repo.graph);
+    }
+
+    /// Returns `true` when `.ket/config.json` configures any project test runner or probe.
+    pub const fn has_configured_project_runners_or_probes(&self) -> bool {
+        !self.tests.runners.is_empty()
+            || !self.tests.probes.is_empty()
+            || !self.tests.behavioral_probes.is_empty()
+    }
+
+    /// Return the normalized names of all project test runners and probes configured for this
+    /// workspace (`vitest`, `jest`, `pytest`, `cargo`, `probe`, or behavioral probe IDs).
+    pub fn configured_project_runner_names(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for runner in self.tests.runners.keys() {
+            let label = match runner {
+                ket_lang::suites::Runner::Vitest => "vitest",
+                ket_lang::suites::Runner::Jest => "jest",
+                ket_lang::suites::Runner::Pytest => "pytest",
+                ket_lang::suites::Runner::Cargo => "cargo",
+            };
+            names.insert(label.to_owned());
+        }
+        if !self.tests.probes.is_empty() {
+            names.insert("probe".to_owned());
+        }
+        for probe in &self.tests.behavioral_probes {
+            let trimmed = probe.id.trim();
+            if !trimmed.is_empty() {
+                names.insert(trimmed.to_owned());
+            }
+        }
+        names
+    }
+
+    /// Returns `true` when the live semantic graph declares network effects or other
+    /// non-deterministic inputs that must not be executed speculatively.
+    pub fn has_network_or_nondeterministic_graph(&self) -> bool {
+        graph_nondeterminism_reason(&self.repo.graph).is_some()
+    }
+
+    /// Returns `true` when the live semantic graph contains confidential, opaque, or secret nodes.
+    pub fn has_sensitive_graph_nodes(&self) -> bool {
+        shared_verify::graph_has_sensitive_nodes(&self.repo.graph)
+    }
+
     pub fn matches_preverified(&self, preverified: &PreverifiedSolve) -> bool {
         self.matches_snapshot_token(&preverified.snapshot)
             && self.repo.graph.merkle_root_hex() == preverified.base_merkle_root
