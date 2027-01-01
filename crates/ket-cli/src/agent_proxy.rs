@@ -2311,9 +2311,6 @@ mod tests {
             .expect("subscribe");
         assert!(sub_resp.get("error").is_none());
 
-        // Phase A (Idle traffic & wakeups, separate from active delivery):
-        // Hold subscription completely idle for 1.2s; must send at most 1 blocking resume call
-        // (zero 75ms/120ms periodic polling) and emit zero notifications.
         thread::sleep(Duration::from_millis(1_200));
         let idle_resume_calls = fault1.resume_subscription_calls.load(Ordering::SeqCst);
         assert!(
@@ -2325,8 +2322,6 @@ mod tests {
             "idle subscription must emit zero spurious resource notifications"
         );
 
-        // Phase B (Active delivery, separate from idle):
-        // Commit 2 mutations and verify prompt event-driven MCP notifications.
         for (idx, body) in [(1, "hello active 1"), (2, "hello active 2")] {
             let commit_t0 = std::time::Instant::now();
             let (edit_resp, _) = transport
@@ -2362,7 +2357,6 @@ mod tests {
             );
         }
 
-        // Phase C (Unsubscribe cancels active blocking wait without further traffic):
         let (unsub_resp, _) = transport
             .request(
                 json!({
@@ -2385,7 +2379,6 @@ mod tests {
             "unsubscribed session must remain parked with zero resume calls"
         );
 
-        // Phase D (Re-subscribe, restart service cleanly, verify EpochRolledOver & live resume):
         let (resub_resp, _) = transport
             .request(
                 json!({
@@ -2424,7 +2417,6 @@ mod tests {
         assert_eq!(rollover_notif["params"]["resetRequired"], true);
         assert_eq!(rollover_notif["params"]["reason"], "epoch_rolled_over");
 
-        // Post-restart live commit delivers promptly over blocking delivery on epoch2.
         let (edit_after, _) = transport
             .request(
                 json!({
@@ -2453,7 +2445,6 @@ mod tests {
         assert_eq!(live_after["params"]["uri"], "ket://frontier");
         assert!(live_after["params"].get("stale").is_none());
 
-        // Phase E (Session teardown cancels the active 25s blocking wait promptly):
         let close_t0 = std::time::Instant::now();
         transport.close_session();
         assert!(

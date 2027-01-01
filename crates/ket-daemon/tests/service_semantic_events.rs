@@ -3196,7 +3196,6 @@ fn blocking_delivery_wakes_immediately_on_commit_respects_bound_and_rejects_over
         .subscribe(&store_id, &agent_signer, None, &*clock)
         .unwrap();
 
-    // 1. Oversized waitTimeoutMs fails closed with InvalidInvocation.
     let oversized_err = agent_client
         .resume_subscription_blocking(
             &store_id,
@@ -3212,7 +3211,6 @@ fn blocking_delivery_wakes_immediately_on_commit_respects_bound_and_rejects_over
         .unwrap_err();
     assert_eq!(oversized_err.code, WorkspaceErrorCode::InvalidInvocation);
 
-    // 2. Tampering with waitTimeoutMs after signing PoP fails closed with PermissionDenied.
     let bound_req = BoundServiceRequest {
         protocol_version: agent_client.protocol_version(),
         store: StoreRequestBinding::from(&store_id),
@@ -3260,7 +3258,6 @@ fn blocking_delivery_wakes_immediately_on_commit_respects_bound_and_rejects_over
         "tampering with waitTimeoutMs after signing PoP must fail closed"
     );
 
-    // 3. Idle bounded wait blocks for ~wait_timeout_ms and returns empty Replay cleanly.
     let mut consumer = ServiceEventConsumer::new(SubscriptionFilter::default());
     consumer
         .subscribe(&agent_client, &store_id, &agent_signer, &*clock)
@@ -3283,7 +3280,6 @@ fn blocking_delivery_wakes_immediately_on_commit_respects_bound_and_rejects_over
         other => panic!("expected empty Events batch on idle timeout, got {other:?}"),
     }
 
-    // 4. Active delivery wakes immediately on commit rather than waiting for 15s bound.
     let store_bg = store_id.clone();
     let clock_bg = Arc::clone(&clock);
     let mut consumer_bg = consumer.clone();
@@ -3499,7 +3495,6 @@ fn blocking_delivery_rechecks_revocation_policy_narrowing_cert_expiry_and_hides_
         assert_eq!(res["ok"], true, "{res}");
     };
 
-    // 1. Restricted alpha subscriber MUST NOT wake early when forbidden beta commits (no timing oracle).
     let mut alpha_consumer = ServiceEventConsumer::new(SubscriptionFilter::default());
     alpha_consumer
         .subscribe(&alpha_client, &store_id, &alpha_signer, clock.as_ref())
@@ -3545,7 +3540,6 @@ fn blocking_delivery_rechecks_revocation_policy_narrowing_cert_expiry_and_hides_
         other => panic!("expected empty silent Replay, got {other:?}"),
     }
 
-    // 2. While waiting, forbidden beta commits followed by authorized alpha -> delivers ONLY alpha.
     let store_bg2 = store_id.clone();
     let clock_bg2 = Arc::clone(&clock);
     let alpha_signer_bg2 = alpha_signer.clone();
@@ -3590,7 +3584,6 @@ fn blocking_delivery_rechecks_revocation_policy_narrowing_cert_expiry_and_hides_
         other => panic!("expected alpha Events, got {other:?}"),
     }
 
-    // 3. Mid-wait policy narrowing: dual-agent loses beta read permission -> ScopeChanged reset.
     let mut dual_consumer = ServiceEventConsumer::new(SubscriptionFilter::default());
     dual_consumer
         .subscribe(&dual_client, &store_id, &dual_signer, clock.as_ref())
@@ -3635,7 +3628,6 @@ fn blocking_delivery_rechecks_revocation_policy_narrowing_cert_expiry_and_hides_
             })
             .unwrap();
     }
-    // Trigger a store event so the waiter wakes and revalidates against the narrowed policy.
     sign_land_sys(
         "beta::betaFn",
         "def betaFn(x):\n    return x * 5\n",
@@ -3655,7 +3647,6 @@ fn blocking_delivery_rechecks_revocation_policy_narrowing_cert_expiry_and_hides_
     );
     dual_consumer.mark_reconciled();
 
-    // 4. Mid-wait actor revocation wakes immediately and fails closed with Revoked/PermissionDenied.
     let store_bg4 = store_id.clone();
     let clock_bg4 = Arc::clone(&clock);
     let revoke_waiter = std::thread::spawn(move || {
@@ -3705,7 +3696,6 @@ fn blocking_delivery_rechecks_revocation_policy_narrowing_cert_expiry_and_hides_
         "revoked mid-wait subscriber must fail closed with Revoked, got {revoke_batch:?}"
     );
 
-    // 5. Short-lived cert expiring during a 25s blocking wait is clamped and rejected promptly.
     let exp_now = real_now_unix();
     let short_cert = sign_cert(
         &ca_key,
@@ -3793,7 +3783,6 @@ fn blocking_delivery_returns_cursor_gaps_eviction_and_backpressure_immediately()
         .subscribe(&client, &store_id, &signer, &*clock)
         .unwrap();
 
-    // Commit enough updates to overflow replay capacity=3.
     for i in 1..=5 {
         let res = sign_mcp_tool(
             &client,
@@ -3813,7 +3802,6 @@ fn blocking_delivery_returns_cursor_gaps_eviction_and_backpressure_immediately()
         assert_eq!(res["ok"], true, "{res}");
     }
 
-    // 1. Evicted cursor must return ResetRequired(WindowEvicted) immediately even with 20s wait.
     let evict_start = std::time::Instant::now();
     let evict_resp = client
         .resume_subscription_blocking(
@@ -3843,7 +3831,6 @@ fn blocking_delivery_returns_cursor_gaps_eviction_and_backpressure_immediately()
         "expected WindowEvicted, got {evict_resp:?}"
     );
 
-    // 2. Backpressure max_events=1 returns has_more=true immediately even with 20s wait.
     let fresh_sub = client.subscribe(&store_id, &signer, None, &*clock).unwrap();
     let mut bp_consumer =
         ServiceEventConsumer::new(SubscriptionFilter::default()).with_bounds(Some(1), None);
@@ -3926,7 +3913,6 @@ fn blocking_delivery_cancels_promptly_releases_subscription_lease_and_recovers_a
         .subscribe(&store_sub, &signer, None, &*clock)
         .unwrap();
 
-    // 1. Client-side cancellation aborts a 25s blocking wait in <1s and releases LeaseKind::Subscription.
     let cancel = SubscriberCancelSignal::new();
     let cancel_bg = cancel.clone();
     let client_bg = connect_client(&state_dir, "cli-cancel-bg", "owner", &clock);
@@ -3951,7 +3937,6 @@ fn blocking_delivery_cancels_promptly_releases_subscription_lease_and_recovers_a
     });
 
     std::thread::sleep(Duration::from_millis(100));
-    // While blocked, store_sub is protected by LeaseKind::Subscription and cold sibling stays cold.
     clock.advance(Duration::from_secs(30));
     let sweep_during = server.sweep_idle();
     assert!(sweep_during.unloaded_stores.is_empty());
@@ -3971,8 +3956,6 @@ fn blocking_delivery_cancels_promptly_releases_subscription_lease_and_recovers_a
         "cancelled blocking wait should return Err, got {cancel_res:?}"
     );
 
-    // Wait briefly for server disconnect cancel guard to drop its LeaseKind::Subscription,
-    // then verify idle unload evicts the store cleanly back to cold.
     let mut unloaded = false;
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(50));
@@ -3989,7 +3972,6 @@ fn blocking_delivery_cancels_promptly_releases_subscription_lease_and_recovers_a
         "after cancellation releases LeaseKind::Subscription, idle sweep must unload the store back to cold"
     );
 
-    // 2. Service stop/restart unblocks active 25s waiters immediately and emits EpochRolledOver.
     let sub_before_restart = client
         .subscribe(&store_sub, &signer, None, &*clock)
         .unwrap();
@@ -4025,7 +4007,6 @@ fn blocking_delivery_cancels_promptly_releases_subscription_lease_and_recovers_a
     let waiter_err = waiter_before_stop.join().unwrap().unwrap_err();
     assert_eq!(waiter_err.code, WorkspaceErrorCode::ServiceUnavailable);
 
-    // Restart service on same state_dir (new monotonic service_epoch).
     let mut cfg2 = UserServiceConfig::new(&state_dir);
     cfg2.clock = clock.clone();
     cfg2.open_options.key_home_override = Some(key_home);
@@ -4056,7 +4037,6 @@ fn blocking_delivery_cancels_promptly_releases_subscription_lease_and_recovers_a
         other => panic!("expected EpochRolledOver after restart, got {other:?}"),
     };
 
-    // Blocking delivery works immediately on the restarted service epoch.
     let client2_wait = connect_client(&state_dir, "cli-after-restart-wait", "owner", &clock);
     let store_r2 = store_sub.clone();
     let signer_r2 = signer.clone();

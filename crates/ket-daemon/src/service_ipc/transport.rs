@@ -2117,7 +2117,6 @@ fn read_chunked_http_body<R: BufRead>(
             )
         })?;
         if chunk_len == 0 {
-            // Drain trailing headers/CRLF until empty line.
             loop {
                 let mut trailer = String::new();
                 let tn = reader.read_line(&mut trailer)?;
