@@ -1927,7 +1927,7 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
             .unwrap();
         stop.store(true, Ordering::SeqCst);
         let _ = server_thread.join();
-        drop(daemon_lock_file);
+        daemon_lock_file.unlock().unwrap();
 
         assert_eq!(
             prepare_calls.load(Ordering::SeqCst),

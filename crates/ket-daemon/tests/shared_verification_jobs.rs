@@ -2234,10 +2234,13 @@ fn v2_change_set_write_gate_preserved_and_activated_v2_uses_shared_verification(
 
     entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
 
-    let lock = WorkspaceLock::try_acquire(&root.join(".ket"))
-        .unwrap()
-        .expect("v2 change-set verification must NOT hold .ket/lock");
-    drop(lock);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            WorkspaceLock::try_acquire(&root.join(".ket")).unwrap().is_some()
+        }),
+        "v2 change-set verification must NOT hold .ket/lock"
+    );
+    assert!(!h_v2.is_finished());
 
     let ctx_mid = client_status
         .workspace_context(&store_id, &alice_signer, &*clock)
