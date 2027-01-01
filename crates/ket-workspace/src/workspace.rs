@@ -9473,6 +9473,19 @@ impl KetWorkspaceServer {
         self.registry.retire_idle_workers()
     }
 
+    /// Clear pooled warm verifiers for this workspace and retire ONLY idle language workers
+    /// scoped to `store_key` (plus any workspace-local plugin adapters), leaving sibling
+    /// active repositories' warm workers undisturbed.
+    pub fn release_store_idle_resources(&self, store_key: &str) -> usize {
+        self.warm_verifiers.clear();
+        ket_lang::retire_store_workers(store_key)
+    }
+
+    /// Purge any warm verification sessions associated with `actor_id` (used on revocation).
+    pub fn release_actor_warm_verifiers(&self, actor_id: &str) -> usize {
+        self.warm_verifiers.clear_for_actor(actor_id)
+    }
+
     /// Ensure `frontier` is materialized in `self.repo.frontier_snapshots`, replaying from
     /// genesis through the signed audit log on demand when an intermediate snapshot was not
     /// cached at startup or was evicted under budget pressure.

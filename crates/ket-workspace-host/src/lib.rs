@@ -29,11 +29,13 @@ pub mod lease;
 pub mod lifecycle;
 pub mod local;
 pub mod registry;
+pub mod scheduler;
 pub mod scope;
 
 pub use error::HostError;
 pub use host::{
-    HostTelemetryReport, HostedRuntime, LeasedStore, StoreHealthStatus, StoreSlotReport,
+    HostTelemetryReport, HostedRuntime, LeasedStore, LifecycleWakeNotifier,
+    RevocationCleanupReport, ScopedWorkspaceDiagnostics, StoreHealthStatus, StoreSlotReport,
     SweepReport, WorkspaceHost,
 };
 pub use identity::{
@@ -56,6 +58,13 @@ pub use local::{
 pub use registry::{
     DisposableRegistry, RegistryEntry, RegistryLoadStatus, RegistrySnapshot,
     REGISTRY_SCHEMA_VERSION,
+};
+pub use scheduler::{
+    AggregateBudgetConfig, AggregateMemoryReport, AggregatePressureLevel, AggregateWorkScheduler,
+    CancellationToken, HostMemorySnapshot, PressureReclaimReport, SchedulerTelemetryReport,
+    ScopedQueueDiagnostics, ServiceBudgetTier, WorkClass, WorkPermit, WorkRequest,
+    WorkspaceQueueReport, PROPOSED_QUIET_IDLE_CEILING_BYTES, PROPOSED_QUIET_IDLE_TARGET_BYTES,
+    SERVICE_BUDGET_CONTRACT_ID, SERVICE_BUDGET_CONTRACT_STATUS, SERVICE_BUDGET_CONTRACT_VERSION,
 };
 pub use scope::{
     ScopedCacheStore, ScopedEvent, ScopedKeySet, ScopedPolicySet, ScopedStoreState,

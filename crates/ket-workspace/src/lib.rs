@@ -49,6 +49,7 @@ pub use gc::{
 };
 pub use git::{export_with_options_typed, GitExportOptions, GIT_BLOB_MANIFEST_FILE};
 pub use ket_crypto::persistence::write_atomic;
+pub use ket_lang::worker_pool;
 pub use object_store::{
     CheckpointDeltaPack, CheckpointPrefixCache, CheckpointWriteStats, ContentObjectStore,
     FrontierCheckpoint, NodeHeader, DEFAULT_MAX_DELTA_CHAIN_LEN,

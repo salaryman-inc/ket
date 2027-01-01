@@ -27,7 +27,10 @@ pub use events::{
 };
 pub use handler::{PreMutationHook, UserServiceHandler, DEFAULT_SERVICE_EVENT_REPLAY_CAPACITY};
 pub use ket_workspace_host::{
+    AggregateBudgetConfig, AggregateMemoryReport, AggregatePressureLevel, CancellationToken,
     DiscoveryTrigger, DisposableRegistry, HostEvictionPolicy, LocalOpenOptions,
+    RevocationCleanupReport, SchedulerTelemetryReport, ScopedQueueDiagnostics,
+    ScopedWorkspaceDiagnostics, ServiceBudgetTier, WorkClass, WorkRequest, WorkspaceQueueReport,
 };
 pub use legacy::{
     cleanup_stale_legacy_descriptor, inspect_legacy_daemon, transition_legacy_daemon,
@@ -40,11 +43,12 @@ pub use native::{
     ServiceRegistrationRecord, SERVICE_REGISTRATION_SCHEMA_VERSION,
 };
 pub use operations::{
-    canonical_repo_name_for_store, classify_service_operation, operation_records_receipt,
-    CallerSigner, DrainControlRequest, DrainControlResponse, DryCheckRequest,
-    LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, LandSubmitRequest,
-    McpToolCallRequest, RegisterStoreRequest, RegisterStoreResponse, ServiceStatusReport,
-    SubscribeRequest, SubscribeResponse, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
+    canonical_repo_name_for_store, classify_service_operation, classify_work_request,
+    operation_records_receipt, CallerSigner, DrainControlRequest, DrainControlResponse,
+    DryCheckRequest, LandSubmitRequest, McpToolCallRequest, RegisterStoreRequest,
+    RegisterStoreResponse, ServiceStatusReport, ServiceWorkspaceDiagnostics, SubscribeRequest,
+    SubscribeResponse, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
+    LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest,
     OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
     OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST,
     OP_LENS_OPEN,
@@ -52,8 +56,9 @@ pub use operations::{
     OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
     OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
-    OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY, OP_WORKSPACE_LOG,
-    OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES, OP_WORKSPACE_STATUS,
+    OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
+    OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
+    OP_WORKSPACE_STATUS,
 };
 pub use parity::{
     GoalPolicyRequest, GoalsQueryRequest, InventoryRequest, LensCloseRequest, LensInspectRequest,
@@ -71,5 +76,6 @@ pub use paths::{
     WORKSPACE_STORAGE_SCHEMA_VERSION,
 };
 pub use runtime::{
-    ServiceControlDescriptor, ServiceShutdownReason, UserServiceConfig, UserServiceServer,
+    notify_all_services_cancelled, ServiceControlDescriptor, ServiceShutdownHandle,
+    ServiceShutdownReason, UserServiceConfig, UserServiceServer,
 };

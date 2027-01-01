@@ -112,6 +112,7 @@ impl LocalOpenOptions {
 /// (strictly zero caller signing keys).
 pub struct LocalWorkspaceRuntime {
     workspace: Mutex<KetWorkspaceServer>,
+    store_key: String,
     store_root: PathBuf,
     source_dir: PathBuf,
     workspace_id: String,
@@ -285,6 +286,7 @@ impl HostedRuntime for LocalWorkspaceRuntime {
 
         Ok(Self {
             workspace: Mutex::new(ws),
+            store_key: store_id.as_key(),
             store_root: store_root.to_path_buf(),
             source_dir,
             workspace_id,
@@ -335,9 +337,32 @@ impl HostedRuntime for LocalWorkspaceRuntime {
     }
 
     fn prepare_unload(&self) -> usize {
-        self.workspace
+        self.workspace.try_lock().map_or_else(
+            |_| ket_workspace::worker_pool::retire_store_workers(&self.store_key),
+            |ws| ws.release_store_idle_resources(&self.store_key),
+        )
+    }
+
+    fn retire_pressure_workers(target_count: usize) -> usize {
+        ket_workspace::worker_pool::retire_pressure_idle_workers(target_count)
+    }
+
+    fn worker_pool_bytes() -> u64 {
+        ket_workspace::worker_pool::worker_pool_telemetry().estimated_worker_bytes
+    }
+
+    fn retire_standalone_idle_workers() -> usize {
+        ket_workspace::worker_pool::retire_store_workers("standalone")
+    }
+
+    fn revoke_actor_runtime(&self, actor_id: &str) -> usize {
+        let warm_cleared = self
+            .workspace
             .try_lock()
-            .map_or(0, |ws| ws.release_idle_resources())
+            .map_or(0, |ws| ws.release_actor_warm_verifiers(actor_id));
+        let workers_retired =
+            ket_workspace::worker_pool::retire_actor_workers(&self.store_key, actor_id);
+        warm_cleared.saturating_add(workers_retired)
     }
 
     fn validate_store_available(&self, store_id: &CanonicalStoreId) -> Result<(), HostError> {

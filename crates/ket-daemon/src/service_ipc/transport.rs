@@ -527,6 +527,9 @@ impl ServiceIpcServer {
         let app = build_router(Arc::clone(&shared));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .on_thread_start(|| {
+                ket_lang::mark_service_worker_thread();
+            })
             .enable_all()
             .build()
             .map_err(|e| WorkspaceError::general(format!("Build service IPC runtime: {e}")))?;
