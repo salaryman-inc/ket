@@ -2156,8 +2156,6 @@ fn build_lens_change_set_candidate_from_batches(
         })
         .collect();
 
-    // Directed genuine dependency edge i -> j iff j references a node mutated/added by i
-    // and i does not symmetrically reference j (preserving strict acyclicity).
     let mut deps_of: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     for i in 0..n {
         for j in 0..n {
@@ -2176,7 +2174,6 @@ fn build_lens_change_set_candidate_from_batches(
         }
     }
 
-    // Kahn's topological sort preserving original deterministic order for independent siblings.
     let mut in_degree: Vec<usize> = deps_of.iter().map(BTreeSet::len).collect();
     let mut order: Vec<usize> = Vec::with_capacity(n);
     let mut placed = vec![false; n];
@@ -3214,6 +3211,11 @@ impl LocalLensLandTrust {
                         .entry(node_id.clone())
                         .or_insert_with(|| ket_lang::surgical::normalize_rel_path(fp));
                 }
+                if let Some(ref decl_name) = pb.declaration_name {
+                    manifest_node_names
+                        .entry(node_id.clone())
+                        .or_insert_with(|| decl_name.clone());
+                }
             }
             for names in m.base_node_names.values() {
                 for (node_id, name) in names {
@@ -3303,43 +3305,210 @@ fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n")
 }
 
-fn verify_body_matches_local_bytes(
+enum LocalFileModel {
+    Deleted,
+    Code {
+        module: String,
+        by_name: BTreeMap<String, SemanticNode>,
+        by_id: BTreeMap<NodeId, SemanticNode>,
+        decl_hashes: Option<Hashes>,
+    },
+    Asset {
+        expected_node: Box<SemanticNode>,
+        disk_sha512: String,
+        disk_len: u64,
+    },
+}
+
+struct LocalOpVerificationState {
+    registry: LanguageRegistry,
+    models: BTreeMap<String, LocalFileModel>,
+    seen_node_ops: BTreeSet<NodeId>,
+    moved_node_targets: BTreeMap<NodeId, String>,
+}
+
+impl LocalOpVerificationState {
+    fn new() -> Self {
+        Self {
+            registry: ket_lang::create_default_language_registry(),
+            models: BTreeMap::new(),
+            seen_node_ops: BTreeSet::new(),
+            moved_node_targets: BTreeMap::new(),
+        }
+    }
+
+    fn file_model(
+        &mut self,
+        trust: &LocalLensLandTrust,
+        work_dir: &Path,
+        rel: &str,
+    ) -> Result<&LocalFileModel, String> {
+        if !self.models.contains_key(rel) {
+            let derived = derive_local_file_model(&self.registry, trust, work_dir, rel)?;
+            self.models.insert(rel.to_owned(), derived);
+        }
+        Ok(&self.models[rel])
+    }
+}
+
+fn derive_local_file_model(
+    registry: &LanguageRegistry,
+    trust: &LocalLensLandTrust,
+    work_dir: &Path,
+    rel: &str,
+) -> Result<LocalFileModel, String> {
+    if trust.manifest.is_some() {
+        let Some(entry) = trust.local_changed_paths.get(rel) else {
+            return Err(format!(
+                "Prepared lens op targets unmodified local file '{rel}'"
+            ));
+        };
+        if entry.is_none() {
+            return Ok(LocalFileModel::Deleted);
+        }
+    }
+    let disk_bytes = load_trusted_local_file_bytes(trust, work_dir, rel)?;
+    let lang_for_content = registry.language_for_content(rel, &disk_bytes)?;
+    if registry.allows_resource(rel)
+        && lang_for_content.is_none()
+        && registry.resources().claims_input(rel, &disk_bytes)?
+    {
+        return Err(format!(
+            "Cannot independently verify resource-semantic local file '{rel}' without workspace graph"
+        ));
+    }
+    let code_lang = lang_for_content.filter(|_| {
+        disk_bytes.len() < BINARY_INLINE_THRESHOLD
+            && !disk_bytes.contains(&0)
+            && std::str::from_utf8(&disk_bytes).is_ok()
+    });
+    let Some(lang) = code_lang else {
+        let expected_node = try_asset_node(rel, &disk_bytes)?;
+        let disk_sha512 = digest(&disk_bytes);
+        let disk_len = u64::try_from(disk_bytes.len()).unwrap_or(u64::MAX);
+        return Ok(LocalFileModel::Asset {
+            expected_node: Box::new(expected_node),
+            disk_sha512,
+            disk_len,
+        });
+    };
+    let source = std::str::from_utf8(&disk_bytes)
+        .map_err(|e| format!("Local code file '{rel}' is not valid UTF-8: {e}"))?;
+    let script = merge::script(lang, source)
+        .ok_or_else(|| format!("Cannot locate script section in local file '{rel}'"))?;
+    let module = module_name(rel, lang);
+    let empty = SemanticGraph::default();
+    let bound = registry.get_adapter(lang)?.bind_edit(
+        &empty,
+        &LanguageBindRequest {
+            module: module.clone(),
+            code: source[script].to_owned(),
+            target_node_id: None,
+            behavior_tags: vec![],
+        },
+    )?;
+    let mut by_name = BTreeMap::new();
+    let mut by_id = BTreeMap::new();
+    for op in bound.ops {
+        let GraphOp::AddNode { node } = op else {
+            return Err(format!(
+                "Local declaration extraction for '{rel}' produced non-declaration op"
+            ));
+        };
+        if by_name.contains_key(&node.name) {
+            return Err(format!(
+                "Ambiguous duplicate declaration '{}' in local file '{rel}'",
+                node.name
+            ));
+        }
+        by_id.insert(node.id.clone(), node.clone());
+        by_name.insert(node.name.clone(), node);
+    }
+    let decl_hashes = merge::hashes(registry, lang, source);
+    Ok(LocalFileModel::Code {
+        module,
+        by_name,
+        by_id,
+        decl_hashes,
+    })
+}
+
+fn verify_symbol_spans_in_bounds(
+    body: &str,
+    spans: Option<&[ket_core::SymbolSpanRef]>,
+    node_id: &str,
+) -> Result<(), String> {
+    if let Some(list) = spans {
+        for span in list {
+            if span.start > span.end || span.end > body.len() {
+                return Err(format!(
+                    "Prepared lens op for '{node_id}' contains out-of-bounds symbol span"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_code_declaration_changed(
+    trust: &LocalLensLandTrust,
+    rel: &str,
+    node_id: &str,
+    decl_name: &str,
+    new_body: &str,
+    decl_hashes: Option<&Hashes>,
+) -> Result<(), String> {
+    let Some(m) = trust.manifest.as_ref() else {
+        return Ok(());
+    };
+    if m.effective_file_nodes(rel).get(node_id) == Some(&digest(new_body)) {
+        return Err(format!(
+            "Prepared lens op targets unchanged declaration '{decl_name}' (node '{node_id}') in '{rel}'"
+        ));
+    }
+    if let (Some(base_decls), Some(local_decls)) =
+        (m.effective_base_declarations(rel), decl_hashes)
+    {
+        if let Some(base_hash) = base_decls.get(decl_name) {
+            if local_decls.get(decl_name) == Some(base_hash) {
+                return Err(format!(
+                    "Prepared lens op targets unchanged declaration '{decl_name}' (node '{node_id}') in '{rel}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_asset_content_exact(
     rel: &str,
     body: &str,
     blob_ref: Option<&ket_core::BlobRef>,
-    disk_bytes: &[u8],
+    expected_node: &SemanticNode,
+    disk_sha512: &str,
+    disk_len: u64,
 ) -> Result<(), String> {
     if let Some(blob) = blob_ref {
         if !body.is_empty() {
             return Err(format!(
-                "Prepared lens op for '{rel}' has both blob_ref and inline body"
+                "Prepared lens asset op for '{rel}' has both blob_ref and inline body"
             ));
         }
-        let actual_sha512 = digest(disk_bytes);
-        if blob.sha512 != actual_sha512 {
+        if blob.sha512 != disk_sha512 || blob.byte_len != disk_len {
             return Err(format!(
-                "Prepared lens blob digest for '{rel}' does not match local file contents"
+                "Prepared lens blob digest or length for '{rel}' does not match local file contents"
             ));
         }
         return Ok(());
     }
-    let disk_text = std::str::from_utf8(disk_bytes).map_err(|_| {
-        format!("Prepared lens text op targets non-UTF-8 local file '{rel}'")
-    })?;
-    let disk_norm = normalize_newlines(disk_text);
-    let body_norm = normalize_newlines(body);
-    let trimmed = body_norm.trim();
-    if trimmed.is_empty() {
-        if !disk_norm.trim().is_empty() {
-            return Err(format!(
-                "Prepared lens op for '{rel}' has empty body while local file is non-empty"
-            ));
-        }
-        return Ok(());
-    }
-    if !disk_norm.contains(trimmed) {
+    if expected_node.blob_ref.is_some() {
         return Err(format!(
-            "Prepared lens op body for '{rel}' does not match local file contents on disk"
+            "Prepared lens asset op for '{rel}' omitted required blob_ref"
+        ));
+    }
+    if body != expected_node.body {
+        return Err(format!(
+            "Prepared lens asset body for '{rel}' does not match local file contents on disk"
         ));
     }
     Ok(())
@@ -3349,6 +3518,7 @@ fn verify_lens_member_ops_against_local_files(
     ops: &[GraphOp],
     trust: &LocalLensLandTrust,
     work_dir: &Path,
+    state: &mut LocalOpVerificationState,
     touched_files: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     if ops.is_empty() {
@@ -3362,38 +3532,107 @@ fn verify_lens_member_ops_against_local_files(
                         .into(),
                 );
             }
+            GraphOp::SetProjection { node_id, .. } => {
+                return Err(format!(
+                    "Prepared lens land candidate cannot contain unverifiable SetProjection op on '{node_id}'"
+                ));
+            }
             GraphOp::MutateBody {
                 node_id,
                 new_body,
+                new_symbol_spans,
                 new_blob_ref,
                 ..
             } => {
-                let rel = trust
-                    .manifest_node_to_file
+                if !state.seen_node_ops.insert(node_id.clone()) {
+                    return Err(format!(
+                        "Prepared lens candidate contains duplicate conflicting ops on node '{node_id}'"
+                    ));
+                }
+                let was_moved = state.moved_node_targets.contains_key(node_id);
+                let rel = state
+                    .moved_node_targets
                     .get(node_id)
+                    .or_else(|| trust.manifest_node_to_file.get(node_id))
                     .cloned()
                     .ok_or_else(|| {
                         format!(
                             "Prepared lens MutateBody targets node '{node_id}' not present in local lens manifest"
                         )
                     })?;
-                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
-                    return Err(format!(
-                        "Prepared lens MutateBody targets unmodified local file '{rel}' (node '{node_id}')"
-                    ));
-                }
-                let disk_bytes = load_trusted_local_file_bytes(trust, work_dir, &rel)?;
-                verify_body_matches_local_bytes(&rel, new_body, new_blob_ref.as_ref(), &disk_bytes)?;
-                if new_blob_ref.is_none() {
-                    if let Some(expected_name) = trust.manifest_node_names.get(node_id) {
-                        if !expected_name.is_empty()
-                            && !expected_name.starts_with("__")
-                            && !expected_name.contains(['/', '.', ' ', ':'])
-                            && !new_body.contains(expected_name.as_str())
-                        {
+                verify_symbol_spans_in_bounds(new_body, new_symbol_spans.as_deref(), node_id)?;
+                match state.file_model(trust, work_dir, &rel)? {
+                    LocalFileModel::Deleted => {
+                        return Err(format!(
+                            "Prepared lens MutateBody targets deleted local file '{rel}' (node '{node_id}')"
+                        ));
+                    }
+                    LocalFileModel::Asset {
+                        expected_node,
+                        disk_sha512,
+                        disk_len,
+                    } => {
+                        verify_asset_content_exact(
+                            &rel,
+                            new_body,
+                            new_blob_ref.as_ref(),
+                            expected_node,
+                            disk_sha512,
+                            *disk_len,
+                        )?;
+                        if !was_moved && new_blob_ref.is_none() {
+                            if let Some(m) = trust.manifest.as_ref() {
+                                if m.effective_file_nodes(&rel).get(node_id)
+                                    == Some(&digest(new_body))
+                                {
+                                    return Err(format!(
+                                        "Prepared lens MutateBody targets unchanged asset '{rel}' (node '{node_id}')"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    LocalFileModel::Code {
+                        by_name,
+                        by_id,
+                        decl_hashes,
+                        ..
+                    } => {
+                        if new_blob_ref.is_some() {
                             return Err(format!(
-                                "Prepared lens MutateBody for node '{node_id}' does not match expected symbol '{expected_name}'"
+                                "Prepared lens MutateBody for code file '{rel}' cannot carry blob_ref"
                             ));
+                        }
+                        let local_node = if let Some(expected_name) =
+                            trust.manifest_node_names.get(node_id)
+                        {
+                            by_name.get(expected_name).ok_or_else(|| {
+                                format!(
+                                    "Prepared lens MutateBody targets symbol '{expected_name}' (node '{node_id}') not found in local file '{rel}'"
+                                )
+                            })?
+                        } else {
+                            by_id.get(node_id).ok_or_else(|| {
+                                format!(
+                                    "Cannot verify MutateBody for node '{node_id}' in '{rel}': missing manifest declaration name"
+                                )
+                            })?
+                        };
+                        if normalize_newlines(new_body) != normalize_newlines(&local_node.body) {
+                            return Err(format!(
+                                "Prepared lens MutateBody for '{}' in '{rel}' does not match local file contents on disk",
+                                local_node.name
+                            ));
+                        }
+                        if !was_moved {
+                            ensure_code_declaration_changed(
+                                trust,
+                                &rel,
+                                node_id,
+                                &local_node.name,
+                                new_body,
+                                decl_hashes.as_ref(),
+                            )?;
                         }
                     }
                 }
@@ -3403,40 +3642,80 @@ fn verify_lens_member_ops_against_local_files(
                 node_id,
                 new_contract,
                 new_body,
+                new_symbol_spans,
                 new_blob_ref,
                 ..
             } => {
-                let rel = trust
-                    .manifest_node_to_file
+                if !state.seen_node_ops.insert(node_id.clone()) {
+                    return Err(format!(
+                        "Prepared lens candidate contains duplicate conflicting ops on node '{node_id}'"
+                    ));
+                }
+                let was_moved = state.moved_node_targets.contains_key(node_id);
+                let rel = state
+                    .moved_node_targets
                     .get(node_id)
+                    .or_else(|| trust.manifest_node_to_file.get(node_id))
                     .cloned()
                     .ok_or_else(|| {
                         format!(
                             "Prepared lens ChangeContract targets node '{node_id}' not present in local lens manifest"
                         )
                     })?;
-                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
+                if new_blob_ref.is_some() {
                     return Err(format!(
-                        "Prepared lens ChangeContract targets unmodified local file '{rel}' (node '{node_id}')"
+                        "Prepared lens ChangeContract for '{rel}' cannot carry blob_ref"
                     ));
                 }
-                let disk_bytes = load_trusted_local_file_bytes(trust, work_dir, &rel)?;
-                verify_body_matches_local_bytes(&rel, new_body, new_blob_ref.as_ref(), &disk_bytes)?;
-                if new_blob_ref.is_none() {
-                    if let Some(expected_name) = trust.manifest_node_names.get(node_id) {
-                        if !expected_name.is_empty()
-                            && !expected_name.starts_with("__")
-                            && !expected_name.contains(['/', '.', ' ', ':'])
-                            && !new_body.contains(expected_name.as_str())
+                verify_symbol_spans_in_bounds(new_body, new_symbol_spans.as_deref(), node_id)?;
+                match state.file_model(trust, work_dir, &rel)? {
+                    LocalFileModel::Code {
+                        by_name,
+                        by_id,
+                        decl_hashes,
+                        ..
+                    } => {
+                        let local_node = if let Some(expected_name) =
+                            trust.manifest_node_names.get(node_id)
                         {
+                            by_name.get(expected_name).ok_or_else(|| {
+                                format!(
+                                    "Prepared lens ChangeContract targets symbol '{expected_name}' (node '{node_id}') not found in local file '{rel}'"
+                                )
+                            })?
+                        } else {
+                            by_id.get(node_id).ok_or_else(|| {
+                                format!(
+                                    "Cannot verify ChangeContract for node '{node_id}' in '{rel}': missing manifest declaration name"
+                                )
+                            })?
+                        };
+                        if normalize_newlines(new_body) != normalize_newlines(&local_node.body) {
                             return Err(format!(
-                                "Prepared lens ChangeContract for node '{node_id}' does not match expected symbol '{expected_name}'"
+                                "Prepared lens ChangeContract body for '{}' in '{rel}' does not match local file contents on disk",
+                                local_node.name
                             ));
                         }
+                        if new_contract.signature != local_node.contract.signature {
+                            return Err(format!(
+                                "Prepared lens ChangeContract signature for '{}' in '{rel}' disagrees with local declaration",
+                                local_node.name
+                            ));
+                        }
+                        if !was_moved {
+                            ensure_code_declaration_changed(
+                                trust,
+                                &rel,
+                                node_id,
+                                &local_node.name,
+                                new_body,
+                                decl_hashes.as_ref(),
+                            )?;
+                        }
                     }
-                    if new_contract.signature.trim().is_empty() {
+                    LocalFileModel::Deleted | LocalFileModel::Asset { .. } => {
                         return Err(format!(
-                            "Prepared lens ChangeContract for node '{node_id}' has empty signature"
+                            "Prepared lens ChangeContract targets non-code or deleted local file '{rel}'"
                         ));
                     }
                 }
@@ -3452,37 +3731,103 @@ fn verify_lens_member_ops_against_local_files(
                 ket_core::validate_relative_path(raw_rel)
                     .map_err(|e| format!("Unsafe file path in prepared AddNode '{raw_rel}': {e}"))?;
                 let rel = ket_lang::surgical::normalize_rel_path(raw_rel);
-                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
-                    return Err(format!(
-                        "Prepared lens AddNode '{}' targets unmodified local file '{rel}'",
-                        node.id
-                    ));
-                }
-                let disk_bytes = load_trusted_local_file_bytes(trust, work_dir, &rel)?;
-                verify_body_matches_local_bytes(
-                    &rel,
-                    &node.body,
-                    node.blob_ref.as_deref(),
-                    &disk_bytes,
-                )?;
-                if let Some(lang) = ket_lang::surgical::infer_file_language(&rel) {
-                    if lang != "asset"
-                        && !lang.starts_with(ket_lang::RESOURCE_LANGUAGE_PREFIX)
-                        && node.kind != NodeKind::Asset
-                        && !node.kind.is_resource_semantic()
-                    {
-                        let expected_module = ket_lang::surgical::infer_module_name(&rel, lang);
-                        if node.module != expected_module {
+                match state.file_model(trust, work_dir, &rel)? {
+                    LocalFileModel::Deleted => {
+                        return Err(format!(
+                            "Prepared lens AddNode '{}' targets deleted local file '{rel}'",
+                            node.id
+                        ));
+                    }
+                    LocalFileModel::Asset {
+                        expected_node,
+                        disk_sha512,
+                        disk_len,
+                    } => {
+                        if node.kind != NodeKind::Asset {
                             return Err(format!(
-                                "Prepared lens AddNode '{}' module '{}' disagrees with local file '{rel}' (expected '{expected_module}')",
+                                "Prepared lens AddNode '{}' for asset file '{rel}' must have kind Asset",
+                                node.id
+                            ));
+                        }
+                        verify_asset_content_exact(
+                            &rel,
+                            &node.body,
+                            node.blob_ref.as_deref(),
+                            expected_node,
+                            disk_sha512,
+                            *disk_len,
+                        )?;
+                    }
+                    LocalFileModel::Code {
+                        module,
+                        by_name,
+                        decl_hashes,
+                        ..
+                    } => {
+                        if node.blob_ref.is_some() {
+                            return Err(format!(
+                                "Prepared lens AddNode '{}' for code file '{rel}' cannot carry blob_ref",
+                                node.id
+                            ));
+                        }
+                        if node.module != *module {
+                            return Err(format!(
+                                "Prepared lens AddNode '{}' module '{}' disagrees with local file '{rel}' (expected '{module}')",
                                 node.id, node.module
                             ));
+                        }
+                        let local_node = by_name.get(&node.name).ok_or_else(|| {
+                            format!(
+                                "Prepared lens AddNode '{}' declaration '{}' does not exist in local file '{rel}'",
+                                node.id, node.name
+                            )
+                        })?;
+                        if node.kind != local_node.kind
+                            || normalize_newlines(&node.body)
+                                != normalize_newlines(&local_node.body)
+                            || node.contract.signature != local_node.contract.signature
+                        {
+                            return Err(format!(
+                                "Prepared lens AddNode '{}' for '{}' in '{rel}' disagrees with extracted local declaration",
+                                node.id, node.name
+                            ));
+                        }
+                        if let Some(m) = trust.manifest.as_ref() {
+                            let existed_in_base = m
+                                .base_node_names
+                                .get(&rel)
+                                .is_some_and(|names| names.values().any(|n| n == &node.name));
+                            if existed_in_base {
+                                if let (Some(base_decls), Some(local_decls)) =
+                                    (m.effective_base_declarations(&rel), decl_hashes.as_ref())
+                                {
+                                    if base_decls.contains_key(&node.name)
+                                        && base_decls.get(&node.name)
+                                            == local_decls.get(&node.name)
+                                    {
+                                        return Err(format!(
+                                            "Prepared lens AddNode '{}' duplicates unchanged base declaration '{}' in '{rel}'",
+                                            node.id, node.name
+                                        ));
+                                    }
+                                } else {
+                                    return Err(format!(
+                                        "Prepared lens AddNode '{}' duplicates existing base declaration '{}' in '{rel}'",
+                                        node.id, node.name
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
                 touched_files.insert(rel);
             }
             GraphOp::RemoveNode { node_id } => {
+                if !state.seen_node_ops.insert(node_id.clone()) {
+                    return Err(format!(
+                        "Prepared lens candidate contains duplicate conflicting ops on node '{node_id}'"
+                    ));
+                }
                 let rel = trust
                     .manifest_node_to_file
                     .get(node_id)
@@ -3492,60 +3837,33 @@ fn verify_lens_member_ops_against_local_files(
                             "Prepared lens RemoveNode targets node '{node_id}' not present in local lens manifest"
                         )
                     })?;
-                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
-                    return Err(format!(
-                        "Prepared lens RemoveNode targets unmodified local file '{rel}' (node '{node_id}')"
-                    ));
-                }
-                touched_files.insert(rel);
-            }
-            GraphOp::SetProjection { node_id, .. } => {
-                let rel = trust
-                    .manifest_node_to_file
-                    .get(node_id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!(
-                            "Prepared lens SetProjection targets node '{node_id}' not present in local lens manifest"
-                        )
-                    })?;
-                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
-                    return Err(format!(
-                        "Prepared lens SetProjection targets unmodified local file '{rel}' (node '{node_id}')"
-                    ));
-                }
-                touched_files.insert(rel);
-            }
-            GraphOp::RenameSymbol { node_id, new_name } => {
-                let rel = trust
-                    .manifest_node_to_file
-                    .get(node_id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!(
-                            "Prepared lens RenameSymbol targets node '{node_id}' not present in local lens manifest"
-                        )
-                    })?;
-                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&rel) {
-                    return Err(format!(
-                        "Prepared lens RenameSymbol targets unmodified local file '{rel}' (node '{node_id}')"
-                    ));
-                }
-                let disk_bytes = load_trusted_local_file_bytes(trust, work_dir, &rel)?;
-                let disk_text = std::str::from_utf8(&disk_bytes).map_err(|_| {
-                    format!("Prepared lens RenameSymbol targets non-UTF-8 local file '{rel}'")
-                })?;
-                if new_name.trim().is_empty() || !disk_text.contains(new_name.as_str()) {
-                    return Err(format!(
-                        "Prepared lens RenameSymbol '{new_name}' does not appear in local file '{rel}'"
-                    ));
+                match state.file_model(trust, work_dir, &rel)? {
+                    LocalFileModel::Deleted => {}
+                    LocalFileModel::Asset { .. } => {
+                        return Err(format!(
+                            "Prepared lens RemoveNode targets asset '{rel}' (node '{node_id}') that still exists on disk"
+                        ));
+                    }
+                    LocalFileModel::Code { by_name, by_id, .. } => {
+                        let expected_name =
+                            trust.manifest_node_names.get(node_id).ok_or_else(|| {
+                                format!(
+                                    "Cannot verify RemoveNode for '{node_id}' in '{rel}': missing manifest declaration name"
+                                )
+                            })?;
+                        if by_id.contains_key(node_id) || by_name.contains_key(expected_name) {
+                            return Err(format!(
+                                "Prepared lens RemoveNode targets declaration '{expected_name}' (node '{node_id}') that still exists in local file '{rel}'"
+                            ));
+                        }
+                    }
                 }
                 touched_files.insert(rel);
             }
             GraphOp::MoveNode {
                 node_id,
+                target_module,
                 target_file_path,
-                ..
             } => {
                 let src_rel = trust
                     .manifest_node_to_file
@@ -3556,27 +3874,102 @@ fn verify_lens_member_ops_against_local_files(
                             "Prepared lens MoveNode targets node '{node_id}' not present in local lens manifest"
                         )
                     })?;
-                if trust.manifest.is_some() && !trust.local_changed_paths.contains_key(&src_rel) {
+                let raw_dst = target_file_path.as_deref().ok_or_else(|| {
+                    format!(
+                        "Prepared lens MoveNode for '{node_id}' is missing targetFilePath"
+                    )
+                })?;
+                ket_core::validate_relative_path(raw_dst).map_err(|e| {
+                    format!("Unsafe targetFilePath in prepared MoveNode '{raw_dst}': {e}")
+                })?;
+                let dst_rel = ket_lang::surgical::normalize_rel_path(raw_dst);
+                if dst_rel == src_rel {
                     return Err(format!(
-                        "Prepared lens MoveNode source file '{src_rel}' is unmodified (node '{node_id}')"
+                        "Prepared lens MoveNode for '{node_id}' must move to a different file"
                     ));
                 }
-                touched_files.insert(src_rel);
-                if let Some(raw_target) = target_file_path {
-                    ket_core::validate_relative_path(raw_target).map_err(|e| {
-                        format!("Unsafe targetFilePath in prepared MoveNode '{raw_target}': {e}")
-                    })?;
-                    let target_rel = ket_lang::surgical::normalize_rel_path(raw_target);
-                    if trust.manifest.is_some()
-                        && !trust.local_changed_paths.contains_key(&target_rel)
-                    {
+                match state.file_model(trust, work_dir, &src_rel)? {
+                    LocalFileModel::Deleted => {}
+                    LocalFileModel::Asset { .. } => {
                         return Err(format!(
-                            "Prepared lens MoveNode target file '{target_rel}' is unmodified"
+                            "Prepared lens MoveNode source asset '{src_rel}' still exists on disk"
                         ));
                     }
-                    let _ = load_trusted_local_file_bytes(trust, work_dir, &target_rel)?;
-                    touched_files.insert(target_rel);
+                    LocalFileModel::Code { by_name, by_id, .. } => {
+                        let expected_name =
+                            trust.manifest_node_names.get(node_id).ok_or_else(|| {
+                                format!(
+                                    "Cannot verify MoveNode for '{node_id}' from '{src_rel}': missing manifest declaration name"
+                                )
+                            })?;
+                        if by_id.contains_key(node_id) || by_name.contains_key(expected_name) {
+                            return Err(format!(
+                                "Prepared lens MoveNode source declaration '{expected_name}' still exists in '{src_rel}'"
+                            ));
+                        }
+                    }
                 }
+                match state.file_model(trust, work_dir, &dst_rel)? {
+                    LocalFileModel::Deleted => {
+                        return Err(format!(
+                            "Prepared lens MoveNode target file '{dst_rel}' does not exist on disk"
+                        ));
+                    }
+                    LocalFileModel::Asset { .. } => {
+                        if target_module != "__assets__" {
+                            return Err(format!(
+                                "Prepared lens MoveNode asset target module '{target_module}' must be '__assets__'"
+                            ));
+                        }
+                    }
+                    LocalFileModel::Code {
+                        module, by_name, ..
+                    } => {
+                        let expected_name =
+                            trust.manifest_node_names.get(node_id).ok_or_else(|| {
+                                format!(
+                                    "Cannot verify MoveNode target for '{node_id}' in '{dst_rel}': missing manifest declaration name"
+                                )
+                            })?;
+                        if target_module != module || !by_name.contains_key(expected_name) {
+                            return Err(format!(
+                                "Prepared lens MoveNode target '{dst_rel}' does not contain moved declaration '{expected_name}' in module '{target_module}'"
+                            ));
+                        }
+                    }
+                }
+                state
+                    .moved_node_targets
+                    .insert(node_id.clone(), dst_rel.clone());
+                touched_files.insert(src_rel);
+                touched_files.insert(dst_rel);
+            }
+            GraphOp::RenameSymbol { node_id, new_name } => {
+                let dst_rel = state
+                    .moved_node_targets
+                    .get(node_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "Prepared lens RenameSymbol on '{node_id}' without verified MoveNode cannot be verified"
+                        )
+                    })?;
+                match state.file_model(trust, work_dir, &dst_rel)? {
+                    LocalFileModel::Asset { expected_node, .. } => {
+                        if new_name != &expected_node.name {
+                            return Err(format!(
+                                "Prepared lens RenameSymbol '{new_name}' disagrees with moved asset '{}'",
+                                expected_node.name
+                            ));
+                        }
+                    }
+                    LocalFileModel::Deleted | LocalFileModel::Code { .. } => {
+                        return Err(format!(
+                            "Prepared lens RenameSymbol on non-asset node '{node_id}' cannot be verified"
+                        ));
+                    }
+                }
+                touched_files.insert(dst_rel);
             }
         }
     }
@@ -3759,9 +4152,16 @@ pub fn verify_pre_reconciled_lens_change_set(
     .map_err(|e| {
         format!("Refusing pre_reconciled_change_set: ML-DSA-87 verification failed: {e}")
     })?;
+    let mut op_state = LocalOpVerificationState::new();
     let mut touched = BTreeSet::new();
     for member in &signed.members {
-        verify_lens_member_ops_against_local_files(&member.mutates, trust, work_dir, &mut touched)?;
+        verify_lens_member_ops_against_local_files(
+            &member.mutates,
+            trust,
+            work_dir,
+            &mut op_state,
+            &mut touched,
+        )?;
     }
     for rel in &prepared.processed {
         if !touched.contains(rel) {
@@ -3893,6 +4293,7 @@ pub fn verify_and_sign_prepared_lens_change_set(
     verify_prepared_paths_against_local_trust(prepared, trust)?;
 
     let mut unmatched_batches: Vec<bool> = vec![false; prepared.batches.len()];
+    let mut op_state = LocalOpVerificationState::new();
     let mut touched_files = BTreeSet::new();
     let mut intended = Vec::with_capacity(cs_cand.members.len());
     for member in &cs_cand.members {
@@ -3928,6 +4329,7 @@ pub fn verify_and_sign_prepared_lens_change_set(
             &member.mutates,
             trust,
             work_dir,
+            &mut op_state,
             &mut touched_files,
         )?;
         intended.push(ket_crypto::change_set::IntendedMemberOperation {

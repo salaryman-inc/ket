@@ -982,7 +982,6 @@ impl KetWorkspaceServer {
                 });
             }
 
-            // Phase A (outside .ket/lock): exact algebraic conflict detection via KetRepo solver.
             for patch in &member_patches {
                 speculative_repo.submit_patch(patch.clone());
             }
@@ -1152,7 +1151,6 @@ impl KetWorkspaceServer {
                 });
             }
 
-            // Phase B (outside .ket/lock): build reconciled atomic candidate & run ALL #403 checks.
             let mut candidate_repo = base_repo_snapshot;
             let mut resolved_sup_nodes = BTreeSet::new();
             for patch in &member_patches {
@@ -1269,7 +1267,6 @@ impl KetWorkspaceServer {
                 });
             }
 
-            // Phase C (under .ket/lock): commit-time revalidation & atomic durable publication.
             let prev_retry = self.commit_retry_policy;
             self.commit_retry_policy = options.retry_policy;
             let lock_res = self.lock_current();
@@ -1361,7 +1358,6 @@ impl KetWorkspaceServer {
                 ));
             }
 
-            // Commit-time live authority + policy revalidation under .ket/lock!
             let verified = self.verify_change_set_for_landing(
                 signed,
                 &options.verify,
@@ -1615,8 +1611,6 @@ impl KetWorkspaceServer {
         options: &ChangeSetPublicationOptions<'_>,
     ) -> Result<ChangeSetPublicationOutcome, ChangeSetError> {
         let mut effective = signed.clone();
-        // Keep original envelope untouched for audit persistence; publish_signed_change_set_with_gate
-        // verifies and commits the queued change set cleanly.
         let gate = if self.change_set_publication_active() {
             ChangeSetWriteGate::with_writes_enabled(true)
         } else {
@@ -1627,7 +1621,6 @@ impl KetWorkspaceServer {
             retry_policy: options.retry_policy,
             bypass_verification_cache: options.bypass_verification_cache,
         };
-        // Temporarily swap replay guard out to avoid borrow conflict with &mut self.
         let replay_guard = std::mem::take(&mut self.change_set_replay_guard);
         let res = self.publish_signed_change_set_with_gate(
             gate,

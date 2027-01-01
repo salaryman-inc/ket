@@ -277,7 +277,6 @@ fn connect_service(
 fn default_writes_stay_gated_no_dry_run_alias_and_activated_blocks_downgrade() {
     let (fixture, mut ws) = TestFixture::new(false);
 
-    // 1. Default writes stay strictly gated on ket-patch-v1:
     assert!(!ws.change_set_write_gate().is_enabled());
     assert!(!ws.change_set_publication_active());
 
@@ -290,7 +289,6 @@ fn default_writes_stay_gated_no_dry_run_alias_and_activated_blocks_downgrade() {
         true,
     );
 
-    // 2. CLI rejects --dry-run on `ket land` (no dry-run alias exists).
     let ket_bin = env!("CARGO_BIN_EXE_ket");
     let dry_run_out = Command::new(ket_bin)
         .args(["land", "--dry-run", "-m", "nope"])
@@ -301,7 +299,6 @@ fn default_writes_stay_gated_no_dry_run_alias_and_activated_blocks_downgrade() {
         "ket land must never accept a --dry-run alias"
     );
 
-    // 3. Default MCP land uses legacy ket-patch-v1: (no changeSetId, V1 audit entry).
     let signer = AgentSigner::new(alice_key.clone(), alice_cert.clone()).unwrap();
     let v1_land = forward_to_workspace(
         &signer,
@@ -322,7 +319,6 @@ fn default_writes_stay_gated_no_dry_run_alias_and_activated_blocks_downgrade() {
     assert_eq!(entries.len(), 1);
     assert!(matches!(entries[0], AuditLogEntry::V1(_)));
 
-    // 4. Submitting a SignedChangeSet to a non-activated repo fails closed with WRITE_GATED.
     let fake_cs_resp = ws
         .call_tool(
             "ket_land",
@@ -342,8 +338,6 @@ fn default_writes_stay_gated_no_dry_run_alias_and_activated_blocks_downgrade() {
         ChangeSetErrorCode::WriteGated.as_code()
     );
 
-    // 5. After explicit signed FormatActivationRecord, legacy v1 clientSignature fails closed
-    // with PROTOCOL_DOWNGRADE_FORBIDDEN.
     activate_v2_format(&mut ws, &fixture.operator);
     assert!(ws.change_set_publication_active());
 
@@ -387,7 +381,6 @@ fn default_writes_stay_gated_no_dry_run_alias_and_activated_blocks_downgrade() {
         ChangeSetErrorCode::ProtocolDowngradeForbidden.as_code()
     );
 
-    // Mixed v1 + v2 repo passes fsck.
     let _ = fsck(&fixture.store, false, None).unwrap();
 }
 
@@ -404,7 +397,6 @@ fn unified_mcp_single_and_atomic_batch_foreground_and_service() {
     );
     let signer = AgentSigner::new(alice_key.clone(), alice_cert.clone()).unwrap();
 
-    // 1. Tracked read pins frontier and read deps.
     let read_res = forward_to_workspace(
         &signer,
         &mut ws,
@@ -413,7 +405,6 @@ fn unified_mcp_single_and_atomic_batch_foreground_and_service() {
     assert_eq!(read_res["ok"], true, "{read_res}");
     assert_eq!(read_res["frontier"], "F0");
 
-    // 2. Dry-run ket_check previews candidate without mutating frontier or audit log.
     let check_res = forward_to_workspace(
         &signer,
         &mut ws,
@@ -433,7 +424,6 @@ fn unified_mcp_single_and_atomic_batch_foreground_and_service() {
     assert_eq!(ws.repo.frontier_id(), "F0");
     assert_eq!(ws.audit_entry_count(), 0);
 
-    // 3. Single-symbol MCP ket_land (foreground standalone) -> one signed change set.
     let land1 = forward_to_workspace(
         &signer,
         &mut ws,
@@ -459,7 +449,6 @@ fn unified_mcp_single_and_atomic_batch_foreground_and_service() {
     let pid1 = land1["memberPatchIds"][0].as_str().unwrap();
     assert_eq!(land1["memberFinality"][pid1]["state"], "settled");
 
-    // 4. Atomic multi-symbol `changes` batch via per-user service MCP -> preserves single atomic member.
     drop(ws);
     let state_dir = fixture.dir.path().join("service-state");
     let clock = Arc::new(ManualClock::new(now_unix()));
@@ -514,13 +503,11 @@ fn unified_lens_multi_file_independent_siblings_standalone_and_service() {
     let lens_dir = fixture.dir.path().join("human-lens");
     open_human_lens(&ws.registry, &ws.repo.graph, &lens_dir, &ws.repo.frontier_id()).unwrap();
 
-    // 1. Intermediate saves stay strictly private (zero audit entries, live frontier untouched).
     fs::write(lens_dir.join("mod_a.py"), "def alpha():\n    return 11\n").unwrap();
     fs::write(lens_dir.join("mod_b.py"), "def beta():\n    return 22\n").unwrap();
     assert_eq!(ws.audit_entry_count(), 0);
     assert_eq!(ws.repo.frontier_id(), "F0");
 
-    // 2. ket check previews exact reconciled candidate without publishing.
     let check_rep = dry_check_human_lens_with_options(
         &lens_dir,
         &ws,
@@ -536,7 +523,6 @@ fn unified_lens_multi_file_independent_siblings_standalone_and_service() {
     assert_eq!(ws.audit_entry_count(), 0);
     assert_eq!(ws.repo.frontier_id(), "F0");
 
-    // 3. Standalone lens land emits ONE signed change set with 2 independent member patch IDs.
     let standalone_report = land_human_lens_with_transport(
         &lens_dir,
         &mut ws,
@@ -571,7 +557,6 @@ fn unified_lens_multi_file_independent_siblings_standalone_and_service() {
         );
     }
 
-    // 4. Verify ZERO false causal dependencies between independent siblings!
     let entries = ws.audit_entries().unwrap();
     assert_eq!(entries.len(), 1);
     let AuditLogEntry::V2(ref v2) = entries[0] else {
@@ -588,8 +573,6 @@ fn unified_lens_multi_file_independent_siblings_standalone_and_service() {
         "independent sibling member[0] must NOT depend on member[1]"
     );
 
-    // 5. Per-user service lens land emits ONE signed change set with 2 independent member patch IDs
-    // signed strictly client-side!
     drop(ws);
     fs::write(lens_dir.join("mod_b.py"), "def beta():\n    return 220\n").unwrap();
     fs::write(lens_dir.join("mod_c.py"), "def gamma():\n    return 330\n").unwrap();
@@ -712,7 +695,6 @@ fn concurrent_agents_compatible_incompatible_resolution_and_handoff() {
     let signer_b = AgentSigner::new(key_b, cert_b).unwrap();
     let signer_r = AgentSigner::new(key_r, cert_r).unwrap();
 
-    // 1. Both agents read at F0.
     let _ = forward_to_workspace(
         &signer_a,
         &mut ws,
@@ -724,7 +706,6 @@ fn concurrent_agents_compatible_incompatible_resolution_and_handoff() {
         rpc_tool_call(2, "ket_read", &json!({ "symbol": "mod_b::beta" })),
     );
 
-    // 2. Compatible concurrent edits from F0 both land as distinct single-author change sets.
     let land_a = forward_to_workspace(
         &signer_a,
         &mut ws,
@@ -760,7 +741,6 @@ fn concurrent_agents_compatible_incompatible_resolution_and_handoff() {
     assert_eq!(land_b["frontier"], "F2");
     assert_ne!(land_a["changeSetId"], land_b["changeSetId"]);
 
-    // 3. Incompatible concurrent edits to mod_c::gamma from F2 -> Superposition, then ket_resolve.
     let gamma_a = forward_to_workspace(
         &signer_a,
         &mut ws,
@@ -797,7 +777,6 @@ fn concurrent_agents_compatible_incompatible_resolution_and_handoff() {
     assert_eq!(ws.repo.frontier_id(), "F3");
     assert_eq!(ws.repo.active_superpositions.len(), 1);
 
-    // Resolve the superposition via an independent resolver (signed as one authenticated change set).
     let resolved = forward_to_workspace(
         &signer_r,
         &mut ws,
@@ -819,7 +798,6 @@ fn concurrent_agents_compatible_incompatible_resolution_and_handoff() {
     assert_eq!(resolved["remainingSuperpositions"], 0);
     assert_eq!(resolved["frontier"], "F4");
 
-    // 4. Cross-mode handoff: MCP -> Human Lens -> MCP.
     let lens_dir = fixture.dir.path().join("handoff-lens");
     open_human_lens(&ws.registry, &ws.repo.graph, &lens_dir, &ws.repo.frontier_id()).unwrap();
     let _ = sync_human_lens(&ws.registry, &ws.repo.graph, &lens_dir, "F4").unwrap();
@@ -872,7 +850,6 @@ fn denied_member_rejects_entire_change_set_atomically() {
     fs::write(lens_dir.join("mod_a.py"), "def alpha():\n    return 55\n").unwrap();
     fs::write(lens_dir.join("mod_b.py"), "def beta():\n    return 66\n").unwrap();
 
-    // 1. ket check detects the denied member (mod_b) and rejects cleanly.
     let check_rep = dry_check_human_lens_with_options(
         &lens_dir,
         &ws,
@@ -887,7 +864,6 @@ fn denied_member_rejects_entire_change_set_atomically() {
     assert!(!check_rep.ok);
     assert_eq!(check_rep.status.as_deref(), Some("security_rejected"));
 
-    // 2. Standalone lens land rejects ENTIRE change set atomically (not even mod_a commits!).
     let land_err = land_human_lens_with_transport(
         &lens_dir,
         &mut ws,
@@ -922,7 +898,6 @@ fn verification_failure_cancellation_private_recovery_and_checkpoint_sealing() {
     );
     let signer = AgentSigner::new(alice_key, alice_cert).unwrap();
 
-    // 1. Failing witness blocks MCP publication, keeps frontier F0, writes private recovery only.
     let fail_land = forward_to_workspace(
         &signer,
         &mut ws,
@@ -948,7 +923,6 @@ fn verification_failure_cancellation_private_recovery_and_checkpoint_sealing() {
     let blocked = ws.load_blocked_landings();
     assert!(!blocked.is_empty(), "private blocked-landing recovery must be recorded");
 
-    // 2. Cancellation blocks lens landing immediately with zero state mutation and preserved files.
     let lens_dir = fixture.dir.path().join("cancel-lens");
     open_human_lens(&ws.registry, &ws.repo.graph, &lens_dir, &ws.repo.frontier_id()).unwrap();
     let edited_code = "def alpha():\n    return 77\n";
@@ -977,11 +951,8 @@ fn verification_failure_cancellation_private_recovery_and_checkpoint_sealing() {
     assert_eq!(ws.audit_entry_count(), 0);
     assert_eq!(fs::read_to_string(lens_dir.join("mod_a.py")).unwrap(), edited_code);
 
-    // Clear cancel flag for explicit checkpoint sealing test.
     ws = ws.with_verification_cancel_flag(ket_lang::CancelFlag::new());
 
-    // 3. Private lens intermediate checkpoints stay private; explicit declassification seals a
-    // signed ket-change-set-v1 change set with independent member patches.
     let op_kem = ActorEncryptionKeyPair::generate_bound(&fixture.operator).unwrap();
     let tenant = "ket-tenant-v1:acme/repo";
     let mut private_lens = ws
@@ -1000,7 +971,6 @@ fn verification_failure_cancellation_private_recovery_and_checkpoint_sealing() {
             },
         )
         .unwrap();
-    // Intermediate private checkpoint never touches public history.
     assert_eq!(ws.audit_entry_count(), 0);
     assert_eq!(ws.repo.frontier_id(), "F0");
 
@@ -1021,7 +991,6 @@ fn verification_failure_cancellation_private_recovery_and_checkpoint_sealing() {
     .unwrap();
     assert_eq!(ws.audit_entry_count(), 0);
 
-    // Explicit declassification seals ONE signed change set with 2 independent member patches.
     let released_ids = ws
         .declassify_private_lens(tenant, &private_lens, &fixture.operator, &op_kem, None, false)
         .unwrap();
@@ -1031,7 +1000,6 @@ fn verification_failure_cancellation_private_recovery_and_checkpoint_sealing() {
     let entries = ws.audit_entries().unwrap();
     assert!(matches!(entries[0], AuditLogEntry::V2(ref v2) if v2.members.len() == 2));
 
-    // Re-releasing the same private lens fails closed.
     let dup_release = ws.declassify_private_lens(
         tenant,
         &private_lens,
@@ -1065,9 +1033,6 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
         true,
     );
 
-    // 1. Stale preparation retry: Alice prepares unsignedChangeSet (p_1_alice), then Bob lands
-    // p_1_bob (advancing patch_counter), then Alice submits stale candidate -> retryPreparation
-    // or clean landing when patch_id doesn't collide; test exact colliding patchId stale prep!
     let prep_alice = ws
         .call_tool(
             "ket_land",
@@ -1086,7 +1051,6 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
     let cand_stale: PreparedChangeSetCandidate =
         serde_json::from_value(prep_alice["unsignedChangeSet"].clone()).unwrap();
 
-    // Alice lands another edit first, taking p_1_alice!
     let signer_alice = AgentSigner::new(alice_key.clone(), alice_cert.clone()).unwrap();
     let first_land = forward_to_workspace(
         &signer_alice,
@@ -1106,7 +1070,6 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
     let first_cs_id = first_land["changeSetId"].as_str().unwrap().to_owned();
     let first_member_ids = first_land["memberPatchIds"].clone();
 
-    // Submitting stale signed candidate with already-committed p_1_alice returns retryPreparation=true.
     let cs_signer_alice =
         ClientChangeSetSigner::from_key_and_cert(alice_key, alice_cert.clone()).unwrap();
     let intended_stale: Vec<IntendedMemberOperation> = cand_stale
@@ -1143,7 +1106,6 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
     assert_eq!(stale_resp["ok"], false, "{stale_resp}");
     assert_eq!(stale_resp["retryPreparation"], true);
 
-    // 2. Idempotent lost-response reconciliation on MCP (reconcileOnly: true).
     let reconciled_mcp = ws
         .call_tool(
             "ket_land",
@@ -1163,7 +1125,6 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
     assert_eq!(reconciled_mcp["finality"]["state"], "settled");
     assert_eq!(ws.audit_entry_count(), 1);
 
-    // 3. Conflicting operationId reuse fails closed.
     let conflict_resp = ws
         .call_tool(
             "ket_land",
@@ -1182,7 +1143,6 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
     assert_eq!(conflict_resp["ok"], false, "{conflict_resp}");
     assert_eq!(conflict_resp["reason"], "operation_id_conflict");
 
-    // 4. Signer/certificate rotation: issue cert-bob-2, rotate, and land via AgentSigner!
     let now = now_unix();
     let bob_cert_v2 = sign_cert(
         &fixture.operator,
@@ -1226,7 +1186,6 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
     assert_eq!(rotated_land["ok"], true, "{rotated_land}");
     assert_eq!(rotated_land["finality"]["state"], "settled");
 
-    // 5. Per-user service restart + lost-response receipt reconciliation for change-set lens land.
     let lens_dir = fixture.dir.path().join("reconcile-lens");
     open_human_lens(&ws.registry, &ws.repo.graph, &lens_dir, &ws.repo.frontier_id()).unwrap();
     drop(ws);
@@ -1299,7 +1258,6 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
     assert!(submit_out.ok);
     assert_eq!(submit_out.change_set_id, expected_cs_id);
 
-    // Stop server1 and start server2 (new epoch), then reconcile the mutation!
     server1
         .stop_intentionally(BoundedWaitPolicy::default())
         .unwrap();
@@ -1338,8 +1296,6 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
 fn cli_subprocess_check_and_land_json_and_queued_multi_author_solve() {
     let (fixture, mut ws) = TestFixture::new(true);
 
-    // 1. Queued solveMode preserves single-author isolation: two distinct authors queue
-    // separately, fsck passes while queued, and ket_solve publishes two distinct LogEntryV2s.
     let (key_a, cert_a) = fixture.issue_agent(&mut ws, "alice", &["*"], &["dev"], None, false);
     let (key_b, cert_b) = fixture.issue_agent(&mut ws, "bob", &["*"], &["dev"], None, false);
     let signer_a = AgentSigner::new(key_a, cert_a).unwrap();
@@ -1426,13 +1382,10 @@ fn cli_subprocess_check_and_land_json_and_queued_multi_author_solve() {
     assert!(authors.contains(&"bob"));
     assert_eq!(ws.repo.frontier_id(), "F2");
 
-    // 2. End-to-end CLI binary `ket check --json` and `ket land --json` (standalone mode)
-    // on an activated v2 repo using an operator key file in KET_HOME.
     let lens_dir = fixture.dir.path().join("cli-lens");
     open_human_lens(&ws.registry, &ws.repo.graph, &lens_dir, &ws.repo.frontier_id()).unwrap();
     drop(ws);
 
-    // Point lens manifest at store & write operator key into isolated HOME/.ket/keys.
     let fake_home = fixture.dir.path().join("fake-home");
     let key_dir = fake_home.join(".ket").join("keys");
     fs::create_dir_all(&key_dir).unwrap();
@@ -1529,13 +1482,11 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
     let (fixture, mut ws) = TestFixture::new(true);
     let lens_dir = fixture.dir.path().join("tamper-lens");
     open_human_lens(&ws.registry, &ws.repo.graph, &lens_dir, &ws.repo.frontier_id()).unwrap();
-    // Bind manifest storeRoot so CLI daemon discovery finds fixture.store cleanly.
     let mut manifest = ket_daemon::LocalLensManifest::load(&lens_dir).unwrap();
     manifest.store_root = Some(fixture.store.clone());
     manifest.source_dir = Some(fixture.store.clone());
     manifest.save(&lens_dir).unwrap();
 
-    // Edit ONLY mod_a.py locally to return 42. mod_b.py and mod_c.py remain unmodified.
     fs::write(lens_dir.join("mod_a.py"), "def alpha():\n    return 42\n").unwrap();
 
     let requested_corr = PatchCorrelation {
@@ -1560,7 +1511,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
     assert_eq!(local_trust.expected_operation_id, explicit_op_id);
     assert_eq!(local_trust.expected_track, "dev");
 
-    // Prepare a real valid DaemonLandPrepareResponse from the honest workspace.
     let honest_prepared = prepare_lens_land(
         &mut ws,
         &DaemonLandPrepareRequest {
@@ -1580,7 +1530,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         .clone()
         .expect("honest unsigned_change_set");
 
-    // Sanity: honest candidate verifies and signs cleanly.
     let (signed_ok, _binding_ok) = verify_and_sign_prepared_lens_change_set(
         &honest_cs,
         &honest_prepared,
@@ -1598,7 +1547,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         "dev"
     );
 
-    // 1. Altered repository (workspaceId + genesis root) -> REJECTED.
     {
         let mut bad_cs = honest_cs.clone();
         bad_cs.repository = RepositoryBinding::from_genesis_root("a".repeat(128)).unwrap();
@@ -1613,7 +1561,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         assert!(err.contains("repository"), "unexpected error: {err}");
     }
 
-    // 2. Altered track -> REJECTED (never trusts cs_cand.authorization_context.target_track).
     {
         let mut bad_cs = honest_cs.clone();
         bad_cs.authorization_context.target_track = "main".to_owned();
@@ -1628,7 +1575,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         assert!(err.contains("authorizationContext"), "unexpected error: {err}");
     }
 
-    // 3. Altered frontier -> REJECTED.
     {
         let mut bad_cs = honest_cs.clone();
         bad_cs.base_frontier = "F99".to_owned();
@@ -1644,7 +1590,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         assert!(err.contains("baseFrontier"), "unexpected error: {err}");
     }
 
-    // 4. Jointly altered correlation (goalId / metadata) in BOTH prepared AND cs_cand -> REJECTED.
     {
         let mut bad_prep = honest_prepared.clone();
         let mut bad_cs = honest_cs.clone();
@@ -1662,7 +1607,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         assert!(err.contains("correlation"), "unexpected error: {err}");
     }
 
-    // 5. Jointly altered operationId in BOTH prepared AND cs_cand metadata -> REJECTED.
     {
         let mut bad_prep = honest_prepared.clone();
         let mut bad_cs = honest_cs.clone();
@@ -1682,7 +1626,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         assert!(err.contains("operationId"), "unexpected error: {err}");
     }
 
-    // 6. Altered constraints (prePublicationVerified=false / subsetApplication) -> REJECTED.
     {
         let mut bad_cs = honest_cs.clone();
         bad_cs.application_constraints = ApplicationConstraints {
@@ -1703,7 +1646,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         );
     }
 
-    // 7. Altered principal (sessionId / actorType) -> REJECTED.
     {
         let mut bad_cs = honest_cs.clone();
         if let Some(ref mut p) = bad_cs.members[0].principal {
@@ -1720,7 +1662,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         assert!(err.contains("member"), "unexpected error: {err}");
     }
 
-    // 8. JOINTLY ALTERED batch AND candidate: forged body in mod_a.py (return 666 vs disk return 42).
     let mut jointly_altered_body_prep = honest_prepared.clone();
     {
         let forged_ops = vec![GraphOp::MutateBody {
@@ -1748,7 +1689,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         );
     }
 
-    // 9. JOINTLY ALTERED batch AND candidate: smuggled edit to UNMODIFIED mod_b.py.
     {
         let beta_node_id = ws
             .repo
@@ -1784,7 +1724,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         );
     }
 
-    // 10. Spoofed pre_reconciled_change_set -> REJECTED before any local reconciliation!
     {
         let fake_pre = ket_daemon::workspace::PublishedChangeSetReport {
             change_set_id: format!("cs1_{}", "b".repeat(128)),
@@ -1811,10 +1750,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         );
     }
 
-    // 11. End-to-end CLI `ket land` subprocess against a MALICIOUS MOCK ACTIVE DAEMON serving:
-    //     (a) jointly altered batch + unsignedChangeSet, and
-    //     (b) spoofed pre_reconciled_change_set.
-    //     Assert non-zero exit AND ZERO submit / reconcile calls!
     let ws_id = ws.workspace_id();
     let revision = ws.revision_id().unwrap();
     let default_track = ws.default_landing_track();
@@ -1839,8 +1774,6 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         let addr = listener.local_addr().unwrap();
         let token = format!("tok-{scenario}");
 
-        // Hold an exclusive lock on .ket/daemon.lock + write exact schemaVersion=1 daemon.json
-        // so `ket land` routes through our malicious mock active daemon!
         let daemon_lock_file = fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -2173,8 +2106,6 @@ fn agent_signer_rejects_tampered_change_set_candidate_headers_without_signing_or
         );
     }
 
-    // Also verify pinned workspace redirection fails closed even if unsignedPatch AND
-    // unsignedChangeSet are consistent with another repository!
     let wrong_ws_signer = AgentSigner::new(alice_key, alice_cert)
         .unwrap()
         .with_expected_workspace_id(format!("ket-ws-v1:{}", "f".repeat(128)));
@@ -2202,4 +2133,431 @@ fn agent_signer_rejects_tampered_change_set_candidate_headers_without_signing_or
     );
     assert_eq!(redirect_calls.load(Ordering::SeqCst), 1);
     assert_eq!(ws.audit_entry_count(), 0);
+}
+
+#[test]
+#[allow(clippy::redundant_clone)]
+fn same_file_multi_declaration_exact_per_node_verification_and_normal_landings() {
+    use ket_core::{Contract, GraphOp, NodeKind, NodeProjection, SemanticNode};
+    use ket_daemon::{
+        prepare_lens_land, verify_and_sign_prepared_lens_change_set, LocalLensLandTrust,
+        LocalLensManifest,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let store = dir.path().join("store");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("multi.py"),
+        "def keep_fn():\n    return 1\n\n\ndef edit_fn():\n    return 2\n\n\ndef helper_fn():\n    return 3\n",
+    )
+    .unwrap();
+    fs::write(src.join("mod_c.py"), "def gamma():\n    return 9\n").unwrap();
+    fs::write(src.join("notes.txt"), "initial notes line\nsecond line\n").unwrap();
+
+    let mut ws = KetWorkspaceServer::new(&src, Some(store.clone()), McpProfile::Full).unwrap();
+    let operator = ActorKeyPair::generate("operator").unwrap();
+    ws.keys
+        .register_public_key("operator", &operator.public_key_b64);
+    ws.policies
+        .insert("operator".to_owned(), CapabilityPolicy::operator_full());
+    ws.human_actors.insert("operator".to_owned());
+    ws.trusted_cas
+        .insert("operator".to_owned(), operator.public_only());
+    ws.persist_all().unwrap();
+    activate_v2_format(&mut ws, &operator);
+
+    let lens_dir = dir.path().join("multi-lens");
+    open_human_lens(&ws.registry, &ws.repo.graph, &lens_dir, &ws.repo.frontier_id()).unwrap();
+    let mut manifest = LocalLensManifest::load(&lens_dir).unwrap();
+    manifest.store_root = Some(store.clone());
+    manifest.source_dir = Some(store.clone());
+    manifest.save(&lens_dir).unwrap();
+
+    let keep_node = ws
+        .repo
+        .graph
+        .nodes
+        .values()
+        .find(|n| n.module == "multi" && n.name == "keep_fn")
+        .unwrap()
+        .clone();
+    let edit_node = ws
+        .repo
+        .graph
+        .nodes
+        .values()
+        .find(|n| n.module == "multi" && n.name == "edit_fn")
+        .unwrap()
+        .clone();
+    let notes_node = ws
+        .repo
+        .graph
+        .find_asset_by_path("notes.txt")
+        .unwrap()
+        .clone();
+
+    fs::write(
+        lens_dir.join("multi.py"),
+        "def keep_fn():\n    return 1\n\n\ndef edit_fn():\n    return 42\n\n\ndef helper_fn():\n    return 3\n",
+    )
+    .unwrap();
+    fs::write(lens_dir.join("notes.txt"), "updated notes line\nsecond line\n").unwrap();
+
+    let corr = PatchCorrelation {
+        goal_id: Some("goal-multi-1".to_owned()),
+        ..PatchCorrelation::default()
+    };
+    let op_id_1 = "lensop-multi-1";
+    let trust1 = LocalLensLandTrust::load(
+        &store,
+        Some(&ws.workspace_id()),
+        &lens_dir,
+        "operator",
+        "Update edit_fn and notes",
+        &corr,
+        Some(op_id_1),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let honest_prep1 = prepare_lens_land(
+        &mut ws,
+        &DaemonLandPrepareRequest {
+            work_dir: lens_dir.clone(),
+            actor_id: "operator".to_owned(),
+            intent: "Update edit_fn and notes".to_owned(),
+            correlation: corr.clone(),
+            operation_id: Some(op_id_1.to_owned()),
+            target_track: None,
+            fresh: false,
+            cert: None,
+        },
+    )
+    .unwrap();
+    let honest_cs1 = honest_prep1.unsigned_change_set.clone().unwrap();
+    let multi_member_idx = honest_cs1
+        .members
+        .iter()
+        .position(|m| {
+            m.mutates
+                .iter()
+                .any(|op| op.target_node_id() == edit_node.id)
+        })
+        .expect("multi.py member");
+    let multi_batch_idx = honest_prep1
+        .batches
+        .iter()
+        .position(|b| {
+            b.ops
+                .iter()
+                .any(|op| op.target_node_id() == edit_node.id)
+        })
+        .expect("multi.py batch");
+    let notes_member_idx = honest_cs1
+        .members
+        .iter()
+        .position(|m| {
+            m.mutates
+                .iter()
+                .any(|op| op.target_node_id() == notes_node.id)
+        })
+        .expect("notes.txt member");
+    let notes_batch_idx = honest_prep1
+        .batches
+        .iter()
+        .position(|b| {
+            b.ops
+                .iter()
+                .any(|op| op.target_node_id() == notes_node.id)
+        })
+        .expect("notes.txt batch");
+
+    let assert_joint_tamper_rejected = |label: &str,
+                                        member_idx: usize,
+                                        batch_idx: usize,
+                                        forged_ops: Vec<GraphOp>,
+                                        expected_substr: &str| {
+        let mut bad_prep = honest_prep1.clone();
+        let mut bad_cs = honest_cs1.clone();
+        bad_prep.batches[batch_idx].ops.clone_from(&forged_ops);
+        bad_cs.members[member_idx].mutates = forged_ops;
+        bad_prep.unsigned_change_set = Some(bad_cs.clone());
+        let err = verify_and_sign_prepared_lens_change_set(
+            &bad_cs,
+            &bad_prep,
+            &trust1,
+            &lens_dir,
+            &operator,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(expected_substr),
+            "tamper case '{label}' expected '{expected_substr}', got: {err}"
+        );
+    };
+
+    assert_joint_tamper_rejected(
+        "remove_existing_keep_fn",
+        multi_member_idx,
+        multi_batch_idx,
+        vec![
+            honest_cs1.members[multi_member_idx].mutates[0].clone(),
+            GraphOp::RemoveNode {
+                node_id: keep_node.id.clone(),
+            },
+        ],
+        "still exists in local file",
+    );
+
+    assert_joint_tamper_rejected(
+        "forged_set_projection",
+        multi_member_idx,
+        multi_batch_idx,
+        vec![
+            honest_cs1.members[multi_member_idx].mutates[0].clone(),
+            GraphOp::SetProjection {
+                node_id: edit_node.id.clone(),
+                projection: NodeProjection::default(),
+            },
+        ],
+        "SetProjection",
+    );
+
+    assert_joint_tamper_rejected(
+        "substring_body_on_edit_fn",
+        multi_member_idx,
+        multi_batch_idx,
+        vec![GraphOp::MutateBody {
+            node_id: edit_node.id.clone(),
+            new_body: "return 42".to_owned(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+            new_blob_ref: None,
+        }],
+        "does not match local file contents",
+    );
+
+    assert_joint_tamper_rejected(
+        "cross_declaration_swap_in_same_file",
+        multi_member_idx,
+        multi_batch_idx,
+        vec![GraphOp::MutateBody {
+            node_id: edit_node.id.clone(),
+            new_body: "def keep_fn():\n    return 1\n".to_owned(),
+            new_edges: vec![],
+            new_symbol_spans: None,
+            new_blob_ref: None,
+        }],
+        "does not match local file contents",
+    );
+
+    assert_joint_tamper_rejected(
+        "unchanged_keep_fn_mutate",
+        multi_member_idx,
+        multi_batch_idx,
+        vec![
+            honest_cs1.members[multi_member_idx].mutates[0].clone(),
+            GraphOp::MutateBody {
+                node_id: keep_node.id.clone(),
+                new_body: keep_node.body.clone(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            },
+        ],
+        "unchanged declaration",
+    );
+
+    let honest_edit_body = match &honest_cs1.members[multi_member_idx].mutates[0] {
+        GraphOp::MutateBody { new_body, .. } => new_body.clone(),
+        other => panic!("expected MutateBody, got {other:?}"),
+    };
+    assert_joint_tamper_rejected(
+        "forged_contract_signature_on_edit_fn",
+        multi_member_idx,
+        multi_batch_idx,
+        vec![GraphOp::ChangeContract {
+            node_id: edit_node.id.clone(),
+            new_contract: Contract {
+                signature: "def edit_fn(backdoor=1):".to_owned(),
+                behavior_tags: vec![],
+                signature_spans: vec![],
+            },
+            new_body: honest_edit_body,
+            new_edges: vec![],
+            new_symbol_spans: None,
+            new_blob_ref: None,
+        }],
+        "signature",
+    );
+
+    assert_joint_tamper_rejected(
+        "forged_substring_add_node",
+        multi_member_idx,
+        multi_batch_idx,
+        vec![
+            honest_cs1.members[multi_member_idx].mutates[0].clone(),
+            GraphOp::AddNode {
+                node: SemanticNode {
+                    id: "py_fn_multi_fake".to_owned(),
+                    kind: NodeKind::Function,
+                    language: "py".into(),
+                    module: "multi".into(),
+                    name: "fake".to_owned(),
+                    file_path: Some("multi.py".into()),
+                    body: "return 42".to_owned(),
+                    contract: Contract {
+                        signature: "def fake():".to_owned(),
+                        behavior_tags: vec![],
+                        signature_spans: vec![],
+                    },
+                    edges: vec![],
+                    symbol_spans: vec![],
+                    blob_ref: None,
+                    ..keep_node.clone()
+                },
+            },
+        ],
+        "does not exist in local file",
+    );
+
+    assert_joint_tamper_rejected(
+        "forged_add_node_duplicating_unchanged_keep_fn",
+        multi_member_idx,
+        multi_batch_idx,
+        vec![
+            honest_cs1.members[multi_member_idx].mutates[0].clone(),
+            GraphOp::AddNode {
+                node: SemanticNode {
+                    id: "py_fn_multi_keep_fn_dup".to_owned(),
+                    ..keep_node.clone()
+                },
+            },
+        ],
+        "duplicates",
+    );
+
+    assert_joint_tamper_rejected(
+        "forged_rename_without_move",
+        multi_member_idx,
+        multi_batch_idx,
+        vec![
+            honest_cs1.members[multi_member_idx].mutates[0].clone(),
+            GraphOp::RenameSymbol {
+                node_id: keep_node.id.clone(),
+                new_name: "hijacked".to_owned(),
+            },
+        ],
+        "without verified MoveNode",
+    );
+
+    assert_joint_tamper_rejected(
+        "substring_asset_body",
+        notes_member_idx,
+        notes_batch_idx,
+        vec![GraphOp::MutateBody {
+            node_id: notes_node.id.clone(),
+            new_body: "updated notes".to_owned(),
+            new_edges: vec![],
+            new_symbol_spans: Some(vec![]),
+            new_blob_ref: None,
+        }],
+        "asset body",
+    );
+
+    let (signed1, binding1) = verify_and_sign_prepared_lens_change_set(
+        &honest_cs1,
+        &honest_prep1,
+        &trust1,
+        &lens_dir,
+        &operator,
+    )
+    .expect("honest multi-declaration + asset edit must verify and sign");
+    let empty_cosigners = BTreeMap::new();
+    let mut pub_opts1 = ket_daemon::workspace::ChangeSetPublicationOptions::new(&empty_cosigners);
+    pub_opts1.verify.expected_candidate_binding = Some(&binding1);
+    let outcome1 = ws
+        .land_signed_change_set_for_publication(&signed1, &pub_opts1)
+        .unwrap();
+    assert!(matches!(
+        outcome1,
+        ket_daemon::workspace::ChangeSetPublicationOutcome::Landed { .. }
+    ));
+    let _ = ket_daemon::reconcile_lens_land(
+        &ws,
+        &DaemonLandReconcileRequest {
+            work_dir: lens_dir.clone(),
+            processed: honest_prep1.processed.clone(),
+            accepted: honest_prep1.accepted.clone(),
+            landed_nodes: honest_prep1
+                .batches
+                .iter()
+                .flat_map(|b| b.batch_node_ids.iter().cloned())
+                .collect(),
+            clear_reads: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(ws.repo.frontier_id(), "F1");
+
+    fs::write(
+        lens_dir.join("multi.py"),
+        "def keep_fn():\n    return 1\n\n\ndef edit_fn(x):\n    return x + 42\n\n\ndef added_fn():\n    return 99\n",
+    )
+    .unwrap();
+    fs::remove_file(lens_dir.join("mod_c.py")).unwrap();
+
+    let op_id_2 = "lensop-multi-2";
+    let trust2 = LocalLensLandTrust::load(
+        &store,
+        Some(&ws.workspace_id()),
+        &lens_dir,
+        "operator",
+        "Delete helper_fn, add added_fn, change edit_fn contract, delete mod_c.py",
+        &corr,
+        Some(op_id_2),
+        None,
+        None,
+    )
+    .unwrap();
+    let honest_prep2 = prepare_lens_land(
+        &mut ws,
+        &DaemonLandPrepareRequest {
+            work_dir: lens_dir.clone(),
+            actor_id: "operator".to_owned(),
+            intent: "Delete helper_fn, add added_fn, change edit_fn contract, delete mod_c.py"
+                .to_owned(),
+            correlation: corr,
+            operation_id: Some(op_id_2.to_owned()),
+            target_track: None,
+            fresh: false,
+            cert: None,
+        },
+    )
+    .unwrap();
+    let honest_cs2 = honest_prep2.unsigned_change_set.clone().unwrap();
+    let (signed2, binding2) = verify_and_sign_prepared_lens_change_set(
+        &honest_cs2,
+        &honest_prep2,
+        &trust2,
+        &lens_dir,
+        &operator,
+    )
+    .expect("legitimate delete + add + contract change + file delete must verify and sign");
+    let mut pub_opts2 = ket_daemon::workspace::ChangeSetPublicationOptions::new(&empty_cosigners);
+    pub_opts2.verify.expected_candidate_binding = Some(&binding2);
+    let outcome2 = ws
+        .land_signed_change_set_for_publication(&signed2, &pub_opts2)
+        .unwrap();
+    assert!(matches!(
+        outcome2,
+        ket_daemon::workspace::ChangeSetPublicationOutcome::Landed { .. }
+    ));
+    assert_eq!(ws.repo.frontier_id(), "F2");
+    assert_eq!(ws.audit_entry_count(), 2);
+
+    let _ = fsck(&store, false, None).unwrap();
 }
