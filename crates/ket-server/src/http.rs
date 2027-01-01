@@ -747,6 +747,11 @@ async fn metrics_handler(
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
+    let manager = state.manager.clone();
+    let outbox = match run_blocking(&state, move || manager.event_outbox_metrics()).await {
+        Ok(metrics) => metrics,
+        Err(err) => return error_response(&err),
+    };
     let wants_prom = query
         .format
         .as_deref()
@@ -761,7 +766,7 @@ async fn metrics_handler(
             .manager
             .telemetry
             .redaction_snapshot()
-            .redact_text(&state.manager.event_outbox_metrics().render_prometheus());
+            .redact_text(&outbox.render_prometheus());
         body.push_str(&outbox_prom);
         let intake_prom = state
             .manager
@@ -788,7 +793,6 @@ async fn metrics_handler(
     } else {
         let snap = state.manager.telemetry.snapshot();
         let otlp = state.manager.telemetry.to_otlp_trace_json();
-        let outbox = state.manager.event_outbox_metrics();
         let intake_streams = state.manager.intake_stream_metrics();
         let caches = vec![state.manager.tip_cache_metrics()];
         (
