@@ -112,6 +112,7 @@ struct ScopeFilter {
     symbols: BTreeSet<String>,
     node_ids: BTreeSet<NodeId>,
     module: Option<String>,
+    lens_id: Option<String>,
 }
 
 impl ScopeFilter {
@@ -171,6 +172,16 @@ impl ScopeFilter {
         {
             scope.module = Some(module.to_owned());
         }
+        if let Some(lens_id) = args["lensId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if lens_id.contains('/') || lens_id.contains('\\') || lens_id.contains("..") {
+                return Err(format!("Invalid lensId '{lens_id}'"));
+            }
+            scope.lens_id = Some(lens_id.to_owned());
+        }
         Ok(scope)
     }
 
@@ -180,6 +191,7 @@ impl ScopeFilter {
             && self.symbols.is_empty()
             && self.node_ids.is_empty()
             && self.module.is_none()
+            && self.lens_id.is_none()
     }
 
     fn resolve_target_node_ids(
@@ -347,6 +359,11 @@ impl ScopeFilter {
                 return false;
             }
         }
+        if let Some(ref lens_id) = self.lens_id {
+            if !record.scope.touched_lens_ids.contains(lens_id) {
+                return false;
+            }
+        }
         if !self.symbols.is_empty() || !self.node_ids.is_empty() {
             let hit = record
                 .scope
@@ -407,14 +424,83 @@ fn serialize_node_item(
     Some(item)
 }
 
+fn goal_permitted_for_policy(
+    view: &Snapshot,
+    goal_id: &str,
+    pol: &CapabilityPolicy,
+) -> bool {
+    let Some(goal) = view
+        .goals
+        .as_array()
+        .and_then(|arr| arr.iter().find(|g| g["goalId"].as_str() == Some(goal_id)))
+    else {
+        return allows_pattern(&pol.allowed_read_modules, "*");
+    };
+    if let Some(pids) = goal["patchIds"].as_array() {
+        for pid in pids.iter().filter_map(Value::as_str) {
+            if let Some(targets) = view.patch_targets.get(pid) {
+                for nid in targets {
+                    if let Some(node) = view.graph.get_node(nid) {
+                        if classify_node_read_access(node, Some(pol)) == NodeReadAccess::Denied {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if allows_pattern(&pol.allowed_read_modules, "*") {
+        return true;
+    }
+    goal["affectedModules"].as_array().is_some_and(|mods| {
+        !mods.is_empty()
+            && mods
+                .iter()
+                .all(|m| m.as_str().is_some_and(|s| pol.allows_read_module(s)))
+    })
+}
+
 fn record_permitted_for_policy(
     record: &EventRecord,
     view: &Snapshot,
     policy: Option<&CapabilityPolicy>,
+    caller_actor_id: Option<&str>,
 ) -> bool {
     let Some(pol) = policy else {
         return true;
     };
+    if record.event.event_type == event_types::GOAL_UPDATED {
+        let gids: Vec<&str> = record
+            .event
+            .payload
+            .get("goalIds")
+            .and_then(Value::as_array)
+            .map_or_else(
+                || record.scope.touched_goal_ids.iter().map(String::as_str).collect(),
+                |arr| arr.iter().filter_map(Value::as_str).collect(),
+            );
+        return gids
+            .iter()
+            .any(|gid| goal_permitted_for_policy(view, gid, pol));
+    }
+    if record.event.event_type == event_types::LENS_DRIFT {
+        if let (Some(owner), Some(caller)) = (record.event.actor_id.as_deref(), caller_actor_id) {
+            if owner == caller {
+                return true;
+            }
+            if !pol.can_manage_policy {
+                return false;
+            }
+        }
+        if !record.scope.touched_modules.is_empty() {
+            return record
+                .scope
+                .touched_modules
+                .iter()
+                .all(|m| pol.allows_read_module(m));
+        }
+        return allows_pattern(&pol.allowed_read_modules, "*");
+    }
     let all_nodes: Vec<&NodeId> = record
         .scope
         .changed_node_ids
@@ -452,8 +538,25 @@ fn sanitize_event_for_policy(
     policy: Option<&CapabilityPolicy>,
 ) -> Value {
     let mut payload = record.event.payload.clone();
+    let mut visible_goal_id = record.event.goal_id.clone();
     if let Some(pol) = policy {
+        if let Some(ref gid) = visible_goal_id {
+            if !goal_permitted_for_policy(view, gid, pol) {
+                visible_goal_id = None;
+            }
+        }
         if let Some(obj) = payload.as_object_mut() {
+            if let Some(raw_gid) = obj.get("goalId").and_then(Value::as_str).map(str::to_owned) {
+                if !goal_permitted_for_policy(view, &raw_gid, pol) {
+                    obj.remove("goalId");
+                }
+            }
+            if let Some(gids) = obj.get_mut("goalIds").and_then(Value::as_array_mut) {
+                gids.retain(|v| {
+                    v.as_str()
+                        .is_some_and(|gid| goal_permitted_for_policy(view, gid, pol))
+                });
+            }
             if let Some(syms) = obj.get_mut("affectedSymbols").and_then(Value::as_array_mut) {
                 syms.retain(|v| {
                     v.as_str().is_some_and(|nid| {
@@ -489,7 +592,7 @@ fn sanitize_event_for_policy(
         "type": record.event.event_type,
         "timestampUnixSecs": record.event.timestamp_unix_secs,
         "actorId": record.event.actor_id,
-        "goalId": record.event.goal_id,
+        "goalId": visible_goal_id,
         "frontier": record.scope.frontier,
         "payload": payload,
     })
@@ -652,6 +755,11 @@ fn build_scoped_status(
         .collect();
 
     let goal_view = scope.goal_id.as_deref().and_then(|gid| {
+        if let Some(pol) = policy {
+            if !goal_permitted_for_policy(view, gid, pol) {
+                return None;
+            }
+        }
         view.goals
             .as_array()
             .and_then(|arr| arr.iter().find(|g| g["goalId"].as_str() == Some(gid)))
@@ -689,6 +797,7 @@ fn query_fingerprint(
         "symbols": &scope.symbols,
         "nodeIds": &scope.node_ids,
         "module": &scope.module,
+        "lensId": &scope.lens_id,
         "sinceCursor": since_cursor,
         "sinceFrontier": since_frontier,
         "includeCode": include_code,
@@ -1172,6 +1281,8 @@ pub(crate) fn execute_changes(
     let mut goal_changes = Vec::new();
     let mut track_changes = Vec::new();
     let mut superposition_changes = Vec::new();
+    let mut dependency_changes = Vec::new();
+    let mut lens_drift_changes = Vec::new();
     let mut event_summaries = Vec::new();
     let mut events_truncated = false;
     let mut seen_event_ids = BTreeSet::new();
@@ -1184,7 +1295,12 @@ pub(crate) fn execute_changes(
             if !scope.record_matches(rec, &resolved_ids) {
                 continue;
             }
-            if !record_permitted_for_policy(rec, view, policy.as_ref()) {
+            if !record_permitted_for_policy(
+                rec,
+                view,
+                policy.as_ref(),
+                args["actorId"].as_str().map(str::trim),
+            ) {
                 continue;
             }
             if event_summaries.len() >= limit {
@@ -1194,6 +1310,7 @@ pub(crate) fn execute_changes(
             let summary = sanitize_event_for_policy(rec, view, policy.as_ref());
             let et = rec.event.event_type.as_str();
             if et.starts_with("finality.")
+                || et.starts_with("verification.")
                 || et == "proposal.verification"
                 || et.starts_with("attestation.")
             {
@@ -1201,6 +1318,12 @@ pub(crate) fn execute_changes(
             }
             if et.starts_with("proposal.") {
                 proposal_changes.push(summary.clone());
+            }
+            if et.starts_with("dependency.") {
+                dependency_changes.push(summary.clone());
+            }
+            if et.starts_with("lens.") {
+                lens_drift_changes.push(summary.clone());
             }
             if et == "goal.updated"
                 || (scope.goal_id.is_some()
@@ -1217,6 +1340,7 @@ pub(crate) fn execute_changes(
                 .as_ref()
                 .is_some_and(|t| rec.scope.touched_tracks.contains(t))
                 || et == "tracks"
+                || et.starts_with("track.")
             {
                 track_changes.push(summary.clone());
             }
@@ -1293,6 +1417,8 @@ pub(crate) fn execute_changes(
         "goalChanges": goal_changes,
         "trackChanges": track_changes,
         "superpositionChanges": superposition_changes,
+        "dependencyChanges": dependency_changes,
+        "lensDriftChanges": lens_drift_changes,
         "events": event_summaries,
         "eventsTruncated": events_truncated,
         "status": status,

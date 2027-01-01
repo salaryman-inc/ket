@@ -23,6 +23,16 @@ pub mod event_types {
     pub const FRONTIER_ADVANCED: &str = "frontier.advanced";
     pub const FRONTIER_PENDING: &str = "frontier.pending";
 
+    pub const SYMBOL_CHANGED: &str = "symbol.changed";
+    pub const DEPENDENCY_CHANGED: &str = "dependency.changed";
+
+    pub const VERIFICATION_RECORDED: &str = "verification.recorded";
+    pub const VERIFICATION_QUARANTINED: &str = "verification.quarantined";
+
+    pub const LENS_DRIFT: &str = "lens.drift";
+    pub const GOAL_UPDATED: &str = "goal.updated";
+    pub const TRACK_UPDATED: &str = "track.updated";
+
     pub const SUPERPOSITION_ESCALATED: &str = "superposition_escalated";
     pub const SUPERPOSITION_OPENED: &str = "superposition.opened";
     pub const SUPERPOSITION_UPDATED: &str = "superposition.updated";
@@ -36,7 +46,9 @@ pub mod event_types {
     pub const RELEASE_CREATED: &str = "release.created";
     pub const RELEASE_WITHDRAWN: &str = "release.withdrawn";
     pub const PROPOSAL_CREATED: &str = "proposal.created";
+    pub const PROPOSAL_REVISED: &str = "proposal.revised";
     pub const PROPOSAL_REFRESHED: &str = "proposal.refreshed";
+    pub const PROPOSAL_VERIFICATION: &str = "proposal.verification";
     pub const PROPOSAL_APPROVED: &str = "proposal.approved";
     pub const PROPOSAL_INTEGRATED: &str = "proposal.integrated";
     pub const PROPOSAL_DELETED: &str = "proposal.deleted";
@@ -59,6 +71,12 @@ pub mod event_types {
 pub enum KetEventFamily {
     Stream,
     Frontier,
+    Symbol,
+    Dependency,
+    Verification,
+    Lens,
+    Goal,
+    Track,
     Superposition,
     Finality,
     Release,
@@ -74,6 +92,12 @@ impl KetEventFamily {
         match self {
             Self::Stream => "stream",
             Self::Frontier => "frontier",
+            Self::Symbol => "symbol",
+            Self::Dependency => "dependency",
+            Self::Verification => "verification",
+            Self::Lens => "lens",
+            Self::Goal => "goal",
+            Self::Track => "track",
             Self::Superposition => "superposition",
             Self::Finality => "finality",
             Self::Release => "release",
@@ -90,6 +114,12 @@ impl KetEventFamily {
         match prefix {
             "stream" => Some(Self::Stream),
             "frontier" => Some(Self::Frontier),
+            "symbol" => Some(Self::Symbol),
+            "dependency" => Some(Self::Dependency),
+            "verification" => Some(Self::Verification),
+            "lens" => Some(Self::Lens),
+            "goal" => Some(Self::Goal),
+            "track" | "tracks" => Some(Self::Track),
             "superposition" | event_types::SUPERPOSITION_ESCALATED => Some(Self::Superposition),
             "finality" => Some(Self::Finality),
             "release" => Some(Self::Release),
@@ -347,6 +377,46 @@ impl<T> EventReplayBuffer<T> {
         self.latest_seq = seq;
     }
 
+    /// Reconstruct a bounded replay buffer from durably persisted monotonic entries.
+    pub fn from_persisted(capacity: usize, latest_seq: u64, persisted: Vec<(u64, T)>) -> Self {
+        let capacity = capacity.max(1);
+        let mut entries = VecDeque::with_capacity(capacity.min(DEFAULT_EVENT_REPLAY_CAPACITY));
+        let mut max_seq = latest_seq;
+        for (seq, item) in persisted {
+            if seq == 0 {
+                continue;
+            }
+            if entries.back().is_some_and(|(prev, _)| seq <= *prev) {
+                continue;
+            }
+            if seq > max_seq {
+                max_seq = seq;
+            }
+            if entries.len() >= capacity {
+                entries.pop_front();
+            }
+            entries.push_back((seq, item));
+        }
+        Self {
+            capacity,
+            latest_seq: max_seq,
+            entries,
+        }
+    }
+
+    /// Append an externally sequenced item strictly after `latest_seq`, evicting oldest if full.
+    pub fn push_with_seq(&mut self, seq: u64, item: T) -> bool {
+        if seq == 0 || seq <= self.latest_seq {
+            return false;
+        }
+        self.latest_seq = seq;
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((seq, item));
+        true
+    }
+
     /// Configured maximum number of retained events.
     pub const fn capacity(&self) -> usize {
         self.capacity
@@ -382,6 +452,11 @@ impl<T> EventReplayBuffer<T> {
 }
 
 impl<T: Clone> EventReplayBuffer<T> {
+    /// Return a cloned snapshot of all currently retained `(seq, item)` entries in ascending order.
+    pub fn entries_snapshot(&self) -> Vec<(u64, T)> {
+        self.entries.iter().cloned().collect()
+    }
+
     /// Assign the next monotonic sequence number (`1, 2, ...`), construct the event via `build`,
     /// append it to the bounded replay ring buffer, and return `(seq, event)`.
     pub fn push_with<F>(&mut self, build: F) -> (u64, T)
@@ -579,5 +654,42 @@ mod tests {
             Some("42")
         );
         assert_eq!(extract_since_query_param(Some("foo=bar")), None);
+    }
+
+    #[test]
+    fn semantic_event_families_and_persisted_replay_buffer_roundtrip() {
+        assert_eq!(
+            KetEventFamily::from_event_type(event_types::SYMBOL_CHANGED),
+            Some(KetEventFamily::Symbol)
+        );
+        assert_eq!(
+            KetEventFamily::from_event_type(event_types::DEPENDENCY_CHANGED),
+            Some(KetEventFamily::Dependency)
+        );
+        assert_eq!(
+            KetEventFamily::from_event_type(event_types::VERIFICATION_QUARANTINED),
+            Some(KetEventFamily::Verification)
+        );
+        assert_eq!(
+            KetEventFamily::from_event_type(event_types::LENS_DRIFT),
+            Some(KetEventFamily::Lens)
+        );
+        assert_eq!(
+            KetEventFamily::from_event_type(event_types::PROPOSAL_VERIFICATION),
+            Some(KetEventFamily::Proposal)
+        );
+
+        let mut buf: EventReplayBuffer<String> =
+            EventReplayBuffer::from_persisted(3, 5, vec![(3, "e3".into()), (4, "e4".into()), (5, "e5".into())]);
+        assert_eq!(buf.earliest_available_seq(), 3);
+        assert_eq!(buf.latest_seq(), 5);
+        assert!(!buf.push_with_seq(5, "dup".into()));
+        assert!(buf.push_with_seq(6, "e6".into()));
+        assert_eq!(buf.earliest_available_seq(), 4);
+        assert_eq!(buf.latest_seq(), 6);
+        assert_eq!(
+            buf.entries_snapshot(),
+            vec![(4, "e4".into()), (5, "e5".into()), (6, "e6".into())]
+        );
     }
 }

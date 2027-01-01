@@ -4,9 +4,10 @@
 use crate::service_ipc::{
     sign_dispatch_agent_credential, sign_dispatch_human_credential,
     sign_reconcile_agent_credential, sign_reconcile_human_credential,
-    sign_resume_agent_credential, sign_resume_human_credential, AgentOperation,
-    BoundSubscriptionCursor, BoundServiceRequest, CallerCredential, CanonicalStoreIdentity,
-    DrainOutcome, DrainReason, ServerOperationPolicy,
+    sign_resume_agent_credential, sign_resume_agent_credential_with_options,
+    sign_resume_human_credential, sign_resume_human_credential_with_options, AgentOperation,
+    BoundServiceRequest, BoundSubscriptionCursor, CallerCredential, CanonicalStoreIdentity,
+    DrainOutcome, DrainReason, ServerOperationPolicy, SubscriptionFilter,
 };
 use crate::server::LifecycleClock;
 use crate::workspace::{CandidateScopeMode, LensCheckOptions};
@@ -233,6 +234,47 @@ impl CallerSigner {
             ),
         }
     }
+
+    /// Sign a route-bound [`CallerCredential`] for `POST /v1/subscriptions/resume` with scoped
+    /// filter and bounded backpressure options.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_resume_with_options(
+        &self,
+        store: &CanonicalStoreIdentity,
+        request: &BoundServiceRequest<Value>,
+        cursor_token: &str,
+        module_filter: Option<&str>,
+        filter: Option<&SubscriptionFilter>,
+        max_events: Option<usize>,
+        max_bytes: Option<usize>,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<CallerCredential> {
+        match self {
+            Self::Human(key) => sign_resume_human_credential_with_options(
+                key,
+                store,
+                request,
+                cursor_token,
+                module_filter,
+                filter,
+                max_events,
+                max_bytes,
+                clock,
+            ),
+            Self::Agent { key, cert } => sign_resume_agent_credential_with_options(
+                key,
+                (**cert).clone(),
+                store,
+                request,
+                cursor_token,
+                module_filter,
+                filter,
+                max_events,
+                max_bytes,
+                clock,
+            ),
+        }
+    }
 }
 
 /// Derive the canonical logical repository name for `store` (used for `CertScope::allowed_repos`).
@@ -391,16 +433,29 @@ pub fn classify_service_operation(
             required_operation: AgentOperation::SyncRemote,
             canonical_repo_name,
         }),
-        OP_SUBSCRIPTION_SUBSCRIBE => Ok(ServerOperationPolicy {
-            mutates_state: false,
-            required_operation: AgentOperation::SubscribeEvents {
-                module: payload
-                    .get("moduleFilter")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            },
-            canonical_repo_name,
-        }),
+        OP_SUBSCRIPTION_SUBSCRIBE => {
+            let module = payload
+                .get("moduleFilter")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    payload
+                        .pointer("/filter/module")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    payload
+                        .pointer("/filter/modules/0")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            Ok(ServerOperationPolicy {
+                mutates_state: false,
+                required_operation: AgentOperation::SubscribeEvents { module },
+                canonical_repo_name,
+            })
+        }
         OP_MCP_TOOL_CALL => {
             let tool = payload
                 .get("name")
@@ -972,9 +1027,12 @@ pub struct McpToolCallRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscribeRequest {
-    /// Optional module scope filter enforced against live read authority.
+    /// Optional legacy module scope filter enforced against live read authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_filter: Option<String>,
+    /// Optional structured scoped filter for symbol, dependency, verification, proposal, and lens drift events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SubscriptionFilter>,
 }
 
 /// Response payload for [`OP_SUBSCRIPTION_SUBSCRIBE`].

@@ -289,6 +289,7 @@ fn spawn_service_subscription_listener(
                     Ok(ResumeSubscriptionResponse::Replay {
                         events,
                         next_cursor_token,
+                        has_more,
                         ..
                     }) => {
                         cursor_token = Some(next_cursor_token);
@@ -296,13 +297,22 @@ fn spawn_service_subscription_listener(
                             let latest_frontier = events
                                 .iter()
                                 .rev()
-                                .find_map(|e| e.pointer("/payload/frontier").and_then(|v| v.as_str()))
+                                .find_map(|e| {
+                                    e.get("frontier")
+                                        .and_then(|v| v.as_str())
+                                        .or_else(|| {
+                                            e.pointer("/payload/frontier").and_then(|v| v.as_str())
+                                        })
+                                })
                                 .map(str::to_owned);
                             let sig = latest_frontier
                                 .map_or(SseSignal::Refresh, SseSignal::Frontier);
                             if tx.send(sig).is_err() {
                                 return;
                             }
+                        }
+                        if has_more {
+                            continue;
                         }
                     }
                     Ok(ResumeSubscriptionResponse::ResetRequired {
