@@ -3777,18 +3777,21 @@ impl TrackManager {
     }
 
     pub fn excise_patches(&mut self, excised: &BTreeSet<PatchId>) {
-        for track in self.tracks.values_mut() {
+        let mut modified_tracks = BTreeSet::new();
+        for (name, track) in &mut self.tracks {
             let before = track.patch_ids.len();
             track.patch_ids.retain(|pid| !excised.contains(pid));
             if track.patch_ids.len() != before {
                 track.frontier_index += 1;
+                modified_tracks.insert(name.clone());
             }
         }
         let mut modified_slugs = Vec::new();
         for (slug, prop) in &mut self.proposals {
             let before = prop.patch_ids.len();
             prop.patch_ids.retain(|pid| !excised.contains(pid));
-            if prop.patch_ids.len() != before {
+            let base_changed = modified_tracks.contains(&prop.base_track);
+            if prop.patch_ids.len() != before || base_changed {
                 prop.clear_approvals();
                 modified_slugs.push(slug.clone());
             }

@@ -8,9 +8,10 @@ use clap::{Args, Parser, Subcommand};
 use ket_core::{parse_byte_size_str, resolve_config_strict, ConfigPaths, ConfigValue};
 use ket_daemon::service_ipc::NegotiationOffer;
 use ket_daemon::user_service::{
-    default_user_service_state_dir, ensure_private_state_dir, redact_service_log_text,
-    refuse_symlink, HostEvictionPolicy, LocalOpenOptions, ServiceShutdownReason, UserServiceConfig,
-    UserServiceServer, SERVICE_LOG_FILE, WORKSPACE_STORAGE_SCHEMA_VERSION,
+    default_user_service_state_dir, ensure_private_state_dir, notify_all_services_cancelled,
+    redact_service_log_text, refuse_symlink, HostEvictionPolicy, LocalOpenOptions,
+    ServiceShutdownReason, UserServiceConfig, UserServiceServer, SERVICE_LOG_FILE,
+    WORKSPACE_STORAGE_SCHEMA_VERSION,
 };
 use ket_daemon::{McpProfile, SystemClock};
 use serde_json::json;
@@ -85,6 +86,7 @@ fn install_signal_handler() {
     let _ = ctrlc::set_handler(|| {
         DAEMON_CANCELLED.store(true, Ordering::SeqCst);
         ket_lang::request_cancel();
+        notify_all_services_cancelled();
     });
 }
 
@@ -250,7 +252,7 @@ fn run_service(args: &RunArgs) -> Result<(), String> {
         ),
     );
     let reason = server
-        .serve_until_shutdown(Duration::from_millis(250), is_cancelled)
+        .serve_until_shutdown(is_cancelled)
         .map_err(|e| {
             let msg = e.into_message();
             append_redacted_log(

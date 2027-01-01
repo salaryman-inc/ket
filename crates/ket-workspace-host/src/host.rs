@@ -9,11 +9,16 @@ use crate::identity::{
     discover_local_store, probe_local_store_fingerprint, CanonicalStoreId, DiscoveryResolution,
     DiscoveryTrigger,
 };
-use crate::lease::{LeaseGuard, LeaseKind, LeaseSummary, LeaseTracker};
+use crate::lease::{LeaseGuard, LeaseKind, LeaseReleaseHook, LeaseSummary, LeaseTracker};
 use crate::lifecycle::{
     HostEvictionPolicy, LifecycleClock, MemoryPressureSignal, SystemClock, WorkspaceResidencyState,
 };
 use crate::registry::{DisposableRegistry, RegistryEntry, RegistryLoadStatus, RegistrySnapshot};
+use crate::scheduler::{
+    AggregateBudgetConfig, AggregateMemoryReport, AggregateWorkScheduler, CancellationToken,
+    HostMemorySnapshot, PressureReclaimReport, SchedulerTelemetryReport, ScopedQueueDiagnostics,
+    WorkPermit, WorkRequest, WorkspaceQueueReport,
+};
 use crate::scope::{
     ScopedStoreState, DEFAULT_SCOPED_CACHE_BUDGET_BYTES, DEFAULT_SCOPED_EVENT_BUFFER_CAPACITY,
 };
@@ -78,6 +83,26 @@ pub trait HostedRuntime: Send + Sync + fmt::Debug + 'static {
     /// Release idle language workers, pools, or caches before dropping on unload.
     /// Returns the number of retired workers.
     fn prepare_unload(&self) -> usize {
+        0
+    }
+
+    /// Retire up to `target_count` least-recently-used idle workers under aggregate pressure.
+    fn retire_pressure_workers(_target_count: usize) -> usize {
+        0
+    }
+
+    /// Return current attributed memory bytes across live external worker processes.
+    fn worker_pool_bytes() -> u64 {
+        0
+    }
+
+    /// Retire any un-scoped standalone idle workers when the last resident repository unloads.
+    fn retire_standalone_idle_workers() -> usize {
+        0
+    }
+
+    /// Immediately purge cached warm verification state and worker processes for a revoked actor.
+    fn revoke_actor_runtime(&self, _actor_id: &str) -> usize {
         0
     }
 
@@ -357,6 +382,39 @@ impl<R: HostedRuntime> Drop for OpeningPanicGuard<R> {
     }
 }
 
+/// Callback invoked when host residency, leases, or policy change (for event-driven waits).
+pub type LifecycleWakeNotifier = Arc<dyn Fn() + Send + Sync>;
+
+/// Result of purging queued reservations, scoped caches, and workers for a revoked actor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevocationCleanupReport {
+    pub cancelled_queued_ops: usize,
+    pub purged_cache_entries: usize,
+    pub retired_workers: usize,
+}
+
+/// Strictly caller-scoped per-workspace pressure and queueing diagnostics bound to one
+/// authorized repository and trust boundary (never exposes sibling repositories or other actors).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedWorkspaceDiagnostics {
+    pub store_key: String,
+    pub workspace_id: Option<String>,
+    pub state: WorkspaceResidencyState,
+    pub attributed_live_bytes: u64,
+    pub scoped_cache_bytes: u64,
+    pub leased_bytes: u64,
+    pub evictable_bytes: u64,
+    pub active_leases: LeaseSummary,
+    pub pressure: MemoryPressureSignal,
+    pub queue: ScopedQueueDiagnostics,
+    pub last_open_duration_us: Option<u64>,
+    pub last_unload_duration_us: Option<u64>,
+    pub last_unload_reason: Option<String>,
+    pub blocked_reasons: Vec<String>,
+}
+
 /// Structural, source-free telemetry snapshot for one registered repository slot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -369,6 +427,12 @@ pub struct StoreSlotReport {
     pub scoped_subscriptions: usize,
     pub attributed_live_bytes: u64,
     pub scoped_cache_bytes: u64,
+    #[serde(default)]
+    pub leased_bytes: u64,
+    #[serde(default)]
+    pub evictable_bytes: u64,
+    #[serde(default)]
+    pub queue: WorkspaceQueueReport,
     pub open_count: u64,
     pub unload_count: u64,
     pub failed_open_count: u64,
@@ -391,9 +455,17 @@ pub struct HostTelemetryReport {
     pub cold_count: usize,
     pub total_attributed_live_bytes: u64,
     pub total_scoped_cache_bytes: u64,
+    #[serde(default)]
+    pub total_leased_resident_bytes: u64,
+    #[serde(default)]
+    pub total_evictable_resident_bytes: u64,
     pub total_active_leases: usize,
     pub total_retired_workers: u64,
     pub registry_load_status: RegistryLoadStatus,
+    #[serde(default)]
+    pub aggregate_memory: AggregateMemoryReport,
+    #[serde(default)]
+    pub scheduler: SchedulerTelemetryReport,
     pub slots: Vec<StoreSlotReport>,
 }
 
@@ -436,6 +508,8 @@ pub struct WorkspaceHost<R: HostedRuntime> {
     table: Mutex<HostTable<R>>,
     policy: Mutex<HostEvictionPolicy>,
     clock: Arc<dyn LifecycleClock>,
+    scheduler: Arc<AggregateWorkScheduler>,
+    wake_notifiers: Arc<Mutex<Vec<LifecycleWakeNotifier>>>,
 }
 
 impl<R: HostedRuntime> fmt::Debug for WorkspaceHost<R> {
@@ -479,6 +553,23 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
         clock: Arc<dyn LifecycleClock>,
         registry: DisposableRegistry,
     ) -> Self {
+        let mut budget_cfg = AggregateBudgetConfig::default();
+        if let Some(max_bytes) = policy.max_total_attributed_bytes {
+            if max_bytes > 0 {
+                budget_cfg = budget_cfg.with_aggregate_cache_bytes(max_bytes);
+            }
+        }
+        Self::with_clock_and_budget(policy, clock, registry, budget_cfg)
+    }
+
+    /// Construct a host with explicit [`LifecycleClock`], [`DisposableRegistry`], and
+    /// `#412`/`#423` [`AggregateBudgetConfig`].
+    pub fn with_clock_and_budget(
+        policy: HostEvictionPolicy,
+        clock: Arc<dyn LifecycleClock>,
+        registry: DisposableRegistry,
+        budget_config: AggregateBudgetConfig,
+    ) -> Self {
         let now = clock.now_monotonic();
         let mut slots = BTreeMap::new();
         for entry in registry.list() {
@@ -493,6 +584,59 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
             }),
             policy: Mutex::new(policy),
             clock,
+            scheduler: Arc::new(AggregateWorkScheduler::new(budget_config)),
+            wake_notifiers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// Borrow the aggregate work scheduler enforcing concurrency and memory bounds.
+    pub const fn scheduler(&self) -> &Arc<AggregateWorkScheduler> {
+        &self.scheduler
+    }
+
+    /// Snapshot the active `#423`-aligned aggregate budget and scheduling configuration.
+    pub fn aggregate_budget_config(&self) -> AggregateBudgetConfig {
+        self.scheduler.config()
+    }
+
+    /// Update the aggregate budget and scheduling configuration at runtime.
+    pub fn set_aggregate_budget_config(&self, config: AggregateBudgetConfig) {
+        self.scheduler.set_config(config);
+        self.notify_lifecycle_waiters();
+    }
+
+    /// Register an event-driven callback invoked when residency, leases, or policies change.
+    pub fn register_wake_notifier(&self, notifier: LifecycleWakeNotifier) {
+        self.wake_notifiers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(notifier);
+    }
+
+    fn build_lease_release_hook(&self) -> LeaseReleaseHook {
+        let notifiers = Arc::clone(&self.wake_notifiers);
+        let scheduler = Arc::clone(&self.scheduler);
+        Arc::new(move || {
+            scheduler.notify_memory_released();
+            let callbacks = notifiers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            for cb in callbacks {
+                cb();
+            }
+        })
+    }
+
+    fn notify_lifecycle_waiters(&self) {
+        self.scheduler.notify_memory_released();
+        let callbacks = self
+            .wake_notifiers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for cb in callbacks {
+            cb();
         }
     }
 
@@ -515,10 +659,18 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
 
     /// Replace the host eviction policy at runtime.
     pub fn set_policy(&self, policy: HostEvictionPolicy) {
+        if let Some(max_bytes) = policy.max_total_attributed_bytes {
+            if max_bytes > 0 {
+                let mut cfg = self.scheduler.config();
+                cfg.aggregate_cache_bytes = max_bytes;
+                self.scheduler.set_config(cfg);
+            }
+        }
         *self
             .policy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+        self.notify_lifecycle_waiters();
     }
 
     /// Return a serializable snapshot of the disposable registry.
@@ -836,7 +988,10 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
                             let initial_evictions = runtime
                                 .memory_report()
                                 .map_or(0, |report| report.total_evictions);
-                            let leases = Arc::new(LeaseTracker::new(Arc::clone(&self.clock)));
+                            let leases = Arc::new(LeaseTracker::new(
+                                Arc::clone(&self.clock),
+                                Some(self.build_lease_release_hook()),
+                            ));
                             let entry = Arc::new(ResidentEntry {
                                 runtime,
                                 scope,
@@ -899,6 +1054,7 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
                             self.touch_registry_access(store_id);
                             signal.complete(Ok(Arc::clone(&entry)));
                             self.evict_excess_memory_if_needed(Some(store_id));
+                            self.notify_lifecycle_waiters();
                             let lease = lease_opt.expect("lease acquired when not shutting down");
                             return Ok(LeasedStore {
                                 store_id: store_id.clone(),
@@ -979,6 +1135,296 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
         };
         persist_res?;
         Ok(removed)
+    }
+
+    /// Snapshot current leased vs. evictable resident memory and live worker memory without
+    /// waking any cold repository.
+    pub fn host_memory_snapshot(&self) -> HostMemorySnapshot {
+        let now = self.clock.now_monotonic();
+        let now_unix = self.clock.now_unix_secs();
+        let mut leased_bytes = 0u64;
+        let mut evictable_bytes = 0u64;
+        let mut active_leases = 0usize;
+
+        for slot in self.collect_slots() {
+            let (entry_opt, pending_acquires) = {
+                let state = slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry_opt = match &state.residency {
+                    SlotResidency::Resident(entry) => Some(Arc::clone(entry)),
+                    _ => None,
+                };
+                (entry_opt, state.pending_acquires)
+            };
+            let Some(entry) = entry_opt else {
+                continue;
+            };
+            let lease_count = entry.leases.active_count();
+            let subs = entry.scope.subscriptions().active_count();
+            let runtime_protected = !entry.runtime.protection_reasons(now, now_unix).is_empty();
+            let slot_bytes = entry
+                .runtime
+                .attributed_live_bytes()
+                .saturating_add(entry.scope.cache().resident_bytes());
+            active_leases = active_leases.saturating_add(lease_count);
+            if lease_count > 0 || pending_acquires > 0 || subs > 0 || runtime_protected {
+                leased_bytes = leased_bytes.saturating_add(slot_bytes);
+            } else {
+                evictable_bytes = evictable_bytes.saturating_add(slot_bytes);
+            }
+        }
+
+        HostMemorySnapshot {
+            leased_resident_bytes: leased_bytes,
+            evictable_resident_bytes: evictable_bytes,
+            worker_pool_bytes: R::worker_pool_bytes(),
+            active_leases,
+        }
+    }
+
+    /// Acquire a bounded, fairly scheduled [`WorkPermit`] accounting for leased resident state,
+    /// worker memory, and in-flight reservations, reclaiming pressure before queueing or shedding.
+    pub fn acquire_work_permit(
+        &self,
+        request: WorkRequest,
+        cancel: Option<&CancellationToken>,
+        exempt_store: Option<&CanonicalStoreId>,
+    ) -> Result<WorkPermit, HostError> {
+        self.scheduler.acquire(
+            request,
+            cancel,
+            || self.host_memory_snapshot(),
+            |needed| self.reclaim_pressure(exempt_store, needed),
+        )
+    }
+
+    /// Reclaim aggregate memory pressure by retiring idle workers and evicting least-recently-used
+    /// unprotected repositories without disturbing leased state or losing durable data.
+    pub fn reclaim_pressure(
+        &self,
+        exempt_store: Option<&CanonicalStoreId>,
+        needed_bytes: u64,
+    ) -> PressureReclaimReport {
+        let mut report = PressureReclaimReport::default();
+        let worker_bytes_before = R::worker_pool_bytes();
+        let retired = R::retire_pressure_workers(usize::MAX);
+        report.retired_workers = report.retired_workers.saturating_add(retired);
+        let worker_bytes_after = R::worker_pool_bytes();
+        report.reclaimed_bytes_estimate = report
+            .reclaimed_bytes_estimate
+            .saturating_add(worker_bytes_before.saturating_sub(worker_bytes_after));
+
+        if needed_bytes > 0 && report.reclaimed_bytes_estimate >= needed_bytes {
+            return report;
+        }
+
+        for (slot, slot_bytes) in self.collect_lru_resident_candidates(exempt_store) {
+            if needed_bytes > 0 && report.reclaimed_bytes_estimate >= needed_bytes {
+                break;
+            }
+            let key = slot.store_id.as_key();
+            if let Ok(retired_store_workers) =
+                self.try_unload_slot(&slot, "aggregate_pressure_eviction", true)
+            {
+                report.evicted_stores.push(key);
+                report.retired_workers = report
+                    .retired_workers
+                    .saturating_add(retired_store_workers);
+                report.reclaimed_bytes_estimate =
+                    report.reclaimed_bytes_estimate.saturating_add(slot_bytes);
+            }
+        }
+        report
+    }
+
+    /// Compute the earliest duration until any currently resident, unprotected repository
+    /// becomes eligible for idle/pressure unload, or `None` when quiet idle (0 wakeups/s).
+    pub fn next_idle_deadline(&self) -> Option<Duration> {
+        let policy = self.policy();
+        if !policy.workspace.unload_enabled() {
+            return None;
+        }
+        let now = self.clock.now_monotonic();
+        let now_unix = self.clock.now_unix_secs();
+        let mut earliest: Option<Duration> = None;
+
+        for slot in self.collect_slots() {
+            let (entry_opt, pending_acquires, meta_snapshot) = {
+                let state = slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let entry_opt = match &state.residency {
+                    SlotResidency::Resident(entry) => Some(Arc::clone(entry)),
+                    _ => continue,
+                };
+                (entry_opt, state.pending_acquires, state.meta.clone())
+            };
+            let Some(entry) = entry_opt else {
+                continue;
+            };
+            if pending_acquires > 0
+                || entry.leases.active_count() > 0
+                || entry.scope.subscriptions().active_count() > 0
+                || !entry.runtime.protection_reasons(now, now_unix).is_empty()
+            {
+                continue;
+            }
+
+            let pressure = entry.runtime.memory_report().map_or_else(
+                MemoryPressureSignal::default,
+                |report| {
+                    let evictions_since_wake = report
+                        .total_evictions
+                        .saturating_sub(meta_snapshot.evictions_at_last_wake);
+                    policy
+                        .workspace
+                        .evaluate_pressure(&report, evictions_since_wake)
+                },
+            );
+            let Some(threshold) = policy
+                .workspace
+                .effective_unload_threshold(pressure.under_pressure, meta_snapshot.backoff_level)
+            else {
+                continue;
+            };
+
+            let last_activity = entry.leases.last_activity().max(meta_snapshot.last_activity);
+            let idle_elapsed = now.saturating_sub(last_activity);
+            let mut remaining = threshold.saturating_sub(idle_elapsed);
+
+            if meta_snapshot.open_count > 1 && !policy.workspace.min_residency_after_wake.is_zero()
+            {
+                if let Some(last_wake) = meta_snapshot.last_wake {
+                    let since_wake = now.saturating_sub(last_wake);
+                    let min_rem = policy
+                        .workspace
+                        .min_residency_after_wake
+                        .saturating_sub(since_wake);
+                    remaining = remaining.max(min_rem);
+                }
+            }
+
+            earliest = Some(earliest.map_or(remaining, |cur| cur.min(remaining)));
+        }
+
+        earliest
+    }
+
+    /// Purge queued reservations, trust-boundary-scoped caches, and workers belonging to a
+    /// revoked actor on `store_id`.
+    pub fn revoke_actor(
+        &self,
+        store_id: &CanonicalStoreId,
+        actor_id: &str,
+        trust_boundary_id: Option<&str>,
+    ) -> RevocationCleanupReport {
+        let store_key = store_id.as_key();
+        let mut cancelled_queued_ops = self.scheduler.revoke_actor(&store_key, actor_id);
+        if let Some(tb) = trust_boundary_id {
+            cancelled_queued_ops = cancelled_queued_ops
+                .saturating_add(self.scheduler.revoke_trust_boundary(tb));
+        }
+
+        let mut purged_cache_entries = 0usize;
+        let mut retired_workers = 0usize;
+        if let Some(slot) = self.lookup_slot(store_id) {
+            let entry_opt = {
+                let state = slot
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &state.residency {
+                    SlotResidency::Resident(entry) => Some(Arc::clone(entry)),
+                    _ => None,
+                }
+            };
+            if let Some(entry) = entry_opt {
+                if let Some(tb) = trust_boundary_id {
+                    purged_cache_entries = entry.scope.cache().invalidate_trust_boundary(tb);
+                }
+                retired_workers = entry.runtime.revoke_actor_runtime(actor_id);
+            }
+        }
+        self.notify_lifecycle_waiters();
+        RevocationCleanupReport {
+            cancelled_queued_ops,
+            purged_cache_entries,
+            retired_workers,
+        }
+    }
+
+    /// Produce strictly caller-scoped diagnostics for `store_id` and `trust_boundary_id`
+    /// without waking cold stores or exposing sibling repositories or other actors.
+    pub fn scoped_diagnostics(
+        &self,
+        store_id: &CanonicalStoreId,
+        trust_boundary_id: &str,
+    ) -> Option<ScopedWorkspaceDiagnostics> {
+        let slot = self.lookup_slot(store_id)?;
+        let store_key = store_id.as_key();
+        let workspace_id = self
+            .registry_entry(store_id)
+            .and_then(|entry| entry.workspace_id);
+        let mem = self.host_memory_snapshot();
+        let queue = self
+            .scheduler
+            .scoped_diagnostics(&store_key, trust_boundary_id, mem);
+
+        let now = self.clock.now_monotonic();
+        let now_unix = self.clock.now_unix_secs();
+        let (state_kind, entry_opt, pending_acquires, meta) = {
+            let state = slot
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry_opt = match &state.residency {
+                SlotResidency::Resident(entry) => Some(Arc::clone(entry)),
+                _ => None,
+            };
+            (
+                state.residency.state(),
+                entry_opt,
+                state.pending_acquires,
+                state.meta.clone(),
+            )
+        };
+
+        let (attributed_live_bytes, scoped_cache_bytes, leased_bytes, evictable_bytes, active_leases) =
+            if let Some(entry) = entry_opt {
+                let leases = entry.leases.summary();
+                let subs = entry.scope.subscriptions().active_count();
+                let runtime_protected = !entry.runtime.protection_reasons(now, now_unix).is_empty();
+                let runtime_bytes = entry.runtime.attributed_live_bytes();
+                let cache_bytes = entry.scope.cache().resident_bytes();
+                let total_slot = runtime_bytes.saturating_add(cache_bytes);
+                if leases.is_protected() || pending_acquires > 0 || subs > 0 || runtime_protected {
+                    (runtime_bytes, cache_bytes, total_slot, 0, leases)
+                } else {
+                    (runtime_bytes, cache_bytes, 0, total_slot, leases)
+                }
+            } else {
+                (0, 0, 0, 0, LeaseSummary::default())
+            };
+
+        Some(ScopedWorkspaceDiagnostics {
+            store_key,
+            workspace_id,
+            state: state_kind,
+            attributed_live_bytes,
+            scoped_cache_bytes,
+            leased_bytes,
+            evictable_bytes,
+            active_leases,
+            pressure: meta.last_pressure,
+            queue,
+            last_open_duration_us: meta.last_open_duration_us,
+            last_unload_duration_us: meta.last_unload_duration_us,
+            last_unload_reason: meta.last_unload_reason,
+            blocked_reasons: meta.last_blocked_reasons,
+        })
     }
 
     /// Evaluate idle timeouts, `#349` memory pressure, anti-thrashing backoff, and
@@ -1100,6 +1546,7 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
     /// Transition the entire host into `ShuttingDown`, unloading every resident store
     /// without waking cold stores and retiring all idle workers.
     pub fn shutdown(&self) -> usize {
+        self.scheduler.shutdown();
         let slots = {
             let mut table = self
                 .table
@@ -1130,6 +1577,8 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
                 drop(entry);
             }
         }
+        retired_total = retired_total.saturating_add(R::retire_standalone_idle_workers());
+        self.notify_lifecycle_waiters();
         retired_total
     }
 
@@ -1156,8 +1605,12 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
         let mut cold_count = 0usize;
         let mut total_attributed_live_bytes = 0u64;
         let mut total_scoped_cache_bytes = 0u64;
+        let mut total_leased_resident_bytes = 0u64;
+        let mut total_evictable_resident_bytes = 0u64;
         let mut total_active_leases = 0usize;
         let mut total_retired_workers = 0u64;
+        let now = self.clock.now_monotonic();
+        let now_unix = self.clock.now_unix_secs();
 
         for slot in slots {
             let key = slot.store_id.as_key();
@@ -1165,7 +1618,7 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
                 .get(&key)
                 .and_then(|entry| entry.workspace_id.clone());
 
-            let (state_kind, entry_opt, meta) = {
+            let (state_kind, entry_opt, pending_acquires, meta) = {
                 let state = slot
                     .state
                     .lock()
@@ -1174,28 +1627,59 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
                     SlotResidency::Resident(entry) => Some(Arc::clone(entry)),
                     _ => None,
                 };
-                (state.residency.state(), entry_opt, state.meta.clone())
+                (
+                    state.residency.state(),
+                    entry_opt,
+                    state.pending_acquires,
+                    state.meta.clone(),
+                )
             };
 
-            let (leases, scoped_subscriptions, attributed_live_bytes, scoped_cache_bytes) =
-                if let Some(entry) = entry_opt {
-                    resident_count += 1;
-                    let leases = entry.leases.summary();
-                    let subs = entry.scope.subscriptions().active_count();
-                    let runtime_bytes = entry.runtime.attributed_live_bytes();
-                    let cache_bytes = entry.scope.cache().resident_bytes();
-                    (leases, subs, runtime_bytes, cache_bytes)
-                } else {
-                    cold_count += 1;
-                    (LeaseSummary::default(), 0, 0, 0)
-                };
+            let (
+                leases,
+                scoped_subscriptions,
+                attributed_live_bytes,
+                scoped_cache_bytes,
+                leased_bytes,
+                evictable_bytes,
+            ) = if let Some(entry) = entry_opt {
+                resident_count += 1;
+                let leases = entry.leases.summary();
+                let subs = entry.scope.subscriptions().active_count();
+                let runtime_protected = !entry.runtime.protection_reasons(now, now_unix).is_empty();
+                let runtime_bytes = entry.runtime.attributed_live_bytes();
+                let cache_bytes = entry.scope.cache().resident_bytes();
+                let slot_total = runtime_bytes.saturating_add(cache_bytes);
+                let (pinned_bytes, evictable) =
+                    if leases.is_protected() || pending_acquires > 0 || subs > 0 || runtime_protected {
+                        (slot_total, 0)
+                    } else {
+                        (0, slot_total)
+                    };
+                (
+                    leases,
+                    subs,
+                    runtime_bytes,
+                    cache_bytes,
+                    pinned_bytes,
+                    evictable,
+                )
+            } else {
+                cold_count += 1;
+                (LeaseSummary::default(), 0, 0, 0, 0, 0)
+            };
 
             total_attributed_live_bytes =
                 total_attributed_live_bytes.saturating_add(attributed_live_bytes);
             total_scoped_cache_bytes = total_scoped_cache_bytes.saturating_add(scoped_cache_bytes);
+            total_leased_resident_bytes =
+                total_leased_resident_bytes.saturating_add(leased_bytes);
+            total_evictable_resident_bytes =
+                total_evictable_resident_bytes.saturating_add(evictable_bytes);
             total_active_leases = total_active_leases.saturating_add(leases.total);
             total_retired_workers =
                 total_retired_workers.saturating_add(meta.retired_workers_total);
+            let queue = self.scheduler.workspace_report(&key);
 
             slot_reports.push(StoreSlotReport {
                 store_key: key,
@@ -1206,6 +1690,9 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
                 scoped_subscriptions,
                 attributed_live_bytes,
                 scoped_cache_bytes,
+                leased_bytes,
+                evictable_bytes,
+                queue,
                 open_count: meta.open_count,
                 unload_count: meta.unload_count,
                 failed_open_count: meta.failed_open_count,
@@ -1220,15 +1707,28 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
             });
         }
 
+        let mem_snapshot = HostMemorySnapshot {
+            leased_resident_bytes: total_leased_resident_bytes,
+            evictable_resident_bytes: total_evictable_resident_bytes,
+            worker_pool_bytes: R::worker_pool_bytes(),
+            active_leases: total_active_leases,
+        };
+        let aggregate_memory = self.scheduler.evaluate_aggregate_memory(mem_snapshot);
+        let scheduler = self.scheduler.telemetry_report();
+
         HostTelemetryReport {
             registered_count: registry_entries.len(),
             resident_count,
             cold_count,
             total_attributed_live_bytes,
             total_scoped_cache_bytes,
+            total_leased_resident_bytes,
+            total_evictable_resident_bytes,
             total_active_leases,
             total_retired_workers,
             registry_load_status: load_status,
+            aggregate_memory,
+            scheduler,
             slots: slot_reports,
         }
     }
@@ -1599,8 +2099,11 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
         };
 
         unloaded_entry.scope.clear_caches();
-        let retired = unloaded_entry.runtime.prepare_unload();
+        let mut retired = unloaded_entry.runtime.prepare_unload();
         drop(unloaded_entry);
+        if self.resident_count() == 0 {
+            retired = retired.saturating_add(R::retire_standalone_idle_workers());
+        }
         let unload_us = unload_start.elapsed().as_micros() as u64;
 
         {
@@ -1618,6 +2121,7 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
             state.meta.last_unload_reason = Some(reason.to_owned());
             state.meta.last_blocked_reasons.clear();
         }
+        self.notify_lifecycle_waiters();
         Ok(retired)
     }
 
@@ -1664,8 +2168,14 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
         exempt: Option<&CanonicalStoreId>,
     ) -> SweepReport {
         let policy = self.policy();
+        let agg_cfg = self.scheduler.config();
         let mut report = SweepReport::default();
-        let max_bytes = policy.max_total_attributed_bytes;
+        let max_bytes = match (policy.max_total_attributed_bytes, agg_cfg.aggregate_cache_bytes) {
+            (Some(p), a) if p > 0 && a > 0 => Some(p.min(a)),
+            (Some(p), _) if p > 0 => Some(p),
+            (_, a) if a > 0 => Some(a),
+            _ => None,
+        };
         let max_resident = policy.max_resident_workspaces;
         if max_bytes.is_none() && max_resident.is_none() {
             return report;
@@ -1692,6 +2202,11 @@ impl<R: HostedRuntime> WorkspaceHost<R> {
             })
             .fold(0u64, u64::saturating_add);
         let mut resident_total = self.resident_count();
+
+        if max_bytes.is_some_and(|cap| total_bytes > cap) {
+            let retired = R::retire_pressure_workers(usize::MAX);
+            report.retired_workers = report.retired_workers.saturating_add(retired);
+        }
 
         for (slot, slot_bytes) in candidates {
             let over_count = max_resident.is_some_and(|cap| resident_total > cap);

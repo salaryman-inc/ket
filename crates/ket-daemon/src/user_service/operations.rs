@@ -18,7 +18,10 @@ use crate::workspace::{CandidateScopeMode, LensCheckOptions};
 use crate::{WorkspaceError, WorkspaceResult};
 use ket_core::{CausalPatch, FrontierId};
 use ket_crypto::{ActorKeyPair, ShortLivedCert};
-use ket_workspace_host::{DiscoveryTrigger, HostTelemetryReport};
+use ket_lang::{ScopedWorkerDiagnostics, WorkerPoolTelemetry};
+use ket_workspace_host::{
+    DiscoveryTrigger, HostTelemetryReport, ScopedWorkspaceDiagnostics, WorkClass,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -104,6 +107,8 @@ pub const OP_BACKGROUND_SYNC_STATUS: &str = "background_sync.status";
 pub const OP_BACKGROUND_SYNC_TRIGGER: &str = "background_sync.trigger";
 /// Stage/submit an explicit signed proposal bundle with durable deduplication (`#416`).
 pub const OP_BACKGROUND_SYNC_QUEUE_SUBMISSION: &str = "background_sync.queue_submission";
+/// Fetch strictly caller-scoped pressure, queueing, and worker diagnostics for the bound store.
+pub const OP_WORKSPACE_DIAGNOSTICS: &str = "workspace.diagnostics";
 
 /// Client-side cryptographic identity used strictly inside the caller process to sign
 /// per-request ML-DSA-87 proof-of-possession credentials. Private keys NEVER cross IPC.
@@ -312,6 +317,7 @@ pub fn classify_service_operation(
     match operation {
         OP_WORKSPACE_CONTEXT
         | OP_WORKSPACE_STATUS
+        | OP_WORKSPACE_DIAGNOSTICS
         | OP_WORKSPACE_DRY_CHECK
         | OP_LENS_INSPECT
         | OP_RANGE_DIFF
@@ -1115,6 +1121,92 @@ pub struct DrainControlResponse {
     pub drain: DrainOutcome,
 }
 
+/// Strictly caller-scoped workspace diagnostics returned by [`OP_WORKSPACE_DIAGNOSTICS`].
+///
+/// Bound to a single authorized repository and caller trust boundary; never discloses sibling
+/// repositories, other actors, or cross-tenant queue contents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceWorkspaceDiagnostics {
+    /// Per-workspace residency, memory, pressure, and caller-scoped queue diagnostics.
+    pub workspace: ScopedWorkspaceDiagnostics,
+    /// Caller-scoped language/evidence worker pool diagnostics for this repository.
+    pub workers: ScopedWorkerDiagnostics,
+}
+
+/// Classify a service operation into its `#412` aggregate [`WorkClass`] and estimated peak
+/// in-flight memory reservation in bytes.
+pub fn classify_work_request(
+    operation: &str,
+    payload: &Value,
+    mutates_state: bool,
+) -> (WorkClass, u64) {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    match operation {
+        OP_WORKSPACE_DRY_CHECK | OP_LENS_LAND_SUBMIT | OP_LENS_LAND_SUBMIT_CHANGE_SET => {
+            (WorkClass::ExpensiveVerify, 4 * MIB)
+        }
+        OP_WORKSPACE_CHECKOUT
+        | OP_REMOTE_SYNC
+        | OP_RANGE_DIFF
+        | OP_WORKSPACE_INVENTORY
+        | OP_LENS_OPEN
+        | OP_LENS_SPAWN => (WorkClass::ExpensiveImport, 4 * MIB),
+        OP_PROPOSAL_BUNDLE => {
+            let action = payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(action, "import" | "export") {
+                (WorkClass::ExpensiveImport, 4 * MIB)
+            } else if mutates_state {
+                (WorkClass::InteractiveWrite, 512 * KIB)
+            } else {
+                (WorkClass::InteractiveRead, 64 * KIB)
+            }
+        }
+        OP_MCP_TOOL_CALL => {
+            let tool = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let args = payload.get("arguments").unwrap_or(&Value::Null);
+            classify_mcp_work_class(tool, args, mutates_state)
+        }
+        OP_MCP_RPC => {
+            if payload.get("method").and_then(Value::as_str) == Some("tools/call") {
+                let tool = payload
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let args = payload
+                    .pointer("/params/arguments")
+                    .unwrap_or(&Value::Null);
+                classify_mcp_work_class(tool, args, mutates_state)
+            } else {
+                (WorkClass::InteractiveRead, 64 * KIB)
+            }
+        }
+        _ if mutates_state => (WorkClass::InteractiveWrite, 512 * KIB),
+        _ => (WorkClass::InteractiveRead, 64 * KIB),
+    }
+}
+
+fn classify_mcp_work_class(tool: &str, args: &Value, mutates_state: bool) -> (WorkClass, u64) {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    match tool {
+        "ket_check" if mcp_check_has_edit_payload(args) => (WorkClass::ExpensiveVerify, 4 * MIB),
+        "ket_proposal_verify" | "ket_migration_verify" | "ket_solve" => {
+            (WorkClass::ExpensiveVerify, 4 * MIB)
+        }
+        "ket_integrate" | "ket_migration_cutover" => (WorkClass::ExpensiveImport, 4 * MIB),
+        _ if mutates_state => (WorkClass::InteractiveWrite, 512 * KIB),
+        _ => (WorkClass::InteractiveRead, 64 * KIB),
+    }
+}
+
 /// Live status report returned by `GET /control/status` without waking any cold repository.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1150,6 +1242,22 @@ pub struct ServiceStatusReport {
     /// Opt-in background `KetKeep` synchronization summary (never wakes cold stores).
     #[serde(default)]
     pub background_sync: BackgroundSyncSummary,
+    /// Process-wide isolation-scoped worker pool telemetry.
+    #[serde(default)]
+    pub worker_pool: WorkerPoolTelemetry,
+    /// Whether the service runtime uses event-driven blocking waits (no periodic idle polling).
+    #[serde(default = "default_event_driven_wait_mode")]
+    pub event_driven_wait_mode: bool,
+    /// Total event-driven idle loop wakeups observed since service startup.
+    #[serde(default)]
+    pub idle_sweep_wakeups_total: u64,
+    /// Milliseconds until the next scheduled idle unload or worker retirement (`None` in quiet idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_idle_deadline_ms: Option<u64>,
+}
+
+const fn default_event_driven_wait_mode() -> bool {
+    true
 }
 
 /// Request payload for `background_sync.enroll`.

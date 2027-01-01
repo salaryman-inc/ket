@@ -75,9 +75,9 @@ pub struct RemoteLockInfo {
 /// Cryptographically signed record authorizing a post-excision Frontier rewrite / sync epoch.
 ///
 /// Created by an authorized principal (holding `can_excise_actors` and distinct from the
-/// excised actor) during `ket_excise_actor` and verified by peers and hosted remotes before
-/// accepting any post-excision history rewrite.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// excised actor or selected patch authors) during `ket_excise_actor` and verified by peers
+/// and hosted remotes before accepting any post-excision history rewrite.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExcisionSyncRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +95,131 @@ pub struct ExcisionSyncRecord {
     pub nonce: String,
     pub timestamp: u64,
     pub signature: String,
+    /// Optional explicit excision scope (`"actor"`, `"goal"`, `"selected_patches"`, `"change_sets"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Optional operator reason bound into the signed excision authorization payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Directly selected original patch IDs for selective patch excision.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub selected_patch_ids: BTreeSet<String>,
+    /// Directly selected original change-set IDs for whole change-set excision.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub selected_change_set_ids: BTreeSet<String>,
+    /// Additional unsafe-dependent patch IDs explicitly authorized for removal.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub additional_excised_patch_ids: BTreeSet<String>,
+    /// SHA-512 patch digests (`patchId -> patchDigestSha512`) bound into the excision record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub excised_patch_digests: BTreeMap<String, String>,
+    /// Optional policy for handling unsafe surviving dependents (`"block"` or `"quarantine"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsafe_dependent_policy: Option<String>,
+    /// Unsafe dependent patch IDs quarantined out of the active frontier when policy is `"quarantine"`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub quarantined_dependent_ids: BTreeSet<String>,
+    /// Optional dry-run plan digest rechecked atomically under workspace lock at execution time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+}
+
+impl ExcisionSyncRecord {
+    /// Return whether this excision record targets explicitly selected patches or change sets.
+    pub fn is_selected_scope(&self) -> bool {
+        matches!(
+            self.scope.as_deref(),
+            Some("selected_patches" | "change_sets")
+        ) || !self.selected_patch_ids.is_empty()
+            || !self.selected_change_set_ids.is_empty()
+    }
+
+    /// Return every patch ID removed from the active frontier by this excision epoch,
+    /// including both causally excised patches and explicitly quarantined unsafe dependents.
+    pub fn all_removed_patch_ids(&self) -> BTreeSet<String> {
+        self.excised_patch_ids
+            .iter()
+            .chain(self.quarantined_dependent_ids.iter())
+            .cloned()
+            .collect()
+    }
+
+    /// Return `true` if `patch_id` was removed or quarantined by this excision epoch.
+    pub fn removes_patch(&self, patch_id: &str) -> bool {
+        self.excised_patch_ids.contains(patch_id)
+            || self.quarantined_dependent_ids.contains(patch_id)
+    }
+
+    /// Return whether any extended #393 fields are bound into the signed RPC target payload.
+    pub const fn has_extended_binding(&self) -> bool {
+        self.scope.is_some()
+            || self.reason.is_some()
+            || !self.selected_patch_ids.is_empty()
+            || !self.selected_change_set_ids.is_empty()
+            || !self.additional_excised_patch_ids.is_empty()
+            || !self.excised_patch_digests.is_empty()
+            || self.unsafe_dependent_policy.is_some()
+            || !self.quarantined_dependent_ids.is_empty()
+            || self.plan_id.is_some()
+    }
+
+    /// Construct the exact canonical RPC `target` JSON bound under the ML-DSA-87 signature.
+    pub fn canonical_rpc_target(&self) -> serde_json::Value {
+        let mut target = serde_json::json!({ "actorId": self.excised_actor });
+        if let Some(id) = &self.goal_id {
+            target["goalId"] = serde_json::json!(id);
+        }
+        if self.whole_goals {
+            target["wholeGoals"] = serde_json::json!(true);
+        }
+        if let Some(scope) = &self.scope {
+            target["scope"] = serde_json::json!(scope);
+        }
+        if let Some(reason) = &self.reason {
+            target["reason"] = serde_json::json!(reason);
+        }
+        if !self.selected_patch_ids.is_empty() {
+            let ids: Vec<&str> = self.selected_patch_ids.iter().map(String::as_str).collect();
+            target["patchIds"] = serde_json::json!(ids);
+        }
+        if !self.selected_change_set_ids.is_empty() {
+            let ids: Vec<&str> = self
+                .selected_change_set_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            target["changeSetIds"] = serde_json::json!(ids);
+        }
+        if !self.additional_excised_patch_ids.is_empty() {
+            let ids: Vec<&str> = self
+                .additional_excised_patch_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            target["additionalPatchIds"] = serde_json::json!(ids);
+        }
+        if !self.excised_patch_digests.is_empty() {
+            target["excisedPatchDigests"] = serde_json::json!(self.excised_patch_digests);
+        }
+        if let Some(policy) = &self.unsafe_dependent_policy {
+            target["unsafeDependentPolicy"] = serde_json::json!(policy);
+        }
+        if !self.quarantined_dependent_ids.is_empty() {
+            let ids: Vec<&str> = self
+                .quarantined_dependent_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            target["quarantinedDependentIds"] = serde_json::json!(ids);
+        }
+        if let Some(plan_id) = &self.plan_id {
+            target["planId"] = serde_json::json!(plan_id);
+        }
+        if self.has_extended_binding() {
+            target["auditTipHash"] = serde_json::json!(self.audit_tip_hash);
+        }
+        target
+    }
 }
 
 /// Signed remote head pointing to a content-addressed [`SyncInventory`].
@@ -2677,11 +2802,142 @@ impl Drop for FsRemoteLock {
     }
 }
 
+fn verify_excision_separation_for_seeds(
+    epoch: u64,
+    signer_id: &str,
+    signer_kp: &ActorKeyPair,
+    patches: &[&CausalPatch],
+    seed_ids: &BTreeSet<String>,
+    keys: &KeyRegistry,
+) -> Result<()> {
+    let mut seed_authors = BTreeSet::new();
+    for patch in patches {
+        if seed_ids.contains(&patch.id) {
+            seed_authors.insert(patch.author.as_str());
+            if let Some(ref principal) = patch.principal {
+                seed_authors.insert(principal.actor_id.as_str());
+            }
+        }
+    }
+    for author in seed_authors {
+        if signer_id == author {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {epoch} violates separation of duties (signer == selected patch author '{author}')"
+            ));
+        }
+        if let Some(author_kp) = keys.get(author) {
+            if author_kp.public_key_b64 == signer_kp.public_key_b64 {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {epoch} violates separation of duties (key alias with selected patch author '{author}')"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_excision_digests_and_quarantine(
+    rec: &ExcisionSyncRecord,
+    genesis_graph: &SemanticGraph,
+    patches: &[&CausalPatch],
+    expected_excised: &BTreeSet<String>,
+    deterministic_quarantine_eligible: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    if rec.excised_patch_ids != *expected_excised {
+        return Err(format!(
+            "ExcisionSyncRecord epoch {} excised_patch_ids does not match deterministic causal taint partition",
+            rec.epoch
+        ));
+    }
+    let patch_map: BTreeMap<&str, &CausalPatch> =
+        patches.iter().map(|p| (p.id.as_str(), *p)).collect();
+    if !rec.quarantined_dependent_ids.is_empty() {
+        if rec.unsafe_dependent_policy.as_deref() != Some("quarantine") {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} carries quarantined_dependent_ids without unsafeDependentPolicy='quarantine'",
+                rec.epoch
+            ));
+        }
+        for qid in &rec.quarantined_dependent_ids {
+            if !patch_map.contains_key(qid.as_str()) {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} references unknown quarantined patch '{qid}'",
+                    rec.epoch
+                ));
+            }
+            if expected_excised.contains(qid) {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} lists already-excised patch '{qid}' as quarantined",
+                    rec.epoch
+                ));
+            }
+            if !deterministic_quarantine_eligible.contains(qid) {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} quarantines ineligible patch '{qid}': not supported by deterministic conflict or persistent-invariant evidence; explicitly authorize additionalPatchIds instead",
+                    rec.epoch
+                ));
+            }
+        }
+        let surviving_refs: Vec<&CausalPatch> = patches
+            .iter()
+            .copied()
+            .filter(|p| !expected_excised.contains(&p.id))
+            .collect();
+        let q_part = ket_crypto::partition_selected(
+            genesis_graph,
+            &surviving_refs,
+            &rec.quarantined_dependent_ids,
+        );
+        if !q_part.tainted.is_empty() {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} quarantined_dependent_ids is not causally closed",
+                rec.epoch
+            ));
+        }
+    }
+    let removed = rec.all_removed_patch_ids();
+    let requires_complete_digests = rec.is_selected_scope()
+        || !rec.additional_excised_patch_ids.is_empty()
+        || !rec.quarantined_dependent_ids.is_empty()
+        || rec.has_extended_binding();
+    if requires_complete_digests && !removed.is_empty() && rec.excised_patch_digests.is_empty() {
+        return Err(format!(
+            "ExcisionSyncRecord epoch {} is missing required excised_patch_digests for removed patch IDs",
+            rec.epoch
+        ));
+    }
+    if requires_complete_digests || !rec.excised_patch_digests.is_empty() {
+        let digest_keys: BTreeSet<String> = rec.excised_patch_digests.keys().cloned().collect();
+        if digest_keys != removed {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} excised_patch_digests keys do not match removed patch IDs",
+                rec.epoch
+            ));
+        }
+        for (pid, expected_digest) in &rec.excised_patch_digests {
+            let patch = patch_map.get(pid.as_str()).ok_or_else(|| {
+                format!(
+                    "ExcisionSyncRecord epoch {} excised_patch_digests references unknown patch '{pid}'",
+                    rec.epoch
+                )
+            })?;
+            let actual = ket_crypto::patch_digest_sha512(patch)?;
+            if actual != *expected_digest {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} patch digest mismatch for '{pid}'",
+                    rec.epoch
+                ));
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Verify a sequence of signed [`ExcisionSyncRecord`]s against `genesis_graph` and `audit_entries`.
 ///
 /// Checks monotonic epochs, separation of duties, caller-verified `can_excise_actors` authority,
 /// ML-DSA-87 signatures, audit tip hashes, and deterministic causal taint partitions, returning
-/// the cumulative set of validly excised patch IDs or failing closed on any mismatch.
+/// the cumulative set of validly excised/quarantined patch IDs or failing closed on any mismatch.
 pub fn verify_excision_sync_records<F>(
     genesis_graph: &SemanticGraph,
     audit_entries: &[LogEntry],
@@ -2747,6 +3003,14 @@ where
                 rec.epoch, rec.signer_id
             )
         })?;
+        if let Some(excised_kp) = keys.get(&rec.excised_actor) {
+            if excised_kp.public_key_b64 == signer_kp.public_key_b64 {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} violates separation of duties (key alias)",
+                    rec.epoch
+                ));
+            }
+        }
         if rec.audit_entry_count > audit_entries.len() {
             return Err(format!(
                 "ExcisionSyncRecord epoch {} audit_entry_count {} exceeds audit length {}",
@@ -2766,13 +3030,13 @@ where
                 rec.epoch
             ));
         }
-        let mut target = serde_json::json!({ "actorId": rec.excised_actor });
-        if let Some(id) = &rec.goal_id {
-            target["goalId"] = serde_json::json!(id);
+        if !rec.selected_change_set_ids.is_empty() {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} selects change-set IDs in a v1-only audit log",
+                rec.epoch
+            ));
         }
-        if rec.whole_goals {
-            target["wholeGoals"] = serde_json::json!(true);
-        }
+        let target = rec.canonical_rpc_target();
         let payload = canonical_rpc_action_payload(
             "ket_excise_actor",
             &rec.workspace_id,
@@ -2788,25 +3052,83 @@ where
                 rec.epoch, rec.signer_id
             ));
         }
-        let partition = ket_crypto::partition_goal_entries(
+        let prefix_entries = &audit_entries[..rec.audit_entry_count];
+        let patch_refs: Vec<&CausalPatch> = prefix_entries.iter().map(|e| &e.patch).collect();
+        let expected_excised: BTreeSet<String> = if rec.is_selected_scope() {
+            if rec.reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} selected excision requires a non-empty reason",
+                    rec.epoch
+                ));
+            }
+            let known_ids: BTreeSet<&str> = patch_refs.iter().map(|p| p.id.as_str()).collect();
+            let mut seeds = rec.selected_patch_ids.clone();
+            seeds.extend(rec.additional_excised_patch_ids.iter().cloned());
+            if seeds.is_empty() {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} selected excision has empty seed set",
+                    rec.epoch
+                ));
+            }
+            for sid in &seeds {
+                if !known_ids.contains(sid.as_str()) {
+                    return Err(format!(
+                        "ExcisionSyncRecord epoch {} references unknown selected patch '{sid}'",
+                        rec.epoch
+                    ));
+                }
+            }
+            verify_excision_separation_for_seeds(
+                rec.epoch,
+                &rec.signer_id,
+                signer_kp,
+                &patch_refs,
+                &seeds,
+                keys,
+            )?;
+            let part = ket_crypto::partition_selected(genesis_graph, &patch_refs, &seeds);
+            part.malicious.into_iter().chain(part.tainted).collect()
+        } else {
+            let mut part = ket_crypto::partition_goal_entries(
+                genesis_graph,
+                prefix_entries,
+                &rec.excised_actor,
+                rec.goal_id.as_deref(),
+                rec.whole_goals,
+            );
+            if !rec.additional_excised_patch_ids.is_empty() {
+                let mut seeds: BTreeSet<String> = part.malicious.into_iter().collect();
+                seeds.extend(rec.additional_excised_patch_ids.iter().cloned());
+                verify_excision_separation_for_seeds(
+                    rec.epoch,
+                    &rec.signer_id,
+                    signer_kp,
+                    &patch_refs,
+                    &rec.additional_excised_patch_ids,
+                    keys,
+                )?;
+                part = ket_crypto::partition_selected(genesis_graph, &patch_refs, &seeds);
+            }
+            part.malicious.into_iter().chain(part.tainted).collect()
+        };
+        let det_eligible = if rec.quarantined_dependent_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            crate::workspace::excision::compute_deterministic_quarantine_eligible_v1(
+                genesis_graph,
+                &patch_refs,
+                &all_excised,
+                &expected_excised,
+            )
+        };
+        let removed = verify_excision_digests_and_quarantine(
+            rec,
             genesis_graph,
-            &audit_entries[..rec.audit_entry_count],
-            &rec.excised_actor,
-            rec.goal_id.as_deref(),
-            rec.whole_goals,
-        );
-        let expected_excised: BTreeSet<String> = partition
-            .malicious
-            .into_iter()
-            .chain(partition.tainted)
-            .collect();
-        if rec.excised_patch_ids != expected_excised {
-            return Err(format!(
-                "ExcisionSyncRecord epoch {} excised_patch_ids does not match deterministic causal taint partition",
-                rec.epoch
-            ));
-        }
-        all_excised.extend(expected_excised);
+            &patch_refs,
+            &expected_excised,
+            &det_eligible,
+        )?;
+        all_excised.extend(removed);
     }
     Ok(all_excised)
 }
@@ -2910,13 +3232,7 @@ where
                 rec.epoch
             ));
         }
-        let mut target = serde_json::json!({ "actorId": rec.excised_actor });
-        if let Some(id) = &rec.goal_id {
-            target["goalId"] = serde_json::json!(id);
-        }
-        if rec.whole_goals {
-            target["wholeGoals"] = serde_json::json!(true);
-        }
+        let target = rec.canonical_rpc_target();
         let payload = canonical_rpc_action_payload(
             "ket_excise_actor",
             &rec.workspace_id,
@@ -2932,29 +3248,99 @@ where
                 rec.epoch, rec.signer_id
             ));
         }
-        let patches: Vec<CausalPatch> = audit_entries[..rec.audit_entry_count]
-            .iter()
-            .flat_map(AuditLogEntry::causal_patches)
-            .collect();
-        let partition = ket_crypto::partition_goal_patches(
+        let prefix = &audit_entries[..rec.audit_entry_count];
+        let patches: Vec<CausalPatch> = prefix.iter().flat_map(AuditLogEntry::causal_patches).collect();
+        let patch_refs: Vec<&CausalPatch> = patches.iter().collect();
+        let expected_excised: BTreeSet<String> = if rec.is_selected_scope() {
+            if rec.reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} selected excision requires a non-empty reason",
+                    rec.epoch
+                ));
+            }
+            let known_ids: BTreeSet<&str> = patch_refs.iter().map(|p| p.id.as_str()).collect();
+            let mut cs_members: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+            for entry in prefix {
+                if let Some(cs_id) = entry.change_set_id() {
+                    cs_members.insert(cs_id, entry.patch_ids());
+                }
+            }
+            let mut seeds = rec.selected_patch_ids.clone();
+            for cs_id in &rec.selected_change_set_ids {
+                let members = cs_members.get(cs_id.as_str()).ok_or_else(|| {
+                    format!(
+                        "ExcisionSyncRecord epoch {} references unknown changeSetId '{cs_id}'",
+                        rec.epoch
+                    )
+                })?;
+                seeds.extend(members.iter().cloned());
+            }
+            seeds.extend(rec.additional_excised_patch_ids.iter().cloned());
+            if seeds.is_empty() {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} selected excision has empty seed set",
+                    rec.epoch
+                ));
+            }
+            for sid in &seeds {
+                if !known_ids.contains(sid.as_str()) {
+                    return Err(format!(
+                        "ExcisionSyncRecord epoch {} references unknown selected patch '{sid}'",
+                        rec.epoch
+                    ));
+                }
+            }
+            verify_excision_separation_for_seeds(
+                rec.epoch,
+                &rec.signer_id,
+                signer_kp,
+                &patch_refs,
+                &seeds,
+                keys,
+            )?;
+            let part = ket_crypto::partition_selected(genesis_graph, &patch_refs, &seeds);
+            part.malicious.into_iter().chain(part.tainted).collect()
+        } else {
+            let mut part = ket_crypto::partition_goal_patches(
+                genesis_graph,
+                &patches,
+                &rec.excised_actor,
+                rec.goal_id.as_deref(),
+                rec.whole_goals,
+            );
+            if !rec.additional_excised_patch_ids.is_empty() {
+                let mut seeds: BTreeSet<String> = part.malicious.into_iter().collect();
+                seeds.extend(rec.additional_excised_patch_ids.iter().cloned());
+                verify_excision_separation_for_seeds(
+                    rec.epoch,
+                    &rec.signer_id,
+                    signer_kp,
+                    &patch_refs,
+                    &rec.additional_excised_patch_ids,
+                    keys,
+                )?;
+                part = ket_crypto::partition_selected(genesis_graph, &patch_refs, &seeds);
+            }
+            part.malicious.into_iter().chain(part.tainted).collect()
+        };
+        let det_eligible = if rec.quarantined_dependent_ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            crate::workspace::excision::compute_deterministic_quarantine_eligible_mixed(
+                genesis_graph,
+                prefix,
+                &all_excised,
+                &expected_excised,
+            )
+        };
+        let removed = verify_excision_digests_and_quarantine(
+            rec,
             genesis_graph,
-            &patches,
-            &rec.excised_actor,
-            rec.goal_id.as_deref(),
-            rec.whole_goals,
-        );
-        let expected_excised: BTreeSet<String> = partition
-            .malicious
-            .into_iter()
-            .chain(partition.tainted)
-            .collect();
-        if rec.excised_patch_ids != expected_excised {
-            return Err(format!(
-                "ExcisionSyncRecord epoch {} excised_patch_ids does not match deterministic causal taint partition",
-                rec.epoch
-            ));
-        }
-        all_excised.extend(expected_excised);
+            &patch_refs,
+            &expected_excised,
+            &det_eligible,
+        )?;
+        all_excised.extend(removed);
     }
     Ok(all_excised)
 }
@@ -2964,10 +3350,10 @@ fn ensure_settled_for_sync(ws: &KetWorkspaceServer) -> Result<()> {
         return Err("native sync requires a settled history with no pending patches".into());
     }
     if !ws.excised_patch_ids.is_empty() {
-        let covered: BTreeSet<&str> = ws
+        let covered: BTreeSet<String> = ws
             .excision_records
             .iter()
-            .flat_map(|r| r.excised_patch_ids.iter().map(String::as_str))
+            .flat_map(ExcisionSyncRecord::all_removed_patch_ids)
             .collect();
         let uncovered: Vec<&str> = ws
             .excised_patch_ids
@@ -5973,11 +6359,36 @@ fn pull_mixed_from_store_locked(
 
     if has_new_excision {
         for rec in &inventory.excision_records[ws.excision_records.len()..] {
-            for pid in &rec.excised_patch_ids {
-                ws.finality.excise_compromised(
-                    pid,
-                    &format!("Synced excision of compromised actor {}", rec.excised_actor),
+            let reason_label = rec
+                .reason
+                .as_deref()
+                .map_or_else(
+                    || format!("Synced excision of {}", rec.excised_actor),
+                    |r| format!("Synced excision epoch {}: {r}", rec.epoch),
                 );
+            for pid in &rec.excised_patch_ids {
+                ws.finality.excise_compromised(pid, &reason_label);
+            }
+            for qid in &rec.quarantined_dependent_ids {
+                let q_reason = format!(
+                    "Quarantined unsafe dependent from synced excision epoch {}",
+                    rec.epoch
+                );
+                ws.finality.excise_compromised(qid, &q_reason);
+                let author = entries
+                    .iter()
+                    .flat_map(AuditLogEntry::causal_patches)
+                    .find(|p| p.id == *qid)
+                    .map_or_else(String::new, |p| p.author);
+                ws.restrictions.held.insert(qid.clone(), author.clone());
+                if !ws.quarantined_patches.iter().any(|q| q.patch_id == *qid) {
+                    ws.quarantined_patches.push(crate::workspace::QuarantinedPatch {
+                        patch_id: qid.clone(),
+                        author,
+                        reason: q_reason,
+                        quarantined_at: rec.timestamp,
+                    });
+                }
             }
         }
         ws.excised_patch_ids.clone_from(&verified_excised);
@@ -6491,11 +6902,36 @@ fn pull_from_store_locked(
     }
     if has_new_excision {
         for rec in &inventory.excision_records[ws.excision_records.len()..] {
-            for pid in &rec.excised_patch_ids {
-                ws.finality.excise_compromised(
-                    pid,
-                    &format!("Synced excision of compromised actor {}", rec.excised_actor),
+            let reason_label = rec
+                .reason
+                .as_deref()
+                .map_or_else(
+                    || format!("Synced excision of {}", rec.excised_actor),
+                    |r| format!("Synced excision epoch {}: {r}", rec.epoch),
                 );
+            for pid in &rec.excised_patch_ids {
+                ws.finality.excise_compromised(pid, &reason_label);
+            }
+            for qid in &rec.quarantined_dependent_ids {
+                let q_reason = format!(
+                    "Quarantined unsafe dependent from synced excision epoch {}",
+                    rec.epoch
+                );
+                ws.finality.excise_compromised(qid, &q_reason);
+                let author = log
+                    .entries
+                    .iter()
+                    .find(|e| e.patch.id == *qid)
+                    .map_or_else(String::new, |e| e.patch.author.clone());
+                ws.restrictions.held.insert(qid.clone(), author.clone());
+                if !ws.quarantined_patches.iter().any(|q| q.patch_id == *qid) {
+                    ws.quarantined_patches.push(crate::workspace::QuarantinedPatch {
+                        patch_id: qid.clone(),
+                        author,
+                        reason: q_reason,
+                        quarantined_at: rec.timestamp,
+                    });
+                }
             }
         }
         ws.excised_patch_ids.clone_from(&verified_excised);

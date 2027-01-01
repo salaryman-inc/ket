@@ -58,6 +58,36 @@ pub enum HostError {
     #[error("disposable registry I/O failed at {}: {message}", path.display())]
     RegistryIo { path: PathBuf, message: String },
 
+    /// Bounded service, workspace, or actor work queue is full (backpressure).
+    #[error("service {scope} work queue is full ({depth}/{limit})")]
+    QueueFull {
+        scope: String,
+        depth: usize,
+        limit: usize,
+    },
+
+    /// Queued operation waited longer than the configured bounded wait deadline.
+    #[error("queued operation '{operation}' timed out after {waited_ms} ms waiting for capacity")]
+    QueueTimeout { operation: String, waited_ms: u64 },
+
+    /// Operation was cancelled while waiting in the bounded queue or before execution.
+    #[error("operation '{operation}' was cancelled")]
+    Cancelled { operation: String },
+
+    /// Requested operation memory exceeds the aggregate service memory ceiling.
+    #[error(
+        "aggregate service memory limit exceeded: requested {requested_bytes} bytes with {committed_bytes} committed against ceiling {ceiling_bytes} bytes"
+    )]
+    MemoryLimitExceeded {
+        requested_bytes: u64,
+        committed_bytes: u64,
+        ceiling_bytes: u64,
+    },
+
+    /// Caller authority was revoked while the operation was queued or active.
+    #[error("caller '{actor_id}' authority revoked for store {store_key}")]
+    Revoked { store_key: String, actor_id: String },
+
     /// Internal host coordination error.
     #[error("workspace host internal error: {0}")]
     Internal(String),
@@ -74,7 +104,13 @@ impl HostError {
                 WorkspaceError::invalid_invocation(self.to_string())
             }
             Self::ShuttingDown => WorkspaceError::service_unavailable(self.to_string()),
-            Self::EvictionBlocked { .. } => WorkspaceError::resource_limit(self.to_string()),
+            Self::EvictionBlocked { .. }
+            | Self::QueueFull { .. }
+            | Self::QueueTimeout { .. }
+            | Self::MemoryLimitExceeded { .. } => WorkspaceError::resource_limit(self.to_string()),
+            Self::Cancelled { .. } => WorkspaceError::service_unavailable(self.to_string())
+                .with_details(serde_json::json!({ "kind": "cancelled" })),
+            Self::Revoked { .. } => WorkspaceError::permission_denied(self.to_string()),
             Self::IdentityReplaced { .. } => WorkspaceError::integrity_error(self.to_string()),
             Self::ActivationFailed { message, .. } => WorkspaceError::from_legacy_message(message),
             Self::RegistryIo { .. } | Self::Internal(_) => {

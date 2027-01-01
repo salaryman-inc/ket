@@ -30,6 +30,7 @@ use crate::{WorkspaceError, WorkspaceResult};
 use ket_core::{event_types, resolve_config_strict, ConfigPaths, ConfigValue, FrontierId};
 use ket_crypto::persistence::write_private;
 use ket_crypto::{fast_sha256, ActorKeyPair, ShortLivedCert, SignedCrl};
+use ket_lang::{enter_service_worker_thread, enter_worker_scope, WorkerIsolationScope};
 use ket_workspace_host::{CanonicalStoreId, LeaseKind, LocalWorkspaceHost};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -786,6 +787,7 @@ pub struct BackgroundSyncManager {
     rejected_credential_fingerprints: Mutex<HashMap<String, String>>,
     next_retry_monotonic: Mutex<HashMap<String, Duration>>,
     active_in_flight_submissions: Arc<Mutex<HashSet<String>>>,
+    pass_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     workers: Mutex<HashMap<String, WorkerHandle>>,
     shutdown: AtomicBool,
     respect_env_offline: bool,
@@ -831,6 +833,7 @@ impl BackgroundSyncManager {
             rejected_credential_fingerprints: Mutex::new(HashMap::new()),
             next_retry_monotonic: Mutex::new(HashMap::new()),
             active_in_flight_submissions: Arc::new(Mutex::new(HashSet::new())),
+            pass_locks: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
             respect_env_offline,
@@ -1749,7 +1752,23 @@ impl BackgroundSyncManager {
         }
     }
 
+    fn pass_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .pass_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            guard
+                .entry(key.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
     fn run_single_sync_pass(self: &Arc<Self>, key: &str) {
+        let pass_mutex = self.pass_lock(key);
+        let _pass_guard = pass_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rec = {
             let guard = self
                 .state
@@ -1923,8 +1942,20 @@ impl BackgroundSyncManager {
         });
         drop(leased);
 
-        let updated_working_files = lens_projection_snapshot
-            .and_then(|(snap, lens_dir)| snap.sync_human_lens(&lens_dir).ok());
+        let updated_working_files = lens_projection_snapshot.and_then(|(snap, lens_dir)| {
+            let _service_guard = enter_service_worker_thread();
+            let policy_fp = format!("remote:{}", rec.remote_name);
+            let scope = WorkerIsolationScope::new(
+                rec.store_key.clone(),
+                rec.workspace_id.clone(),
+                rec.enrolled_by_actor_id.clone(),
+                "background_sync",
+                &policy_fp,
+                auth_fp.clone().unwrap_or_else(|| "no_auth".to_owned()),
+            );
+            let _scope_guard = enter_worker_scope(scope);
+            snap.sync_human_lens(&lens_dir).ok()
+        });
 
         if let Err(err) = ws_res {
             self.record_retryable_failure(key, &err, "workspace_error", now);

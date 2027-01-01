@@ -1,24 +1,21 @@
 use super::{ExternalPluginAdapter, SandboxPolicy, SandboxTelemetry};
 use crate::sandbox::{spawn_sandboxed_interactive, SandboxedChild};
+use crate::worker_pool::{
+    current_worker_scope_checked, global_pool, measure_pid_memory_bytes, LiveWorkerSlotGuard,
+    LiveWorkerSnapshot, ManagedWorkerSession, WorkerIsolationScope, WorkerRetireReason,
+};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use ket_core::SemanticNode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const DEFAULT_IDLE_SECS: u64 = 10;
-
 fn idle_timeout() -> Duration {
-    std::env::var("KET_WORKER_IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or_else(
-            || Duration::from_secs(DEFAULT_IDLE_SECS),
-            Duration::from_secs,
-        )
+    global_pool().policy().effective_idle_timeout()
 }
 
 /// Hard ceiling for reassembling a single chunked declaration so a misbehaving plugin
@@ -204,38 +201,436 @@ struct Worker {
     last: Instant,
     sequence: u64,
     bind_graph: Option<ket_core::SemanticGraph>,
+    _slot_guard: LiveWorkerSlotGuard,
+}
+
+#[derive(Debug)]
+struct ActiveWorkerRecord {
+    scope: WorkerIsolationScope,
+    plugin_id: String,
+    pid: Option<u32>,
+    reuse_count: u64,
+    last_used: Instant,
+    retire_on_return: bool,
+}
+
+#[derive(Debug)]
+struct PooledWorker {
+    worker: Worker,
+    scope: WorkerIsolationScope,
+    plugin_id: String,
+    reuse_count: u64,
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Session(Arc<Mutex<Option<Worker>>>, OnceLock<()>);
+struct SessionPoolState {
+    next_active_id: u64,
+    idle: Vec<PooledWorker>,
+    active: BTreeMap<u64, ActiveWorkerRecord>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Session {
+    state: Mutex<SessionPoolState>,
+    registered: OnceLock<()>,
+}
+
+struct CheckedOutWorker {
+    session: Arc<Session>,
+    active_id: u64,
+    worker: Option<Worker>,
+    scope: WorkerIsolationScope,
+    plugin_id: String,
+    reuse_count: u64,
+    completed_cleanly: bool,
+}
+
+impl CheckedOutWorker {
+    const fn worker_mut(&mut self) -> &mut Worker {
+        self.worker
+            .as_mut()
+            .expect("checked-out worker must be present until returned")
+    }
+
+    fn finish(mut self, allow_reuse: bool) -> SandboxTelemetry {
+        self.completed_cleanly = true;
+        let mut worker = self
+            .worker
+            .take()
+            .expect("checked-out worker present on finish");
+        worker.last = Instant::now();
+        let telemetry = worker.child.telemetry().clone();
+        let can_park = allow_reuse && !idle_timeout().is_zero() && worker.child.is_alive();
+        let dropped_worker = {
+            let mut guard = self
+                .session
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let retire_on_return = guard
+                .active
+                .remove(&self.active_id)
+                .is_some_and(|rec| rec.retire_on_return);
+            if can_park && !retire_on_return {
+                guard.idle.push(PooledWorker {
+                    worker,
+                    scope: self.scope.clone(),
+                    plugin_id: self.plugin_id.clone(),
+                    reuse_count: self.reuse_count,
+                });
+                None
+            } else {
+                Some((worker, retire_on_return))
+            }
+        };
+        if let Some((worker, _retire_on_return)) = dropped_worker {
+            drop(worker);
+            global_pool().notify_change();
+        } else {
+            let pool = global_pool();
+            pool.ensure_reaper_started();
+            let _ = pool.enforce_idle_cap();
+            pool.notify_change();
+        }
+        telemetry
+    }
+}
+
+impl Drop for CheckedOutWorker {
+    fn drop(&mut self) {
+        let Some(mut worker) = self.worker.take() else {
+            return;
+        };
+        {
+            let mut guard = self
+                .session
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.active.remove(&self.active_id);
+        }
+        let died_uncleanly = !self.completed_cleanly;
+        worker.child.kill();
+        drop(worker);
+        if died_uncleanly {
+            global_pool().record_crash();
+        }
+        global_pool().notify_change();
+    }
+}
+
+impl ManagedWorkerSession for Session {
+    fn retire_all_idle(&self) -> usize {
+        let retired: Vec<PooledWorker> = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut guard.idle)
+        };
+        let count = retired.len();
+        drop(retired);
+        count
+    }
+
+    fn retire_store(&self, store_key: &str) -> usize {
+        let mut to_drop = Vec::new();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut remaining = Vec::with_capacity(guard.idle.len());
+            for entry in guard.idle.drain(..) {
+                if entry.scope.matches_store(store_key) {
+                    to_drop.push(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            guard.idle = remaining;
+            for rec in guard.active.values_mut() {
+                if rec.scope.matches_store(store_key) {
+                    rec.retire_on_return = true;
+                }
+            }
+        }
+        let count = to_drop.len();
+        drop(to_drop);
+        count
+    }
+
+    fn retire_actor(&self, store_key: &str, actor_id: &str) -> usize {
+        let mut to_drop = Vec::new();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut remaining = Vec::with_capacity(guard.idle.len());
+            for entry in guard.idle.drain(..) {
+                if entry.scope.matches_actor(store_key, actor_id) {
+                    to_drop.push(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            guard.idle = remaining;
+            for rec in guard.active.values_mut() {
+                if rec.scope.matches_actor(store_key, actor_id) {
+                    rec.retire_on_return = true;
+                }
+            }
+        }
+        let count = to_drop.len();
+        drop(to_drop);
+        count
+    }
+
+    fn retire_trust_boundary(&self, trust_boundary_digest: &str) -> usize {
+        let mut to_drop = Vec::new();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut remaining = Vec::with_capacity(guard.idle.len());
+            for entry in guard.idle.drain(..) {
+                if entry.scope.trust_boundary_digest == trust_boundary_digest {
+                    to_drop.push(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            guard.idle = remaining;
+            for rec in guard.active.values_mut() {
+                if rec.scope.trust_boundary_digest == trust_boundary_digest {
+                    rec.retire_on_return = true;
+                }
+            }
+        }
+        let count = to_drop.len();
+        drop(to_drop);
+        count
+    }
+
+    fn retire_expired_idle(&self, now: Instant, idle_timeout: Duration) -> usize {
+        let mut expired = Vec::new();
+        let mut crashed = Vec::new();
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut remaining = Vec::with_capacity(guard.idle.len());
+            for mut entry in guard.idle.drain(..) {
+                if !entry.worker.child.is_alive() {
+                    crashed.push(entry);
+                } else if now.saturating_duration_since(entry.worker.last) >= idle_timeout {
+                    expired.push(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            guard.idle = remaining;
+        }
+        let crashed_count = crashed.len();
+        let expired_count = expired.len();
+        drop(crashed);
+        drop(expired);
+        if crashed_count > 0 {
+            global_pool().record_retire(crashed_count, WorkerRetireReason::Crash);
+        }
+        expired_count
+    }
+
+    fn oldest_idle_instant(&self) -> Option<Instant> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.idle.iter().map(|e| e.worker.last).min()
+    }
+
+    fn retire_oldest_idle_one(&self) -> bool {
+        let victim = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let oldest_idx = guard
+                .idle
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.worker.last)
+                .map(|(i, _)| i);
+            oldest_idx.map(|idx| guard.idle.swap_remove(idx))
+        };
+        victim.is_some()
+    }
+
+    fn next_idle_deadline(&self, now: Instant, idle_timeout: Duration) -> Option<Duration> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .idle
+            .iter()
+            .map(|e| idle_timeout.saturating_sub(now.saturating_duration_since(e.worker.last)))
+            .min()
+    }
+
+    fn snapshot_live_workers(&self) -> Vec<LiveWorkerSnapshot> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = Vec::with_capacity(guard.idle.len() + guard.active.len());
+        for entry in &guard.idle {
+            let pid = entry.worker.child.pid();
+            out.push(LiveWorkerSnapshot {
+                plugin_id: entry.plugin_id.clone(),
+                store_key: entry.scope.store_key.clone(),
+                trust_boundary_digest: entry.scope.trust_boundary_digest.clone(),
+                pid,
+                active: false,
+                reuse_count: entry.reuse_count,
+                last_used: entry.worker.last,
+                measured_bytes: pid.and_then(measure_pid_memory_bytes),
+            });
+        }
+        for rec in guard.active.values() {
+            out.push(LiveWorkerSnapshot {
+                plugin_id: rec.plugin_id.clone(),
+                store_key: rec.scope.store_key.clone(),
+                trust_boundary_digest: rec.scope.trust_boundary_digest.clone(),
+                pid: rec.pid,
+                active: true,
+                reuse_count: rec.reuse_count,
+                last_used: rec.last_used,
+                measured_bytes: rec.pid.and_then(measure_pid_memory_bytes),
+            });
+        }
+        out
+    }
+}
 
 impl Session {
+    fn ensure_registered(self: &Arc<Self>) {
+        self.registered.get_or_init(|| {
+            let session_ref: Arc<dyn ManagedWorkerSession> =
+                Arc::clone(self) as Arc<dyn ManagedWorkerSession>;
+            global_pool().register_session(&session_ref);
+        });
+    }
+
     pub(super) fn retire_if_idle(&self) -> bool {
-        let Ok(mut guard) = self.0.try_lock() else {
-            return false;
-        };
-        guard.take().is_some()
+        let scope = crate::worker_pool::current_worker_scope();
+        let count = self.retire_store(&scope.store_key);
+        if count > 0 {
+            global_pool().record_retire(count, WorkerRetireReason::Explicit);
+            global_pool().notify_change();
+        }
+        count > 0
     }
 
     pub(super) fn has_live_worker(&self) -> bool {
-        self.0
-            .try_lock()
-            .map_or(true, |guard| guard.is_some())
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !guard.idle.is_empty() || !guard.active.is_empty()
     }
 
-    fn take_or_spawn(
-        &self,
-        guard: &mut Option<Worker>,
+    fn checkout(
+        self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         policy: &SandboxPolicy,
-    ) -> Result<Worker, String> {
+    ) -> Result<CheckedOutWorker, String> {
+        self.ensure_registered();
+        let scope = current_worker_scope_checked()?;
         let idle = idle_timeout();
-        if let Some(old) = guard
-            .take()
-            .filter(|w| &w.policy == policy && w.last.elapsed() < idle)
-        {
-            return Ok(old);
+        let mut stale_to_drop = Vec::new();
+        let mut crashed_count = 0usize;
+        let mut expired_count = 0usize;
+        let mut scope_miss = false;
+
+        let reused = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut matched: Option<PooledWorker> = None;
+            let mut remaining = Vec::with_capacity(guard.idle.len());
+            for mut entry in guard.idle.drain(..) {
+                if matched.is_none()
+                    && entry.scope == scope
+                    && entry.worker.policy == *policy
+                {
+                    if !entry.worker.child.is_alive() {
+                        crashed_count += 1;
+                        stale_to_drop.push(entry);
+                        continue;
+                    }
+                    if entry.worker.last.elapsed() >= idle {
+                        expired_count += 1;
+                        stale_to_drop.push(entry);
+                        continue;
+                    }
+                    matched = Some(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            guard.idle = remaining;
+            if let Some(mut entry) = matched {
+                entry.reuse_count = entry.reuse_count.saturating_add(1);
+                let active_id = guard.next_active_id;
+                guard.next_active_id = guard.next_active_id.saturating_add(1);
+                let pid = entry.worker.child.pid();
+                guard.active.insert(
+                    active_id,
+                    ActiveWorkerRecord {
+                        scope: entry.scope.clone(),
+                        plugin_id: entry.plugin_id.clone(),
+                        pid,
+                        reuse_count: entry.reuse_count,
+                        last_used: Instant::now(),
+                        retire_on_return: false,
+                    },
+                );
+                Some(CheckedOutWorker {
+                    session: Arc::clone(self),
+                    active_id,
+                    worker: Some(entry.worker),
+                    scope: entry.scope,
+                    plugin_id: entry.plugin_id,
+                    reuse_count: entry.reuse_count,
+                    completed_cleanly: false,
+                })
+            } else {
+                scope_miss = !guard.idle.is_empty()
+                    || guard.active.values().any(|rec| rec.scope != scope);
+                None
+            }
+        };
+
+        drop(stale_to_drop);
+        if crashed_count > 0 {
+            global_pool().record_retire(crashed_count, WorkerRetireReason::Crash);
         }
+        if expired_count > 0 {
+            global_pool().record_retire(expired_count, WorkerRetireReason::IdleTimeout);
+        }
+
+        if let Some(checked) = reused {
+            global_pool().record_reuse();
+            return Ok(checked);
+        }
+
+        let spawn_slot = global_pool().acquire_spawn_slot()?;
+
         let t_spawn = Instant::now();
         let (scratch, staged_entry, program, args) = adapter.stage()?;
         let (child, launcher) = spawn_interactive_child(scratch.path(), &program, &args, policy)?;
@@ -254,28 +649,31 @@ impl Session {
         );
         #[cfg(not(target_os = "linux"))]
         let _ = staged_entry;
-        self.1.get_or_init(|| {
-            let weak = Arc::downgrade(&self.0);
-            std::thread::spawn(move || {
-                let mut wait = idle_timeout().max(Duration::from_millis(250));
-                loop {
-                    std::thread::sleep(wait);
-                    let Some(slot) = weak.upgrade() else { break };
-                    let Ok(mut guard) = slot.lock() else { break };
-                    let idle = idle_timeout();
-                    let Some(worker) = guard.as_ref() else {
-                        wait = idle.max(Duration::from_millis(250));
-                        continue;
-                    };
-                    wait = idle.saturating_sub(worker.last.elapsed());
-                    if wait.is_zero() {
-                        guard.take();
-                        wait = idle.max(Duration::from_millis(250));
-                    }
-                }
-            });
-        });
-        Ok(Worker {
+
+        let pid = child.pid();
+        let plugin_id = adapter.pin.id.clone();
+        let active_id = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = guard.next_active_id;
+            guard.next_active_id = guard.next_active_id.saturating_add(1);
+            guard.active.insert(
+                id,
+                ActiveWorkerRecord {
+                    scope: scope.clone(),
+                    plugin_id: plugin_id.clone(),
+                    pid,
+                    reuse_count: 0,
+                    last_used: Instant::now(),
+                    retire_on_return: false,
+                },
+            );
+            id
+        };
+        let live_slot_guard = spawn_slot.commit();
+        let worker = Worker {
             launcher,
             child,
             scratch,
@@ -285,11 +683,22 @@ impl Session {
             last: Instant::now(),
             sequence: 0,
             bind_graph: None,
+            _slot_guard: live_slot_guard,
+        };
+        global_pool().record_spawn(scope_miss);
+        Ok(CheckedOutWorker {
+            session: Arc::clone(self),
+            active_id,
+            worker: Some(worker),
+            scope,
+            plugin_id,
+            reuse_count: 0,
+            completed_cleanly: false,
         })
     }
 
     pub(super) fn invoke(
-        &self,
+        self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         method: &str,
         params: &Value,
@@ -299,14 +708,14 @@ impl Session {
     }
 
     pub(super) fn invoke_typed<P: Serialize, T: DeserializeOwned>(
-        &self,
+        self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         method: &str,
         params: &P,
         policy: &SandboxPolicy,
     ) -> Result<(T, SandboxTelemetry), String> {
-        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
-        let mut worker = self.take_or_spawn(&mut guard, adapter, policy)?;
+        let mut checked = self.checkout(adapter, policy)?;
+        let worker = checked.worker_mut();
         worker.sequence += 1;
         let mut buf = Vec::with_capacity(128);
         let _ = write!(
@@ -318,27 +727,21 @@ impl Session {
         buf.push(b'}');
         let line = String::from_utf8(buf).map_err(|e| e.to_string())?;
         let result: T = worker.reply_typed_raw(line, method, policy, Instant::now())?;
-        worker.last = Instant::now();
-        let telemetry = worker.child.telemetry().clone();
-        if !idle_timeout().is_zero()
-            && !policy.bypass_verification_cache
-            && !policy.has_redactions()
-        {
-            *guard = Some(worker);
-        }
+        let allow_reuse = !policy.bypass_verification_cache && !policy.has_redactions();
+        let telemetry = checked.finish(allow_reuse);
         Ok((result, telemetry))
     }
 
     pub(super) fn exchange(
-        &self,
+        self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         method: &str,
         params: &Value,
         policy: &SandboxPolicy,
         graph: Option<&ket_core::SemanticGraph>,
     ) -> Result<(Value, SandboxTelemetry), String> {
-        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
-        let mut worker = self.take_or_spawn(&mut guard, adapter, policy)?;
+        let mut checked = self.checkout(adapter, policy)?;
+        let worker = checked.worker_mut();
         worker.sequence += 1;
         let mut request =
             json!({"jsonrpc":"2.0","id":worker.sequence,"method":method,"params":params});
@@ -390,25 +793,21 @@ impl Session {
             })?;
         if method == "plugin/parse_files" && needs_parse_reassembly(&result) {
             let paths = file_paths.as_deref().ok_or("Missing input files")?;
-            let files = collect_parse_pages(&mut worker, result, paths, policy)?;
+            let files = collect_parse_pages(worker, result, paths, policy)?;
             result = json!({"files": files});
         } else if method == "plugin/project_files" && needs_project_reassembly(&result) {
             let targets = project_targets.as_deref().unwrap_or(&[]);
             let files =
-                collect_project_pages(&mut worker, result, first_len, targets, policy, start)?;
+                collect_project_pages(worker, result, first_len, targets, policy, start)?;
             result = json!({"files": files});
         }
-        worker.last = Instant::now();
-        let telemetry = worker.child.telemetry().clone();
-        if !idle_timeout().is_zero() && !policy.bypass_verification_cache && !policy.has_redactions()
-        {
-            *guard = Some(worker);
-        }
+        let allow_reuse = !policy.bypass_verification_cache && !policy.has_redactions();
+        let telemetry = checked.finish(allow_reuse);
         Ok((result, telemetry))
     }
 
     pub(super) fn parse_staged<FLoad, FOut>(
-        &self,
+        self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,
         config: &Value,
         policy: &SandboxPolicy,
@@ -420,9 +819,9 @@ impl Session {
         FLoad: Fn(usize) -> Result<(Vec<String>, String), String> + Sync,
         FOut: FnMut(usize, Vec<Vec<SemanticNode>>) -> Result<(), String>,
     {
-        let mut guard = self.0.lock().map_err(|e| e.to_string())?;
         let t_spawn = Instant::now();
-        let mut worker = self.take_or_spawn(&mut guard, adapter, policy)?;
+        let mut checked = self.checkout(adapter, policy)?;
+        let worker = checked.worker_mut();
         ket_core::startup_profile_span(
             &format!("worker.{}.spawn", adapter.pin.id),
             t_spawn,
@@ -517,7 +916,7 @@ impl Session {
                     }
                 }
             });
-            let worker_ref = &mut worker;
+            let worker_ref = &mut *worker;
             scope.spawn(move || {
                 for _ in 0..chunk_count {
                     let loaded = match load_rx.recv() {
@@ -732,8 +1131,7 @@ impl Session {
         let _ = worker.reply(&finish, policy, Instant::now())?;
         worker.last = Instant::now();
 
-        let telemetry = worker.child.telemetry().clone();
-        drop(worker);
+        let telemetry = checked.finish(false);
         Ok(telemetry)
     }
 }
@@ -1673,6 +2071,10 @@ mod tests {
             last: Instant::now(),
             sequence: 1,
             bind_graph: None,
+            _slot_guard: crate::worker_pool::global_pool()
+                .acquire_spawn_slot()
+                .unwrap()
+                .commit(),
         };
         let reply = worker
             .exchange_raw_line(

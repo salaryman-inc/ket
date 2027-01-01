@@ -52,6 +52,7 @@ pub(crate) fn install_cancel_handler() {
     let _ = ctrlc::set_handler(|| {
         CLI_CANCELLED.store(true, Ordering::SeqCst);
         ket_lang::request_cancel();
+        ket_daemon::user_service::notify_all_services_cancelled();
     });
 }
 

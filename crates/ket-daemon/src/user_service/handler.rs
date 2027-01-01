@@ -18,21 +18,23 @@ use super::mcp_scope::{
     refine_mcp_operation_policy_with_workspace, refine_mcp_resource_policy_with_workspace,
 };
 use super::operations::{
-    classify_service_operation, operation_records_receipt, BackgroundSyncDisableRequest,
-    BackgroundSyncEnrollRequest, BackgroundSyncQueueSubmissionRequest, BackgroundSyncStatusRequest,
+    classify_service_operation, classify_work_request, operation_records_receipt,
+    BackgroundSyncDisableRequest, BackgroundSyncEnrollRequest,
+    BackgroundSyncQueueSubmissionRequest, BackgroundSyncStatusRequest,
     BackgroundSyncStatusResponse, BackgroundSyncTriggerRequest, DryCheckRequest,
     LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, LandSubmitRequest,
-    McpToolCallRequest, RegisterStoreResponse, SubscribeRequest, OP_BACKGROUND_SYNC_DISABLE,
-    OP_BACKGROUND_SYNC_ENROLL, OP_BACKGROUND_SYNC_QUEUE_SUBMISSION, OP_BACKGROUND_SYNC_STATUS,
-    OP_BACKGROUND_SYNC_TRIGGER, OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT,
-    OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
+    McpToolCallRequest, RegisterStoreResponse, ServiceWorkspaceDiagnostics, SubscribeRequest,
+    OP_BACKGROUND_SYNC_DISABLE, OP_BACKGROUND_SYNC_ENROLL, OP_BACKGROUND_SYNC_QUEUE_SUBMISSION,
+    OP_BACKGROUND_SYNC_STATUS, OP_BACKGROUND_SYNC_TRIGGER, OP_GOAL_POLICY, OP_LENS_CLOSE,
+    OP_LENS_INSPECT, OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
     OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST,
     OP_LENS_OPEN, OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL,
     OP_LENS_SYNC_WORKTREE, OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF,
     OP_REMOTE_SYNC, OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
-    OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY, OP_WORKSPACE_LOG,
-    OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES, OP_WORKSPACE_STATUS,
+    OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
+    OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
+    OP_WORKSPACE_STATUS,
 };
 use super::parity::{
     execute_checkout, execute_deps, execute_goal_policy, execute_goals_query, execute_inventory,
@@ -73,10 +75,15 @@ use crate::workspace::{
 };
 use crate::{WorkspaceError, WorkspaceErrorCode, WorkspaceResult};
 use ket_core::DEFAULT_EVENT_REPLAY_CAPACITY;
+use ket_lang::{
+    enter_service_worker_thread, enter_worker_scope, scoped_worker_diagnostics,
+    WorkerIsolationScope,
+};
 use ket_workspace_host::{
     discover_local_store, probe_local_store_fingerprint, CanonicalStoreId, DiscoveryResolution,
     DiscoveryTrigger, HostError, LeaseKind, LeasedStore, LocalOpenOptions, LocalWorkspaceHost,
-    LocalWorkspaceRuntime, StoreHealthStatus, SweepReport,
+    LocalWorkspaceRuntime, RevocationCleanupReport, StoreHealthStatus, SweepReport, WorkClass,
+    WorkRequest,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -228,10 +235,13 @@ impl UserServiceHandler {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
-    /// Run a periodic idle/pressure sweep and prune event replay buffers for any unloaded stores
-    /// so cold repositories retain zero in-memory streams or caches.
+    /// Run an event-driven idle/pressure sweep, retiring expired idle workers and pruning
+    /// event replay buffers for any unloaded stores so cold repositories retain zero in-memory
+    /// streams, caches, or worker processes.
     pub fn sweep_idle(&self) -> SweepReport {
-        let report = self.host.sweep_idle();
+        let mut report = self.host.sweep_idle();
+        let expired_workers = ket_lang::retire_expired_idle_workers();
+        report.retired_workers = report.retired_workers.saturating_add(expired_workers);
         if !report.unloaded_stores.is_empty() {
             let mut streams = self
                 .store_streams
@@ -242,6 +252,18 @@ impl UserServiceHandler {
             }
         }
         report
+    }
+
+    /// Purge queued reservations, scoped caches, warm verifiers, and external workers for a
+    /// revoked actor on `store`.
+    pub fn revoke_actor_on_store(
+        &self,
+        store: &CanonicalStoreIdentity,
+        actor_id: &str,
+        trust_boundary_id: Option<&str>,
+    ) -> RevocationCleanupReport {
+        let store_id = CanonicalStoreId::local(store.canonical_store_root.clone());
+        self.host.revoke_actor(&store_id, actor_id, trust_boundary_id)
     }
 
     /// Clear all per-store replay streams (called during shutdown).
@@ -2066,6 +2088,14 @@ impl ServiceIpcHandler for UserServiceHandler {
             })
             .map_err(WorkspaceError::from_legacy_message)?;
         leased.runtime().refresh_scope(leased.scope());
+        if let Err(ref err) = result {
+            if err.code == WorkspaceErrorCode::PermissionDenied {
+                let store_id = CanonicalStoreId::local(store.canonical_store_root.clone());
+                let _ = self
+                    .host
+                    .revoke_actor(&store_id, credential.actor_id(), None);
+            }
+        }
         result
     }
 
@@ -2074,6 +2104,11 @@ impl ServiceIpcHandler for UserServiceHandler {
         ctx: &AuthenticatedRequestContext,
         request: &BoundServiceRequest<Value>,
     ) -> WorkspaceResult<Value> {
+        let _service_thread_guard = enter_service_worker_thread();
+        let store_id = CanonicalStoreId::local(ctx.store.canonical_store_root.clone());
+        let store_key = store_id.as_key();
+        let worker_scope = worker_scope_for_caller(&ctx.store, &ctx.verified_caller);
+
         match request.operation.as_str() {
             OP_BACKGROUND_SYNC_ENROLL => {
                 let req: BackgroundSyncEnrollRequest =
@@ -2175,13 +2210,55 @@ impl ServiceIpcHandler for UserServiceHandler {
                     WorkspaceError::general(format!("Encode background sync submission: {e}"))
                 });
             }
+            OP_WORKSPACE_DIAGNOSTICS => {
+                let workspace_diag = self
+                    .host
+                    .scoped_diagnostics(&store_id, &worker_scope.trust_boundary_digest)
+                    .ok_or_else(|| {
+                        WorkspaceError::missing_dependency(format!(
+                            "Workspace '{}' is not registered",
+                            ctx.store.workspace_id
+                        ))
+                    })?;
+                let worker_diag =
+                    scoped_worker_diagnostics(&store_key, &worker_scope.trust_boundary_digest);
+                let payload = ServiceWorkspaceDiagnostics {
+                    workspace: workspace_diag,
+                    workers: worker_diag,
+                };
+                return serde_json::to_value(payload).map_err(|e| {
+                    WorkspaceError::general(format!("Encode scoped workspace diagnostics: {e}"))
+                });
+            }
             _ => {}
         }
 
         let mutates = ctx.operation_policy.mutates_state;
         let records_receipt = mutates && operation_records_receipt(&request.operation, &request.payload);
-        let lease_kind = if mutates {
+        let (work_class, estimated_bytes) =
+            classify_work_request(&request.operation, &request.payload, mutates);
+        let _permit = self
+            .host
+            .acquire_work_permit(
+                WorkRequest {
+                    store_key,
+                    actor_id: ctx.verified_caller.actor_id().to_owned(),
+                    trust_boundary_id: worker_scope.trust_boundary_digest.clone(),
+                    work_class,
+                    estimated_bytes,
+                    operation_label: request.operation.clone(),
+                },
+                None,
+                Some(&store_id),
+            )
+            .map_err(HostError::into_workspace_error)?;
+
+        let lease_kind = if work_class == WorkClass::ExpensiveVerify {
+            LeaseKind::VerificationJob
+        } else if mutates {
             LeaseKind::WriteOperation
+        } else if request.operation == OP_SUBSCRIPTION_SUBSCRIBE {
+            LeaseKind::Subscription
         } else {
             LeaseKind::ReadSession
         };
@@ -2191,6 +2268,30 @@ impl ServiceIpcHandler for UserServiceHandler {
             &request.operation,
             mutates || request.operation != OP_WORKSPACE_CONTEXT,
         )?;
+
+        let recheck = leased
+            .runtime()
+            .with_workspace(|ws| {
+                let _lock = ws.lock_current()?;
+                Ok(AgentAuthorizer::revalidate_verified_caller(
+                    ws,
+                    &ctx.store,
+                    &ctx.verified_caller,
+                    &ctx.operation_policy,
+                    self.clock.as_ref(),
+                ))
+            })
+            .map_err(WorkspaceError::from_legacy_message)?;
+        if let Err(err) = recheck {
+            let _ = self.host.revoke_actor(
+                &store_id,
+                ctx.verified_caller.actor_id(),
+                Some(&worker_scope.trust_boundary_digest),
+            );
+            return Err(err);
+        }
+
+        let _worker_scope_guard = enter_worker_scope(worker_scope);
 
         if !records_receipt {
             let (value, _, _) = self.execute_operation_detached(ctx, request, &leased)?;
@@ -2291,6 +2392,11 @@ impl ServiceIpcHandler for UserServiceHandler {
                         self.clock.as_ref(),
                     );
                 }
+                if let Some(revoked_actor) =
+                    extract_revoked_actor_target(&request.operation, &request.payload)
+                {
+                    let _ = self.host.revoke_actor(&store_id, &revoked_actor, None);
+                }
                 leased.runtime().refresh_scope(leased.scope());
                 drop(leased);
                 if request.operation == OP_WORKSPACE_REMOTES {
@@ -2347,6 +2453,9 @@ impl ServiceIpcHandler for UserServiceHandler {
         ctx: &AuthenticatedRequestContext,
         request: &ReconcileReceiptRequest,
     ) -> WorkspaceResult<ReconciliationOutcome> {
+        let _service_thread_guard = enter_service_worker_thread();
+        let _worker_scope_guard =
+            enter_worker_scope(worker_scope_for_caller(&ctx.store, &ctx.verified_caller));
         let leased = self.acquire_store_lease(
             &ctx.store,
             LeaseKind::ReadSession,
@@ -2382,6 +2491,9 @@ impl ServiceIpcHandler for UserServiceHandler {
         request: &ResumeSubscriptionRequest,
         cursor_mac_key: &[u8; 32],
     ) -> WorkspaceResult<ResumeSubscriptionResponse> {
+        let _service_thread_guard = enter_service_worker_thread();
+        let _worker_scope_guard =
+            enter_worker_scope(worker_scope_for_caller(&ctx.store, &ctx.verified_caller));
         let cursor = DecodedCursorToken::parse(&request.cursor_token)?;
         let effective_filter = SubscriptionFilter::effective_with_legacy_module(
             request.filter.as_ref(),
@@ -3265,6 +3377,64 @@ fn build_mcp_tool_event(
         "affectedNodes": nodes.into_iter().collect::<Vec<_>>(),
         "affectedTracks": tracks.into_iter().collect::<Vec<_>>(),
     })
+}
+
+fn worker_scope_for_caller(
+    store: &CanonicalStoreIdentity,
+    caller: &VerifiedCallerAuthority,
+) -> WorkerIsolationScope {
+    let store_key = CanonicalStoreId::local(store.canonical_store_root.clone()).as_key();
+    let authority_kind = match caller {
+        VerifiedCallerAuthority::Human(_) => "human",
+        VerifiedCallerAuthority::Agent(_) => "agent",
+    };
+    WorkerIsolationScope::new(
+        store_key,
+        store.workspace_id.clone(),
+        caller.actor_id().to_owned(),
+        authority_kind,
+        caller.effective_policy_fingerprint(),
+        caller.credential_digest(),
+    )
+}
+
+fn extract_revoked_actor_target(operation: &str, payload: &Value) -> Option<String> {
+    match operation {
+        OP_LENS_CLOSE if payload.get("revoke").and_then(Value::as_bool).unwrap_or(false) => {
+            payload
+                .get("actorId")
+                .or_else(|| payload.get("targetActor"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }
+        OP_MCP_TOOL_CALL => {
+            let tool = payload.get("name").and_then(Value::as_str)?;
+            if matches!(tool, "ket_excise_actor" | "ket_security_response") {
+                let args = payload.get("arguments")?;
+                args.get("targetActor")
+                    .or_else(|| args.get("actorId"))
+                    .or_else(|| args.get("actor"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+        }
+        OP_MCP_RPC if payload.get("method").and_then(Value::as_str) == Some("tools/call") => {
+            let tool = payload.pointer("/params/name").and_then(Value::as_str)?;
+            if matches!(tool, "ket_excise_actor" | "ket_security_response") {
+                let args = payload.pointer("/params/arguments")?;
+                args.get("targetActor")
+                    .or_else(|| args.get("actorId"))
+                    .or_else(|| args.get("actor"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Default replay buffer capacity per store inside the per-user service.

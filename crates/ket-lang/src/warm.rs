@@ -4023,9 +4023,24 @@ impl WarmVerificationPool {
         Self::default()
     }
 
-    /// Return the warm verifier session for `scope`, evicting the least-recently-used scope
-    /// if the pool exceeds `MAX_POOLED_SCOPES`.
+    /// Return the warm verifier session for `scope` (bound to the active worker isolation
+    /// trust boundary when present), evicting the least-recently-used scope if the pool
+    /// exceeds `MAX_POOLED_SCOPES`.
+    ///
+    /// On a service worker thread without an explicit non-standalone scope, returns a fresh
+    /// unpooled verifier instead of falling back to any shared standalone session.
     pub fn session(&self, scope: &str) -> Arc<Mutex<WarmVerifier>> {
+        let Ok(active_scope) = crate::worker_pool::current_worker_scope_checked() else {
+            return Arc::new(Mutex::new(WarmVerifier::new()));
+        };
+        let effective_key = if active_scope.is_standalone() {
+            scope.to_owned()
+        } else {
+            format!(
+                "{scope}@{}#{}",
+                active_scope.actor_id, active_scope.trust_boundary_digest
+            )
+        };
         let tick = {
             let mut clk = self
                 .clock
@@ -4038,7 +4053,7 @@ impl WarmVerificationPool {
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((last_used, verifier)) = map.get_mut(scope) {
+        if let Some((last_used, verifier)) = map.get_mut(&effective_key) {
             *last_used = tick;
             return Arc::clone(verifier);
         }
@@ -4052,7 +4067,7 @@ impl WarmVerificationPool {
             }
         }
         let verifier = Arc::new(Mutex::new(WarmVerifier::new()));
-        map.insert(scope.to_owned(), (tick, Arc::clone(&verifier)));
+        map.insert(effective_key, (tick, Arc::clone(&verifier)));
         verifier
     }
 
@@ -4172,6 +4187,18 @@ impl WarmVerificationPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.clear();
+    }
+
+    /// Clear all pooled warm verification sessions matching `actor_id` (used on revocation).
+    pub fn clear_for_actor(&self, actor_id: &str) -> usize {
+        let marker = format!("@{actor_id}#");
+        let mut map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = map.len();
+        map.retain(|k, _| !k.contains(&marker));
+        before.saturating_sub(map.len())
     }
 }
 

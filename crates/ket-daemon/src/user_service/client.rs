@@ -12,17 +12,19 @@ use super::operations::{
     BackgroundSyncStatusResponse, BackgroundSyncTriggerRequest, CallerSigner, DrainControlRequest,
     DrainControlResponse, DryCheckRequest, LandChangeSetOutcomeResponse,
     LandChangeSetSubmitRequest, LandSubmitRequest, McpToolCallRequest, RegisterStoreRequest,
-    RegisterStoreResponse, ServiceStatusReport, SubscribeRequest, SubscribeResponse,
-    OP_BACKGROUND_SYNC_DISABLE, OP_BACKGROUND_SYNC_ENROLL, OP_BACKGROUND_SYNC_QUEUE_SUBMISSION,
-    OP_BACKGROUND_SYNC_STATUS, OP_BACKGROUND_SYNC_TRIGGER, OP_GOAL_POLICY, OP_LENS_CLOSE,
-    OP_LENS_INSPECT, OP_LENS_LAND_CLEAN_RESOLUTION, OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE,
-    OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT, OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST,
-    OP_LENS_OPEN, OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL,
-    OP_LENS_SYNC_WORKTREE, OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF,
-    OP_REMOTE_SYNC, OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
+    RegisterStoreResponse, ServiceStatusReport, ServiceWorkspaceDiagnostics, SubscribeRequest,
+    SubscribeResponse, OP_BACKGROUND_SYNC_DISABLE, OP_BACKGROUND_SYNC_ENROLL,
+    OP_BACKGROUND_SYNC_QUEUE_SUBMISSION, OP_BACKGROUND_SYNC_STATUS, OP_BACKGROUND_SYNC_TRIGGER,
+    OP_GOAL_POLICY, OP_LENS_CLOSE, OP_LENS_INSPECT, OP_LENS_LAND_CLEAN_RESOLUTION,
+    OP_LENS_LAND_PATCH, OP_LENS_LAND_PREPARE, OP_LENS_LAND_RECONCILE, OP_LENS_LAND_SUBMIT,
+    OP_LENS_LAND_SUBMIT_CHANGE_SET, OP_LENS_LIST, OP_LENS_OPEN, OP_LENS_REFRESH_AFTER_RESOLVE,
+    OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE, OP_MCP_RPC, OP_MCP_TOOL_CALL,
+    OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC, OP_REVERT_PREPARE,
+    OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
-    OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY, OP_WORKSPACE_LOG,
-    OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES, OP_WORKSPACE_STATUS,
+    OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
+    OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
+    OP_WORKSPACE_STATUS,
 };
 use super::parity::{
     GoalPolicyRequest, GoalsQueryRequest, InventoryRequest, LensCloseRequest, LensInspectRequest,
@@ -635,6 +637,28 @@ impl UserServiceClient {
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<Value> {
         self.dispatch_operation(store, signer, None, OP_WORKSPACE_STATUS, args, clock)
+    }
+
+    /// Fetch strictly caller-scoped pressure, queueing, and worker diagnostics for `store`.
+    pub fn workspace_diagnostics(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<ServiceWorkspaceDiagnostics> {
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_WORKSPACE_DIAGNOSTICS,
+            json!({}),
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!(
+                "Decode scoped workspace diagnostics: {e}"
+            ))
+        })
     }
 
     /// Evaluate fast single-file `check_edit` for `store`.
