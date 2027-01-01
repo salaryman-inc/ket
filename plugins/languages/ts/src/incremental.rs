@@ -10,7 +10,8 @@ use crate::ts::relative_import_specifier;
 use crate::ts_scope::render_ts_node_capture_safe;
 use ket_core::{
     compute_module_projection_digest, compute_node_projection_digest, NodeId, NodeKind,
-    SemanticGraph, SemanticNode, SourceImportDep, SourceLayout, SymbolRefTarget, SymbolSpanKind,
+    SemanticGraph, SemanticNode, SharedStr, SourceImportDep, SourceLayout, SymbolRefTarget,
+    SymbolSpanKind,
 };
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
@@ -18,7 +19,14 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) type TsLookupEntry = (NodeId, String, NodeKind, String, String);
+#[derive(Debug, Clone)]
+pub(crate) struct TsLookupEntry {
+    pub id: SharedStr,
+    pub module: SharedStr,
+    pub kind: NodeKind,
+    pub file_path: SharedStr,
+    pub name: String,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedTsImport {
@@ -107,7 +115,7 @@ pub(crate) fn attach_ts_source_layouts(
     header_end_floor: usize,
     offsets: &[(usize, usize)],
     nodes: &mut [SemanticNode],
-    resolved_targets: &BTreeMap<NodeId, TsLookupEntry>,
+    resolved_targets: &BTreeMap<SharedStr, TsLookupEntry>,
     resolved_imports: &[ResolvedTsImport],
 ) {
     let layout_valid = !nodes.is_empty() && {
@@ -127,20 +135,20 @@ pub(crate) fn attach_ts_source_layouts(
         return;
     }
 
-    let mut used_ids = BTreeSet::new();
+    let mut used_ids: BTreeSet<SharedStr> = BTreeSet::new();
     for n in nodes.iter() {
         for e in &n.edges {
-            if let Some((id, target_mod, _, _, _)) = resolved_targets.get(e.to.as_str()) {
-                if target_mod != module {
-                    used_ids.insert(id.clone());
+            if let Some(target) = resolved_targets.get(e.to.as_str()) {
+                if target.module != module {
+                    used_ids.insert(target.id.clone());
                 }
             }
         }
         for span in &n.symbol_spans {
             if let Some(target_id) = span.target_node_id() {
-                if let Some((id, target_mod, _, _, _)) = resolved_targets.get(target_id) {
-                    if target_mod != module {
-                        used_ids.insert(id.clone());
+                if let Some(target) = resolved_targets.get(target_id) {
+                    if target.module != module {
+                        used_ids.insert(target.id.clone());
                     }
                 }
             }
@@ -149,8 +157,8 @@ pub(crate) fn attach_ts_source_layouts(
 
     let mut dep_set = BTreeSet::new();
     for imp in resolved_imports {
-        let (id, target_mod, kind, fp, sym_name) = &imp.target;
-        if target_mod == module {
+        let target = &imp.target;
+        if target.module == module {
             continue;
         }
         let alias = if imp.is_default {
@@ -159,15 +167,15 @@ pub(crate) fn attach_ts_source_layouts(
             (imp.local_name != imp.imported_name).then(|| imp.local_name.clone())
         };
         dep_set.insert(SourceImportDep {
-            node_id: ket_core::SharedStr::new(id),
-            module: ket_core::SharedStr::new(target_mod),
-            file_path: Some(ket_core::SharedStr::new(fp)),
-            name: sym_name.clone(),
-            kind: kind.clone(),
-            used: used_ids.contains(id),
+            node_id: target.id.clone(),
+            module: target.module.clone(),
+            file_path: Some(target.file_path.clone()),
+            name: target.name.clone(),
+            kind: target.kind.clone(),
+            used: used_ids.contains(&target.id),
             target_is_body_only: false,
             local_name: alias,
-            specifier: Some(ket_core::SharedStr::new(&imp.specifier)),
+            specifier: Some(SharedStr::new(&imp.specifier)),
             is_type_only: imp.is_type_only,
             is_default: imp.is_default,
         });

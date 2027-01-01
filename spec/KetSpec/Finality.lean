@@ -376,4 +376,129 @@ theorem actor_excision_never_promotes_tentative_to_settled
   unfold exciseActorFromFinality at hRes
   exact (List.mem_filter.mp hRes).1
 
+-- ============================================================================
+-- Verified-Before-Publish Local Landing Finality Theorems (#403)
+-- ============================================================================
+
+/-- Outcome of isolated pre-publication verification (including configured behavioral probes). -/
+inductive LocalVerificationOutcome where
+  | passed
+  | failed (reproWitness : WitnessID)
+  | timedOut
+  | cancelled
+  | missingRunner
+  deriving DecidableEq, Repr, BEq
+
+/-- Commit-time revalidation gate checked under the workspace commit lock. -/
+structure CommitRevalidation where
+  candidateMatches : Bool
+  authorityValid : Bool
+  deriving DecidableEq, Repr, BEq
+
+/-- Verified-before-publish local landing transition shared identically by standalone CLI,
+    foreground MCP, and daemon/service modes.
+    Blocks publication on any non-passing outcome (failure, timeout, cancellation, missing
+    runner), stale candidate, revoked/expired authority, or unresolved legacy tentative
+    records, and publishes passing patches directly into `settled` without ever creating
+    a `tentative` record. -/
+def publishVerifiedLocalLanding
+    (st : FinalityState)
+    (p : SignedPatch)
+    (outcome : LocalVerificationOutcome)
+    (reval : CommitRevalidation) :
+    FinalityState :=
+  if st.tentative.isEmpty && reval.candidateMatches && reval.authorityValid then
+    match outcome with
+    | .passed =>
+      {
+        settled := st.settled ++ [p]
+        tentative := st.tentative
+        crystallizedWitnesses := st.crystallizedWitnesses
+      }
+    | .failed _ => st
+    | .timedOut => st
+    | .cancelled => st
+    | .missingRunner => st
+  else
+    st
+
+/-- Theorem 15: New local landings NEVER introduce a `tentative` record. -/
+theorem local_landing_never_creates_tentative
+    (st : FinalityState) (p : SignedPatch)
+    (outcome : LocalVerificationOutcome) (reval : CommitRevalidation) :
+    (publishVerifiedLocalLanding st p outcome reval).tentative = st.tentative := by
+  unfold publishVerifiedLocalLanding
+  split
+  · cases outcome <;> rfl
+  · rfl
+
+/-- Theorem 16: Any non-passing verification outcome (probe/test failure, timeout,
+    cancellation, or missing runner) leaves the authoritative frontier completely unchanged. -/
+theorem local_landing_blocks_unverified
+    (st : FinalityState) (p : SignedPatch)
+    (outcome : LocalVerificationOutcome) (reval : CommitRevalidation)
+    (hNotPassed : outcome ≠ .passed) :
+    publishVerifiedLocalLanding st p outcome reval = st := by
+  unfold publishVerifiedLocalLanding
+  split
+  · cases outcome with
+    | passed => exact absurd rfl hNotPassed
+    | failed _ => rfl
+    | timedOut => rfl
+    | cancelled => rfl
+    | missingRunner => rfl
+  · rfl
+
+/-- Theorem 17: Commit-time candidate mismatch (e.g. concurrent frontier advance)
+    blocks publication without mutating the authoritative frontier. -/
+theorem local_landing_requires_candidate_revalidation
+    (st : FinalityState) (p : SignedPatch)
+    (outcome : LocalVerificationOutcome) (reval : CommitRevalidation)
+    (hStale : reval.candidateMatches = false) :
+    publishVerifiedLocalLanding st p outcome reval = st := by
+  simp [publishVerifiedLocalLanding, hStale]
+
+/-- Theorem 18: Commit-time authority failure (e.g. actor revocation or certificate expiry)
+    blocks publication without mutating the authoritative frontier. -/
+theorem local_landing_requires_authority_revalidation
+    (st : FinalityState) (p : SignedPatch)
+    (outcome : LocalVerificationOutcome) (reval : CommitRevalidation)
+    (hUnauth : reval.authorityValid = false) :
+    publishVerifiedLocalLanding st p outcome reval = st := by
+  simp [publishVerifiedLocalLanding, hUnauth]
+
+/-- Theorem 19: Unresolved legacy tentative records block new local landings until
+    safely resolved on upgrade. -/
+theorem local_landing_blocks_unresolved_legacy_tentative
+    (st : FinalityState) (p : SignedPatch)
+    (outcome : LocalVerificationOutcome) (reval : CommitRevalidation)
+    (hLegacy : st.tentative.isEmpty = false) :
+    publishVerifiedLocalLanding st p outcome reval = st := by
+  simp [publishVerifiedLocalLanding, hLegacy]
+
+/-- Theorem 20: A verified local landing with valid commit revalidation and no unresolved
+    legacy tentative records advances directly into `settled` with an empty `tentative` set. -/
+theorem local_landing_publishes_directly_settled
+    (st : FinalityState) (p : SignedPatch)
+    (hNoLegacy : st.tentative = []) :
+    let next := publishVerifiedLocalLanding st p .passed { candidateMatches := true, authorityValid := true }
+    p ∈ next.settled ∧ next.tentative = [] := by
+  simp [publishVerifiedLocalLanding, hNoLegacy]
+
+/-- Theorem 21: Verified local landings never remove previously settled patches. -/
+theorem local_landing_preserves_existing_settled
+    (st : FinalityState) (p q : SignedPatch)
+    (outcome : LocalVerificationOutcome) (reval : CommitRevalidation)
+    (hIn : q ∈ st.settled) :
+    q ∈ (publishVerifiedLocalLanding st p outcome reval).settled := by
+  unfold publishVerifiedLocalLanding
+  split
+  · cases outcome with
+    | passed => simp [hIn]
+    | failed _ => exact hIn
+    | timedOut => exact hIn
+    | cancelled => exact hIn
+    | missingRunner => exact hIn
+  · exact hIn
+
 end KetSpec

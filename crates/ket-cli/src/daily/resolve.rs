@@ -1,16 +1,16 @@
 use super::{resolve_lens_credentials, DiscoveredLens};
+use crate::cli_contract::{self, CliError};
 use ket_core::{
     render_node_body, render_span_indexed, render_variant_body, CausalPatch, FinalityState,
     GraphOp, NodeKind, SuperpositionNode, SuperpositionVariant,
 };
 use ket_crypto::sign_patch;
-use ket_daemon::server::DaemonClient;
 use ket_daemon::{refresh_lens_after_resolve, KetWorkspaceServer, LocalLensManifest};
 use ket_lang::LanguageBindRequest;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -24,7 +24,7 @@ pub(crate) enum DiffFormat {
 
 pub(super) fn resolve_diff_format(explicit: Option<DiffFormat>) -> DiffFormat {
     explicit.unwrap_or_else(|| {
-        if io::stdout().is_terminal() {
+        if cli_contract::stdout_decorations_enabled() {
             DiffFormat::SideBySide
         } else {
             DiffFormat::Stacked
@@ -35,12 +35,12 @@ pub(super) fn resolve_diff_format(explicit: Option<DiffFormat>) -> DiffFormat {
 #[derive(clap::Args)]
 pub(crate) struct Args {
     #[command(flatten)]
-    correlation: crate::CorrelationArgs,
+    pub(super) correlation: crate::CorrelationArgs,
     /// Node ID, symbol, `module::symbol` or competing patch ID
-    target: String,
+    pub(super) target: String,
     /// File containing one unified definition
     #[arg(long, conflicts_with_all = ["editor", "take", "from_lens", "from_file"])]
-    file: Option<PathBuf>,
+    pub(super) file: Option<PathBuf>,
     /// Extract the unified definition directly from the edited source file in a lens directory (defaults to current directory)
     #[arg(
         long,
@@ -51,7 +51,7 @@ pub(crate) struct Args {
     pub(super) from_lens: Option<PathBuf>,
     /// Extract the unified definition for this symbol from a multi-symbol source file
     #[arg(long, conflicts_with_all = ["editor", "take", "file", "from_lens"])]
-    from_file: Option<PathBuf>,
+    pub(super) from_file: Option<PathBuf>,
     /// Workspace source directory (needed when resolving from a detached lens directory)
     #[arg(long)]
     pub(super) src: Option<PathBuf>,
@@ -60,21 +60,21 @@ pub(crate) struct Args {
     pub(super) store: Option<PathBuf>,
     /// Edit a copy of the first variant with VISUAL or EDITOR
     #[arg(long, conflicts_with_all = ["take", "from_lens", "from_file", "file"])]
-    editor: bool,
+    pub(super) editor: bool,
     /// Select a variant by its displayed number (starting at 1)
     #[arg(long)]
-    take: Option<usize>,
+    pub(super) take: Option<usize>,
     /// Merge independent asset lines, requiring a choice for each conflicting hunk
     #[arg(long, conflicts_with_all = ["editor","take","file","from_lens","from_file"])]
-    merge: bool,
+    pub(super) merge: bool,
     /// In base order, choose 1, 2 or @FILE for each conflicting hunk (repeatable)
     #[arg(long, requires = "merge")]
-    hunk: Vec<String>,
+    pub(super) hunk: Vec<String>,
+    /// Prompt interactively on a TTY to select a variant (automation should use --take, --from-lens, --from-file, --file, or --merge)
+    #[arg(long, conflicts_with_all = ["editor", "take", "file", "from_lens", "from_file", "merge"])]
+    pub(super) interactive: bool,
     #[arg(short, long, default_value = "Resolve superposition")]
-    message: String,
-    /// Emit structured JSON output
-    #[arg(long)]
-    json: bool,
+    pub(super) message: String,
 }
 
 pub(super) fn matches(s: &SuperpositionNode, target: &str) -> bool {
@@ -572,14 +572,31 @@ fn choose(
         "e".into()
     } else if let Some(n) = args.take {
         n.to_string()
-    } else {
-        print!("Choose a variant number, [e]dit, or Enter to cancel: ");
-        io::stdout().flush().map_err(|e| e.to_string())?;
+    } else if args.interactive {
+        cli_contract::require_interactive_tty(
+            "superposition resolution",
+            &format!(
+                "Pass an explicit non-interactive option: `ket resolve {} --take <N>`, `--from-lens`, `--from-file <PATH>`, `--file <PATH>`, or `--merge --hunk <1|2|@FILE>`.",
+                args.target
+            ),
+        )?;
+        eprint!("Choose a variant number, [e]dit, or Enter to cancel: ");
+        io::stderr().flush().map_err(|e| e.to_string())?;
         let mut answer = String::new();
         io::stdin()
             .read_line(&mut answer)
             .map_err(|e| e.to_string())?;
         answer.trim().to_owned()
+    } else {
+        return Err(CliError::interactive_required(format!(
+            "ket resolve '{}' requires an explicit resolution choice in non-interactive mode",
+            args.target
+        ))
+        .with_next_step(format!(
+            "Inspect variants with `ket diff {}`, then run `ket resolve {} --take <N>` or `--from-lens` (or pass `--interactive` in a TTY).",
+            args.target, args.target
+        ))
+        .into_tagged_string());
     };
     if choice == "e" {
         return Ok((edit(s, code.first().ok_or("No variants")?)?, None));
@@ -637,8 +654,9 @@ pub(super) fn run(
     if candidates.next().is_some() {
         return Err("Ambiguous superposition. Specify a node ID".into());
     }
+    let as_json = cli_contract::is_json();
     let sup_cloned = sup.clone();
-    if !args.json && args.from_lens.is_none() && args.from_file.is_none() {
+    if !as_json && !cli_contract::is_quiet() && args.from_lens.is_none() && args.from_file.is_none() {
         display_with_format(ws, &sup_cloned, true, resolve_diff_format(None))?;
     }
     let mut choices = Vec::new();
@@ -680,15 +698,15 @@ pub(super) fn run(
     } else {
         choose(ws, &sup_cloned, args)?
     };
-    let latest =
-        KetWorkspaceServer::new(&ws.source_dir, Some(ws.store_root.clone()), ws.profile)?;
-    if latest.log.tip_hash() != ws.log.tip_hash()
-        || !latest.repo.active_superpositions.contains(&sup_cloned)
+    let prev_tip = ws.log.tip_hash();
+    ws.refresh_if_stale()?;
+    if ws.log.tip_hash() != prev_tip
+        || !ws.repo.active_superpositions.contains(&sup_cloned)
     {
         return Err("The conflict changed. Review the new variants before resolving".into());
     }
     let (key, cert, _) = resolve_lens_credentials(
-        &latest,
+        ws,
         lens_hint.map(|l| l.lens_root.as_path()),
         lens_hint.map(|l| &l.manifest),
         None,
@@ -696,8 +714,7 @@ pub(super) fn run(
     )?;
     let expected: Vec<_> = sup_cloned.variants.iter().map(|v| v.patch_id.clone()).collect();
     let node_id = sup_cloned.node_id;
-    *ws = latest;
-    let daemon = DaemonClient::discover(&ws.store_root)?;
+    let daemon = crate::daemon::active_owner(&ws.store_root)?;
     let mut correlation = args.correlation.parse()?;
     if let Some(lens) = lens_hint {
         correlation = lens.manifest.patch_correlation(correlation)?;
@@ -778,7 +795,7 @@ pub(super) fn run(
         }
     }
 
-    if args.json {
+    if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -794,16 +811,18 @@ pub(super) fn run(
             }))
             .map_err(|e| e.to_string())?
         );
-    } else if lens_refreshed {
-        println!(
-            "Resolved with {} -> {} (lens manifest refreshed).",
-            patch.id, new_frontier
-        );
-    } else {
-        println!(
-            "Resolved with {} -> {}. Run 'ket sync' to update files.",
-            patch.id, new_frontier
-        );
+    } else if !cli_contract::is_quiet() {
+        if lens_refreshed {
+            println!(
+                "Resolved with {} -> {} (lens manifest refreshed).",
+                patch.id, new_frontier
+            );
+        } else {
+            println!(
+                "Resolved with {} -> {}. Run 'ket sync' to update files.",
+                patch.id, new_frontier
+            );
+        }
     }
     Ok(())
 }
