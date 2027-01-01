@@ -1960,6 +1960,10 @@ pub struct RepoRecord {
     pub enrolled_keys: BTreeMap<String, String>,
     #[serde(default)]
     pub enrolled_policies: BTreeMap<String, CapabilityPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
+    #[serde(default)]
+    pub partial_sync_policy: ket_workspace::remote::change_set::PartialSyncDisclosurePolicy,
     pub created_at: u64,
 }
 
@@ -4211,6 +4215,8 @@ mod tests {
             github_repository_id: None,
             enrolled_keys: BTreeMap::new(),
             enrolled_policies: BTreeMap::new(),
+            format_activation: None,
+            partial_sync_policy: ket_workspace::remote::change_set::PartialSyncDisclosurePolicy::default(),
             verifier: crate::tenant::verifier::Queue::default(),
             created_at: 1,
         }

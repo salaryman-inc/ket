@@ -3,6 +3,7 @@
 //! `HEAD` authenticates an immutable inventory. Each signed audit entry is also
 //! its DAG node (patch ID, parent IDs, and operations), addressed once by `SHA-384`.
 
+pub mod change_set;
 pub mod pack;
 use crate::workspace::RemoteConfig;
 use crate::{write_atomic, ContentObjectStore, FrontierCheckpoint, KetWorkspaceServer};
@@ -12,6 +13,10 @@ use ket_core::{
     apply_patch_set, ActorType, BlobRef, CausalPatch, FinalityState, GraphOp, KetRepo,
     LandingAuthorization, NodeKind, Principal, SemanticGraph, SemanticNode, TrackManager,
     TracksConfig,
+};
+use ket_crypto::change_set::{
+    encode_audit_log_object, parse_audit_log_object, verify_mixed_audit_log_integrity,
+    AuditLogEntry, FormatActivationRecord, RepositoryBinding, DOMAIN_SYNC_V2,
 };
 use ket_crypto::{
     allows_pattern, authorize_cosigner_with_context, authorize_patch_with_context,
@@ -130,6 +135,9 @@ pub struct SyncInventory {
     pub opaque_path_hashes: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub releases: crate::releases::Releases,
+    /// Optional signed format-activation milestone for `ket-change-set-v1` (protocol v2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_activation: Option<FormatActivationRecord>,
 }
 
 /// Response returned by `GET /v1/repos/{org}/{repo}/sync/refs` and `POST /v1/repos/{org}/{repo}/sync/pull`.
@@ -231,6 +239,69 @@ pub struct ReconciledPatchSignContext {
     pub remote: Box<VerifiedRemoteSnapshot>,
 }
 
+/// Compute the domain-separated `SyncHead` signing payload for protocol v1 (`ket-sync-v1:`)
+/// or protocol v2 (`ket-sync-v2:`), failing closed on any unsupported protocol version.
+pub fn sync_head_signing_payload(version: u32, manifest: &str) -> Result<Vec<u8>> {
+    match version {
+        1 => Ok(format!("ket-sync-v1:{manifest}").into_bytes()),
+        2 => {
+            let mut payload = Vec::with_capacity(DOMAIN_SYNC_V2.len() + manifest.len());
+            payload.extend_from_slice(DOMAIN_SYNC_V2);
+            payload.extend_from_slice(manifest.as_bytes());
+            Ok(payload)
+        }
+        other => Err(format!(
+            "UNSUPPORTED_PROTOCOL_VERSION: unsupported Ket object protocol version {other}"
+        )),
+    }
+}
+
+/// Enforce monotonic protocol-version and `FormatActivationRecord` downgrade protection
+/// (`spec-v1.md` §10.2).
+pub fn verify_format_activation_ratchet(
+    prev_version: Option<u32>,
+    prev_activation: Option<&FormatActivationRecord>,
+    new_version: u32,
+    new_activation: Option<&FormatActivationRecord>,
+) -> Result<()> {
+    if !matches!(new_version, 1 | 2) {
+        return Err(format!(
+            "UNSUPPORTED_PROTOCOL_VERSION: unsupported Ket object protocol version {new_version}"
+        ));
+    }
+    if new_version == 1 && new_activation.is_some() {
+        return Err(
+            "PROTOCOL_DOWNGRADE_FORBIDDEN: v1 sync inventory cannot carry FormatActivationRecord"
+                .into(),
+        );
+    }
+    if let Some(prev_v) = prev_version {
+        if new_version < prev_v {
+            return Err(format!(
+                "PROTOCOL_DOWNGRADE_FORBIDDEN: sync protocol downgraded from v{prev_v} to v{new_version}"
+            ));
+        }
+    }
+    if let Some(prev_act) = prev_activation {
+        let Some(new_act) = new_activation else {
+            return Err(
+                "PROTOCOL_DOWNGRADE_FORBIDDEN: sync update omitted active FormatActivationRecord"
+                    .into(),
+            );
+        };
+        if new_act.payload.min_write_protocol_version
+            < prev_act.payload.min_write_protocol_version
+            || new_act.payload.activation_log_index > prev_act.payload.activation_log_index
+        {
+            return Err(
+                "PROTOCOL_DOWNGRADE_FORBIDDEN: sync update weakened active FormatActivationRecord"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Compute the canonical `SHA-384` manifest digest for a [`SyncInventory`].
 pub fn inventory_manifest_digest(inventory: &SyncInventory) -> Result<String> {
     Ok(digest(&encode(inventory)?))
@@ -239,6 +310,11 @@ pub fn inventory_manifest_digest(inventory: &SyncInventory) -> Result<String> {
 /// Compute the canonical `SHA-384` object address for a [`LogEntry`].
 pub fn log_entry_digest(entry: &LogEntry) -> Result<String> {
     Ok(digest(&encode(entry)?))
+}
+
+/// Compute the canonical `SHA-384` object address for a mixed v1/v2 [`AuditLogEntry`].
+pub fn audit_entry_digest(entry: &AuditLogEntry) -> Result<String> {
+    Ok(digest(&encode_audit_log_object(entry)?))
 }
 
 /// Compute the canonical `SHA-384` object address for a normalized [`FrontierCheckpoint`].
@@ -652,6 +728,12 @@ impl RemoteSyncTrustContext {
             return Err("Remote inventory would roll back local signed excision history".into());
         }
         if let Some(anchor) = self.remote_sync_anchor(remote_target) {
+            verify_format_activation_ratchet(
+                anchor.protocol_version,
+                anchor.format_activation.as_ref(),
+                snapshot.inventory.version,
+                snapshot.inventory.format_activation.as_ref(),
+            )?;
             let authorized_excision = snapshot.inventory.excision_epoch > anchor.excision_epoch
                 && snapshot
                     .inventory
@@ -930,9 +1012,9 @@ impl ActiveRemoteSigner {
         previous_remote: Option<&VerifiedRemoteSnapshot>,
         reconciled_entries: &[LogEntry],
     ) -> Result<String> {
-        let payload = format!("ket-sync-v1:{manifest}");
+        let payload = sync_head_signing_payload(inventory.version, manifest)?;
         let signature = match self {
-            Self::Local(kp) => kp.sign_bytes(payload.as_bytes())?,
+            Self::Local(kp) => kp.sign_bytes(&payload)?,
             Self::External(s) => s.sign_sync_head(&SyncHeadSignContext {
                 manifest: manifest.to_owned(),
                 inventory: Box::new(inventory.clone()),
@@ -940,7 +1022,7 @@ impl ActiveRemoteSigner {
                 reconciled_entries: reconciled_entries.to_vec(),
             })?,
         };
-        if !self.public_key().verify_bytes(payload.as_bytes(), &signature) {
+        if !self.public_key().verify_bytes(&payload, &signature) {
             return Err("invalid local signing key".into());
         }
         Ok(signature)
@@ -2252,8 +2334,17 @@ fn verify_head_and_inventory_with_trust(
     inventory: &SyncInventory,
     crl: Option<&SignedCrl>,
 ) -> Result<(KeyRegistry, BTreeMap<String, ShortLivedCert>)> {
-    if inventory.version != 1 {
-        return Err("unsupported Ket object protocol version".into());
+    if !matches!(inventory.version, 1 | 2) {
+        return Err(format!(
+            "UNSUPPORTED_PROTOCOL_VERSION: unsupported Ket object protocol version {}",
+            inventory.version
+        ));
+    }
+    if inventory.version == 1 && inventory.format_activation.is_some() {
+        return Err(
+            "PROTOCOL_DOWNGRADE_FORBIDDEN: v1 sync inventory cannot carry FormatActivationRecord"
+                .into(),
+        );
     }
     let expected_manifest = digest(&encode(inventory)?);
     if expected_manifest != head.manifest {
@@ -2356,10 +2447,8 @@ fn verify_head_and_inventory_with_trust(
             ));
         }
     }
-    if !signer.verify_bytes(
-        format!("ket-sync-v1:{}", head.manifest).as_bytes(),
-        &head.signature,
-    ) {
+    let head_payload = sync_head_signing_payload(inventory.version, &head.manifest)?;
+    if !signer.verify_bytes(&head_payload, &head.signature) {
         return Err("untrusted Ket remote signature".into());
     }
     Ok((registry, verified_certs))
@@ -2722,6 +2811,154 @@ where
     Ok(all_excised)
 }
 
+/// Verify signed [`ExcisionSyncRecord`]s over a mixed v1/v2 [`AuditLogEntry`] sequence.
+///
+/// Propagates taint strictly along per-patch causal `Depends` edges (never through shared
+/// `changeSetId` or member slot index order) and enforces separation of duties by both actor ID
+/// and ML-DSA-87 public key.
+pub fn verify_excision_sync_records_mixed<F>(
+    genesis_graph: &SemanticGraph,
+    audit_entries: &[AuditLogEntry],
+    expected_epoch: u64,
+    records: &[ExcisionSyncRecord],
+    keys: &KeyRegistry,
+    is_authorized_exciser: F,
+) -> Result<BTreeSet<String>>
+where
+    F: Fn(&str) -> bool,
+{
+    if records.is_empty() {
+        if expected_epoch != 0 {
+            return Err(
+                "Invalid excision_epoch: non-zero epoch without signed excision records".into(),
+            );
+        }
+        return Ok(BTreeSet::new());
+    }
+    if expected_epoch != records.len() as u64 {
+        return Err(format!(
+            "Invalid excision_epoch {expected_epoch}: expected {} matching signed excision record(s)",
+            records.len()
+        ));
+    }
+    let expected_ws_id = format!("ket-ws-v1:{}", genesis_graph.merkle_root_hex());
+    let mut all_excised = BTreeSet::new();
+    for (idx, rec) in records.iter().enumerate() {
+        let expected_rec_epoch = (idx + 1) as u64;
+        if rec.epoch != expected_rec_epoch {
+            return Err(format!(
+                "Non-monotonic ExcisionSyncRecord epoch {} at index {idx} (expected {expected_rec_epoch})",
+                rec.epoch
+            ));
+        }
+        if rec.workspace_id != expected_ws_id {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} workspaceId mismatch",
+                rec.epoch
+            ));
+        }
+        if rec.excised_actor.trim().is_empty() || rec.signer_id.trim().is_empty() {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} missing signer_id or excised_actor",
+                rec.epoch
+            ));
+        }
+        if rec.signer_id == rec.excised_actor {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} violates separation of duties (signer == excised_actor)",
+                rec.epoch
+            ));
+        }
+        if !is_authorized_exciser(&rec.signer_id) {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} signer '{}' is not authorized to excise actors",
+                rec.epoch, rec.signer_id
+            ));
+        }
+        let signer_kp = keys.get(&rec.signer_id).ok_or_else(|| {
+            format!(
+                "ExcisionSyncRecord epoch {} signer '{}' is not in trusted key registry",
+                rec.epoch, rec.signer_id
+            )
+        })?;
+        if let Some(excised_kp) = keys.get(&rec.excised_actor) {
+            if excised_kp.public_key_b64 == signer_kp.public_key_b64 {
+                return Err(format!(
+                    "ExcisionSyncRecord epoch {} violates separation of duties (key alias)",
+                    rec.epoch
+                ));
+            }
+        }
+        if rec.audit_entry_count > audit_entries.len() {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} audit_entry_count {} exceeds audit length {}",
+                rec.epoch,
+                rec.audit_entry_count,
+                audit_entries.len()
+            ));
+        }
+        let expected_tip = if rec.audit_entry_count == 0 {
+            PatchLogStore::genesis_hash()
+        } else {
+            audit_entries[rec.audit_entry_count - 1]
+                .entry_hash()
+                .to_string()
+        };
+        if rec.audit_tip_hash != expected_tip {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} audit_tip_hash does not match audit chain",
+                rec.epoch
+            ));
+        }
+        let mut target = serde_json::json!({ "actorId": rec.excised_actor });
+        if let Some(id) = &rec.goal_id {
+            target["goalId"] = serde_json::json!(id);
+        }
+        if rec.whole_goals {
+            target["wholeGoals"] = serde_json::json!(true);
+        }
+        let payload = canonical_rpc_action_payload(
+            "ket_excise_actor",
+            &rec.workspace_id,
+            &rec.pre_excision_frontier,
+            &rec.signer_id,
+            &target,
+            &rec.nonce,
+            rec.timestamp,
+        )?;
+        if !signer_kp.verify_bytes(&payload, &rec.signature) {
+            return Err(format!(
+                "Invalid ML-DSA-87 signature on ExcisionSyncRecord epoch {} by '{}'",
+                rec.epoch, rec.signer_id
+            ));
+        }
+        let patches: Vec<CausalPatch> = audit_entries[..rec.audit_entry_count]
+            .iter()
+            .flat_map(AuditLogEntry::causal_patches)
+            .collect();
+        let partition = ket_crypto::partition_goal_patches(
+            genesis_graph,
+            &patches,
+            &rec.excised_actor,
+            rec.goal_id.as_deref(),
+            rec.whole_goals,
+        );
+        let expected_excised: BTreeSet<String> = partition
+            .malicious
+            .into_iter()
+            .chain(partition.tainted)
+            .collect();
+        if rec.excised_patch_ids != expected_excised {
+            return Err(format!(
+                "ExcisionSyncRecord epoch {} excised_patch_ids does not match deterministic causal taint partition",
+                rec.epoch
+            ));
+        }
+        all_excised.extend(expected_excised);
+    }
+    Ok(all_excised)
+}
+
 fn ensure_settled_for_sync(ws: &KetWorkspaceServer) -> Result<()> {
     if !ws.repo.pending_patches.is_empty() {
         return Err("native sync requires a settled history with no pending patches".into());
@@ -2763,9 +3000,24 @@ fn ensure_settled_for_sync(ws: &KetWorkspaceServer) -> Result<()> {
 
 fn ready(ws: &KetWorkspaceServer) -> Result<()> {
     ensure_settled_for_sync(ws)?;
-    let report = ws.log.verify_integrity(Some(&ws.keys));
-    if !report.ok {
-        return Err(report.errors.join("\n"));
+    if ws.has_v2_audit_entries() || ws.format_activation.is_some() {
+        let entries = ws.audit_entries()?;
+        let expected_repo = ws.repository_binding().map_err(err)?;
+        let report = verify_mixed_audit_log_integrity(
+            &entries,
+            Some(&expected_repo),
+            Some(&ws.keys),
+            Some(&ws.access.issued_certs),
+            ws.format_activation.as_ref(),
+        );
+        if !report.ok {
+            return Err(report.errors.join("\n"));
+        }
+    } else {
+        let report = ws.log.verify_integrity(Some(&ws.keys));
+        if !report.ok {
+            return Err(report.errors.join("\n"));
+        }
     }
     Ok(())
 }
@@ -2862,12 +3114,24 @@ fn build_push_bundle(
     checkpoint.base_checkpoint = None;
     checkpoint.delta_packs.clear();
     checkpoint.removed_node_ids.clear();
-    let audit: Vec<String> = ws
-        .log
-        .entries
-        .iter()
-        .map(|entry| encode(entry).map(|data| digest(&data)))
-        .collect::<Result<_>>()?;
+    let is_v2 = ws.has_v2_audit_entries() || ws.format_activation.is_some();
+    let mixed_entries = if is_v2 {
+        Some(ws.audit_entries()?)
+    } else {
+        None
+    };
+    let audit: Vec<String> = if let Some(ref entries) = mixed_entries {
+        entries
+            .iter()
+            .map(audit_entry_digest)
+            .collect::<Result<_>>()?
+    } else {
+        ws.log
+            .entries
+            .iter()
+            .map(|entry| encode(entry).map(|data| digest(&data)))
+            .collect::<Result<_>>()?
+    };
     let mut certs_by_id: BTreeMap<String, ShortLivedCert> = previous_certs
         .iter()
         .filter(|cert| {
@@ -2888,16 +3152,49 @@ fn build_push_bundle(
         }
     }
     let mut log_actors: BTreeSet<&str> = BTreeSet::new();
-    for entry in &ws.log.entries {
-        log_actors.insert(entry.patch.author.as_str());
-        if let Some(cid) = entry
-            .patch
-            .authorization
-            .as_ref()
-            .and_then(|a| a.cosigner_id.as_deref())
-        {
-            log_actors.insert(cid);
+    if let Some(ref entries) = mixed_entries {
+        for entry in entries {
+            match entry {
+                AuditLogEntry::V1(e) => {
+                    log_actors.insert(e.patch.author.as_str());
+                    if let Some(cid) = e
+                        .patch
+                        .authorization
+                        .as_ref()
+                        .and_then(|a| a.cosigner_id.as_deref())
+                    {
+                        log_actors.insert(cid);
+                    }
+                }
+                AuditLogEntry::V2(e) => {
+                    log_actors.insert(e.envelope.header.author.as_str());
+                    for cosig in &e.envelope.cosignatures {
+                        log_actors.insert(cosig.payload.cosigner_id.as_str());
+                    }
+                }
+                AuditLogEntry::V2Shredded(e) => {
+                    log_actors.insert(e.envelope.header.author.as_str());
+                    for cosig in &e.envelope.cosignatures {
+                        log_actors.insert(cosig.payload.cosigner_id.as_str());
+                    }
+                }
+            }
         }
+    } else {
+        for entry in &ws.log.entries {
+            log_actors.insert(entry.patch.author.as_str());
+            if let Some(cid) = entry
+                .patch
+                .authorization
+                .as_ref()
+                .and_then(|a| a.cosigner_id.as_deref())
+            {
+                log_actors.insert(cid);
+            }
+        }
+    }
+    if let Some(ref act) = ws.format_activation {
+        log_actors.insert(act.payload.authorized_by.as_str());
     }
     for rec in &ws.excision_records {
         log_actors.insert(rec.signer_id.as_str());
@@ -2944,7 +3241,7 @@ fn build_push_bundle(
     let inventory = SyncInventory {
         goals: ws.goals.clone(),
         releases: ws.releases.clone(),
-        version: 1,
+        version: if is_v2 { 2 } else { 1 },
         genesis: digest(&encode(&initial)?),
         latest: digest(&encode(&checkpoint)?),
         audit,
@@ -2968,6 +3265,7 @@ fn build_push_bundle(
             .filter(|_| contract.is_none())
             .map(|pin| (pin.id.clone(), pin.expected_sha512.clone()))
             .collect(),
+        format_activation: ws.format_activation.clone(),
     };
     let manifest = digest(&encode(&inventory)?);
     let reconciled_entries: Vec<LogEntry> = if reconciled_in_sync {
@@ -3027,21 +3325,39 @@ fn push_with_lock_ttl_and_signing_mode(
     let signer = authorized_push_signer(ws, None, signing_mode)?;
     let excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
     if !ws.excision_records.is_empty() || excision_epoch > 0 {
-        let entries = ws.log.entries.try_as_slice()?;
-        let verified_excised = verify_excision_sync_records(
-            &ws.genesis_graph,
-            entries,
-            excision_epoch,
-            &ws.excision_records,
-            &ws.keys,
-            |signer_id| {
-                !ws.access.revoked_actors.contains_key(signer_id)
-                    && ws
-                        .policies
-                        .get(signer_id)
-                        .is_some_and(|p| p.can_excise_actors)
-            },
-        )?;
+        let verified_excised = if ws.has_v2_audit_entries() || ws.format_activation.is_some() {
+            let entries = ws.audit_entries()?;
+            verify_excision_sync_records_mixed(
+                &ws.genesis_graph,
+                &entries,
+                excision_epoch,
+                &ws.excision_records,
+                &ws.keys,
+                |signer_id| {
+                    !ws.access.revoked_actors.contains_key(signer_id)
+                        && ws
+                            .policies
+                            .get(signer_id)
+                            .is_some_and(|p| p.can_excise_actors)
+                },
+            )?
+        } else {
+            let entries = ws.log.entries.try_as_slice()?;
+            verify_excision_sync_records(
+                &ws.genesis_graph,
+                entries,
+                excision_epoch,
+                &ws.excision_records,
+                &ws.keys,
+                |signer_id| {
+                    !ws.access.revoked_actors.contains_key(signer_id)
+                        && ws
+                            .policies
+                            .get(signer_id)
+                            .is_some_and(|p| p.can_excise_actors)
+                },
+            )?
+        };
         if verified_excised != ws.excised_patch_ids {
             return Err("Signed excision records do not match workspace excised patch set".into());
         }
@@ -3072,6 +3388,12 @@ fn push_with_lock_ttl_and_signing_mode(
         ..Transfer::default()
     };
     let unchanged = if let Some(prev) = previous_remote.map(|r| r.inventory) {
+        verify_format_activation_ratchet(
+            Some(prev.version),
+            prev.format_activation.as_ref(),
+            inventory.version,
+            inventory.format_activation.as_ref(),
+        )?;
         crate::releases::ensure_extension(&prev.releases, &inventory.releases)?;
         let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
             && inventory
@@ -3102,13 +3424,28 @@ fn push_with_lock_ttl_and_signing_mode(
     store.upload_checkpoint(ws, &initial, &mut stats)?;
     store.upload_checkpoint(ws, &checkpoint, &mut stats)?;
     let mut entry_blob_refs = Vec::new();
-    for entry in &ws.log.entries {
-        for op in &entry.patch.mutates {
-            if let Some(br) = op.blob_ref() {
-                entry_blob_refs.push(br.clone());
+    if inventory.version == 2 {
+        for entry in ws.audit_entries()? {
+            for patch in entry.causal_patches() {
+                for op in &patch.mutates {
+                    if let Some(br) = op.blob_ref() {
+                        entry_blob_refs.push(br.clone());
+                    }
+                }
             }
+            let raw = encode_audit_log_object(&entry)?;
+            let hash = digest(&raw);
+            store.put_bytes(&hash, "json", &raw, &mut stats)?;
         }
-        store.put_json(entry, &mut stats)?;
+    } else {
+        for entry in &ws.log.entries {
+            for op in &entry.patch.mutates {
+                if let Some(br) = op.blob_ref() {
+                    entry_blob_refs.push(br.clone());
+                }
+            }
+            store.put_json(entry, &mut stats)?;
+        }
     }
     store.upload_blob_refs(ws, &entry_blob_refs, &mut stats)?;
     store.put_json(&inventory, &mut stats)?;
@@ -3231,6 +3568,12 @@ fn push_url_with_timeouts_and_signing_mode(
         ..Transfer::default()
     };
     let existing_audit_len = if let Some(prev) = previous_remote.map(|r| r.inventory) {
+        verify_format_activation_ratchet(
+            Some(prev.version),
+            prev.format_activation.as_ref(),
+            inventory.version,
+            inventory.format_activation.as_ref(),
+        )?;
         crate::releases::ensure_extension(&prev.releases, &inventory.releases)?;
         let authorized_excision_advance = inventory.excision_epoch > prev.excision_epoch
             && inventory
@@ -3265,13 +3608,28 @@ fn push_url_with_timeouts_and_signing_mode(
     store.upload_checkpoint(ws, &initial, &mut stats)?;
     store.upload_checkpoint(ws, &checkpoint, &mut stats)?;
     let mut entry_blob_refs = Vec::new();
-    for entry in ws.log.entries.iter().skip(existing_audit_len) {
-        for op in &entry.patch.mutates {
-            if let Some(br) = op.blob_ref() {
-                entry_blob_refs.push(br.clone());
+    if inventory.version == 2 {
+        for entry in ws.audit_entries()?.into_iter().skip(existing_audit_len) {
+            for patch in entry.causal_patches() {
+                for op in &patch.mutates {
+                    if let Some(br) = op.blob_ref() {
+                        entry_blob_refs.push(br.clone());
+                    }
+                }
             }
+            let raw = encode_audit_log_object(&entry)?;
+            let hash = digest(&raw);
+            store.put_bytes(&hash, "json", &raw, &mut stats)?;
         }
-        store.put_json(entry, &mut stats)?;
+    } else {
+        for entry in ws.log.entries.iter().skip(existing_audit_len) {
+            for op in &entry.patch.mutates {
+                if let Some(br) = op.blob_ref() {
+                    entry_blob_refs.push(br.clone());
+                }
+            }
+            store.put_json(entry, &mut stats)?;
+        }
     }
     store.upload_blob_refs(ws, &entry_blob_refs, &mut stats)?;
     store.put_json(&inventory, &mut stats)?;
@@ -3462,11 +3820,16 @@ fn is_retryable_sync_push_error(err: &str) -> bool {
 }
 
 fn local_audit_hashes(ws: &KetWorkspaceServer) -> Result<Vec<String>> {
-    let mut hashes = Vec::with_capacity(ws.log.entries.len());
-    for entry in &ws.log.entries {
-        hashes.push(digest(&encode(entry)?));
+    if ws.has_v2_audit_entries() || ws.format_activation.is_some() {
+        let entries = ws.audit_entries()?;
+        entries.iter().map(audit_entry_digest).collect()
+    } else {
+        let mut hashes = Vec::with_capacity(ws.log.entries.len());
+        for entry in &ws.log.entries {
+            hashes.push(digest(&encode(entry)?));
+        }
+        Ok(hashes)
     }
-    Ok(hashes)
 }
 
 pub(crate) fn local_audit_hashes_readonly(ws: &KetWorkspaceServer) -> Result<Vec<String>> {
@@ -3496,6 +3859,12 @@ fn record_pushed_anchor(ws: &mut KetWorkspaceServer, remote_key: &str) -> Result
             .map_or_else(String::new, |cp| checkpoint_digest(&cp).unwrap_or_default());
         let frontier = Some(ws.repo.frontier_id());
         let synced_at = Some(unix_now());
+        let protocol_version = Some(if ws.has_v2_audit_entries() || ws.format_activation.is_some() {
+            2
+        } else {
+            1
+        });
+        let format_activation = ws.format_activation.clone();
         ws.record_remote_sync_anchor(
             remote_key,
             audit,
@@ -3503,6 +3872,8 @@ fn record_pushed_anchor(ws: &mut KetWorkspaceServer, remote_key: &str) -> Result
             latest,
             frontier,
             synced_at,
+            protocol_version,
+            format_activation,
         );
         Ok(())
     })
@@ -4275,6 +4646,619 @@ fn build_reconciled_patch(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn authorize_pulled_v2_entry(
+    ws: &KetWorkspaceServer,
+    graph: &SemanticGraph,
+    entry: &AuditLogEntry,
+    keys: &KeyRegistry,
+    verified_certs: &BTreeMap<String, ShortLivedCert>,
+    combined_crls: &[SignedCrl],
+    excised: &BTreeSet<String>,
+) -> Result<()> {
+    let Some(envelope) = entry.envelope() else {
+        return Ok(());
+    };
+    let header = &envelope.header;
+    if is_actor_revoked_for_pull(ws, combined_crls, &header.author) {
+        return Err(format!(
+            "Incoming change set '{}' author '{}' is revoked",
+            envelope.change_set_id, header.author
+        ));
+    }
+    if let Some(ref principal) = header.principal {
+        if is_actor_revoked_for_pull(ws, combined_crls, &principal.actor_id)
+            || (!principal.delegated_by.is_empty()
+                && is_actor_revoked_for_pull(ws, combined_crls, &principal.delegated_by))
+        {
+            return Err(format!(
+                "Incoming change set '{}' principal or delegator is revoked",
+                envelope.change_set_id
+            ));
+        }
+    }
+    for cosig in &envelope.cosignatures {
+        if is_actor_revoked_for_pull(ws, combined_crls, &cosig.payload.cosigner_id) {
+            return Err(format!(
+                "Incoming change set '{}' co-signer '{}' is revoked",
+                envelope.change_set_id, cosig.payload.cosigner_id
+            ));
+        }
+    }
+
+    let target_track = header.authorization_context.target_track.as_str();
+    let track_requires_approval = ws
+        .tracks
+        .tracks
+        .get(target_track)
+        .is_some_and(|t| t.require_approval);
+    let extra_protected = ws.tests.configured_spec_files();
+
+    let (author_policy, author_requires_approval) =
+        if let Some(cert) = verified_certs.get(&header.author) {
+            let pol = policy_from_sync_cert(cert, ws.policies.get(&header.author));
+            let req_app = ws.access.require_approval.contains(&header.author)
+                || cert.scope.as_ref().is_some_and(|s| s.require_approval);
+            (pol, req_app)
+        } else if let Some(pol) = ws.policies.get(&header.author) {
+            (
+                pol.clone(),
+                ws.access.require_approval.contains(&header.author),
+            )
+        } else {
+            (
+                CapabilityPolicy::default(),
+                ws.access.require_approval.contains(&header.author),
+            )
+        };
+
+    let patches = entry.causal_patches();
+    let mut needs_independent_cosign =
+        header.application_constraints.requires_independent_cosign
+            || author_requires_approval
+            || track_requires_approval;
+
+    for patch in &patches {
+        if excised.contains(&patch.id) {
+            continue;
+        }
+        if patch.co_signed {
+            needs_independent_cosign = true;
+        }
+        if let Some(cert) = verified_certs.get(&header.author) {
+            if let Some(ref scope) = cert.scope {
+                scope.check_goal(patch)?;
+                if !allows_pattern(&scope.allowed_tracks, target_track) {
+                    return Err(format!(
+                        "Synced change-set patch '{}' targets track '{target_track}' outside author certificate scope",
+                        patch.id
+                    ));
+                }
+                if !cert_covers_patch_modules_in_graph(graph, cert, patch) {
+                    return Err(format!(
+                        "Synced change-set patch '{}' mutates module outside author certificate scope",
+                        patch.id
+                    ));
+                }
+            }
+        }
+        let touched = touched_targets_in_graph(graph, patch);
+        let decision =
+            authorize_patch_with_context(&author_policy, patch, &extra_protected, &touched);
+        if decision != AuthDecision::Allowed {
+            return Err(format!(
+                "Capability policy rejected synced change-set patch '{}': {decision:?}",
+                patch.id
+            ));
+        }
+    }
+
+    if needs_independent_cosign {
+        if envelope.cosignatures.is_empty() {
+            return Err(format!(
+                "Synced change set '{}' requires an independent co-signer",
+                envelope.change_set_id
+            ));
+        }
+        let mut any_cosigner_authorized = false;
+        for cosig in &envelope.cosignatures {
+            let cid = &cosig.payload.cosigner_id;
+            if cid == &header.author {
+                return Err(format!(
+                    "SELF_COSIGN_FORBIDDEN: change set '{}' co-signer equals author",
+                    envelope.change_set_id
+                ));
+            }
+            if let (Some(ak), Some(ck)) = (keys.get(&header.author), keys.get(cid)) {
+                if ak.public_key_b64 == ck.public_key_b64 {
+                    return Err(format!(
+                        "COSIGNER_KEY_ALIAS_FORBIDDEN: change set '{}' co-signer shares author public key",
+                        envelope.change_set_id
+                    ));
+                }
+            }
+            let cosigner_policy = if let Some(cert) = verified_certs.get(cid) {
+                policy_from_sync_cert(cert, ws.policies.get(cid))
+            } else {
+                ws.policies.get(cid).cloned().unwrap_or_default()
+            };
+            let mut covers_all = true;
+            for patch in &patches {
+                if excised.contains(&patch.id) {
+                    continue;
+                }
+                if let Some(cert) = verified_certs.get(cid) {
+                    if !cert_covers_patch_modules_in_graph(graph, cert, patch) {
+                        covers_all = false;
+                        break;
+                    }
+                }
+                let touched = touched_targets_in_graph(graph, patch);
+                if authorize_cosigner_with_context(
+                    &author_policy,
+                    author_requires_approval,
+                    cid,
+                    &cosigner_policy,
+                    patch,
+                    target_track,
+                    track_requires_approval,
+                    &extra_protected,
+                    &touched,
+                )
+                .is_err()
+                {
+                    covers_all = false;
+                    break;
+                }
+            }
+            if covers_all {
+                any_cosigner_authorized = true;
+                break;
+            }
+        }
+        if !any_cosigner_authorized {
+            return Err(format!(
+                "Synced change set '{}' co-signer policy denied",
+                envelope.change_set_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pull_mixed_from_store_locked(
+    ws: &mut KetWorkspaceServer,
+    store: &impl RemoteStore,
+    remote_key: &str,
+    remote_snapshot: &VerifiedRemoteSnapshot,
+    keys: &KeyRegistry,
+    verified_certs: &BTreeMap<String, ShortLivedCert>,
+) -> Result<Transfer> {
+    let inventory = &remote_snapshot.inventory;
+    let crl = remote_snapshot.crl.as_ref();
+    let local_version = if ws.has_v2_audit_entries() || ws.format_activation.is_some() {
+        Some(2)
+    } else {
+        None
+    };
+    verify_format_activation_ratchet(
+        local_version,
+        ws.format_activation.as_ref(),
+        inventory.version,
+        inventory.format_activation.as_ref(),
+    )?;
+
+    let genesis: FrontierCheckpoint = store.get_json(&inventory.genesis)?;
+    let latest: FrontierCheckpoint = store.get_json(&inventory.latest)?;
+    let local_excision_epoch = ws.excision_records.last().map_or(0, |r| r.epoch);
+    if genesis.frontier_id != "F0"
+        || genesis.log_entry_count != 0
+        || genesis.frontier_index != 0
+        || latest.log_entry_count != inventory.audit.len()
+        || latest.frontier_id != format!("F{}", latest.frontier_index)
+        || latest.frontier_index > latest.log_entry_count
+    {
+        return Err("invalid or older remote checkpoint".into());
+    }
+    if inventory.excision_epoch < local_excision_epoch
+        || !inventory.excision_records.starts_with(&ws.excision_records)
+    {
+        return Err("remote would roll back local signed excision history".into());
+    }
+    if (!ws.genesis_graph.nodes.is_empty() || ws.audit_entry_count() > 0)
+        && ws.genesis_graph.merkle_root_hex() != genesis.merkle_root_hex
+    {
+        return Err("unrelated Ket histories".into());
+    }
+
+    let local_entries = ws.audit_entries()?;
+    let local_len = local_entries.len();
+    let remote_len = inventory.audit.len();
+    let has_new_excision = inventory.excision_epoch > local_excision_epoch;
+
+    let mut common_prefix_len = 0usize;
+    for (local, remote_hash) in local_entries.iter().zip(inventory.audit.iter()) {
+        if audit_entry_digest(local)? == *remote_hash {
+            common_prefix_len += 1;
+        } else {
+            break;
+        }
+    }
+    if common_prefix_len == remote_len && local_len > remote_len && !has_new_excision {
+        return Err("invalid or older remote checkpoint".into());
+    }
+    if common_prefix_len < local_len {
+        return Err(
+            "diverged mixed v1/v2 history reconciliation is not supported over implicit pull; push or reconcile explicitly"
+                .into(),
+        );
+    }
+
+    let mut stats = Transfer {
+        frontier: latest.frontier_id.clone(),
+        ..Transfer::default()
+    };
+
+    let mut entries: Vec<AuditLogEntry> = local_entries.into_iter().take(common_prefix_len).collect();
+    let mut unique_patches = BTreeSet::new();
+    let mut unique_change_sets = BTreeSet::new();
+    for existing in &entries {
+        if let Some(cs_id) = existing.change_set_id() {
+            unique_change_sets.insert(cs_id.to_string());
+        }
+        for pid in existing.patch_ids() {
+            unique_patches.insert(pid);
+        }
+    }
+
+    let mut pulled_entry_blobs = Vec::new();
+    for hash in &inventory.audit[common_prefix_len..] {
+        let raw = store.get_bytes(hash, "json")?;
+        let entry = parse_audit_log_object(&raw)?;
+        if let Some(cs_id) = entry.change_set_id() {
+            if !unique_change_sets.insert(cs_id.to_string()) {
+                return Err(format!("duplicate remote changeSetId '{cs_id}'"));
+            }
+        }
+        for patch in entry.causal_patches() {
+            if patch
+                .principal
+                .as_ref()
+                .is_some_and(|p| p.actor_id != patch.author)
+            {
+                return Err(format!(
+                    "Incoming patch '{}' principal.actor_id disagrees with patch.author",
+                    patch.id
+                ));
+            }
+            for op in &patch.mutates {
+                ket_core::validate_graph_op_paths(op, None)?;
+                if let Some(br) = op.blob_ref() {
+                    br.validate()?;
+                    pulled_entry_blobs.push(br.clone());
+                }
+            }
+            if !unique_patches.insert(patch.id.clone()) {
+                return Err(format!("duplicate remote patch ID '{}'", patch.id));
+            }
+        }
+        entries.push(entry);
+        stats.new_entries += 1;
+    }
+
+    store.download_blob_refs(ws, &pulled_entry_blobs, &mut stats)?;
+
+    let mut combined_crls = ws.signed_crls.clone();
+    if let Some(c) = crl {
+        combined_crls.push(c.clone());
+    }
+
+    let mut combined_issued_certs = ws.access.issued_certs.clone();
+    for cert in verified_certs.values() {
+        combined_issued_certs.insert(cert.cert_id.clone(), cert.clone());
+    }
+    for cert in &inventory.certs {
+        combined_issued_certs
+            .entry(cert.cert_id.clone())
+            .or_insert_with(|| cert.clone());
+    }
+
+    let expected_repo = RepositoryBinding::from_genesis_root(genesis.merkle_root_hex.clone())
+        .map_err(err)?;
+    let integrity = verify_mixed_audit_log_integrity(
+        &entries,
+        Some(&expected_repo),
+        Some(keys),
+        Some(&combined_issued_certs),
+        inventory.format_activation.as_ref(),
+    );
+    if !integrity.ok {
+        return Err(integrity.errors.join("\n"));
+    }
+
+    if let Some(ref act) = inventory.format_activation {
+        if is_actor_revoked_for_pull(ws, &combined_crls, &act.payload.authorized_by) {
+            return Err("FormatActivationRecord signer is revoked".into());
+        }
+    }
+
+    let initial = store
+        .download_checkpoint(ws, &genesis, &mut stats)?
+        .with_project_root(&ws.source_dir)
+        .with_store_root(&ws.store_root);
+
+    let verified_excised = verify_excision_sync_records_mixed(
+        &initial,
+        &entries,
+        inventory.excision_epoch,
+        &inventory.excision_records,
+        keys,
+        |signer_id| {
+            if is_actor_revoked_for_pull(ws, &combined_crls, signer_id) {
+                return false;
+            }
+            if let Some(cert) = verified_certs.get(signer_id) {
+                policy_from_sync_cert(cert, ws.policies.get(signer_id)).can_excise_actors
+            } else {
+                ws.policies
+                    .get(signer_id)
+                    .is_some_and(|p| p.can_excise_actors)
+            }
+        },
+    )?;
+
+    if !inventory.goals.is_empty() {
+        let catalog: BTreeMap<String, CausalPatch> = entries
+            .iter()
+            .flat_map(AuditLogEntry::causal_patches)
+            .map(|p| (p.id.clone(), p))
+            .collect();
+        inventory.validate_goals(&catalog, &verified_excised, keys, &genesis.merkle_root_hex)?;
+    }
+
+    for entry in &entries[common_prefix_len..] {
+        match entry {
+            AuditLogEntry::V1(v1) => {
+                if verified_excised.contains(&v1.patch.id) {
+                    continue;
+                }
+                let principal_actor = v1.patch.principal.as_ref().map(|p| p.actor_id.as_str());
+                let delegator = v1
+                    .patch
+                    .principal
+                    .as_ref()
+                    .map(|p| p.delegated_by.as_str())
+                    .filter(|s| !s.is_empty());
+                let cosigner = v1
+                    .patch
+                    .authorization
+                    .as_ref()
+                    .and_then(|a| a.cosigner_id.as_deref());
+                if is_actor_revoked_for_pull(ws, &combined_crls, &v1.patch.author)
+                    || principal_actor
+                        .is_some_and(|a| is_actor_revoked_for_pull(ws, &combined_crls, a))
+                    || delegator.is_some_and(|d| is_actor_revoked_for_pull(ws, &combined_crls, d))
+                    || cosigner.is_some_and(|c| is_actor_revoked_for_pull(ws, &combined_crls, c))
+                {
+                    return Err("Incoming patch signed or co-signed by a revoked actor".into());
+                }
+            }
+            AuditLogEntry::V2(_) | AuditLogEntry::V2Shredded(_) => {
+                if let Some(env) = entry.envelope() {
+                    if is_actor_revoked_for_pull(ws, &combined_crls, &env.header.author) {
+                        return Err("Incoming change set authored by a revoked actor".into());
+                    }
+                    for cosig in &env.cosignatures {
+                        if is_actor_revoked_for_pull(ws, &combined_crls, &cosig.payload.cosigner_id)
+                        {
+                            return Err("Incoming change set co-signed by a revoked actor".into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let graph = store.download_checkpoint(ws, &latest, &mut stats)?;
+    let mut repo = KetRepo::new(initial.clone(), vec![]);
+
+    let mut patch_stream: Vec<(usize, CausalPatch)> = Vec::new();
+    for (entry_idx, entry) in entries.iter().enumerate() {
+        for patch in entry.causal_patches() {
+            if !verified_excised.contains(&patch.id) {
+                patch_stream.push((entry_idx, patch));
+            }
+        }
+    }
+    let mut patch_iter = patch_stream.into_iter();
+    let mut authorized_v2_indices = BTreeSet::new();
+    for index in 1..=latest.frontier_index {
+        let id = format!("F{index}");
+        let tips = inventory
+            .frontier_tips
+            .get(&id)
+            .filter(|tips| !tips.is_empty())
+            .ok_or_else(|| format!("missing remote frontier {id}"))?;
+        if !has_new_excision
+            && index <= ws.repo.frontier_index
+            && ws.repo.tip_patch_ids_at(&id) != *tips
+        {
+            return Err(format!("remote rewrites frontier {id}"));
+        }
+        let mut batch = Vec::with_capacity(tips.len());
+        for patch_id in tips {
+            let (entry_idx, patch) = patch_iter
+                .next()
+                .filter(|(_, p)| p.id == *patch_id)
+                .ok_or_else(|| format!("inconsistent remote frontier {id}"))?;
+            if entry_idx >= common_prefix_len {
+                match &entries[entry_idx] {
+                    AuditLogEntry::V1(_) => {
+                        authorize_pulled_patch(ws, &repo.graph, &patch, keys, verified_certs)?;
+                    }
+                    AuditLogEntry::V2(_) | AuditLogEntry::V2Shredded(_) => {
+                        if authorized_v2_indices.insert(entry_idx) {
+                            authorize_pulled_v2_entry(
+                                ws,
+                                &repo.graph,
+                                &entries[entry_idx],
+                                keys,
+                                verified_certs,
+                                &combined_crls,
+                                &verified_excised,
+                            )?;
+                        }
+                    }
+                }
+            }
+            batch.push(patch);
+        }
+        ket_lang::replay_frontier_batch_on_repo(&ws.registry, &mut repo, &batch)?;
+    }
+    if patch_iter.next().is_some() || graph != repo.graph {
+        return Err("signed history does not reproduce checkpoint".into());
+    }
+
+    let tip_ids = repo.tip_patch_ids_at(&repo.frontier_id());
+    repo.active_causal_conflicts = repo.graph.collect_stale_assumption_conflicts(&tip_ids);
+    if ws.genesis_graph != initial {
+        ws.object_store.write_checkpoint_locked(
+            Some("genesis"),
+            "F0",
+            0,
+            0,
+            &initial,
+            None,
+            None,
+        )?;
+        ws.tracks.base_graph = initial.clone();
+        ws.genesis_graph = initial;
+    }
+    for (id, g) in &inventory.goals {
+        if ws.goals.get(id).is_some_and(|local| !g.succeeds(local)) {
+            return Err(format!("Divergent Goal {id}"));
+        }
+        ws.install_goal(g.clone());
+    }
+    if let Some(ref track_cfg) = inventory.tracks {
+        track_cfg.validate()?;
+        if !track_cfg.definitions.is_empty() {
+            ws.tracks.apply_config(track_cfg)?;
+            ws.tracks_config = Some(ws.tracks.to_config());
+        }
+    }
+    for entry in &entries[common_prefix_len..] {
+        for patch in entry.causal_patches() {
+            ws.tracks.record_patch(patch);
+        }
+    }
+    if inventory.track_heads.is_empty() {
+        let default_landing = ws.default_landing_track();
+        for entry in &entries[common_prefix_len..] {
+            let entry_track = entry
+                .envelope()
+                .map(|env| env.header.authorization_context.target_track.as_str());
+            for patch in entry.causal_patches() {
+                if !verified_excised.contains(&patch.id) {
+                    let target_track = entry_track
+                        .or_else(|| patch.authorization.as_ref().map(|a| a.target_track.as_str()))
+                        .filter(|name| ws.tracks.tracks.contains_key(*name))
+                        .unwrap_or(default_landing.as_str())
+                        .to_string();
+                    let relink_registry = &ws.registry;
+                    ws.tracks
+                        .land_in_track_with(&target_track, patch, |graph, p| {
+                            let touched =
+                                ket_lang::collect_touched_node_ids(std::slice::from_ref(p));
+                            relink_registry
+                                .relink_incremental(graph, &touched)
+                                .map(|_| ())
+                        })?;
+                }
+            }
+        }
+    } else {
+        let committed_ids: BTreeSet<String> = entries
+            .iter()
+            .flat_map(AuditLogEntry::patch_ids)
+            .collect();
+        for (track_name, head_ids) in &inventory.track_heads {
+            if !ws.tracks.tracks.contains_key(track_name) {
+                return Err(format!(
+                    "Synced track_heads references unknown track '{track_name}'"
+                ));
+            }
+            for pid in head_ids {
+                if !committed_ids.contains(pid) || verified_excised.contains(pid) {
+                    return Err(format!(
+                        "Synced track_heads for '{track_name}' references unknown or excised patch '{pid}'"
+                    ));
+                }
+            }
+            let relink_registry = &ws.registry;
+            let _ = ws.tracks.materialize_graph_with(head_ids, |graph, p| {
+                let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(p));
+                relink_registry
+                    .relink_incremental(graph, &touched)
+                    .map(|_| ())
+            })?;
+            if let Some(track_state) = ws.tracks.tracks.get_mut(track_name) {
+                if track_state.patch_ids != *head_ids {
+                    track_state.patch_ids.clone_from(head_ids);
+                    track_state.frontier_index = head_ids.len();
+                }
+            }
+        }
+        if !ws.tracks.proposals.is_empty() {
+            ws.tracks.refresh_all_proposals();
+        }
+    }
+
+    if has_new_excision {
+        for rec in &inventory.excision_records[ws.excision_records.len()..] {
+            for pid in &rec.excised_patch_ids {
+                ws.finality.excise_compromised(
+                    pid,
+                    &format!("Synced excision of compromised actor {}", rec.excised_actor),
+                );
+            }
+        }
+        ws.excised_patch_ids.clone_from(&verified_excised);
+        ws.excision_records.clone_from(&inventory.excision_records);
+        ws.tracks.excise_patches(&ws.excised_patch_ids);
+    }
+    for (id, cert) in verified_certs {
+        ws.keys
+            .keys
+            .entry(id.clone())
+            .or_insert_with(|| ActorKeyPair {
+                actor_id: id.clone(),
+                algorithm: "ML-DSA-87".to_string(),
+                public_key_b64: cert.subject_public_key_b64.clone(),
+                private_key_b64: None,
+            });
+    }
+    ws.install_synced_mixed_history(entries, inventory.format_activation.clone(), repo)?;
+    ws.refresh_plugins()?;
+    let synced_frontier = Some(ws.repo.frontier_id());
+    ws.record_remote_sync_anchor(
+        remote_key,
+        inventory.audit.clone(),
+        inventory.excision_epoch,
+        inventory.latest.clone(),
+        synced_frontier,
+        Some(unix_now()),
+        Some(inventory.version),
+        inventory.format_activation.clone(),
+    );
+
+    stats.frontier = ws.repo.frontier_id();
+    stats.superpositions = ws.repo.active_superpositions.len();
+    stats.conflicts = ws.repo.active_causal_conflicts.len();
+    Ok(stats)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pull_from_store_locked(
     ws: &mut KetWorkspaceServer,
     store: &impl RemoteStore,
@@ -4287,6 +5271,30 @@ fn pull_from_store_locked(
     let inventory = &remote_snapshot.inventory;
     let crl = remote_snapshot.crl.as_ref();
     ws.check_remote_sync_anchor(remote_key, inventory)?;
+    let local_version = if ws.has_v2_audit_entries() || ws.format_activation.is_some() {
+        Some(2)
+    } else {
+        None
+    };
+    verify_format_activation_ratchet(
+        local_version,
+        ws.format_activation.as_ref(),
+        inventory.version,
+        inventory.format_activation.as_ref(),
+    )?;
+    if inventory.version == 2
+        || inventory.format_activation.is_some()
+        || ws.has_v2_audit_entries()
+    {
+        return pull_mixed_from_store_locked(
+            ws,
+            store,
+            remote_key,
+            remote_snapshot,
+            keys,
+            verified_certs,
+        );
+    }
     let merged_releases = crate::releases::merge(&ws.releases, &inventory.releases)?;
     for (id, digest) in &inventory.required_plugins {
         if ws.auto_install_plugins && !ws.external_plugins.iter().any(|p| p.id == *id) {
@@ -4759,6 +5767,8 @@ fn pull_from_store_locked(
         inventory.latest.clone(),
         synced_frontier,
         Some(unix_now()),
+        Some(inventory.version),
+        inventory.format_activation.clone(),
     );
 
     if is_diverged {
