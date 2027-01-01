@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const SPOOL_BLOCK_TARGET_BYTES: usize = 512 * 1024;
 const SPOOL_ZSTD_LEVEL: i32 = 1;
-const SPOOL_READ_CACHE_BLOCKS: usize = 16;
+const SPOOL_READ_CACHE_BLOCKS: usize = 32;
 
 /// Seed bitflags classifying nodes that participate as cross-file contract seeds.
 pub const SEED_TAURI_HANDLER: u16 = 1 << 0;
@@ -33,6 +33,7 @@ pub const SEED_SQL_PRISMA: u16 = 1 << 2;
 pub const SEED_GRAPHQL: u16 = 1 << 3;
 pub const SEED_ENV: u16 = 1 << 4;
 pub const SEED_DERIVED: u16 = 1 << 5;
+pub const SEED_JSON_SCHEMA_REF: u16 = 1 << 6;
 
 #[derive(Debug, Clone, Copy)]
 struct SpoolBlockMeta {
@@ -141,6 +142,19 @@ fn classify_seed_flags(node: &SemanticNode) -> u16 {
     }
     if asset_path_of(node).ends_with(".ket-derived") {
         flags |= SEED_DERIVED;
+    }
+    if node.kind == NodeKind::Asset {
+        let fp = asset_path_of(node);
+        if Path::new(fp)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            && (node.blob_ref.is_some()
+                || node.body.contains("$schema")
+                || node.body.contains("\\u0024schema"))
+        {
+            flags |= SEED_JSON_SCHEMA_REF;
+        }
     }
     flags
 }
@@ -257,10 +271,11 @@ impl StagedNodeSpool {
 
     /// Stage one [`SemanticNode`], flushing compressed 512 KiB blocks to disk and dropping
     /// the node body immediately after serialization.
-    pub fn push_node(&mut self, node: SemanticNode) -> Result<(), String> {
+    pub fn push_node(&mut self, mut node: SemanticNode) -> Result<(), String> {
         if self.finalized {
             return Err("Cannot push node to finalized spool".into());
         }
+        node.compact();
         let estimated = 256 + node.body.len();
         if !self.pending_raw.is_empty()
             && self.pending_raw.len().saturating_add(estimated) > SPOOL_BLOCK_TARGET_BYTES
@@ -479,6 +494,112 @@ impl StagedNodeSpool {
         }
         Ok(())
     }
+
+    /// Stream through compressed spool blocks in bounded parallel waves, decompressing and
+    /// decoding blocks across up to `max_workers` threads while delivering per-block outputs
+    /// to `on_result` in deterministic block order.
+    pub fn for_each_block_nodes_wave_parallel<T, FMap, FReduce>(
+        &mut self,
+        max_workers: usize,
+        cancel: Option<&AtomicBool>,
+        map_block: FMap,
+        mut on_result: FReduce,
+    ) -> Result<(), String>
+    where
+        T: Send,
+        FMap: Fn(&[SemanticNode]) -> Result<T, String> + Sync,
+        FReduce: FnMut(T) -> Result<(), String>,
+    {
+        type SpoolWaveBlock = (Vec<u8>, u32, Vec<(u32, u32)>);
+        let block_count = self.blocks.len();
+        if block_count == 0 {
+            return Ok(());
+        }
+        let mut by_block: Vec<Vec<(u32, u32)>> = vec![Vec::new(); block_count];
+        for rec in &self.records {
+            by_block[rec.block_idx as usize].push((rec.offset_in_block, rec.raw_len));
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(max_workers.clamp(1, 8));
+        if workers <= 1 {
+            return self.for_each_block_nodes(cancel, |nodes| on_result(map_block(nodes)?));
+        }
+
+        let wave_blocks = workers.saturating_mul(2).clamp(2, 16);
+        let mut b_cur = 0usize;
+        while b_cur < block_count {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("Ingestion cancelled while streaming staged spool".into());
+            }
+            let mut wave: Vec<SpoolWaveBlock> = Vec::with_capacity(wave_blocks);
+            while b_cur < block_count && wave.len() < wave_blocks {
+                let ranges = std::mem::take(&mut by_block[b_cur]);
+                let meta = self.blocks[b_cur];
+                b_cur += 1;
+                if ranges.is_empty() {
+                    continue;
+                }
+                self.file
+                    .seek(SeekFrom::Start(meta.file_offset))
+                    .map_err(|e| format!("Seek staging spool {}: {e}", self.path.display()))?;
+                let mut comp = vec![0u8; meta.compressed_len as usize];
+                self.file
+                    .read_exact(&mut comp)
+                    .map_err(|e| format!("Read staging spool {}: {e}", self.path.display()))?;
+                wave.push((comp, meta.uncompressed_len, ranges));
+            }
+            if wave.is_empty() {
+                continue;
+            }
+            let map_ref = &map_block;
+            let wave_workers = workers.min(wave.len());
+            let chunk_size = wave.len().div_ceil(wave_workers);
+            let wave_results: Vec<T> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(wave_workers);
+                for chunk in wave.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let mut decompressor = ZstdBlockDecompressor::new()?;
+                        let mut raw_buf = Vec::with_capacity(SPOOL_BLOCK_TARGET_BYTES);
+                        let mut nodes = Vec::new();
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for (comp, uncomp_len, ranges) in chunk {
+                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                return Err("Ingestion cancelled while streaming staged spool".into());
+                            }
+                            decompressor.decompress_into(comp, &mut raw_buf, *uncomp_len as usize)?;
+                            nodes.clear();
+                            nodes.reserve(ranges.len());
+                            for &(off, len) in ranges {
+                                let s = off as usize;
+                                let e = s + len as usize;
+                                let slice = raw_buf
+                                    .get(s..e)
+                                    .ok_or_else(|| "Corrupt staging spool block range".to_string())?;
+                                let node: SemanticNode = serde_json::from_slice(slice)
+                                    .map_err(|err| format!("Decode staged node from spool: {err}"))?;
+                                nodes.push(node);
+                            }
+                            local.push(map_ref(&nodes)?);
+                        }
+                        Ok::<_, String>(local)
+                    }));
+                }
+                let mut all = Vec::with_capacity(wave.len());
+                for h in handles {
+                    let part = h
+                        .join()
+                        .map_err(|_| "Spool wave worker panicked".to_string())??;
+                    all.extend(part);
+                }
+                Ok::<_, String>(all)
+            })?;
+            for item in wave_results {
+                on_result(item)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Resolved cross-file linking output produced by streaming over a [`StagedNodeSpool`].
@@ -678,8 +799,9 @@ pub fn resolve_builtin_links_streaming(
             }
         }
 
-        let mut schema_probe_ids: HashMap<NodeId, (usize, String)> = HashMap::new();
+        let mut schema_probe_indices: Vec<(usize, String)> = Vec::new();
         for (id, (idx, fp)) in json_id_to_idx {
+            let _ = id;
             if fp.ends_with(".schema.json") {
                 continue;
             }
@@ -693,58 +815,49 @@ pub fn resolve_builtin_links_streaming(
                     false
                 }
             });
-            if !has_sibling {
-                schema_probe_ids.insert(id, (idx, fp));
+            if !has_sibling && (spool.records()[idx].seed_flags & SEED_JSON_SCHEMA_REF) != 0 {
+                schema_probe_indices.push((idx, fp));
             }
         }
 
-        if !schema_probe_ids.is_empty() {
+        if !schema_probe_indices.is_empty() {
             let codecs = StorageCodecRegistry::default();
-            let mut extra_schema_indices: Vec<usize> = Vec::new();
-            spool.for_each_block_nodes(cancel, |block_nodes| {
-                for node in block_nodes {
-                    let Some(&(idx, ref fp)) = schema_probe_ids.get(&node.id) else {
-                        continue;
-                    };
-                    let schema_ref = if node.blob_ref.is_some() {
-                        if let Some(store) = chunk_store {
-                            crate::asset_bytes_with_store(node, Some(store), &codecs)
-                                .ok()
-                                .and_then(|bytes| {
-                                    let text = std::str::from_utf8(&bytes).ok()?;
-                                    if text.contains("$schema") || text.contains("\\u0024schema") {
-                                        crate::resource_structured::probe_schema_ref_for_streaming(
-                                            text,
-                                        )
-                                    } else {
-                                        None
-                                    }
-                                })
-                        } else {
-                            None
-                        }
-                    } else if node.body.contains("$schema") || node.body.contains("\\u0024schema") {
-                        crate::resource_structured::probe_schema_ref_for_streaming(&node.body)
+            for (idx, fp) in schema_probe_indices {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err("Ingestion cancelled during structured schema probe".into());
+                }
+                let node = spool.read_node(idx)?;
+                let schema_ref = if node.blob_ref.is_some() {
+                    if let Some(store) = chunk_store {
+                        crate::asset_bytes_with_store(&node, Some(store), &codecs)
+                            .ok()
+                            .and_then(|bytes| {
+                                let text = std::str::from_utf8(&bytes).ok()?;
+                                if text.contains("$schema") || text.contains("\\u0024schema") {
+                                    crate::resource_structured::probe_schema_ref_for_streaming(text)
+                                } else {
+                                    None
+                                }
+                            })
                     } else {
                         None
-                    };
-                    if let Some(schema_rel) = schema_ref {
-                        if let Some(resolved) =
-                            crate::resource_structured::resolve_relative_resource_path(
-                                fp,
-                                &schema_rel,
-                            )
-                        {
-                            if let Some(&target_idx) = json_path_to_idx.get(resolved.as_str()) {
-                                extra_schema_indices.push(idx);
-                                extra_schema_indices.push(target_idx);
-                            }
+                    }
+                } else if node.body.contains("$schema") || node.body.contains("\\u0024schema") {
+                    crate::resource_structured::probe_schema_ref_for_streaming(&node.body)
+                } else {
+                    None
+                };
+                if let Some(schema_rel) = schema_ref {
+                    if let Some(resolved) =
+                        crate::resource_structured::resolve_relative_resource_path(&fp, &schema_rel)
+                    {
+                        if let Some(&target_idx) = json_path_to_idx.get(resolved.as_str()) {
+                            needed_structured.insert(idx);
+                            needed_structured.insert(target_idx);
                         }
                     }
                 }
-                Ok(())
-            })?;
-            needed_structured.extend(extra_schema_indices);
+            }
         }
 
         if !needed_structured.is_empty() {
@@ -897,12 +1010,8 @@ pub fn resolve_builtin_links_streaming(
             );
         }
 
-        let workers = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(max_workers.clamp(1, 8));
         let mut block_deltas: Vec<PolyglotResourceLinkResult> = Vec::new();
-
-        let link_slice = |slice: &[SemanticNode]| -> PolyglotResourceLinkResult {
+        let link_slice = |slice: &[SemanticNode]| -> Result<PolyglotResourceLinkResult, String> {
             let mut local_edges = Vec::new();
             let mut local_assumptions = Vec::new();
             let mut local_ops = Vec::new();
@@ -938,37 +1047,16 @@ pub fn resolve_builtin_links_streaming(
                     idx.link_consumer_node(n, &mut local_edges, &mut local_assumptions);
                 }
             }
-            PolyglotResourceLinkResult {
+            Ok(PolyglotResourceLinkResult {
                 added_nodes: Vec::new(),
                 added_edges: local_edges,
                 added_assumptions: local_assumptions,
-            }
+            })
         };
 
-        spool.for_each_block_nodes(cancel, |block_nodes| {
-            if workers > 1 && block_nodes.len() >= 128 {
-                let w = workers.min(block_nodes.len());
-                let chunk_size = block_nodes.len().div_ceil(w);
-                let parts: Vec<PolyglotResourceLinkResult> = std::thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for chunk in block_nodes.chunks(chunk_size) {
-                        handles.push(scope.spawn(|| link_slice(chunk)));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("streaming link worker panicked"))
-                        .collect()
-                });
-                for part in parts {
-                    if !part.added_edges.is_empty() || !part.added_assumptions.is_empty() {
-                        block_deltas.push(part);
-                    }
-                }
-            } else {
-                let part = link_slice(block_nodes);
-                if !part.added_edges.is_empty() || !part.added_assumptions.is_empty() {
-                    block_deltas.push(part);
-                }
+        spool.for_each_block_nodes_wave_parallel(max_workers, cancel, link_slice, |part| {
+            if !part.added_edges.is_empty() || !part.added_assumptions.is_empty() {
+                block_deltas.push(part);
             }
             Ok(())
         })?;

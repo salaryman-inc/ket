@@ -3635,6 +3635,77 @@ impl StreamingSectionFile {
         Ok(idx)
     }
 
+    fn push_raw_batch(
+        &mut self,
+        batch: &[(Vec<u8>, i32)],
+        max_workers: usize,
+    ) -> Result<Vec<usize>, String> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(max_workers.clamp(1, 8))
+            .min(batch.len());
+        let compress_one = |(raw, level): &(Vec<u8>, i32)| -> Result<(Vec<u8>, u32, u32, [u8; 32]), String> {
+            let comp = ket_lang::zstd_compress_block(raw, *level)
+                .map_err(|e| format!("Compress search segment block: {e}"))?;
+            let sha256 = fast_sha256(&comp);
+            let comp_len = u32::try_from(comp.len())
+                .map_err(|_| "Compressed search segment block exceeds u32".to_string())?;
+            let uncomp_len = u32::try_from(raw.len())
+                .map_err(|_| "Uncompressed search segment block exceeds u32".to_string())?;
+            Ok((comp, comp_len, uncomp_len, sha256))
+        };
+        let compressed: Vec<(Vec<u8>, u32, u32, [u8; 32])> = if workers <= 1 {
+            batch
+                .iter()
+                .map(compress_one)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let chunk_size = batch.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in batch.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(compress_one)
+                            .collect::<Result<Vec<_>, _>>()
+                    }));
+                }
+                let mut all = Vec::with_capacity(batch.len());
+                for h in handles {
+                    let part = h
+                        .join()
+                        .map_err(|_| "Search segment compress worker panicked".to_string())??;
+                    all.extend(part);
+                }
+                Ok::<_, String>(all)
+            })?
+        };
+        let w = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| "Search staging section file already closed".to_string())?;
+        let mut indices = Vec::with_capacity(compressed.len());
+        for (comp, comp_len, uncomp_len, sha256) in compressed {
+            w.write_all(&comp)
+                .map_err(|e| format!("Write search staging file {}: {e}", self.path.display()))?;
+            let idx = self.metas.len();
+            self.metas.push(StreamedSectionMeta {
+                rel_offset: self.rel_cur,
+                comp_len,
+                uncomp_len,
+                sha256,
+            });
+            self.rel_cur = self.rel_cur.saturating_add(u64::from(comp_len));
+            self.total_uncompressed = self.total_uncompressed.saturating_add(u64::from(uncomp_len));
+            indices.push(idx);
+        }
+        Ok(indices)
+    }
+
     fn write_desc(&self, dst: &mut Vec<u8>, sec_idx: usize) {
         let m = self.metas[sec_idx];
         write_u64_le(dst, m.rel_offset);
@@ -3658,6 +3729,7 @@ pub(super) struct StreamingTrigramSink<'a> {
     sections: &'a mut StreamingSectionFile,
     pending_tg_blocks: Vec<PendingTrigramBlock>,
     bitset_word_len: usize,
+    max_workers: usize,
 }
 
 impl std::fmt::Debug for StreamingTrigramSink<'_> {
@@ -3670,7 +3742,7 @@ impl std::fmt::Debug for StreamingTrigramSink<'_> {
 
 impl StreamingTrigramSink<'_> {
     /// Append one sorted range partition of trigram entries into compact v5 96 KiB compressed
-    /// blocks, streaming each block immediately to private staging disk.
+    /// blocks, compressing bounded waves in parallel and streaming immediately to staging disk.
     pub(super) fn push_sorted_partition(
         &mut self,
         trigram_entries: &[TrigramEntry],
@@ -3680,59 +3752,11 @@ impl StreamingTrigramSink<'_> {
         if trigram_entries.is_empty() {
             return Ok(());
         }
+        let bitset_word_len = self.bitset_word_len;
+        let max_workers = self.max_workers;
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut cur_start = 0usize;
         let mut cur_bytes = 0usize;
-        let bitset_word_len = self.bitset_word_len;
-        let mut flush_range = |start: usize, end: usize| -> Result<(), String> {
-            if start >= end {
-                return Ok(());
-            }
-            let slice = &trigram_entries[start..end];
-            let mut local_postings = Vec::new();
-            let mut local_bitsets: Vec<u64> = Vec::new();
-            let mut hdr_buf = Vec::with_capacity(slice.len() * 8 + 8);
-            write_varint_u32(slice.len() as u32, &mut hdr_buf);
-            let mut prev_trigram: Option<u32> = None;
-            for te in slice {
-                let tg_delta = match prev_trigram {
-                    Some(prev) => te.trigram - prev,
-                    None => te.trigram,
-                };
-                prev_trigram = Some(te.trigram);
-                write_varint_u32(tg_delta, &mut hdr_buf);
-                let packed_count = (u64::from(te.count) << 1) | u64::from(te.is_bitset != 0);
-                write_varint_u64(packed_count, &mut hdr_buf);
-                if te.is_bitset != 0 {
-                    let src_start = te.offset as usize;
-                    local_bitsets
-                        .extend_from_slice(&bitset_words[src_start..src_start + bitset_word_len]);
-                } else {
-                    write_varint_u32(te.byte_len, &mut hdr_buf);
-                    let src_start = te.offset as usize;
-                    local_postings.extend_from_slice(
-                        &posting_bytes[src_start..src_start + te.byte_len as usize],
-                    );
-                }
-            }
-            let mut buf = Vec::with_capacity(
-                hdr_buf.len() + 16 + local_postings.len() + local_bitsets.len() * 8,
-            );
-            buf.extend_from_slice(&hdr_buf);
-            write_varint_u32(local_postings.len() as u32, &mut buf);
-            buf.extend_from_slice(&local_postings);
-            write_varint_u32(local_bitsets.len() as u32, &mut buf);
-            for &w in &local_bitsets {
-                write_u64_le(&mut buf, w);
-            }
-            let section_idx = self.sections.push_raw(&buf, SEARCH_ZSTD_LEVEL)?;
-            self.pending_tg_blocks.push(PendingTrigramBlock {
-                first_trigram: slice[0].trigram,
-                last_trigram: slice[slice.len() - 1].trigram,
-                section_idx,
-            });
-            Ok(())
-        };
-
         for (idx, te) in trigram_entries.iter().enumerate() {
             let est = 8
                 + if te.is_bitset != 0 {
@@ -3741,13 +3765,77 @@ impl StreamingTrigramSink<'_> {
                     te.byte_len as usize
                 };
             if idx > cur_start && cur_bytes + est > TRIGRAM_BLOCK_TARGET_BYTES {
-                flush_range(cur_start, idx)?;
+                ranges.push((cur_start, idx));
                 cur_start = idx;
                 cur_bytes = 0;
             }
             cur_bytes += est;
         }
-        flush_range(cur_start, trigram_entries.len())
+        if cur_start < trigram_entries.len() {
+            ranges.push((cur_start, trigram_entries.len()));
+        }
+
+        let wave_blocks = 16usize;
+        let mut raw_wave: Vec<(Vec<u8>, i32)> = Vec::with_capacity(wave_blocks);
+        let mut meta_wave: Vec<(u32, u32)> = Vec::with_capacity(wave_blocks);
+
+        for chunk in ranges.chunks(wave_blocks) {
+            raw_wave.clear();
+            meta_wave.clear();
+            for &(start, end) in chunk {
+                let slice = &trigram_entries[start..end];
+                let mut local_postings = Vec::new();
+                let mut local_bitsets: Vec<u64> = Vec::new();
+                let mut hdr_buf = Vec::with_capacity(slice.len() * 8 + 8);
+                write_varint_u32(slice.len() as u32, &mut hdr_buf);
+                let mut prev_trigram: Option<u32> = None;
+                for te in slice {
+                    let tg_delta = match prev_trigram {
+                        Some(prev) => te.trigram - prev,
+                        None => te.trigram,
+                    };
+                    prev_trigram = Some(te.trigram);
+                    write_varint_u32(tg_delta, &mut hdr_buf);
+                    let packed_count = (u64::from(te.count) << 1) | u64::from(te.is_bitset != 0);
+                    write_varint_u64(packed_count, &mut hdr_buf);
+                    if te.is_bitset != 0 {
+                        let src_start = te.offset as usize;
+                        local_bitsets.extend_from_slice(
+                            &bitset_words[src_start..src_start + bitset_word_len],
+                        );
+                    } else {
+                        write_varint_u32(te.byte_len, &mut hdr_buf);
+                        let src_start = te.offset as usize;
+                        local_postings.extend_from_slice(
+                            &posting_bytes[src_start..src_start + te.byte_len as usize],
+                        );
+                    }
+                }
+                let mut buf = Vec::with_capacity(
+                    hdr_buf.len() + 16 + local_postings.len() + local_bitsets.len() * 8,
+                );
+                buf.extend_from_slice(&hdr_buf);
+                write_varint_u32(local_postings.len() as u32, &mut buf);
+                buf.extend_from_slice(&local_postings);
+                write_varint_u32(local_bitsets.len() as u32, &mut buf);
+                for &w in &local_bitsets {
+                    write_u64_le(&mut buf, w);
+                }
+                raw_wave.push((buf, SEARCH_ZSTD_LEVEL));
+                meta_wave.push((slice[0].trigram, slice[slice.len() - 1].trigram));
+            }
+            let sec_indices = self.sections.push_raw_batch(&raw_wave, max_workers)?;
+            for ((first_trigram, last_trigram), section_idx) in
+                meta_wave.iter().copied().zip(sec_indices)
+            {
+                self.pending_tg_blocks.push(PendingTrigramBlock {
+                    first_trigram,
+                    last_trigram,
+                    section_idx,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3772,6 +3860,7 @@ pub(super) fn save_v5_segment_streaming<FEmit>(
     render_error_docs: &[u32],
     body_only_sig_dependents: &BTreeMap<NodeId, Vec<NodeId>>,
     bitset_word_len: usize,
+    max_workers: usize,
     emit_trigrams: FEmit,
 ) -> Result<PathBuf, String>
 where
@@ -4074,6 +4163,10 @@ where
     }
 
     let mut pending_doc_blocks = Vec::with_capacity(docs.len().div_ceil(DOC_BLOCK_SIZE));
+    let doc_wave_blocks = 16usize;
+    let mut doc_raw_wave: Vec<(Vec<u8>, i32)> = Vec::with_capacity(doc_wave_blocks);
+    let mut doc_meta_wave: Vec<(u32, u32, String, String, String)> =
+        Vec::with_capacity(doc_wave_blocks);
     for (chunk_idx, chunk) in docs.chunks(DOC_BLOCK_SIZE).enumerate() {
         let first_doc_id = (chunk_idx * DOC_BLOCK_SIZE) as u32;
         let mut local_mods: Vec<(u32, &str)> = Vec::new();
@@ -4152,15 +4245,50 @@ where
             write_varint_u32(d.scope_idx.wrapping_add(1), &mut buf);
         }
 
-        let section_idx = sections.push_raw(&buf, COMPACT_ZSTD_LEVEL_V5)?;
-        pending_doc_blocks.push(PendingDocBlock {
+        doc_raw_wave.push((buf, COMPACT_ZSTD_LEVEL_V5));
+        doc_meta_wave.push((
             first_doc_id,
-            doc_count: chunk.len() as u32,
+            chunk.len() as u32,
             first_module_raw,
             first_name,
             first_node_id,
+        ));
+        if doc_raw_wave.len() >= doc_wave_blocks {
+            let sec_indices = sections.push_raw_batch(&doc_raw_wave, max_workers)?;
+            for (
+                (first_doc_id, doc_count, first_module_raw, first_name, first_node_id),
+                section_idx,
+            ) in std::mem::take(&mut doc_meta_wave).into_iter().zip(sec_indices)
+            {
+                pending_doc_blocks.push(PendingDocBlock {
+                    first_doc_id,
+                    doc_count,
+                    first_module_raw,
+                    first_name,
+                    first_node_id,
+                    section_idx,
+                });
+            }
+            doc_raw_wave.clear();
+        }
+    }
+    if !doc_raw_wave.is_empty() {
+        let sec_indices = sections.push_raw_batch(&doc_raw_wave, max_workers)?;
+        for (
+            (first_doc_id, doc_count, first_module_raw, first_name, first_node_id),
             section_idx,
-        });
+        ) in doc_meta_wave.into_iter().zip(sec_indices)
+        {
+            pending_doc_blocks.push(PendingDocBlock {
+                first_doc_id,
+                doc_count,
+                first_module_raw,
+                first_name,
+                first_node_id,
+                section_idx,
+            });
+        }
+        doc_raw_wave.clear();
     }
 
     let pending_tg_blocks = {
@@ -4168,6 +4296,7 @@ where
             sections: &mut sections,
             pending_tg_blocks: Vec::new(),
             bitset_word_len,
+            max_workers,
         };
         emit_trigrams(&mut sink)?;
         sink.pending_tg_blocks

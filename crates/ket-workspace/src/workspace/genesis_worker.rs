@@ -265,17 +265,30 @@ pub fn scrubbed_genesis_env(unsafe_unsandboxed_witnesses: bool) -> Vec<(OsString
     #[cfg(target_os = "linux")]
     {
         let budget = ket_core::IngestBudgetConfig::from_env();
-        let (arena_max, threshold) = match budget.profile {
-            ket_core::IngestHostProfile::Budget8Gib => ("2", "131072"),
-            _ => ("4", "262144"),
+        let defaults: Option<(&str, &str)> = match budget.profile {
+            ket_core::IngestHostProfile::Budget8Gib => Some(("4", "1048576")),
+            ket_core::IngestHostProfile::Standard16Gib => Some(("8", "4194304")),
+            ket_core::IngestHostProfile::Workstation32PlusGib => None,
         };
-        for (key, default_val) in [
-            ("MALLOC_ARENA_MAX", arena_max),
-            ("MALLOC_MMAP_THRESHOLD_", threshold),
-            ("MALLOC_TRIM_THRESHOLD_", threshold),
-        ] {
-            let val = std::env::var_os(key).unwrap_or_else(|| OsString::from(default_val));
-            env_pairs.push((OsString::from(key), val));
+        if let Some((arena_max, threshold)) = defaults {
+            for (key, default_val) in [
+                ("MALLOC_ARENA_MAX", arena_max),
+                ("MALLOC_MMAP_THRESHOLD_", threshold),
+                ("MALLOC_TRIM_THRESHOLD_", threshold),
+            ] {
+                let val = std::env::var_os(key).unwrap_or_else(|| OsString::from(default_val));
+                env_pairs.push((OsString::from(key), val));
+            }
+        } else {
+            for key in [
+                "MALLOC_ARENA_MAX",
+                "MALLOC_MMAP_THRESHOLD_",
+                "MALLOC_TRIM_THRESHOLD_",
+            ] {
+                if let Some(val) = std::env::var_os(key) {
+                    env_pairs.push((OsString::from(key), val));
+                }
+            }
         }
     }
     env_pairs

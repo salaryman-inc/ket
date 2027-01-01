@@ -4026,7 +4026,7 @@ impl SearchIndexCache {
                     raw.extend_from_slice(&tg.to_le_bytes());
                     raw.extend_from_slice(&doc_id.to_le_bytes());
                 }
-                let comp = ket_lang::zstd_compress_block(&raw, SEARCH_ZSTD_LEVEL)
+                let comp = ket_lang::zstd_compress_block(&raw, 1)
                     .map_err(|e| format!("Compress search spill partition: {e}"))?;
                 let comp_len = u32::try_from(comp.len())
                     .map_err(|_| "Search spill run exceeds u32".to_string())?;
@@ -4461,14 +4461,19 @@ impl SearchIndexCache {
             &render_error_docs,
             &body_only_sig_dependents,
             bitset_word_len,
+            budget.max_workers,
             |sink| {
-                for part in &mut partitions {
+                type EncodedTrigramPartition = (Vec<TrigramEntry>, Vec<u8>, Vec<u64>);
+                let encode_partition = |part: &mut SpillPartition| -> Result<
+                    Option<EncodedTrigramPartition>,
+                    String,
+                > {
                     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                         return Err("Ingestion cancelled while writing search trigrams".into());
                     }
                     let mut pairs = part.load_all_and_delete()?;
                     if pairs.is_empty() {
-                        continue;
+                        return Ok(None);
                     }
                     pairs.sort_unstable();
                     pairs.dedup();
@@ -4519,7 +4524,39 @@ impl SearchIndexCache {
                         }
                     }
                     drop(pairs);
-                    sink.push_sorted_partition(&entries, &posting_bytes, &bitset_words)?;
+                    Ok(Some((entries, posting_bytes, bitset_words)))
+                };
+
+                let wave_size = if budget.max_workers <= 4 { 2 } else { 4 };
+                for wave in partitions.chunks_mut(wave_size) {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err("Ingestion cancelled while writing search trigrams".into());
+                    }
+                    let encoded_wave: Vec<Option<EncodedTrigramPartition>> =
+                        if wave.len() <= 1 || budget.max_workers <= 1 {
+                            wave.iter_mut()
+                                .map(encode_partition)
+                                .collect::<Result<Vec<_>, _>>()?
+                        } else {
+                            std::thread::scope(|scope| {
+                                let mut handles = Vec::with_capacity(wave.len());
+                                for part in wave.iter_mut() {
+                                    handles.push(scope.spawn(|| encode_partition(part)));
+                                }
+                                let mut all = Vec::with_capacity(handles.len());
+                                for h in handles {
+                                    all.push(
+                                        h.join()
+                                            .map_err(|_| "Search trigram partition worker panicked".to_string())??,
+                                    );
+                                }
+                                Ok::<_, String>(all)
+                            })?
+                        };
+                    for item in encoded_wave.into_iter().flatten() {
+                        let (entries, posting_bytes, bitset_words) = item;
+                        sink.push_sorted_partition(&entries, &posting_bytes, &bitset_words)?;
+                    }
                 }
                 Ok(())
             },

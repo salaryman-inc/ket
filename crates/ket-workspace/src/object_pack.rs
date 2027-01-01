@@ -1127,6 +1127,11 @@ struct BuiltWaveBlock {
     leaves: Vec<(usize, MerkleShardLeaf)>,
 }
 
+enum WaveNodeInput {
+    RawSpool(Vec<u8>),
+    Owned(Box<SemanticNode>),
+}
+
 /// Stream public nodes from a [`ket_lang::StagedNodeSpool`] + [`ket_lang::StagedCrossFileLinks`]
 /// directly into a content-addressed `.ket/objects/packs/<sha384>.kpack` file in bounded memory,
 /// using bounded wave-parallel serialization, hashing, and zstd compression across `max_workers`
@@ -1221,20 +1226,40 @@ pub(crate) fn build_and_write_object_pack_streaming_from_spool(
     let mut shard_leaves: Vec<Vec<MerkleShardLeaf>> = (0..256).map(|_| Vec::new()).collect();
     let mut cur_offset = HEADER_LEN as u64;
 
-    let build_one_block = |nodes: Vec<SemanticNode>| -> Result<BuiltWaveBlock, String> {
+    let build_one_block = |items: Vec<WaveNodeInput>| -> Result<BuiltWaveBlock, String> {
         let mut raw_buf = Vec::with_capacity(TARGET_BLOCK_BYTES + 4096);
         let mut merkle_scratch = Vec::with_capacity(8192);
-        let mut entries = Vec::with_capacity(nodes.len());
-        let mut headers = Vec::with_capacity(nodes.len());
-        let mut leaves = Vec::with_capacity(nodes.len());
+        let mut entries = Vec::with_capacity(items.len());
+        let mut headers = Vec::with_capacity(items.len());
+        let mut leaves = Vec::with_capacity(items.len());
 
-        for mut node in nodes {
-            node.compact();
+        for item in items {
+            let (mut node, pre_serialized) = match item {
+                WaveNodeInput::RawSpool(raw_json) => {
+                    let parsed: SemanticNode = serde_json::from_slice(&raw_json)
+                        .map_err(|e| format!("Decode staged node from spool: {e}"))?;
+                    (parsed, Some(raw_json))
+                }
+                WaveNodeInput::Owned(n) => (*n, None),
+            };
+            let has_delta = links.node_deltas.contains_key(&node.id);
+            if has_delta {
+                links.apply_to_node(&mut node);
+            }
             let offset = raw_buf.len();
             if ket_lang::legacy_binary_asset_digest(&node).is_some() {
+                node.compact();
                 serde_json::to_writer(&mut raw_buf, &ContentObjectStore::stored_node(&node))
                     .map_err(|e| e.to_string())?;
+            } else if !has_delta {
+                if let Some(raw_json) = pre_serialized {
+                    raw_buf.extend_from_slice(&raw_json);
+                } else {
+                    node.compact();
+                    serde_json::to_writer(&mut raw_buf, &node).map_err(|e| e.to_string())?;
+                }
             } else {
+                node.compact();
                 serde_json::to_writer(&mut raw_buf, &node).map_err(|e| e.to_string())?;
             }
             let raw_slice = &raw_buf[offset..];
@@ -1303,7 +1328,7 @@ pub(crate) fn build_and_write_object_pack_streaming_from_spool(
         }
 
         let mut spool_reads: Vec<(u32, usize, usize, usize)> = Vec::new();
-        let mut wave_slots: Vec<Vec<Option<SemanticNode>>> = Vec::with_capacity(wave.len());
+        let mut wave_slots: Vec<Vec<Option<WaveNodeInput>>> = Vec::with_capacity(wave.len());
         for (b_local, &(s, e)) in wave.iter().enumerate() {
             let mut slot = Vec::with_capacity(e - s);
             for (pos, item) in order[s..e].iter().enumerate() {
@@ -1319,7 +1344,7 @@ pub(crate) fn build_and_write_object_pack_streaming_from_spool(
                             .get(id)
                             .ok_or_else(|| format!("Missing added resource node {id}"))?
                             .clone();
-                        slot.push(Some(node));
+                        slot.push(Some(WaveNodeInput::Owned(Box::new(node))));
                     }
                 }
             }
@@ -1327,12 +1352,12 @@ pub(crate) fn build_and_write_object_pack_streaming_from_spool(
         }
         spool_reads.sort_unstable_by_key(|&(b_idx, rec_idx, _, _)| (b_idx, rec_idx));
         for (_, rec_idx, b_local, pos) in spool_reads {
-            let mut n = spool.read_node(rec_idx)?;
-            links.apply_to_node(&mut n);
-            wave_slots[b_local][pos] = Some(n);
+            let mut raw = Vec::new();
+            spool.read_node_raw_into(rec_idx, &mut raw)?;
+            wave_slots[b_local][pos] = Some(WaveNodeInput::RawSpool(raw));
         }
 
-        let wave_node_lists: Vec<Vec<SemanticNode>> = wave_slots
+        let wave_node_lists: Vec<Vec<WaveNodeInput>> = wave_slots
             .into_iter()
             .map(|slot| slot.into_iter().map(Option::unwrap).collect())
             .collect();

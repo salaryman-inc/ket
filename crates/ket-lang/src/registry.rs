@@ -2450,12 +2450,16 @@ fn unrepresented_files_streaming(
         let file_len = fs::metadata(path)
             .map_err(|e| format!("{}: {e}", path.display()))?
             .len();
-        let permit_bytes = usize::try_from(file_len.min(
-            crate::assets::BINARY_INLINE_THRESHOLD as u64,
-        ))
-        .unwrap_or(crate::assets::BINARY_INLINE_THRESHOLD)
-        .max(1);
-        let _permit = gate.acquire(permit_bytes, cancel)?;
+        let _permit = if file_len >= 64 * 1024 {
+            let permit_bytes = usize::try_from(file_len.min(
+                crate::assets::BINARY_INLINE_THRESHOLD as u64,
+            ))
+            .unwrap_or(crate::assets::BINARY_INLINE_THRESHOLD)
+            .max(1);
+            Some(gate.acquire(permit_bytes, cancel)?)
+        } else {
+            None
+        };
         if let Some(res_reg) = resource_registry.filter(|_| {
             !opaque.contains(rel) && (!check_derived_sidecars || !crate::derived::has_sidecar(path))
         }) {
@@ -2485,7 +2489,7 @@ fn unrepresented_files_streaming(
 
     let mut emitted = 0usize;
     let workers = budget.effective_workers(pending.len());
-    let window_size = (workers.saturating_mul(16)).clamp(16, 128);
+    let window_size = (workers.saturating_mul(64)).clamp(64, 512);
     if pending.len() >= 32 && workers > 1 {
         let ingest_ref = &ingest_one;
         for window in pending.chunks(window_size) {

@@ -573,11 +573,44 @@ def run_standalone_ingest(
         kill_process_tree(proc)
 
 
-def aggregate_samples(runs: list[dict], numeric_keys: tuple[str, ...]) -> dict:
-    if len(runs) == 1:
-        return runs[0]
+def aggregate_samples(
+    runs: list[dict], numeric_keys: tuple[str, ...], require_merkle: bool = False
+) -> dict:
+    if not runs:
+        raise RuntimeError("aggregate_samples requires at least one run")
+    first_nodes = runs[0].get("nodes")
+    for idx, run in enumerate(runs):
+        if run.get("nodes") != first_nodes:
+            raise RuntimeError(
+                f"Fail-closed: sample {idx} node count {run.get('nodes')} != sample 0 count {first_nodes}"
+            )
+    if require_merkle:
+        first_root = runs[0].get("merkle_root") or ""
+        first_manifest = runs[0].get("genesis_manifest_sha256") or ""
+        if not first_root:
+            raise RuntimeError("Fail-closed: sample 0 has empty merkle_root")
+        if not first_manifest:
+            raise RuntimeError("Fail-closed: sample 0 has empty genesis_manifest_sha256")
+        if not isinstance(first_nodes, int) or first_nodes <= 0:
+            raise RuntimeError(f"Fail-closed: sample 0 has invalid node count {first_nodes!r}")
+        for idx, run in enumerate(runs[1:], start=1):
+            root = run.get("merkle_root") or ""
+            manifest = run.get("genesis_manifest_sha256") or ""
+            if not root:
+                raise RuntimeError(f"Fail-closed: sample {idx} has empty merkle_root")
+            if not manifest:
+                raise RuntimeError(
+                    f"Fail-closed: sample {idx} has empty genesis_manifest_sha256"
+                )
+            if root != first_root:
+                raise RuntimeError(
+                    f"Fail-closed: sample {idx} merkle_root {root} != sample 0 {first_root}"
+                )
+
     base = dict(runs[-1])
     base["sample_count"] = len(runs)
+    if "leftover_temp_bytes" in runs[0]:
+        base["leftover_temp_bytes"] = max(int(r.get("leftover_temp_bytes", 0)) for r in runs)
     for key in numeric_keys:
         vals = [r[key] for r in runs if key in r and isinstance(r[key], (int, float))]
         if vals:
@@ -585,6 +618,31 @@ def aggregate_samples(runs: list[dict], numeric_keys: tuple[str, ...]) -> dict:
             base[f"{key}_min"] = round(min(vals), 3)
             base[f"{key}_max"] = round(max(vals), 3)
     return base
+
+
+def evaluate_profile_gates(serve_res: dict, before_serve: dict, profile: str) -> dict:
+    ceiling = HOST_PROFILE_CEILINGS_MIB.get(profile, 3072.0)
+    if not serve_res.get("merkle_root") or not before_serve.get("merkle_root"):
+        raise RuntimeError("Fail-closed: missing merkle_root during parity check")
+    if (
+        not serve_res.get("genesis_manifest_sha256")
+        or not before_serve.get("genesis_manifest_sha256")
+    ):
+        raise RuntimeError("Fail-closed: missing genesis_manifest_sha256 during parity check")
+    max_peak_rss = serve_res.get("peak_tree_rss_mib_max", serve_res["peak_tree_rss_mib"])
+    max_temp_ratio = serve_res.get("peak_temp_ratio_max", serve_res["peak_temp_ratio"])
+    serve_res["ceiling_mib"] = ceiling
+    serve_res["within_peak_ceiling"] = max_peak_rss <= ceiling
+    serve_res["within_temp_target_0_5x"] = max_temp_ratio <= 0.5
+    serve_res["within_temp_ceiling_1_0x"] = max_temp_ratio <= 1.0
+    serve_res["merkle_matches_before"] = (
+        serve_res["merkle_root"] == before_serve["merkle_root"]
+        and serve_res["nodes"] == before_serve["nodes"]
+    )
+    serve_res["manifest_sha256_matches_before"] = (
+        serve_res["genesis_manifest_sha256"] == before_serve["genesis_manifest_sha256"]
+    )
+    return serve_res
 
 
 def main():
@@ -657,7 +715,7 @@ def main():
             )
             for s in range(args.samples)
         ]
-        before_serve = aggregate_samples(before_serve_runs, serve_keys)
+        before_serve = aggregate_samples(before_serve_runs, serve_keys, require_merkle=True)
         before_serve["idle_rss_mib"] = before_serve_runs[-1]["idle_rss_mib"]
         before_serve["idle_pss_mib"] = before_serve_runs[-1]["idle_pss_mib"]
 
@@ -702,32 +760,10 @@ def main():
                 )
                 for s in range(args.samples)
             ]
-            serve_res = aggregate_samples(serve_runs, serve_keys)
+            serve_res = aggregate_samples(serve_runs, serve_keys, require_merkle=True)
             serve_res["idle_rss_mib"] = serve_runs[-1]["idle_rss_mib"]
             serve_res["idle_pss_mib"] = serve_runs[-1]["idle_pss_mib"]
-            ceiling = HOST_PROFILE_CEILINGS_MIB.get(prof, 3072.0)
-            serve_res["ceiling_mib"] = ceiling
-            serve_res["within_peak_ceiling"] = serve_res["peak_tree_rss_mib"] <= ceiling
-            serve_res["within_temp_target_0_5x"] = serve_res["peak_temp_ratio"] <= 0.5
-            serve_res["within_temp_ceiling_1_0x"] = serve_res["peak_temp_ratio"] <= 1.0
-            before_serve = results["before_serve"]
-            if not serve_res["merkle_root"] or not before_serve["merkle_root"]:
-                raise RuntimeError("Fail-closed: missing merkle_root during parity check")
-            if (
-                not serve_res["genesis_manifest_sha256"]
-                or not before_serve["genesis_manifest_sha256"]
-            ):
-                raise RuntimeError(
-                    "Fail-closed: missing genesis_manifest_sha256 during parity check"
-                )
-            serve_res["merkle_matches_before"] = (
-                serve_res["merkle_root"] == before_serve["merkle_root"]
-                and serve_res["nodes"] == before_serve["nodes"]
-            )
-            serve_res["manifest_sha256_matches_before"] = (
-                serve_res["genesis_manifest_sha256"]
-                == before_serve["genesis_manifest_sha256"]
-            )
+            evaluate_profile_gates(serve_res, results["before_serve"], prof)
             results["after_serve_by_profile"][prof] = serve_res
             if not args.skip_ingest:
                 ingest_runs = [
