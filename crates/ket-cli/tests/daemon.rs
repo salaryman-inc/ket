@@ -113,10 +113,19 @@ fn concurrent_clients_reuse_private_registration_and_idle_after_disconnect() {
     assert_eq!(repo.descriptor()["pid"], pids[0]);
     drop(events);
     let start = Instant::now();
-    while path.exists() {
+    let registration = fs::File::open(repo.root.join(".ket/daemon.lock")).unwrap();
+    loop {
+        if !path.exists() {
+            match registration.try_lock_shared() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(err) => panic!("Cannot probe daemon registration: {err}"),
+            }
+        }
         assert!(start.elapsed() < Duration::from_secs(8));
         thread::sleep(Duration::from_millis(50));
     }
+    drop(registration);
     assert!(repo.ok(&["daemon", "status"]).contains("Stopped"));
     repo.ok(&["daemon", "start"]);
     assert_ne!(repo.descriptor()["pid"], pids[0]);

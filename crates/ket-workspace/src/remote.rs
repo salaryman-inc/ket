@@ -3196,10 +3196,16 @@ fn push_url_with_timeouts_and_signing_mode(
             "Expected http:// or https:// remote URL, got '{remote_url}'"
         ));
     }
-    let resolved_auth = if signing_mode.is_external_only() {
-        auth.cloned()
-    } else {
-        resolve_auth_with_workspace(ws, auth)
+    let resolved_auth = {
+        let _lock = ws.lock_snapshot()?;
+        ready(ws)?;
+        let auth = if signing_mode.is_external_only() {
+            auth.cloned()
+        } else {
+            resolve_auth_with_workspace(ws, auth)
+        };
+        authorized_push_signer(ws, auth.as_ref(), signing_mode)?;
+        auth
     };
     let store = HttpStore::new_with_timeouts_and_signer(
         remote_url,
