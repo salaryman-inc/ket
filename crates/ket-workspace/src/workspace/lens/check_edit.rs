@@ -577,6 +577,140 @@ pub fn update_lens_conflicts_sidecar(
     Ok(())
 }
 
+/// Revision-consistent immutable snapshot captured under `.ket/lock` so
+/// `.ket-lens/conflicts.json` can be recomputed outside workspace and file locks.
+#[derive(Clone)]
+pub struct ConflictsSidecarSnapshot {
+    pub registry: std::sync::Arc<LanguageRegistry>,
+    pub live_frontier: FrontierId,
+    pub graph: SemanticGraph,
+    pub active_superpositions: Vec<SuperpositionNode>,
+    pub provenance: BTreeMap<NodeId, NodeChangeProvenance>,
+    pub frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
+    pub genesis_graph: SemanticGraph,
+    pub store_root: std::path::PathBuf,
+    pub log_entries: Vec<LogEntry>,
+    pub excised_patch_ids: BTreeSet<String>,
+    pub frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
+    pub frontier_index: usize,
+}
+
+impl std::fmt::Debug for ConflictsSidecarSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConflictsSidecarSnapshot")
+            .field("live_frontier", &self.live_frontier)
+            .field("store_root", &self.store_root)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Capture an immutable snapshot of workspace state needed to refresh `.ket-lens/conflicts.json`
+/// without holding `.ket/lock` or a workspace mutex during file scanning and check-edit evaluation.
+pub fn capture_conflicts_sidecar_snapshot_locked(
+    server: &KetWorkspaceServer,
+) -> Result<ConflictsSidecarSnapshot, String> {
+    let entries = server.log.entries.try_as_slice()?;
+    let provenance = compute_node_provenance(
+        entries,
+        &server.excised_patch_ids,
+        &server.repo.frontier_tips,
+    );
+    Ok(ConflictsSidecarSnapshot {
+        registry: std::sync::Arc::clone(&server.registry),
+        live_frontier: server.repo.frontier_id(),
+        graph: server.repo.graph.clone(),
+        active_superpositions: server.repo.active_superpositions.clone(),
+        provenance,
+        frontier_snapshots: server.repo.frontier_snapshots.clone(),
+        genesis_graph: server.genesis_graph.clone(),
+        store_root: server.store_root.clone(),
+        log_entries: entries.to_vec(),
+        excised_patch_ids: server.excised_patch_ids.clone(),
+        frontier_tips: server.repo.frontier_tips.clone(),
+        frontier_index: server.repo.frontier_index,
+    })
+}
+
+/// Recompute and update `<lens_root>/.ket-lens/conflicts.json` strictly from a previously
+/// captured [`ConflictsSidecarSnapshot`] without holding `.ket/lock` or a workspace mutex.
+pub fn refresh_lens_conflicts_sidecar_from_snapshot(
+    snapshot: &ConflictsSidecarSnapshot,
+    work_dir: &Path,
+) -> Result<LensConflictsSidecar, String> {
+    let manifest = LocalLensManifest::load(work_dir)?;
+    let changed = manifest.changed_paths(work_dir)?;
+    let mut candidates: BTreeSet<String> = changed.into_keys().collect();
+    candidates.extend(manifest.preserved_file_bases.keys().cloned());
+    for pb in manifest.preserved_node_bases.values() {
+        if let Some(ref fp) = pb.file_path {
+            candidates.insert(fp.clone());
+        }
+    }
+    for sup in &snapshot.active_superpositions {
+        if let Some(ref fp) = sup.base.file_path {
+            candidates.insert(fp.to_string());
+        } else {
+            for (rel, nodes) in &manifest.base_file_nodes {
+                if nodes.contains_key(&sup.node_id) {
+                    candidates.insert(rel.clone());
+                }
+            }
+        }
+    }
+
+    let now = unix_now();
+    let mut files = BTreeMap::new();
+
+    for rel in candidates {
+        let req = LensCheckEditRequest::from_lens_file(work_dir, &manifest, &rel)?;
+        let report = evaluate_lens_check_edit(
+            &snapshot.registry,
+            &snapshot.live_frontier,
+            &snapshot.graph,
+            &snapshot.active_superpositions,
+            &snapshot.provenance,
+            false,
+            &req,
+            |fid| {
+                if fid == snapshot.live_frontier {
+                    return Ok(Some(snapshot.graph.clone()));
+                }
+                if let Some(graph) = snapshot.frontier_snapshots.get(fid) {
+                    return Ok(Some(graph.clone()));
+                }
+                crate::workspace::replay_frontier_graph_readonly(
+                    &snapshot.registry,
+                    &snapshot.genesis_graph,
+                    &snapshot.store_root,
+                    &snapshot.log_entries,
+                    &snapshot.excised_patch_ids,
+                    &snapshot.frontier_tips,
+                    snapshot.frontier_index,
+                    fid,
+                )
+            },
+        )?;
+        if report.has_warnings() {
+            files.insert(rel, LensFileConflicts::from_report(&report, now));
+        }
+    }
+
+    let sidecar = LensConflictsSidecar {
+        schema_version: LENS_CONFLICTS_SCHEMA_VERSION,
+        live_frontier: snapshot.live_frontier.clone(),
+        updated_at: now,
+        files,
+    };
+    let existed = work_dir
+        .join(LENS_CONFLICTS_FILE)
+        .try_exists()
+        .map_err(|e| e.to_string())?;
+    if !sidecar.files.is_empty() || existed {
+        save_lens_conflicts_sidecar(work_dir, &sidecar)?;
+    }
+    Ok(sidecar)
+}
+
 /// Recompute and update `<lens_root>/.ket-lens/conflicts.json` across all dirty files,
 /// preserved-base files, and active-superposition files in `work_dir` (used by `ket watch --sync`).
 pub fn refresh_lens_conflicts_sidecar(

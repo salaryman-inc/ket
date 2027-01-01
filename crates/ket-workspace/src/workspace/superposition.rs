@@ -267,15 +267,27 @@ impl KetWorkspaceServer {
         })
     }
 
+    /// Refresh superposition SLA/escalation ownership under an already-held workspace lock.
+    ///
+    /// Returns `true` when persisted metadata was updated.
+    pub fn refresh_superpositions_locked(&mut self) -> Result<bool, String> {
+        if self.read_only {
+            return Ok(self.refresh_ownership(None, false));
+        }
+        if self.refresh_ownership(None, false) {
+            self.persist_metadata()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn refresh_superpositions(&mut self) -> Result<(), String> {
         if self.read_only {
             self.refresh_ownership(None, false);
             return Ok(());
         }
         let _lock = self.lock_current()?;
-        if self.refresh_ownership(None, false) {
-            self.persist_metadata()?;
-        }
+        let _ = self.refresh_superpositions_locked()?;
         Ok(())
     }
 

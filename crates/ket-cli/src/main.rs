@@ -30,18 +30,18 @@ use ket_daemon::server::{
     DaemonWorkspaceContext,
 };
 use ket_daemon::workspace::{
-    dry_check_human_lens_with_options, land_human_lens_with_options, CandidateScopeMode,
-    LensCheckOptions, LensLandOptions,
+    land_human_lens_with_options, prepare_dry_check_human_lens, CandidateScopeMode,
+    LensCheckOptions, LensLandOptions, PreparedLensDryCheck,
 };
 use ket_daemon::{
-    clear_pending_lens_submission, enrich_causal_conflicts_from_symbols,
-    export_with_options_typed, init_ket_workspace_with_options, open_human_lens,
-    register_lens, release_upload_lease, sync_human_lens, verify_and_sign_clean_resolution,
-    CommitRetryPolicy, DaemonCleanResolutionRequest, DaemonLandPatchRequest,
-    DaemonLandPrepareRequest, DaemonLandReconcileRequest, GitExportOptions, InitKeyMode,
-    KetHttpDaemon, KetWorkspaceServer, LensLandReport, LensLandStatus, LensLock, LensPatchOutcome,
-    LensRegistryEntry, LocalLensManifest, McpProfile, SuperpositionDetail, TracksConfig,
-    VerificationFailureDetail, OPERATION_ID_METADATA_KEY,
+    capture_lens_projection_snapshot, clear_pending_lens_submission,
+    enrich_causal_conflicts_from_symbols, export_with_options_typed,
+    init_ket_workspace_with_options, open_human_lens, register_lens, release_upload_lease,
+    verify_and_sign_clean_resolution, CommitRetryPolicy, DaemonCleanResolutionRequest,
+    DaemonLandPatchRequest, DaemonLandPrepareRequest, DaemonLandReconcileRequest, GitExportOptions,
+    InitKeyMode, KetHttpDaemon, KetWorkspaceServer, LensLandReport, LensLandStatus, LensLock,
+    LensPatchOutcome, LensRegistryEntry, LocalLensManifest, McpProfile, SuperpositionDetail,
+    TracksConfig, VerificationFailureDetail, OPERATION_ID_METADATA_KEY,
 };
 use ket_lang::{create_default_language_registry, SandboxPolicy};
 use serde_json::json;
@@ -1732,15 +1732,13 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 max_retries,
             )?;
             let lens_sync = if let Some(ref lens_dir) = resolved_lens {
-                let (registry, graph, frontier) = ws.with_snapshot(|ws| {
-                    Ok((
-                        std::sync::Arc::clone(&ws.registry),
-                        ws.repo.graph.clone(),
-                        ws.repo.frontier_id(),
-                    ))
-                })?;
-                daily::ensure_lens(&ws, lens_dir)?;
-                Some(sync_human_lens(&registry, &graph, lens_dir, &frontier)?)
+                let snapshot = capture_lens_projection_snapshot(
+                    &mut ws,
+                    None,
+                    "Workspace advanced during sync. Retry ket sync.",
+                )?;
+                snapshot.ensure_in_place_lens(lens_dir)?;
+                Some(snapshot.sync_human_lens(lens_dir)?)
             } else {
                 None
             };
@@ -1881,17 +1879,14 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                     McpProfile::Full,
                 )?),
             };
-            let (registry, graph, frontier) = ws.with_snapshot(|ws| {
-                Ok((
-                    std::sync::Arc::clone(&ws.registry),
-                    ws.repo.graph.clone(),
-                    ws.repo.frontier_id(),
-                ))
-            })?;
-            daily::ensure_lens(&ws, &resolved_work)?;
-            let (updated, preserved) =
-                sync_human_lens(&registry, &graph, &resolved_work, &frontier)?;
-            (frontier, updated, preserved)
+            let snapshot = capture_lens_projection_snapshot(
+                &mut ws,
+                prechecked_revision.as_deref(),
+                "Workspace advanced during sync. Retry ket sync.",
+            )?;
+            snapshot.ensure_in_place_lens(&resolved_work)?;
+            let (updated, preserved) = snapshot.sync_human_lens(&resolved_work)?;
+            (snapshot.frontier, updated, preserved)
         }
         };
         drop(work_guard);
@@ -2647,9 +2642,10 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         metadata: parsed_correlation.metadata,
                         target_track: None,
                     };
-                    ws.with_snapshot(|ws| {
-                        dry_check_human_lens_with_options(lens_dir, ws, &check_options)
-                    })?
+                    match prepare_dry_check_human_lens(lens_dir, &mut ws, &check_options)? {
+                        PreparedLensDryCheck::Immediate(report) => *report,
+                        PreparedLensDryCheck::NeedsVerification(job) => job.execute()?,
+                    }
                 };
                 report
                 };
@@ -3078,7 +3074,7 @@ impl DepsArgs {
             return Ok(());
         }
         let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
-        let status = ws.with_snapshot(|ws| ws.dependencies(&dir, sync, frontier))?;
+        let status = ws.dependencies_detached(&dir, sync, frontier)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?

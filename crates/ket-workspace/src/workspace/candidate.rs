@@ -485,6 +485,241 @@ impl KetWorkspaceServer {
         }
         Ok((key, eff))
     }
+}
+
+/// Immutable, revision-consistent policy/authority snapshot captured under `.ket/lock`
+/// so lens dry-run preflight (`preflight_lens_patch`) can run completely outside
+/// `.ket/lock` and workspace mutexes (including effect-edge re-derivation via language workers).
+#[derive(Clone)]
+pub(crate) struct DetachedLensPreflight {
+    eff: access::EffectivePolicy,
+    stepped_with_cert: bool,
+    stepped_without_cert: bool,
+    actor_requires_approval: bool,
+    track_requires_approval: bool,
+    protected_spec_patterns: Vec<String>,
+    goals: super::GoalRegistry,
+    require_explicit_goals: bool,
+    info_flow_ctx: super::InfoFlowContext,
+    redaction: ket_core::RedactionRegistry,
+    workspace_id: String,
+    excised_patch_ids: BTreeSet<String>,
+    live_graph: SemanticGraph,
+}
+
+impl std::fmt::Debug for DetachedLensPreflight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DetachedLensPreflight")
+            .field("workspace_id", &self.workspace_id)
+            .field("track_requires_approval", &self.track_requires_approval)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DetachedLensPreflight {
+    pub(crate) fn preflight_patch(
+        &self,
+        patch: &CausalPatch,
+        target_track: &str,
+        bind_graph: &SemanticGraph,
+        candidate: &ket_core::KetRepo,
+        registry: &ket_lang::LanguageRegistry,
+    ) -> Result<(), PolicyPreflightDenial> {
+        let actor_id = &patch.author;
+        super::validate_patch_paths_on_graph(&self.live_graph, patch)
+            .map_err(PolicyPreflightDenial::new)?;
+        let mut seen = BTreeSet::new();
+        for parent in &patch.parents {
+            if parent.is_empty() {
+                return Err(PolicyPreflightDenial::new(format!(
+                    "Invalid causal parent of {}: parent ID cannot be empty",
+                    patch.id
+                )));
+            }
+            if parent == &patch.id {
+                return Err(PolicyPreflightDenial::new(format!(
+                    "Invalid causal parent {parent} of {}: self-reference is not permitted",
+                    patch.id
+                )));
+            }
+            if !seen.insert(parent.as_str()) {
+                return Err(PolicyPreflightDenial::new(format!(
+                    "Invalid causal parent {parent} of {}: duplicate parent ID",
+                    patch.id
+                )));
+            }
+            if !candidate.dag.parents_by_patch.contains_key(parent)
+                && !self.excised_patch_ids.contains(parent)
+            {
+                return Err(PolicyPreflightDenial::new(format!(
+                    "Invalid causal parent {parent} of {}: unknown patch ID",
+                    patch.id
+                )));
+            }
+        }
+        edit::postcheck_ops_policy(
+            bind_graph,
+            &self.live_graph,
+            &patch.mutates,
+            &self.eff.policy,
+            actor_id,
+        )
+        .map_err(PolicyPreflightDenial::new)?;
+        if let Err(detail) = ket_core::validate_patch_info_flow(
+            bind_graph,
+            patch,
+            Some(&self.info_flow_ctx),
+        )
+        .and_then(|()| {
+            ket_core::validate_patch_info_flow(
+                &self.live_graph,
+                patch,
+                Some(&self.info_flow_ctx),
+            )
+        })
+        .map_err(|violations| ket_core::format_info_flow_violations(&violations))
+        {
+            return Err(PolicyPreflightDenial::new(format!(
+                "Information-flow violation rejected patch: {}",
+                self.redaction.redact_text(&detail)
+            )));
+        }
+        KetWorkspaceServer::verify_lens_effect_edges_on(candidate, registry, patch)
+            .map_err(PolicyPreflightDenial::new)?;
+        if let Some(ref auth) = patch.authorization {
+            if auth.version != 1 || auth.workspace_id != self.workspace_id {
+                return Err(PolicyPreflightDenial::new(format!(
+                    "Invalid workspace or authorization version for pending patch {}",
+                    patch.id
+                )));
+            }
+            let digest = patch_digest_sha512(patch).map_err(PolicyPreflightDenial::new)?;
+            if auth.patch_digest_sha512 != digest {
+                return Err(PolicyPreflightDenial::new(format!(
+                    "Authorization digest mismatch for pending patch {}",
+                    patch.id
+                )));
+            }
+        } else if patch.co_signed {
+            return Err(PolicyPreflightDenial::new(format!(
+                "Pending patch {} sets co_signed without a LandingAuthorization envelope",
+                patch.id
+            )));
+        }
+        if self.track_requires_approval && !patch.co_signed {
+            return Err(PolicyPreflightDenial::new(format!(
+                "Direct landing into {target_track} requires independent approval"
+            )));
+        }
+        let decision = self.authorize_detached(patch, target_track);
+        if decision != AuthDecision::Allowed {
+            return Err(PolicyPreflightDenial::with_decision(
+                format!("Security policy rejected lens patch: {decision:?}"),
+                decision,
+            ));
+        }
+        Ok(())
+    }
+
+    fn authorize_detached(&self, patch: &CausalPatch, track: &str) -> AuthDecision {
+        if self.stepped_with_cert && !patch.co_signed {
+            return access::deny("approval_required");
+        }
+        if let Some(scope) = self.eff.cert.as_ref().and_then(|c| c.scope.as_ref()) {
+            if scope.check_goal(patch).is_err() {
+                return access::deny("goal_out_of_scope");
+            }
+            if !access::allows(&scope.allowed_tracks, track) {
+                return access::deny("track_out_of_scope");
+            }
+            if scope.require_approval && !patch.co_signed {
+                return access::deny("approval_required");
+            }
+            if !self.eff.covers_patch_modules_on_graph(&self.live_graph, patch) {
+                return access::deny("module_out_of_scope");
+            }
+        }
+        if patch.goal_id.as_ref().is_some_and(|id| {
+            !super::goals::valid(id)
+                || self
+                    .goals
+                    .get(id)
+                    .map_or(self.require_explicit_goals, |g| {
+                        g.status == super::GoalStatus::Aborted
+                    })
+        }) {
+            return access::deny("unknown_or_aborted_goal");
+        }
+        if (self.stepped_without_cert || self.actor_requires_approval) && !patch.co_signed {
+            return access::deny("approval_required");
+        }
+        let mut touched = BTreeSet::new();
+        for op in &patch.mutates {
+            let target_id = op.target_node_id();
+            touched.insert(target_id.to_string());
+            if let ket_core::GraphOp::AddNode { node } = op {
+                if let Some(ref fp) = node.file_path {
+                    touched.insert(fp.to_string());
+                    touched.insert(format!("suite:{fp}"));
+                }
+                if node.kind == ket_core::NodeKind::Asset {
+                    touched.insert(node.name.clone());
+                    touched.insert(format!("suite:{}", node.name));
+                }
+            }
+            if let Some(node) = self.live_graph.get_node(target_id) {
+                if let Some(ref fp) = node.file_path {
+                    touched.insert(fp.to_string());
+                    touched.insert(format!("suite:{fp}"));
+                }
+                if node.kind == ket_core::NodeKind::Asset {
+                    touched.insert(node.name.clone());
+                    touched.insert(format!("suite:{}", node.name));
+                }
+            }
+        }
+        let touched_vec: Vec<String> = touched.into_iter().collect();
+        ket_crypto::authorize_patch_with_context(
+            &self.eff.policy,
+            patch,
+            &self.protected_spec_patterns,
+            &touched_vec,
+        )
+    }
+}
+
+impl KetWorkspaceServer {
+    pub(crate) fn capture_detached_lens_preflight(
+        &self,
+        actor_id: &str,
+        cert: Option<&ShortLivedCert>,
+        target_track: &str,
+    ) -> Result<DetachedLensPreflight, PolicyPreflightDenial> {
+        let (_key, eff) = self.preflight_lens_actor(actor_id, cert, target_track)?;
+        let stepped_with_cert = self.stepped(actor_id, eff.cert.as_ref());
+        let stepped_without_cert = self.stepped(actor_id, None);
+        let actor_requires_approval = self.access.require_approval.contains(actor_id);
+        let track_requires_approval = self
+            .tracks
+            .tracks
+            .get(target_track)
+            .is_some_and(|t| t.require_approval);
+        Ok(DetachedLensPreflight {
+            eff,
+            stepped_with_cert,
+            stepped_without_cert,
+            actor_requires_approval,
+            track_requires_approval,
+            protected_spec_patterns: self.protected_spec_patterns(),
+            goals: self.goals.clone(),
+            require_explicit_goals: self.require_explicit_goals,
+            info_flow_ctx: self.build_info_flow_context(),
+            redaction: self.redaction_snapshot(),
+            workspace_id: self.workspace_id(),
+            excised_patch_ids: self.excised_patch_ids.clone(),
+            live_graph: self.repo.graph.clone(),
+        })
+    }
 
     /// Build a [`CandidateFingerprint`] describing a prepared candidate graph and its patches.
     #[allow(clippy::too_many_arguments)]
