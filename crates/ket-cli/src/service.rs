@@ -4312,6 +4312,7 @@ where
                 patch: patch.clone(),
                 cert: cert.cloned(),
                 fresh,
+                diagnostic_options: ket_core::DiagnosticOptions::default(),
             })
             .map_err(|e| e.to_string())?;
             let expected_digest = ket_crypto::patch_digest_sha512(patch).ok();

@@ -642,6 +642,7 @@ fn unified_lens_multi_file_independent_siblings_standalone_and_service() {
                 cert: None,
                 cosigner_certs: BTreeMap::new(),
                 fresh: false,
+                diagnostic_options: ket_core::DiagnosticOptions::default(),
             },
             clock.as_ref(),
         )
@@ -1245,6 +1246,7 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
         cert: None,
         cosigner_certs: BTreeMap::new(),
         fresh: false,
+        diagnostic_options: ket_core::DiagnosticOptions::default(),
     };
     let submit_out = client1
         .land_change_set_with_options(

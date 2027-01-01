@@ -798,6 +798,7 @@ fn journal_reconciliation_before_retries_drain_restart_disable_and_subscriptions
         patch: patch.clone(),
         cert: None,
         fresh: false,
+        diagnostic_options: ket_core::DiagnosticOptions::default(),
     })
     .unwrap();
 

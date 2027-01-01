@@ -84,7 +84,7 @@ struct InitArgs {
 )]
 struct Cli {
     /// Suppress non-essential human summaries and next-step hints
-    #[arg(short = 'q', long, global = true, conflicts_with_all = ["json", "jsonl"])]
+    #[arg(short = 'q', long, global = true, conflicts_with_all = ["json", "jsonl", "verbose"])]
     quiet: bool,
     /// Emit structured JSON output to stdout (and JSON error envelopes to stderr)
     #[arg(long, global = true, conflicts_with_all = ["quiet", "jsonl"])]
@@ -92,6 +92,12 @@ struct Cli {
     /// Stream newline-delimited JSON records on streaming commands (watch, log, daemon logs, doctor, lens list)
     #[arg(long, global = true, conflicts_with_all = ["quiet", "json"])]
     jsonl: bool,
+    /// Increase diagnostic verbosity (-v: execution details & timings, -vv: deep operational diagnostics)
+    #[arg(short = 'v', long = "verbose", global = true, action = clap::ArgAction::Count, conflicts_with = "quiet")]
+    verbose: u8,
+    /// Explain semantic decision provenance (changed/affected nodes, test selection paths, reuse/invalidation, conflicts, resource constraints, uncertainties)
+    #[arg(long, global = true)]
+    explain: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -573,6 +579,8 @@ fn command_label(command: &Commands) -> &'static str {
 
 fn apply_configured_output_preferences(cli: &Cli) -> (OutputMode, bool) {
     let explicit_flag = cli.jsonl || cli.json || cli.quiet;
+    let diag_opts = ket_core::DiagnosticOptions::new(cli.verbose.min(2), cli.explain);
+    cli_contract::set_diagnostic_options(diag_opts);
     let is_protocol_cmd = matches!(
         cli.command,
         Commands::Serve(_)
@@ -641,7 +649,7 @@ fn apply_configured_output_preferences(cli: &Cli) -> (OutputMode, bool) {
                         OutputMode::Json
                     }
                 }
-                _ if quiet_pref => OutputMode::Quiet,
+                _ if quiet_pref && cli.verbose == 0 => OutputMode::Quiet,
                 _ => OutputMode::Human,
             };
         }
@@ -666,12 +674,38 @@ fn main() {
                     is_daemon_cmd_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 let (mode, explicit_jsonl) = apply_configured_output_preferences(&cli);
+                let cmd_label = command_label(&cli.command);
                 if explicit_jsonl && mode == OutputMode::Jsonl && !supports_jsonl(&cli.command) {
-                    return Err(Some(cli_contract::unsupported_jsonl(command_label(
-                        &cli.command,
-                    ))));
+                    let mut err = cli_contract::unsupported_jsonl(cmd_label);
+                    cli_contract::attach_fallback_error_diagnostics(
+                        &mut err,
+                        cmd_label,
+                        startup_start.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    return Err(Some(err));
                 }
-                run(cli, startup_start).map_err(|err| Some(CliError::from_message(err)))
+                match run(cli, startup_start) {
+                    Ok(()) => {
+                        if !cli_contract::diagnostic_options().is_disabled() {
+                            cli_contract::emit_fallback_success_diagnostics(
+                                cmd_label,
+                                startup_start.elapsed().as_secs_f64() * 1000.0,
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let mut cli_err = CliError::from_message(err);
+                        if !cli_contract::diagnostic_options().is_disabled() {
+                            cli_contract::attach_fallback_error_diagnostics(
+                                &mut cli_err,
+                                cmd_label,
+                                startup_start.elapsed().as_secs_f64() * 1000.0,
+                            );
+                        }
+                        Err(Some(cli_err))
+                    }
+                }
             }
             Err(err) => Err(err),
         })
@@ -726,6 +760,135 @@ impl Drop for RemoteUploadLeaseDrop {
     }
 }
 
+fn enrich_remote_land_report(
+    report: &mut LensLandReport,
+    diag_opts: ket_core::DiagnosticOptions,
+    execution_mode: &str,
+    elapsed_ms: f64,
+    svc_diag: Option<serde_json::Value>,
+) {
+    if diag_opts.is_disabled() {
+        return;
+    }
+    let reg = cli_contract::build_cli_redaction_registry();
+    if diag_opts.wants_explain() && report.explanation.is_none() {
+        let outcome = match report.status {
+            LensLandStatus::Landed if report.landed_patches.is_empty() && !report.reconciled => {
+                ket_core::DecisionOutcome::NoOp
+            }
+            LensLandStatus::Landed => ket_core::DecisionOutcome::Landed,
+            LensLandStatus::Superposition
+            | LensLandStatus::CausalConflict
+            | LensLandStatus::StructuralConflict => ket_core::DecisionOutcome::BlockedConflict,
+            LensLandStatus::VerificationFailed => ket_core::DecisionOutcome::BlockedVerification,
+            LensLandStatus::DepsChanged => ket_core::DecisionOutcome::BlockedMissingDependency,
+            LensLandStatus::Contention => ket_core::DecisionOutcome::BlockedStaleState,
+        };
+        let mut exp = ket_core::DecisionExplanation::new(
+            "land",
+            outcome,
+            if report.ok {
+                format!(
+                    "Landed {} patch(es) from {} file(s) to Frontier {} via {execution_mode}.",
+                    report.landed_patches.len(),
+                    report.files.len(),
+                    report.frontier
+                )
+            } else {
+                format!(
+                    "Landing blocked by {:?} at Frontier {} via {execution_mode}.",
+                    report.status, report.frontier
+                )
+            },
+        );
+        for sup in &report.superpositions {
+            exp.conflict_scope.push(ket_core::ConflictScopeItem {
+                kind: "superposition".to_owned(),
+                node_id: Some(sup.node_id.clone()),
+                symbol: Some(sup.symbol.clone()),
+                file_path: sup.file_path.clone(),
+                reason: sup
+                    .merge_reason
+                    .clone()
+                    .unwrap_or_else(|| "Concurrent edits formed competing variants".to_owned()),
+                caused_by_patches: sup.variants.iter().map(|v| v.patch_id.clone()).collect(),
+                variant_count: Some(sup.variants.len()),
+                resolution_owner: sup.resolution.as_ref().map(|r| r.owner_actor_id.clone()),
+                escalated: sup.resolution.as_ref().map(|r| r.escalated),
+                assumption_source: None,
+            });
+        }
+        for cc in &report.causal_conflicts {
+            exp.conflict_scope.push(ket_core::ConflictScopeItem {
+                kind: "causal_conflict".to_owned(),
+                node_id: cc.node_id.clone(),
+                symbol: cc.symbol.clone(),
+                file_path: None,
+                reason: cc.reason.clone(),
+                caused_by_patches: cc.caused_by_patch_ids.clone(),
+                variant_count: None,
+                resolution_owner: None,
+                escalated: None,
+                assumption_source: cc.source.clone(),
+            });
+        }
+        if let Some(ref svc) = svc_diag {
+            let rc = ket_core::ResourceConstraintsExplanation {
+                service_pressure_level: svc
+                    .pointer("/workspace/pressureLevel")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                active_workers: svc
+                    .pointer("/workers/activeWorkers")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| n as usize),
+                worker_limit: svc
+                    .pointer("/workers/workerLimit")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| n as usize),
+                queued_jobs: svc
+                    .pointer("/verificationJobs/queuedJobs")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| n as usize),
+                ..ket_core::ResourceConstraintsExplanation::default()
+            };
+            if !rc.is_empty() {
+                exp.resource_constraints = Some(rc);
+            }
+        }
+        exp.redact(&reg);
+        report.explanation = Some(exp);
+    }
+    if diag_opts.wants_verbose() && report.diagnostics.is_none() {
+        let mut diag = ket_core::VerboseDiagnostics::new("land", diag_opts, execution_mode);
+        diag.timings.total_ms = elapsed_ms;
+        diag.backend_notes.push(format!(
+            "status={:?} patches={} reconciled={}",
+            report.status,
+            report.landed_patches.len(),
+            report.reconciled
+        ));
+        if let Some(ref mut deep) = diag.deep {
+            deep.workspace_state = Some(ket_core::WorkspaceDiagnosticsState {
+                frontier: Some(report.frontier.clone()),
+                working_base: report.candidate.as_ref().map(|c| c.base_frontier.clone()),
+                clean: Some(report.files.is_empty()),
+                candidate_merkle_root: report
+                    .candidate
+                    .as_ref()
+                    .map(|c| c.candidate_merkle_root.clone()),
+                target_track: None,
+                actor_scope: None,
+                restricted_scope_applied: false,
+            });
+            deep.service_diagnostics = svc_diag;
+            deep.redaction_applied = true;
+        }
+        diag.redact(&reg);
+        report.diagnostics = Some(diag);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn land_via_user_service(
     client: &ket_daemon::user_service::UserServiceClient,
@@ -743,6 +906,8 @@ fn land_via_user_service(
     fresh: bool,
     unsafe_unsandboxed_witnesses: bool,
 ) -> Result<LensLandReport, String> {
+    let diag_opts = cli_contract::diagnostic_options();
+    let diag_start = (!diag_opts.is_disabled()).then(std::time::Instant::now);
     let clock = ket_daemon::SystemClock::new();
     let retry_policy = max_retries.map_or_else(CommitRetryPolicy::default, |m| CommitRetryPolicy {
         max_retries: m,
@@ -904,6 +1069,8 @@ fn land_via_user_service(
             verification_failures: Vec::new(),
             candidate: prepared.candidate,
             evidence: None,
+            explanation: None,
+            diagnostics: None,
         });
     }
 
@@ -922,6 +1089,7 @@ fn land_via_user_service(
             cert: cert.clone(),
             cosigner_certs: std::collections::BTreeMap::new(),
             fresh,
+            diagnostic_options: cli_contract::diagnostic_options(),
         };
         let (mut resp, was_reconciled) = service::submit_change_set_land_with_recovery(
             client,
@@ -1049,6 +1217,8 @@ fn land_via_user_service(
             verification_failures: resp.verification_failures,
             candidate: prepared.candidate,
             evidence: resp.evidence,
+            explanation: resp.explanation,
+            diagnostics: resp.diagnostics,
         });
     }
 
@@ -1321,7 +1491,7 @@ fn land_via_user_service(
         frontier = rec.frontier;
     }
 
-    Ok(LensLandReport {
+    let mut report = LensLandReport {
         correlation: prepared.correlation,
         ok,
         status: unresolved_status.unwrap_or(LensLandStatus::Landed),
@@ -1343,7 +1513,22 @@ fn land_via_user_service(
         verification_failures,
         candidate: prepared.candidate,
         evidence: None,
-    })
+        explanation: None,
+        diagnostics: None,
+    };
+    if let Some(start) = diag_start {
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let svc_diag = if diag_opts.wants_deep_diagnostics() || diag_opts.wants_explain() {
+            client
+                .workspace_diagnostics(store, caller_signer, &clock)
+                .ok()
+                .and_then(|d| serde_json::to_value(d).ok())
+        } else {
+            None
+        };
+        enrich_remote_land_report(&mut report, diag_opts, "per_user_service", elapsed_ms, svc_diag);
+    }
+    Ok(report)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1362,6 +1547,8 @@ fn land_via_active_daemon(
     fresh: bool,
     unsafe_unsandboxed_witnesses: bool,
 ) -> Result<LensLandReport, String> {
+    let diag_opts = cli_contract::diagnostic_options();
+    let diag_start = (!diag_opts.is_disabled()).then(std::time::Instant::now);
     let retry_policy = max_retries.map_or_else(CommitRetryPolicy::default, |m| CommitRetryPolicy {
         max_retries: m,
         ..CommitRetryPolicy::default()
@@ -1507,6 +1694,8 @@ fn land_via_active_daemon(
             verification_failures: Vec::new(),
             candidate: prepared.candidate,
             evidence: None,
+            explanation: None,
+            diagnostics: None,
         });
     }
 
@@ -1524,6 +1713,7 @@ fn land_via_active_daemon(
             cert: cert.clone(),
             cosigner_certs: std::collections::BTreeMap::new(),
             fresh,
+            diagnostic_options: cli_contract::diagnostic_options(),
         };
         let mut resp = client.land_change_set_with_options(&submit_req)?;
         let mut accepted = prepared.accepted;
@@ -1625,6 +1815,8 @@ fn land_via_active_daemon(
             verification_failures: resp.verification_failures,
             candidate: prepared.candidate,
             evidence: resp.evidence,
+            explanation: resp.explanation,
+            diagnostics: resp.diagnostics,
         });
     }
 
@@ -1835,7 +2027,7 @@ fn land_via_active_daemon(
         frontier = rec.frontier;
     }
 
-    Ok(LensLandReport {
+    let mut report = LensLandReport {
         correlation: prepared.correlation,
         ok,
         status: unresolved_status.unwrap_or(LensLandStatus::Landed),
@@ -1857,7 +2049,14 @@ fn land_via_active_daemon(
         verification_failures,
         candidate: prepared.candidate,
         evidence: None,
-    })
+        explanation: None,
+        diagnostics: None,
+    };
+    if let Some(start) = diag_start {
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        enrich_remote_land_report(&mut report, diag_opts, "active_daemon", elapsed_ms, None);
+    }
+    Ok(report)
 }
 
 fn prepare_warm_remote_sync_credentials(
@@ -2834,6 +3033,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         retry_policy,
                         target_track: None,
                         fresh,
+                        diagnostic_options: cli_contract::diagnostic_options(),
                     };
                     land_human_lens_with_options(
                         &effective_work_dir,
@@ -2914,6 +3114,11 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     }
                     if as_json {
                         let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+                        cli_contract::attach_json_diagnostics_and_explanation(
+                            &mut val,
+                            report.explanation.as_ref(),
+                            report.diagnostics.as_ref(),
+                        );
                         if !report.ok {
                             let code = failure_code.unwrap_or(ErrorCode::General);
                             cli_contract::enrich_negative_json_report(&mut val, code, &next_steps);
@@ -2932,25 +3137,39 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         for step in next_steps {
                             err = err.with_next_step(step);
                         }
-                        return Err(err.into_tagged_string());
-                    } else if !cli_contract::is_quiet() {
-                        if let Some(ref cs_id) = report.change_set_id {
-                            println!(
-                                "Landed {} patch(es) in change set {cs_id} from {} file(s) -> {}",
-                                report.landed_patches.len(),
-                                report.files.len(),
-                                report.frontier
-                            );
-                        } else {
-                            println!(
-                                "Landed {} patch(es) from {} file(s) -> {}",
-                                report.landed_patches.len(),
-                                report.files.len(),
-                                report.frontier
-                            );
+                        if let Some(exp) = report.explanation {
+                            err = err.with_explanation(exp);
                         }
-                        for id in report.landed_patches {
-                            println!("  {id}");
+                        if let Some(diag) = report.diagnostics {
+                            err = err.with_diagnostics(diag);
+                        }
+                        return Err(err.into_tagged_string());
+                    } else {
+                        if !cli_contract::is_quiet() {
+                            if let Some(ref cs_id) = report.change_set_id {
+                                println!(
+                                    "Landed {} patch(es) in change set {cs_id} from {} file(s) -> {}",
+                                    report.landed_patches.len(),
+                                    report.files.len(),
+                                    report.frontier
+                                );
+                            } else {
+                                println!(
+                                    "Landed {} patch(es) from {} file(s) -> {}",
+                                    report.landed_patches.len(),
+                                    report.files.len(),
+                                    report.frontier
+                                );
+                            }
+                            for id in report.landed_patches {
+                                println!("  {id}");
+                            }
+                        }
+                        if let Some(ref exp) = report.explanation {
+                            cli_contract::emit_human_explanation(exp, false);
+                        }
+                        if let Some(ref diag) = report.diagnostics {
+                            cli_contract::emit_human_diagnostics(diag);
                         }
                     }
                 }
@@ -3087,6 +3306,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         metadata: parsed_correlation.metadata,
                         target_track: None,
                         priority: None,
+                        diagnostic_options: cli_contract::diagnostic_options(),
                     };
                     svc_client
                         .dry_check(
@@ -3134,6 +3354,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         session_id: parsed_correlation.session_id,
                         metadata: parsed_correlation.metadata,
                         target_track: None,
+                        diagnostic_options: cli_contract::diagnostic_options(),
                     };
                     match prepare_dry_check_human_lens(lens_dir, &mut ws, &check_options)? {
                         PreparedLensDryCheck::Immediate(report) => *report,
@@ -3205,6 +3426,11 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 }
                 if as_json {
                     let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+                    cli_contract::attach_json_diagnostics_and_explanation(
+                        &mut val,
+                        report.explanation.as_ref(),
+                        report.diagnostics.as_ref(),
+                    );
                     if !report.ok {
                         let code = failure_code.unwrap_or(ErrorCode::VerificationFailed);
                         cli_contract::enrich_negative_json_report(&mut val, code, &next_steps);
@@ -3250,6 +3476,12 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     for step in next_steps {
                         err = err.with_next_step(step);
                     }
+                    if let Some(exp) = report.explanation {
+                        err = err.with_explanation(exp);
+                    }
+                    if let Some(diag) = report.diagnostics {
+                        err = err.with_diagnostics(diag);
+                    }
                     return Err(err.into_tagged_string());
                 }
                 if !cli_contract::is_quiet() {
@@ -3261,6 +3493,12 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         );
                     }
                 }
+                if let Some(ref exp) = report.explanation {
+                    cli_contract::emit_human_explanation(exp, false);
+                }
+                if let Some(ref diag) = report.diagnostics {
+                    cli_contract::emit_human_diagnostics(diag);
+                }
                 return Ok(());
             }
             if against_frontier {
@@ -3270,6 +3508,8 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 .with_next_step("Run `ket init` at the project root or pass `--src <workspace>`.")
                 .into_tagged_string());
             }
+            let diag_opts = cli_contract::diagnostic_options();
+            let diag_start = (!diag_opts.is_disabled()).then(std::time::Instant::now);
             let registry = create_default_language_registry();
             let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
             let chunks = ket_lang::ChunkStore::open(scratch.path())?;
@@ -3294,6 +3534,82 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     .with_next_step("Re-run `ket check` when ready.")
                     .into_tagged_string());
             }
+            let (fallback_exp, fallback_diag) = if let Some(start) = diag_start {
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let reg = cli_contract::build_cli_redaction_registry();
+                let exp = diag_opts.wants_explain().then(|| {
+                    let outcome = if result.ok {
+                        ket_core::DecisionOutcome::Verified
+                    } else {
+                        ket_core::DecisionOutcome::BlockedVerification
+                    };
+                    let mut exp = ket_core::DecisionExplanation::new(
+                        "check",
+                        outcome,
+                        if result.ok {
+                            "Local non-workspace directory check passed."
+                        } else {
+                            "Local non-workspace directory check failed."
+                        },
+                    );
+                    exp.reuse_and_invalidation = Some(ket_core::EvidenceExplanation::from_summary(
+                        &result.timings.evidence,
+                        result.timings.cache_hits,
+                        result.timings.cache_misses,
+                        fresh,
+                    ));
+                    if let Some(ref sb) = result.sandbox {
+                        exp.resource_constraints =
+                            Some(ket_core::ResourceConstraintsExplanation::from_sandbox(sb));
+                    }
+                    exp.push_uncertainty(ket_core::DecisionUncertainty {
+                        code: "no_semantic_workspace".to_owned(),
+                        scope: "check".to_owned(),
+                        reason: "Directory is not inside an initialized .ket workspace.".to_owned(),
+                        impact: "Frontier reconciliation, causal conflict checks, and registered witness provenance were not evaluated.".to_owned(),
+                    });
+                    if !result.ok {
+                        exp.push_remediation("Fix the reported type or witness failures, then re-run `ket check`.");
+                    }
+                    exp.redact(&reg);
+                    exp
+                });
+                let diag = diag_opts.wants_verbose().then(|| {
+                    let mut d = ket_core::VerboseDiagnostics::new("check", diag_opts, "standalone");
+                    d.timings.total_ms = elapsed_ms;
+                    d.timings.projection_ms = Some(result.timings.projection_ms);
+                    d.timings.typecheck_ms = Some(result.timings.typecheck_ms);
+                    d.timings.witnesses_ms = Some(result.timings.witnesses_ms);
+                    d.timings.verification_total_ms = Some(result.timings.total_ms);
+                    d.cache_summary = Some(ket_core::CacheDiagnosticsSummary {
+                        hits: result.timings.cache_hits,
+                        misses: result.timings.cache_misses,
+                        checks_executed: result.timings.evidence.checks_executed,
+                        checks_reused: result.timings.evidence.checks_reused,
+                        checks_bypassed: result.timings.evidence.checks_bypassed,
+                        tampered_or_corrupt_rejected: result.timings.evidence.tampered_or_corrupt_rejected,
+                        fresh_bypass: fresh,
+                    });
+                    d.backend_notes.push("mode=standalone_no_workspace".to_owned());
+                    if let Some(ref mut deep) = d.deep {
+                        deep.sandbox.clone_from(&result.sandbox);
+                        deep.evidence_decisions = result
+                            .timings
+                            .evidence
+                            .decisions
+                            .iter()
+                            .take(ket_core::MAX_EXPLAIN_EVIDENCE_DECISIONS)
+                            .cloned()
+                            .collect();
+                        deep.redaction_applied = true;
+                    }
+                    d.redact(&reg);
+                    d
+                });
+                (exp, diag)
+            } else {
+                (None, None)
+            };
             if as_json {
                 let mut val = json!({
                     "ok": result.ok,
@@ -3302,6 +3618,11 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     "fresh": fresh,
                     "verification": result,
                 });
+                cli_contract::attach_json_diagnostics_and_explanation(
+                    &mut val,
+                    fallback_exp.as_ref(),
+                    fallback_diag.as_ref(),
+                );
                 if !result.ok {
                     let msgs = result
                         .type_errors
@@ -3372,12 +3693,23 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     }
                     _ => "Fix the reported type or witness failures, then re-run `ket check`.",
                 };
-                return Err(CliError::new(code, errors.join("\n"))
-                    .with_next_step(next)
-                    .into_tagged_string());
+                let mut err = CliError::new(code, errors.join("\n")).with_next_step(next);
+                if let Some(exp) = fallback_exp {
+                    err = err.with_explanation(exp);
+                }
+                if let Some(diag) = fallback_diag {
+                    err = err.with_diagnostics(diag);
+                }
+                return Err(err.into_tagged_string());
             }
             if !cli_contract::is_quiet() {
                 println!("Checked {}", dir.display());
+            }
+            if let Some(ref exp) = fallback_exp {
+                cli_contract::emit_human_explanation(exp, false);
+            }
+            if let Some(ref diag) = fallback_diag {
+                cli_contract::emit_human_diagnostics(diag);
             }
         }
         Commands::Daily(command) => return daily::run(*command),

@@ -28,8 +28,8 @@ pub use v3::WitnessSummaryOwned;
 
 /// Binary container magic bytes (`KETWIDX\0`).
 const MAGIC: &[u8; 8] = b"KETWIDX\0";
-/// On-disk binary wire format version (v3: file-backed sectioned blocks + deferred hot/edit sections).
-pub const WITNESS_INDEX_FORMAT_VERSION: u32 = v3::WITNESS_INDEX_FORMAT_VERSION_V3;
+/// On-disk binary wire format version (v4: compact file-backed sectioned blocks + shared intern table + zero duplicate `hot_v2`).
+pub const WITNESS_INDEX_FORMAT_VERSION: u32 = v3::WITNESS_INDEX_FORMAT_VERSION_V4;
 const WITNESS_INDEX_FORMAT_VERSION_V2: u32 = 2;
 /// Witness discovery semantics version; bump whenever discovery/association rules change.
 pub const WITNESS_INDEX_SEMANTICS_VERSION: u32 = 1;
@@ -41,6 +41,7 @@ const FLAG_ZSTD: u32 = 1;
 const HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 64 + 8 + 8 + 64;
 const MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+#[cfg(test)]
 const ZSTD_LEVEL: i32 = 1;
 const UNCACHEABLE_FINGERPRINT: &str = "uncacheable";
 
@@ -175,11 +176,13 @@ enum DeferredEditSource {
         compressed_len: usize,
         uncompressed_len: usize,
         sha512: [u8; 64],
+        is_v4: bool,
     },
     Inline {
         compressed: Vec<u8>,
         uncompressed_len: usize,
         sha512: [u8; 64],
+        is_v4: bool,
     },
 }
 
@@ -1097,21 +1100,47 @@ impl WitnessIndex {
     }
 
     fn materialize_from_backed(backed: &v3::BackedWitnessIndex) -> Result<Self, String> {
-        let hot_comp = backed.read_hot_v2_compressed()?;
-        let hdr = ParsedHeader {
-            hot_comp_len: backed.hot_v2.comp_len as usize,
-            hot_uncomp_len: backed.hot_v2.uncomp_len as usize,
-            hot_sha512: backed.hot_v2.sha512,
-            edit_comp_len: backed.edit_v2.comp_len as usize,
-            edit_uncomp_len: backed.edit_v2.uncomp_len as usize,
-            edit_sha512: backed.edit_v2.sha512,
-        };
+        let is_v4 = backed.format_version >= v3::WITNESS_INDEX_FORMAT_VERSION_V4;
         let edit_source = DeferredEditSource::File {
             path: backed.path().to_path_buf(),
             offset: backed.edit_v2.file_offset,
             compressed_len: backed.edit_v2.comp_len as usize,
             uncompressed_len: backed.edit_v2.uncomp_len as usize,
             sha512: backed.edit_v2.sha512,
+            is_v4,
+        };
+        if is_v4 {
+            let (intern, builtin_sources, plugin_buckets) = backed.materialize_v4_hot()?;
+            let mut index = Self {
+                graph_merkle_root: backed.graph_merkle_root.clone(),
+                registry_fingerprints: backed.registry_fingerprints.clone(),
+                intern,
+                builtin_sources,
+                plugin_buckets,
+                edit_meta: EditMetaState::Deferred(edit_source),
+                suites: Vec::new(),
+                direct_target_pairs: Vec::new(),
+                rs_postings: CsrPostings::default(),
+                ts_postings: CsrPostings::default(),
+                py_postings: CsrPostings::default(),
+                rust_stmt_self_fallback: HashMap::new(),
+                watch_maps: None,
+                backed: None,
+            };
+            index.rebuild_derived();
+            return Ok(index);
+        }
+        let hot_v2 = backed
+            .hot_v2
+            .ok_or_else(|| "Legacy witness v3 missing hot_v2 section".to_string())?;
+        let hot_comp = backed.read_hot_v2_compressed()?;
+        let hdr = ParsedHeader {
+            hot_comp_len: hot_v2.comp_len as usize,
+            hot_uncomp_len: hot_v2.uncomp_len as usize,
+            hot_sha512: hot_v2.sha512,
+            edit_comp_len: backed.edit_v2.comp_len as usize,
+            edit_uncomp_len: backed.edit_v2.uncomp_len as usize,
+            edit_sha512: backed.edit_v2.sha512,
         };
         Self::decode_hot_section_from_compressed_with_hasher(
             &hdr,
@@ -1572,6 +1601,7 @@ impl WitnessIndex {
                     compressed_len: backed.edit_v2.comp_len as usize,
                     uncompressed_len: backed.edit_v2.uncomp_len as usize,
                     sha512: backed.edit_v2.sha512,
+                    is_v4: backed.format_version >= v3::WITNESS_INDEX_FORMAT_VERSION_V4,
                 };
                 *self = Self {
                     graph_merkle_root: backed.graph_merkle_root.clone(),
@@ -1604,22 +1634,104 @@ impl WitnessIndex {
             compressed_len: hdr.edit_comp_len,
             uncompressed_len: hdr.edit_uncomp_len,
             sha512: hdr.edit_sha512,
+            is_v4: false,
         });
         self.watch_maps = None;
     }
 
-    /// Encode this index into a v3 file-backed sectioned `zstd`-compressed binary envelope where
-    /// the header, every block, and the full file are protected by `SHA-512`.
+    /// Encode this index into a v4 compact file-backed sectioned `zstd`-compressed binary envelope
+    /// where the header, every block, and the full file are protected by `SHA-512`.
     pub fn encode_binary(&mut self) -> Result<Vec<u8>, String> {
         self.encode_binary_with_hasher(|data| Sha512::digest(data).into())
     }
 
-    /// Encode this index into a v3 file-backed sectioned binary envelope using a caller-provided
-    /// FIPS 180-4 SHA-512 function.
+    /// Encode this index into a v4 compact file-backed sectioned binary envelope using a
+    /// caller-provided FIPS 180-4 SHA-512 function.
     pub fn encode_binary_with_hasher(
         &mut self,
         sha512: fn(&[u8]) -> [u8; 64],
     ) -> Result<Vec<u8>, String> {
+        self.ensure_hot_loaded()?;
+        self.ensure_edit_metadata_loaded()?;
+        if self.compact_intern_if_needed() {
+            self.rebuild_derived();
+        }
+        let edit_payload = self.encode_edit_section_v4()?;
+
+        let mut suites_data: Vec<v3::SuiteInputV4> = Vec::with_capacity(self.suites.len());
+        for &sref in &self.suites {
+            match sref {
+                SuiteRef::Builtin {
+                    source_idx,
+                    case_idx,
+                } => {
+                    let src = &self.builtin_sources[source_idx as usize];
+                    let case = &src.cases[case_idx as usize];
+                    let fallback_ident_ids =
+                        if case.self_if_targets_empty && case.resolved_direct_targets.is_empty() {
+                            case.unbound_idents.clone()
+                        } else {
+                            Vec::new()
+                        };
+                    suites_data.push(v3::SuiteInputV4 {
+                        id: case.id.clone(),
+                        description: case.description.clone(),
+                        self_fallback_ident_ids: fallback_ident_ids,
+                        lang: Some(src.language),
+                        self_if_empty_source: case
+                            .self_if_targets_empty
+                            .then(|| src.source_node_id.clone()),
+                        direct_targets: case.resolved_direct_targets.clone(),
+                        unbound_ident_ids: case.unbound_idents.clone(),
+                    });
+                }
+                SuiteRef::Plugin {
+                    bucket_idx,
+                    case_idx,
+                } => {
+                    let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
+                    suites_data.push(v3::SuiteInputV4 {
+                        id: w.id.clone(),
+                        description: w.description.clone(),
+                        self_fallback_ident_ids: Vec::new(),
+                        lang: None,
+                        self_if_empty_source: None,
+                        direct_targets: w.target_nodes.clone(),
+                        unbound_ident_ids: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        let intern_len = self.intern.sorted_len();
+        let mut ident_postings: Vec<v3::IdentPostingSlice<'_>> = Vec::new();
+        for idx in 0..intern_len {
+            let id_u32 = idx as u32;
+            let rs = self.rs_postings.slice(id_u32);
+            let ts = self.ts_postings.slice(id_u32);
+            let py = self.py_postings.slice(id_u32);
+            if !rs.is_empty() || !ts.is_empty() || !py.is_empty() {
+                ident_postings.push((self.intern.sorted_str(idx), rs, ts, py));
+            }
+        }
+
+        v3::encode_v4_binary(
+            &self.graph_merkle_root,
+            &self.registry_fingerprints,
+            &self.rust_stmt_self_fallback,
+            &self.intern,
+            &self.builtin_sources,
+            &self.plugin_buckets,
+            &suites_data,
+            &self.direct_target_pairs,
+            &ident_postings,
+            &edit_payload,
+            sha512,
+        )
+    }
+
+    #[cfg(test)]
+    fn encode_binary_v3(&mut self) -> Result<Vec<u8>, String> {
         self.ensure_hot_loaded()?;
         self.ensure_edit_metadata_loaded()?;
         if self.compact_intern_if_needed() {
@@ -1699,7 +1811,7 @@ impl WitnessIndex {
             &ident_postings,
             &hot_payload,
             &edit_payload,
-            sha512,
+            |data| Sha512::digest(data).into(),
         )
     }
 
@@ -1771,7 +1883,9 @@ impl WitnessIndex {
             return Err("Invalid witness index magic".into());
         }
         let format_version = u32::from_le_bytes(probe[8..12].try_into().unwrap());
-        if format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V3 {
+        if format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V3
+            || format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V4
+        {
             drop(file);
             let backed = v3::open_v3_file(path, sha512)?;
             let edit_source = DeferredEditSource::File {
@@ -1780,6 +1894,7 @@ impl WitnessIndex {
                 compressed_len: backed.edit_v2.comp_len as usize,
                 uncompressed_len: backed.edit_v2.uncomp_len as usize,
                 sha512: backed.edit_v2.sha512,
+                is_v4: backed.format_version >= v3::WITNESS_INDEX_FORMAT_VERSION_V4,
             };
             return Ok(Self {
                 graph_merkle_root: backed.graph_merkle_root.clone(),
@@ -1821,6 +1936,7 @@ impl WitnessIndex {
             compressed_len: hdr.edit_comp_len,
             uncompressed_len: hdr.edit_uncomp_len,
             sha512: hdr.edit_sha512,
+            is_v4: false,
         };
 
         let expected_edit_sha = hdr.edit_sha512;
@@ -1842,7 +1958,7 @@ impl WitnessIndex {
     }
 
     /// Decode and strictly validate an in-memory persisted witness index byte buffer (supports
-    /// both v2 and v3 envelopes and verifies all SHA-512 checksums).
+    /// v2, v3, and v4 envelopes and verifies all SHA-512 checksums).
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 16 || bytes.len() > MAX_ENCODED_BYTES {
             return Err("Invalid witness index file size".into());
@@ -1851,6 +1967,33 @@ impl WitnessIndex {
             return Err("Invalid witness index magic".into());
         }
         let format_version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V4 {
+            let dec = v3::parse_v4_in_memory(bytes)?;
+            let edit_source = DeferredEditSource::Inline {
+                compressed: dec.edit_comp.to_vec(),
+                uncompressed_len: dec.edit_uncomp_len,
+                sha512: dec.edit_sha512,
+                is_v4: true,
+            };
+            let mut index = Self {
+                graph_merkle_root: dec.graph_merkle_root,
+                registry_fingerprints: dec.registry_fingerprints,
+                intern: dec.intern,
+                builtin_sources: dec.builtin_sources,
+                plugin_buckets: dec.plugin_buckets,
+                edit_meta: EditMetaState::Deferred(edit_source),
+                suites: Vec::new(),
+                direct_target_pairs: Vec::new(),
+                rs_postings: CsrPostings::default(),
+                ts_postings: CsrPostings::default(),
+                py_postings: CsrPostings::default(),
+                rust_stmt_self_fallback: HashMap::new(),
+                watch_maps: None,
+                backed: None,
+            };
+            index.rebuild_derived();
+            return Ok(index);
+        }
         if format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V3 {
             let sec = v3::parse_v3_in_memory(bytes)?;
             let hdr = ParsedHeader {
@@ -1865,6 +2008,7 @@ impl WitnessIndex {
                 compressed: sec.edit_comp.to_vec(),
                 uncompressed_len: sec.edit_uncomp_len,
                 sha512: sec.edit_sha512,
+                is_v4: false,
             };
             return Self::decode_hot_section_from_compressed_with_hasher(
                 &hdr,
@@ -1892,6 +2036,7 @@ impl WitnessIndex {
             compressed: edit_compressed.to_vec(),
             uncompressed_len: hdr.edit_uncomp_len,
             sha512: hdr.edit_sha512,
+            is_v4: false,
         };
         Self::decode_hot_section_from_compressed_with_hasher(
             &hdr,
@@ -2031,6 +2176,7 @@ impl WitnessIndex {
         Ok(index)
     }
 
+    #[cfg(test)]
     fn encode_hot_section(&self) -> Result<Vec<u8>, String> {
         let mut payload = Vec::with_capacity(4096);
         write_str(&mut payload, &self.graph_merkle_root)?;
@@ -2079,6 +2225,7 @@ impl WitnessIndex {
         Ok(payload)
     }
 
+    #[cfg(test)]
     fn encode_edit_section(&self) -> Result<Vec<u8>, String> {
         let EditMetaState::Loaded(ref edit) = self.edit_meta else {
             return Err("Edit metadata not loaded before encoding".into());
@@ -2122,31 +2269,172 @@ impl WitnessIndex {
         Ok(payload)
     }
 
+    fn encode_edit_section_v4(&self) -> Result<Vec<u8>, String> {
+        let EditMetaState::Loaded(ref edit) = self.edit_meta else {
+            return Err("Edit metadata not loaded before encoding".into());
+        };
+        let mut str_set: BTreeSet<&str> = BTreeSet::new();
+        for src in &edit.sources {
+            for dep in &src.body_ref_deps {
+                str_set.insert(dep.as_str());
+            }
+            for case in &src.cases {
+                for t in &case.static_direct_targets {
+                    str_set.insert(t.as_str());
+                }
+                for imp in &case.ts_imports {
+                    str_set.insert(imp.module.as_str());
+                    str_set.insert(imp.imported_name.as_str());
+                    str_set.insert(imp.local_name.as_str());
+                }
+                for b in &case.ts_asset_bases {
+                    str_set.insert(b.as_str());
+                }
+                for imp in &case.py_imports {
+                    str_set.insert(imp.alias.as_str());
+                    str_set.insert(imp.module_dunder.as_str());
+                    str_set.insert(imp.name.as_str());
+                }
+            }
+        }
+        for deps in &edit.plugin_ref_deps {
+            for dep in deps {
+                str_set.insert(dep.as_str());
+            }
+        }
+        let dict: Vec<&str> = str_set.into_iter().collect();
+        let dict_map: HashMap<&str, u32> = dict
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, i as u32))
+            .collect();
+
+        let mut payload = Vec::with_capacity(4096);
+        v3::write_front_coded_strings_witness(&mut payload, &dict)?;
+        write_varint_u32(
+            &mut payload,
+            u32::try_from(edit.sources.len()).map_err(|_| "edit source count overflow")?,
+        );
+        for src in &edit.sources {
+            write_varint_u32(
+                &mut payload,
+                u32::try_from(src.body_ref_deps.len()).map_err(|_| "body_ref_deps overflow")?,
+            );
+            for dep in &src.body_ref_deps {
+                write_varint_u32(&mut payload, dict_map[dep.as_str()]);
+            }
+            write_varint_u32(
+                &mut payload,
+                u32::try_from(src.cases.len()).map_err(|_| "edit case count overflow")?,
+            );
+            for case in &src.cases {
+                let mut mask = 0u8;
+                if !case.static_direct_targets.is_empty() {
+                    mask |= 1 << 0;
+                }
+                if !case.ts_imports.is_empty() {
+                    mask |= 1 << 1;
+                }
+                if !case.ts_asset_bases.is_empty() {
+                    mask |= 1 << 2;
+                }
+                if !case.py_imports.is_empty() {
+                    mask |= 1 << 3;
+                }
+                if !case.bound_idents.is_empty() {
+                    mask |= 1 << 4;
+                }
+                payload.push(mask);
+                if !case.static_direct_targets.is_empty() {
+                    write_varint_u32(
+                        &mut payload,
+                        u32::try_from(case.static_direct_targets.len())
+                            .map_err(|_| "static targets overflow")?,
+                    );
+                    for t in &case.static_direct_targets {
+                        write_varint_u32(&mut payload, dict_map[t.as_str()]);
+                    }
+                }
+                if !case.ts_imports.is_empty() {
+                    write_varint_u32(
+                        &mut payload,
+                        u32::try_from(case.ts_imports.len()).map_err(|_| "ts_imports overflow")?,
+                    );
+                    for imp in &case.ts_imports {
+                        write_varint_u32(&mut payload, dict_map[imp.module.as_str()]);
+                        write_varint_u32(&mut payload, dict_map[imp.imported_name.as_str()]);
+                        write_varint_u32(&mut payload, dict_map[imp.local_name.as_str()]);
+                    }
+                }
+                if !case.ts_asset_bases.is_empty() {
+                    write_varint_u32(
+                        &mut payload,
+                        u32::try_from(case.ts_asset_bases.len())
+                            .map_err(|_| "ts_asset_bases overflow")?,
+                    );
+                    for b in &case.ts_asset_bases {
+                        write_varint_u32(&mut payload, dict_map[b.as_str()]);
+                    }
+                }
+                if !case.py_imports.is_empty() {
+                    write_varint_u32(
+                        &mut payload,
+                        u32::try_from(case.py_imports.len()).map_err(|_| "py_imports overflow")?,
+                    );
+                    for imp in &case.py_imports {
+                        write_varint_u32(&mut payload, dict_map[imp.alias.as_str()]);
+                        write_varint_u32(&mut payload, dict_map[imp.module_dunder.as_str()]);
+                        write_varint_u32(&mut payload, dict_map[imp.name.as_str()]);
+                    }
+                }
+                if !case.bound_idents.is_empty() {
+                    write_sorted_u32_deltas(&mut payload, &case.bound_idents)?;
+                }
+            }
+        }
+        write_varint_u32(
+            &mut payload,
+            u32::try_from(edit.plugin_ref_deps.len()).map_err(|_| "plugin_ref_deps overflow")?,
+        );
+        for deps in &edit.plugin_ref_deps {
+            write_varint_u32(
+                &mut payload,
+                u32::try_from(deps.len()).map_err(|_| "plugin_ref_deps item overflow")?,
+            );
+            for dep in deps {
+                write_varint_u32(&mut payload, dict_map[dep.as_str()]);
+            }
+        }
+        Ok(payload)
+    }
+
     fn ensure_edit_metadata_loaded(&mut self) -> Result<(), String> {
         let deferred = match &self.edit_meta {
             EditMetaState::Loaded(_) => return Ok(()),
             EditMetaState::Deferred(src) => src.clone(),
         };
-        let (compressed, uncompressed_len, expected_sha512) = match deferred {
+        let (compressed, uncompressed_len, expected_sha512, is_v4) = match deferred {
             DeferredEditSource::File {
                 path,
                 offset,
                 compressed_len,
                 uncompressed_len,
                 sha512,
+                is_v4,
             } => {
                 let mut file = File::open(&path).map_err(|e| e.to_string())?;
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|e| e.to_string())?;
                 let mut buf = vec![0u8; compressed_len];
                 file.read_exact(&mut buf).map_err(|e| e.to_string())?;
-                (buf, uncompressed_len, sha512)
+                (buf, uncompressed_len, sha512, is_v4)
             }
             DeferredEditSource::Inline {
                 compressed,
                 uncompressed_len,
                 sha512,
-            } => (compressed, uncompressed_len, sha512),
+                is_v4,
+            } => (compressed, uncompressed_len, sha512, is_v4),
         };
 
         let actual_sha: [u8; 64] = Sha512::digest(&compressed).into();
@@ -2156,6 +2444,129 @@ impl WitnessIndex {
         let payload = decompress_bounded(&compressed, uncompressed_len)?;
         let intern_count = self.intern.sorted_len() as u32;
         let mut r = Reader::new(&payload);
+
+        if is_v4 {
+            let dict = v3::read_front_coded_strings_witness(&mut r, true)?;
+            let get_dict = |idx: u32| -> Result<String, String> {
+                dict.get(idx as usize)
+                    .cloned()
+                    .ok_or_else(|| format!("Witness v4 edit dict index {idx} out of bounds"))
+            };
+            let src_count = r.read_varint_u32()? as usize;
+            if src_count != self.builtin_sources.len() {
+                return Err("Witness index v4 edit source count mismatch".into());
+            }
+            let mut sources = Vec::with_capacity(src_count);
+            for hot_src in &self.builtin_sources {
+                let dep_len = r.read_varint_u32()? as usize;
+                let mut body_ref_deps = Vec::with_capacity(dep_len.min(r.remaining()));
+                for _ in 0..dep_len {
+                    body_ref_deps.push(get_dict(r.read_varint_u32()?)?);
+                }
+                let case_count = r.read_varint_u32()? as usize;
+                if case_count != hot_src.cases.len() {
+                    return Err("Witness index v4 edit case count mismatch".into());
+                }
+                let mut cases = Vec::with_capacity(case_count);
+                for _ in 0..case_count {
+                    let mask = r.read_u8()?;
+                    if (mask & !0x1f) != 0 {
+                        return Err(format!("Invalid witness v4 edit case mask {mask}"));
+                    }
+                    let static_direct_targets = if (mask & (1 << 0)) != 0 {
+                        let n = r.read_varint_u32()? as usize;
+                        let mut v = Vec::with_capacity(n.min(r.remaining()));
+                        for _ in 0..n {
+                            v.push(get_dict(r.read_varint_u32()?)?);
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let ts_imports = if (mask & (1 << 1)) != 0 {
+                        let n = r.read_varint_u32()? as usize;
+                        let mut v = Vec::with_capacity(n.min(r.remaining() / 3));
+                        for _ in 0..n {
+                            let module = get_dict(r.read_varint_u32()?)?;
+                            let imported_name = get_dict(r.read_varint_u32()?)?;
+                            let local_name = get_dict(r.read_varint_u32()?)?;
+                            v.push(CachedTsImport {
+                                module,
+                                imported_name,
+                                local_name,
+                            });
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let ts_asset_bases = if (mask & (1 << 2)) != 0 {
+                        let n = r.read_varint_u32()? as usize;
+                        let mut v = Vec::with_capacity(n.min(r.remaining()));
+                        for _ in 0..n {
+                            v.push(get_dict(r.read_varint_u32()?)?);
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let py_imports = if (mask & (1 << 3)) != 0 {
+                        let n = r.read_varint_u32()? as usize;
+                        let mut v = Vec::with_capacity(n.min(r.remaining() / 3));
+                        for _ in 0..n {
+                            let alias = get_dict(r.read_varint_u32()?)?;
+                            let module_dunder = get_dict(r.read_varint_u32()?)?;
+                            let name = get_dict(r.read_varint_u32()?)?;
+                            v.push(CachedPyImport {
+                                alias,
+                                module_dunder,
+                                name,
+                            });
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let bound_idents = if (mask & (1 << 4)) != 0 {
+                        r.read_sorted_u32_deltas(intern_count)?
+                    } else {
+                        Vec::new()
+                    };
+                    cases.push(EditCaseRecord {
+                        static_direct_targets,
+                        ts_imports,
+                        ts_asset_bases,
+                        py_imports,
+                        bound_idents,
+                    });
+                }
+                sources.push(EditSourceRecord {
+                    body_ref_deps,
+                    cases,
+                });
+            }
+            let bucket_count = r.read_varint_u32()? as usize;
+            if bucket_count != self.plugin_buckets.len() {
+                return Err("Witness index v4 edit plugin bucket count mismatch".into());
+            }
+            let mut plugin_ref_deps = Vec::with_capacity(bucket_count);
+            for _ in 0..bucket_count {
+                let n = r.read_varint_u32()? as usize;
+                let mut v = Vec::with_capacity(n.min(r.remaining()));
+                for _ in 0..n {
+                    v.push(get_dict(r.read_varint_u32()?)?);
+                }
+                plugin_ref_deps.push(v);
+            }
+            if r.remaining() != 0 {
+                return Err("Trailing bytes in witness index v4 edit section".into());
+            }
+            self.edit_meta = EditMetaState::Loaded(EditMetadata {
+                sources,
+                plugin_ref_deps,
+            });
+            return Ok(());
+        }
 
         let src_count = r.read_u32()? as usize;
         if src_count != self.builtin_sources.len() {
@@ -3245,6 +3656,7 @@ fn write_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn write_str_vec(out: &mut Vec<u8>, items: &[String]) -> Result<(), String> {
     write_varint_u32(
         out,
@@ -3617,6 +4029,20 @@ mod tests {
         assert_exact_equivalence(&registry, &graph, &decoded, "decoded_file_v3_backed");
         assert!(decoded.is_file_backed());
         assert!(matches!(decoded.edit_meta, EditMetaState::Deferred(_)));
+
+        let v3_path = tmp_idx_dir.path().join("witness-index.v3.bin");
+        let encoded_v3 = index.encode_binary_v3().expect("encode legacy v3");
+        std::fs::write(&v3_path, &encoded_v3).unwrap();
+        let decoded_v3 =
+            WitnessIndex::decode_binary_file(&v3_path).expect("decode legacy v3 witness index");
+        assert!(decoded_v3.is_file_backed());
+        assert_exact_equivalence(&registry, &graph, &decoded_v3, "decoded_legacy_v3");
+        assert!(
+            encoded.len() < encoded_v3.len(),
+            "v4 witness index ({} B) must be smaller than legacy v3 ({} B)",
+            encoded.len(),
+            encoded_v3.len()
+        );
 
         let v2_path = tmp_idx_dir.path().join("witness-index.v2.bin");
         let encoded_v2 = index.encode_binary_v2().expect("encode legacy v2");

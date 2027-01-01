@@ -48,6 +48,38 @@ When `stdout` or `stderr` is not a TTY (piped/redirected), or when `NO_COLOR` is
 - ANSI color escapes and terminal decorations are suppressed (`clap` color output is set to `Never`).
 - `ket diff` suppresses side-by-side column tables and defaults to stacked Markdown/plain hunks unless `--format side-by-side` is explicitly requested.
 
+## 2a. Verbose Diagnostics (`-v`, `-vv`) and Decision Provenance (`--explain`)
+
+Normal output stays concise and skips expensive provenance trace collection unless explicitly requested via global flags:
+
+- **`-v` / `--verbose`**: Emits execution details and phase timings (`executionMode`, elapsed milliseconds, projection/typecheck/witness timings, cache hit/miss and evidence reuse counts).
+- **`-vv` / `--verbose --verbose`**: Emits `-v` details plus deep operational diagnostics (sandbox isolation telemetry, bounded per-check `#402` evidence decisions, workspace/candidate state, and strictly caller-scoped service/worker/verification-job diagnostics when routed through the per-user service).
+- **`--explain`**: Emits structured semantic decision provenance explaining why an operation ran, succeeded, skipped, reused work, or was blocked:
+  - `changedNodes` and reverse-dependency `affectedNodes` with shortest graph paths,
+  - `testSelection` provenance paths (direct target, reverse-dependency path, global witness, explicit request, or skip reason),
+  - `reuseAndInvalidation` reasons from `#402` verification evidence (cache hit, miss, `--fresh`, tool/policy/environment/dependency change, non-determinism, tampered/corrupt rejection, or external attestation),
+  - `conflictScope` (superpositions, causal conflicts, structural conflicts, policy denials, contention),
+  - `resourceConstraints` (sandbox isolation/limits and caller-scoped service pressure/worker bounds),
+  - safe `remediation` commands, and
+  - explicit `uncertainties` whenever a cause or input cannot be established with certainty (never inventing causes).
+
+### Interactions with `--quiet`, `--json`, and `--jsonl`
+
+| Flag Combination | `stdout` | `stderr` | Notes |
+| --- | --- | --- | --- |
+| Default (no `-v`/`--explain`) | Concise human summary | Errors / warnings only | Zero provenance trace overhead; decisions unchanged. |
+| `-v` / `-vv` (human) | Concise human summary (unchanged) | Redacted `[verbose]` / `[diagnostic]` lines | Keeps `stdout` pipe-friendly. |
+| `--explain` (human) | Concise human summary + `Explanation:` block | Errors + `Explanation:` on failure | Lists real provenance and explicit uncertainties. |
+| `--quiet` + `-v` / `-vv` | — | `E_INVALID_INVOCATION` (exit `2`) | Mutually exclusive explicit flags fail fast. |
+| `--quiet` + `--explain` | Only the concise `Explanation:` block (no banners/`Next:`) | Error + concise `Explanation:` on failure | Suppresses routine banners while keeping requested provenance. |
+| `--json` + `-v`/`-vv`/`--explain` | Single valid JSON document with additive `diagnostics` and/or `explanation` keys | Empty on success; single JSON error envelope with `diagnostics`/`explanation` on failure | Preserves all existing JSON keys when disabled. |
+| `--jsonl` + `-v`/`-vv`/`--explain` | Existing JSONL records + `{"type":"explanation",...}` and/or `{"type":"diagnostic",...}` lines | Single `{"type":"error",...}` JSONL line on failure | Every line remains valid single-line JSON. |
+
+### Permission, Redaction, and Invariance Guarantees
+
+- **Unchanged semantic decisions:** Enabling `-v`, `-vv`, or `--explain` (or MCP equivalents) never alters `ok`, `status`, exit code, verification outcome, conflict detection, or committed patches.
+- **Actor permissions & redaction:** Provenance and diagnostics enforce live `CapabilityPolicy` / `CertScope` read boundaries. Restricted nodes and dependencies outside caller scope are omitted or masked as `<REDACTED:restricted_dependency>` with a `restricted_dependency_boundary` uncertainty marker; foreign identities are masked as `<REDACTED:identity>` where restricted; absolute host paths are scrubbed to `<REDACTED:host_path>` (or workspace-relative paths); and secrets/tokens pass through `ket_core::RedactionRegistry`.
+
 ## 3. Stable Error Identifiers and Exit Categories
 
 Every non-zero exit maps deterministically to a stable exit category (`0..=10`, plus `130` for signal cancellation) and a stable uppercase error identifier (`E_*`):

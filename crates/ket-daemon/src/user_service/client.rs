@@ -913,6 +913,7 @@ impl UserServiceClient {
             patch: patch.clone(),
             cert: cert.cloned(),
             fresh,
+            diagnostic_options: ket_core::DiagnosticOptions::default(),
         };
         let payload = serde_json::to_value(req)
             .map_err(|e| WorkspaceError::general(format!("Encode land submit: {e}")))?;

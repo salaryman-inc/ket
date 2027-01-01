@@ -197,7 +197,7 @@ python3 -B benchmarks/search-partition/run.py \
 
 ## Suite Cache Sharing (Shared Workspace Cache Capacity & Adaptive Borrowing, `#381`)
 
-[Shared workspace cache capacity study](docs/shared-workspace-cache-benchmark.md) and [cache-sharing runner docs](benchmarks/cache-sharing/README.md) compare `KET_WORKSPACE_CACHE_MODE=static` against `KET_WORKSPACE_CACHE_MODE=adaptive` on top of the `#380` partitioned v4 search index across standalone budgets (`4 MiB`, `16 MiB`, `64 MiB`, `80 MiB`, and locked host-tier defaults `48/80/128 MiB`), pooled per-user `ket service` execution (`128 MiB` aggregate cap), and tight multi-workspace pressure (`32 MiB` aggregate cap), verifying exact result parity while reporting reloads, reload time, evictions, bypasses, borrowed/lent bytes, pressure levels, RSS/PSS, and nearest-rank `p95` latency:
+[Shared workspace cache capacity study](docs/shared-workspace-cache-benchmark.md) and [cache-sharing runner docs](benchmarks/cache-sharing/README.md) compare `KET_WORKSPACE_CACHE_MODE=static` against `KET_WORKSPACE_CACHE_MODE=adaptive` on top of the compacted `#380`/`#383` derived indexes across standalone budgets (`4 MiB`, `16 MiB`, `64 MiB`, `80 MiB`, and locked host-tier defaults `48/80/128 MiB`), pooled per-user `ket service` execution (`128 MiB` aggregate cap), and tight multi-workspace pressure (`32 MiB` aggregate cap), verifying exact result parity while reporting reloads, reload time, evictions, bypasses, borrowed/lent bytes, retained overhead, pressure levels, RSS/PSS, and nearest-rank `p95` latency:
 
 ```sh
 # Fast deterministic PR CI tests
@@ -217,9 +217,35 @@ python3 -B benchmarks/cache-sharing/run.py \
   --kibana-src /path/to/kibana-archive \
   --kibana-store /path/to/disposable-kibana-store \
   --budgets 4MiB,16MiB,64MiB,80MiB,default \
-  --samples 100 --read-samples 24 \
+  --samples 100 --read-samples 24 --repeats 3 \
   --pooled-aggregate-caps 128MiB,32MiB --pooled-samples 30 \
   --out target/bench-381/results.json
+```
+
+## Suite Index Compaction (Derived Graph, Search & Witness Index Compaction, `#383`)
+
+[Derived index compaction study and component benchmarks](docs/index-compaction-benchmark.md) and [index-compaction runner docs](benchmarks/index-compaction/README.md) compare before/after logical and allocated bytes total, authoritative (`.ket/objects/`, `.ket/checkpoints/`, `.ket/log*` vs matching single-snapshot packed Git), and derived (`.kgraph` v3 -> v4, search `seg-*.v4.bin` -> `seg-*.v5.bin`, `witness-index.bin` v3 -> v4) alongside per-section breakdowns, independent rebuild time and peak RSS, reopen latency, and 100-sample cold/warm reads with strict result parity on disposable copies of pinned `rust-lang/rust` and `elastic/kibana` corpora:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-lang --lib suites::index
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib graph_store
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib search_index
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test derived_index_compaction
+python3 -B -m unittest discover -s benchmarks/index-compaction
+
+# Manual / nightly before/after component benchmark on pinned Rust and Kibana workspaces
+python3 -B benchmarks/index-compaction/run.py \
+  --before-bin /path/to/before/ket \
+  --after-bin target/release/ket \
+  --rust-ws /path/to/disposable-rust-ws \
+  --kibana-ws /path/to/disposable-kibana-ws \
+  --samples 100 \
+  --out target/bench-383/results.json
 ```
 
 ## Suite Managed Lifecycle (Managed Daemon Idle Release & On-Demand Wake, `#351`)

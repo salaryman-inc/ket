@@ -75,8 +75,43 @@ fn cert_ref_prop() -> Value {
     })
 }
 
+fn attach_diagnostic_schema_props(mut schema: Value) -> Value {
+    if let Some(props) = schema["properties"].as_object_mut() {
+        props.insert(
+            "explain".to_owned(),
+            json!({
+                "type": "boolean",
+                "description": "When true, include structured semantic decision provenance (changed/affected nodes, test selection paths, reuse/invalidation reasons, conflict scope, resource constraints, uncertainties, and safe remediation) equivalent to CLI --explain"
+            }),
+        );
+        props.insert(
+            "verbose".to_owned(),
+            json!({
+                "type": "boolean",
+                "description": "When true, include execution details and timings equivalent to CLI -v/--verbose. Use diagnostics for CLI -vv detail."
+            }),
+        );
+        props.insert(
+            "diagnostics".to_owned(),
+            json!({
+                "type": "boolean",
+                "description": "When true, include deep operational diagnostics equivalent to CLI -vv (sandbox telemetry, per-check evidence decisions, workspace state, and caller-scoped service diagnostics)"
+            }),
+        );
+        props.insert(
+            "verbosity".to_owned(),
+            json!({
+                "type": "string",
+                "enum": ["normal", "verbose", "diagnostic"],
+                "description": "Diagnostic detail level: 'normal' (concise default), 'verbose' (-v execution details and timings), or 'diagnostic' (-vv deep diagnostics)"
+            }),
+        );
+    }
+    schema
+}
+
 fn status_like_schema() -> Value {
-    json!({
+    attach_diagnostic_schema_props(json!({
         "type": "object",
         "properties": {
             "summaryOnly": { "type": "boolean", "description": "When true, return bounded summary counts, recent-N history slices (default 10, omitting secret lifecycle signatures), and workspace metadata without node or witness lists. Workspaces with more than 256 nodes default to summaryOnly: true unless includeNodes, section, limit, or cursor is requested." },
@@ -94,11 +129,11 @@ fn status_like_schema() -> Value {
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
             "certRef": cert_ref_prop()
         }
-    })
+    }))
 }
 
 fn explore_schema() -> Value {
-    json!({
+    attach_diagnostic_schema_props(json!({
         "type": "object",
         "properties": {
             "goalQuery":{"type":"string","description":"Search Goal records"},
@@ -118,7 +153,7 @@ fn explore_schema() -> Value {
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
             "certRef": cert_ref_prop()
         }
-    })
+    }))
 }
 
 fn search_schema() -> Value {
@@ -240,7 +275,7 @@ fn change_item_schema() -> Value {
 }
 
 fn check_schema() -> Value {
-    json!({
+    attach_diagnostic_schema_props(json!({
         "type": "object",
         "properties": {
             "depsSignature": { "type": "string", "description": "ML-DSA-87 ket_check_deps RPC signature authorizing automatic installation for this exact check" },
@@ -308,7 +343,7 @@ fn check_schema() -> Value {
             "cosignature": { "type": "string", "description": "Optional ML-DSA-87 co-signature over landing authorization" },
             "cosignerCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the co-signer")
         }
-    })
+    }))
 }
 
 fn metadata_schema() -> Value {
@@ -349,7 +384,7 @@ fn attach_change_set_schema_props(mut schema: Value) -> Value {
 }
 
 fn edit_schema() -> Value {
-    attach_change_set_schema_props(json!({
+    attach_diagnostic_schema_props(attach_change_set_schema_props(json!({
         "type": "object",
         "properties": {
             "actorId": { "type": "string", "description": "Authoring actor ID" },
@@ -415,11 +450,11 @@ fn edit_schema() -> Value {
             "cosignerCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the co-signer")
         },
         "required": ["actorId"]
-    }))
+    })))
 }
 
 fn resolve_schema() -> Value {
-    attach_change_set_schema_props(json!({
+    attach_diagnostic_schema_props(attach_change_set_schema_props(json!({
         "type": "object",
         "properties": {
             "actorId": { "type": "string", "description": "Synthesizer actor ID resolving the superposition" },
@@ -472,7 +507,7 @@ fn resolve_schema() -> Value {
             "cosignerCert": cert_prop("Optional short-lived ML-DSA-87 certificate for the co-signer")
         },
         "required": ["actorId"]
-    }))
+    })))
 }
 
 fn proposal_tool(action: &str, description: &str) -> Value {
@@ -540,7 +575,7 @@ fn goal_tool(action: &str) -> Value {
 }
 
 fn changes_schema() -> Value {
-    json!({
+    attach_diagnostic_schema_props(json!({
         "type": "object",
         "properties": {
             "goalId": { "type": "string", "description": "Optional Goal ID scope filter for changes and snapshots" },
@@ -571,7 +606,7 @@ fn changes_schema() -> Value {
             "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered changes (rechecked on every call)" },
             "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
         }
-    })
+    }))
 }
 
 /// Return MCP tool definitions with strict JSON Schema `inputSchema` for `profile`.
@@ -657,7 +692,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         json!({
             "name": "ket_diff",
             "description": "Inspect semantic diff between frontiers subject to read capabilities",
-            "inputSchema": {
+            "inputSchema": attach_diagnostic_schema_props(json!({
                 "type": "object",
                 "properties": {
                     "fromFrontier": { "type": "string", "description": "Starting Frontier ID (defaults to F0)" },
@@ -665,7 +700,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                     "actorId": { "type": "string", "description": "Optional actor ID for capability-filtered diff" },
                     "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate")
                 }
-            }
+            }))
         }),
         json!({
             "name": "ket_check",
@@ -680,7 +715,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
         json!({
             "name": "ket_solve",
             "description": "Solve queued patches component-by-component",
-            "inputSchema": {
+            "inputSchema": attach_diagnostic_schema_props(json!({
                 "type": "object",
                 "properties": {
                     "actorId": { "type": "string", "description": "Actor ID invoking the solver (also accepts requesterId)" },
@@ -691,7 +726,7 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
                     "timestamp": { "type": "integer", "description": "Unix timestamp in seconds bound to the signature" }
                 },
                 "required": ["actorId"]
-            }
+            }))
         }),
         json!({
             "name": "ket_resolve_superposition",

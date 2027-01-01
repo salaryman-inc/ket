@@ -96,9 +96,9 @@ fn find_v4_segments(root: &Path) -> Vec<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".v4.bin"))
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("seg-") && (n.ends_with(".v5.bin") || n.ends_with(".v4.bin"))
+            })
         })
         .collect()
 }

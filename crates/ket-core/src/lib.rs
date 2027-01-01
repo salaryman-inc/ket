@@ -5,6 +5,7 @@ pub mod cache;
 pub mod cache_pool;
 pub mod config;
 pub mod events;
+pub mod explain;
 pub mod finality;
 pub mod diff;
 pub use diff::{diff_frontiers, SemanticFrontierDiff};
@@ -76,6 +77,19 @@ pub use events::{
     StreamConnectedPayload, StreamResetPayload, DEFAULT_EVENT_REPLAY_CAPACITY,
     KET_EVENT_SCHEMA_VERSION,
 };
+pub use explain::{
+    dedup_preserve_order, evidence_reason_human, evidence_reason_is_uncertain,
+    format_diagnostics_human, format_explanation_human, redact_diagnostic_json,
+    redact_diagnostic_string, sanitize_host_paths, AffectedNodeProvenance, CacheDiagnosticsSummary,
+    ConflictScopeItem, DecisionExplanation, DecisionOutcome, DecisionUncertainty, DeepDiagnostics,
+    DiagnosticOptions, EvidenceDecisionExplanation, EvidenceExplanation, ExecutionTimings,
+    ExplainedNode, ResourceConstraintsExplanation, TestSelectionProvenance, TestSelectionReason,
+    TestSelectionStatus, VerboseDiagnostics, WorkspaceDiagnosticsState, EXPLAIN_SCHEMA_VERSION,
+    MAX_EXPLAIN_AFFECTED_NODES, MAX_EXPLAIN_CHANGED_NODES, MAX_EXPLAIN_CONFLICTS,
+    MAX_EXPLAIN_EVIDENCE_DECISIONS, MAX_EXPLAIN_PATHS_PER_TEST, MAX_EXPLAIN_PATH_HOPS,
+    MAX_EXPLAIN_REMEDIATION, MAX_EXPLAIN_TEST_SELECTIONS, MAX_EXPLAIN_UNCERTAINTIES,
+    REDACTED_HOST_PATH_MARKER, REDACTED_IDENTITY_MARKER, REDACTED_RESTRICTED_DEPENDENCY_MARKER,
+};
 pub use finality::{
     FinalityController, FinalityRecord, FinalityState, MetricEvent, MetricsSummary, MetricsTracker,
     NarrativeEntry, NarrativeLedger,
@@ -112,9 +126,10 @@ pub use semantic_key::{
     TS_SEMANTIC_PARSER_VERSION,
 };
 pub use merkle::{
-    compute_root_from_shard_summaries, compute_shard_summary_from_leaves, default_sha512,
-    GraphReadTelemetry, MerkleBacking, MerkleInclusionProof, MerkleNodeMap, MerkleShardLeaf,
-    MerkleShardSummary, MerkleValue, PersistentMap, PrehashedMerkleEntry, Sha512Fn,
+    compute_root_from_shard_summaries, compute_shard_summary_from_leaves,
+    compute_single_leaf_hash_with, default_sha512, hash_key_merkle_with, GraphReadTelemetry,
+    MerkleBacking, MerkleInclusionProof, MerkleNodeMap, MerkleShardLeaf, MerkleShardSummary,
+    MerkleValue, PersistentMap, PrehashedMerkleEntry, Sha512Fn,
 };
 pub use migration::{
     BilingualMigrationTracker, BilingualNode, DataWitness, EquivalenceEvidence, LivePairState,

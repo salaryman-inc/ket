@@ -1,13 +1,14 @@
-//! File-backed sectioned search index (`seg-<hash>.v4.bin` + legacy `seg-<hash>.v3.bin`
-//! via atomic pointer manifest `index.v1.bin`) with compact file/module directories,
-//! independently verifiable SHA-256 blocks, dedicated overflow posting sections, bounded
-//! positional block reads, byte-budget LRU caching, and structural read telemetry.
+//! File-backed sectioned search index (`seg-<hash>.v5.bin` + legacy `seg-<hash>.v4.bin` /
+//! `seg-<hash>.v3.bin` via atomic pointer manifest `index.v1.bin`) with compact file/module
+//! directories, front-coded doc blocks, delta-varint trigram headers, independently verifiable
+//! SHA-256 blocks, dedicated overflow posting sections, bounded positional block reads,
+//! byte-budget LRU caching, and structural read telemetry.
 
 use super::discovery::{matches_file_filter, matches_module_filter, normalize_rel_path};
 use super::search_index::{
     BaseDocMeta, FileBucket, ModuleBucket, TrigramEntry, BASE_FORMAT_VERSION_V3,
-    BASE_FORMAT_VERSION_V4, INDEX_MAGIC, NONE_IDX, SEARCH_FLAG_EXTERNAL_SEG, SEARCH_FLAG_ZSTD,
-    SEARCH_ZSTD_LEVEL,
+    BASE_FORMAT_VERSION_V4, BASE_FORMAT_VERSION_V5, INDEX_MAGIC, NONE_IDX,
+    SEARCH_FLAG_EXTERNAL_SEG, SEARCH_FLAG_ZSTD, SEARCH_ZSTD_LEVEL,
 };
 use crate::graph_store::PositionalFile;
 use ket_core::{
@@ -26,6 +27,8 @@ use std::time::Instant;
 
 const SEG_MAGIC_V3: &[u8; 8] = b"KETSSEG3";
 const SEG_MAGIC_V4: &[u8; 8] = b"KETSSEG4";
+const SEG_MAGIC_V5: &[u8; 8] = b"KETSSEG5";
+const COMPACT_ZSTD_LEVEL_V5: i32 = 3;
 const SEG_PREAMBLE_LEN: usize = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 8 + 32;
 const MAX_SEG_HEADER_COMP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SEG_HEADER_UNCOMP_BYTES: usize = 64 * 1024 * 1024;
@@ -535,6 +538,7 @@ pub(super) struct OpenedBackedSegment {
 #[derive(Debug)]
 pub(super) struct BackedBaseSegment {
     file: PositionalFile,
+    format_version: u32,
     flags: u32,
     doc_count: usize,
     bitset_word_len: usize,
@@ -1567,14 +1571,25 @@ impl BackedBaseSegment {
         self.counters
             .doc_disk_bytes_read
             .fetch_add(u64::from(block_desc.desc.comp_len), Ordering::Relaxed);
-        let decoded = parse_doc_block(
-            &raw,
-            block_desc.first_doc_id,
-            block_desc.doc_count as usize,
-            self.module_count,
-            self.file_count,
-            self.scope_count,
-        )?;
+        let decoded = if self.format_version >= BASE_FORMAT_VERSION_V5 {
+            parse_doc_block_v5(
+                &raw,
+                block_desc.first_doc_id,
+                block_desc.doc_count as usize,
+                self.module_count,
+                self.file_count,
+                self.scope_count,
+            )?
+        } else {
+            parse_doc_block(
+                &raw,
+                block_desc.first_doc_id,
+                block_desc.doc_count as usize,
+                self.module_count,
+                self.file_count,
+                self.scope_count,
+            )?
+        };
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let approx_bytes = decoded.string_arena.capacity()
             + decoded.docs.capacity() * std::mem::size_of::<BaseDocMeta>()
@@ -1622,7 +1637,11 @@ impl BackedBaseSegment {
             self.counters
                 .trigram_disk_bytes_read
                 .fetch_add(u64::from(bdesc.desc.comp_len), Ordering::Relaxed);
-            let parsed = parse_trigram_block(&raw, self.bitset_word_len)?;
+            let parsed = if self.format_version >= BASE_FORMAT_VERSION_V5 {
+                parse_trigram_block_v5(&raw, self.bitset_word_len)?
+            } else {
+                parse_trigram_block(&raw, self.bitset_word_len)?
+            };
             let elapsed_us = t0.elapsed().as_micros() as u64;
             let approx_bytes = parsed.entries.capacity() * std::mem::size_of::<TrigramEntry>()
                 + parsed.posting_bytes.capacity()
@@ -1798,7 +1817,7 @@ fn finalize_module_plan(
     }
 }
 
-/// Open and strictly verify a v3 or v4 search index from its pointer manifest `index.v1.bin`.
+/// Open and strictly verify a v3, v4, or v5 search index from its pointer manifest `index.v1.bin`.
 pub(super) fn open_backed_from_manifest(manifest_path: &Path) -> Option<OpenedBackedSegment> {
     let meta = fs::symlink_metadata(manifest_path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES as u64 {
@@ -1817,7 +1836,10 @@ pub(super) fn open_backed_from_manifest(manifest_path: &Path) -> Option<OpenedBa
     }
     let mut mr = ByteReader::new(&raw[8..payload_end]);
     let version = mr.read_u32().ok()?;
-    if version != BASE_FORMAT_VERSION_V3 && version != BASE_FORMAT_VERSION_V4 {
+    if version != BASE_FORMAT_VERSION_V3
+        && version != BASE_FORMAT_VERSION_V4
+        && version != BASE_FORMAT_VERSION_V5
+    {
         return None;
     }
     let flags = mr.read_u32().ok()?;
@@ -1846,10 +1868,10 @@ pub(super) fn open_backed_from_manifest(manifest_path: &Path) -> Option<OpenedBa
     }
     let mut preamble = [0u8; SEG_PREAMBLE_LEN];
     file.read_exact_at(0, &mut preamble).ok()?;
-    let expected_magic = if version == BASE_FORMAT_VERSION_V4 {
-        SEG_MAGIC_V4
-    } else {
-        SEG_MAGIC_V3
+    let expected_magic = match version {
+        BASE_FORMAT_VERSION_V5 => SEG_MAGIC_V5,
+        BASE_FORMAT_VERSION_V4 => SEG_MAGIC_V4,
+        _ => SEG_MAGIC_V3,
     };
     if &preamble[..8] != expected_magic {
         return None;
@@ -2119,6 +2141,7 @@ pub(super) fn open_backed_from_manifest(manifest_path: &Path) -> Option<OpenedBa
     let bitset_word_len = doc_count.div_ceil(64);
     let backed = Arc::new(BackedBaseSegment {
         file,
+        format_version: version,
         flags: seg_flags,
         doc_count,
         bitset_word_len,
@@ -2208,10 +2231,10 @@ impl Default for PartitionConfig {
     }
 }
 
-/// Persist an in-memory search base segment into an immutable v4 partitioned generation file
-/// (`seg-<hash>.v4.bin`) and atomically swap the pointer manifest (`index.v1.bin`).
+/// Persist an in-memory search base segment into an immutable v5 compacted partitioned generation
+/// file (`seg-<hash>.v5.bin`) and atomically swap the pointer manifest (`index.v1.bin`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn save_v4_segment(
+pub(super) fn save_v5_segment(
     manifest_path: &Path,
     base_merkle_root: &str,
     string_arena: &[u8],
@@ -2231,7 +2254,7 @@ pub(super) fn save_v4_segment(
     bitset_words: &[u64],
     bitset_word_len: usize,
 ) -> Result<PathBuf, String> {
-    save_v4_segment_with_config(
+    save_partitioned_segment_with_config(
         manifest_path,
         base_merkle_root,
         string_arena,
@@ -2251,9 +2274,11 @@ pub(super) fn save_v4_segment(
         bitset_words,
         bitset_word_len,
         PartitionConfig::default(),
+        BASE_FORMAT_VERSION_V5,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn save_v4_segment_with_config(
     manifest_path: &Path,
@@ -2276,6 +2301,100 @@ pub(super) fn save_v4_segment_with_config(
     bitset_word_len: usize,
     cfg: PartitionConfig,
 ) -> Result<PathBuf, String> {
+    save_partitioned_segment_with_config(
+        manifest_path,
+        base_merkle_root,
+        string_arena,
+        docs,
+        modules,
+        module_doc_ids,
+        files,
+        file_doc_ids,
+        scopes,
+        opaque_scope_indices,
+        secret_scope_indices,
+        opaque_doc_count,
+        render_error_docs,
+        body_only_sig_dependents,
+        trigram_entries,
+        posting_bytes,
+        bitset_words,
+        bitset_word_len,
+        cfg,
+        BASE_FORMAT_VERSION_V4,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn save_v5_segment_with_config(
+    manifest_path: &Path,
+    base_merkle_root: &str,
+    string_arena: &[u8],
+    docs: &[BaseDocMeta],
+    modules: &[ModuleBucket],
+    module_doc_ids: &[u32],
+    files: &[FileBucket],
+    file_doc_ids: &[u32],
+    scopes: &[String],
+    opaque_scope_indices: &[u32],
+    secret_scope_indices: &[u32],
+    opaque_doc_count: u32,
+    render_error_docs: &[u32],
+    body_only_sig_dependents: &BTreeMap<NodeId, Vec<NodeId>>,
+    trigram_entries: &[TrigramEntry],
+    posting_bytes: &[u8],
+    bitset_words: &[u64],
+    bitset_word_len: usize,
+    cfg: PartitionConfig,
+) -> Result<PathBuf, String> {
+    save_partitioned_segment_with_config(
+        manifest_path,
+        base_merkle_root,
+        string_arena,
+        docs,
+        modules,
+        module_doc_ids,
+        files,
+        file_doc_ids,
+        scopes,
+        opaque_scope_indices,
+        secret_scope_indices,
+        opaque_doc_count,
+        render_error_docs,
+        body_only_sig_dependents,
+        trigram_entries,
+        posting_bytes,
+        bitset_words,
+        bitset_word_len,
+        cfg,
+        BASE_FORMAT_VERSION_V5,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_partitioned_segment_with_config(
+    manifest_path: &Path,
+    base_merkle_root: &str,
+    string_arena: &[u8],
+    docs: &[BaseDocMeta],
+    modules: &[ModuleBucket],
+    module_doc_ids: &[u32],
+    files: &[FileBucket],
+    file_doc_ids: &[u32],
+    scopes: &[String],
+    opaque_scope_indices: &[u32],
+    secret_scope_indices: &[u32],
+    opaque_doc_count: u32,
+    render_error_docs: &[u32],
+    body_only_sig_dependents: &BTreeMap<NodeId, Vec<NodeId>>,
+    trigram_entries: &[TrigramEntry],
+    posting_bytes: &[u8],
+    bitset_words: &[u64],
+    bitset_word_len: usize,
+    cfg: PartitionConfig,
+    format_version: u32,
+) -> Result<PathBuf, String> {
     let dir = manifest_path
         .parent()
         .ok_or_else(|| format!("Invalid search index path {}", manifest_path.display()))?;
@@ -2287,7 +2406,13 @@ pub(super) fn save_v4_segment_with_config(
         std::str::from_utf8(&string_arena[s..e]).unwrap_or("")
     };
 
-    let mut raw_sections: Vec<Vec<u8>> = Vec::new();
+    let is_v5 = format_version >= BASE_FORMAT_VERSION_V5;
+    let bucket_and_doc_level = if is_v5 {
+        COMPACT_ZSTD_LEVEL_V5
+    } else {
+        SEARCH_ZSTD_LEVEL
+    };
+    let mut raw_sections: Vec<(Vec<u8>, i32)> = Vec::new();
     let mut total_uncompressed: u64 = 0;
 
     let mut has_non_canonical_module_slash = false;
@@ -2324,6 +2449,7 @@ pub(super) fn save_v4_segment_with_config(
                 let posting = encode_bucket_posting(
                     dids,
                     cfg.overflow_posting_threshold_bytes,
+                    bucket_and_doc_level,
                     &mut scratch_varint,
                     &mut inline_postings,
                     &mut raw_sections,
@@ -2394,7 +2520,7 @@ pub(super) fn save_v4_segment_with_config(
                     .to_owned();
             total_uncompressed += buf.len() as u64;
             let section_idx = raw_sections.len();
-            raw_sections.push(buf);
+            raw_sections.push((buf, bucket_and_doc_level));
             pending_mod_blocks.push(PendingModuleBlock {
                 first_module_idx: start as u32,
                 module_count: slice.len() as u32,
@@ -2455,6 +2581,7 @@ pub(super) fn save_v4_segment_with_config(
                 let posting = encode_bucket_posting(
                     dids,
                     cfg.overflow_posting_threshold_bytes,
+                    bucket_and_doc_level,
                     &mut scratch_varint,
                     &mut inline_postings,
                     &mut raw_sections,
@@ -2506,7 +2633,7 @@ pub(super) fn save_v4_segment_with_config(
                     .to_owned();
             total_uncompressed += buf.len() as u64;
             let section_idx = raw_sections.len();
-            raw_sections.push(buf);
+            raw_sections.push((buf, bucket_and_doc_level));
             pending_file_blocks.push(PendingFileBlock {
                 first_file_idx: start as u32,
                 file_count: slice.len() as u32,
@@ -2538,22 +2665,43 @@ pub(super) fn save_v4_segment_with_config(
         flush_file_range(cur_start, files.len());
     }
 
-    let pending_doc_blocks = build_doc_block_sections(
-        string_arena,
-        docs,
-        modules,
-        &mut raw_sections,
-        &mut total_uncompressed,
-    );
+    let pending_doc_blocks = if is_v5 {
+        build_doc_block_sections_v5(
+            string_arena,
+            docs,
+            modules,
+            &mut raw_sections,
+            &mut total_uncompressed,
+        )?
+    } else {
+        build_doc_block_sections(
+            string_arena,
+            docs,
+            modules,
+            &mut raw_sections,
+            &mut total_uncompressed,
+        )
+    };
 
-    let pending_tg_blocks = build_trigram_block_sections(
-        trigram_entries,
-        posting_bytes,
-        bitset_words,
-        bitset_word_len,
-        &mut raw_sections,
-        &mut total_uncompressed,
-    );
+    let pending_tg_blocks = if is_v5 {
+        build_trigram_block_sections_v5(
+            trigram_entries,
+            posting_bytes,
+            bitset_words,
+            bitset_word_len,
+            &mut raw_sections,
+            &mut total_uncompressed,
+        )
+    } else {
+        build_trigram_block_sections(
+            trigram_entries,
+            posting_bytes,
+            bitset_words,
+            bitset_word_len,
+            &mut raw_sections,
+            &mut total_uncompressed,
+        )
+    };
 
     let comp_sections = compress_sections_parallel(&raw_sections)?;
     drop(raw_sections);
@@ -2623,14 +2771,20 @@ pub(super) fn save_v4_segment_with_config(
         &comp_sections,
     );
 
+    let (seg_magic, ext_tag) = if is_v5 {
+        (*SEG_MAGIC_V5, "v5")
+    } else {
+        (*SEG_MAGIC_V4, "v4")
+    };
     persist_segment_and_manifest(
         dir,
         manifest_path,
         base_merkle_root,
         docs.len() as u32,
-        BASE_FORMAT_VERSION_V4,
-        *SEG_MAGIC_V4,
-        "v4",
+        format_version,
+        seg_magic,
+        ext_tag,
+        bucket_and_doc_level,
         &hdr_raw,
         &comp_sections,
         rel_cur,
@@ -2672,7 +2826,7 @@ pub(super) fn save_v3_segment_for_test(
         std::str::from_utf8(&string_arena[s..e]).unwrap_or("")
     };
 
-    let mut raw_sections: Vec<Vec<u8>> = Vec::new();
+    let mut raw_sections: Vec<(Vec<u8>, i32)> = Vec::new();
     let mut total_uncompressed: u64 = 0;
 
     let modules_idx = if modules.is_empty() {
@@ -2720,7 +2874,7 @@ pub(super) fn save_v3_segment_for_test(
         write_u32_vec_le(&mut buf, module_doc_ids);
         total_uncompressed += buf.len() as u64;
         let idx = raw_sections.len();
-        raw_sections.push(buf);
+        raw_sections.push((buf, SEARCH_ZSTD_LEVEL));
         Some(idx)
     };
 
@@ -2755,7 +2909,7 @@ pub(super) fn save_v3_segment_for_test(
         write_u32_vec_le(&mut buf, file_doc_ids);
         total_uncompressed += buf.len() as u64;
         let idx = raw_sections.len();
-        raw_sections.push(buf);
+        raw_sections.push((buf, SEARCH_ZSTD_LEVEL));
         Some(idx)
     };
 
@@ -2816,6 +2970,7 @@ pub(super) fn save_v3_segment_for_test(
         BASE_FORMAT_VERSION_V3,
         *SEG_MAGIC_V3,
         "v3",
+        SEARCH_ZSTD_LEVEL,
         &hdr_raw,
         &comp_sections,
         rel_cur,
@@ -2823,12 +2978,14 @@ pub(super) fn save_v3_segment_for_test(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_bucket_posting(
     dids: &[u32],
     overflow_threshold: usize,
+    zstd_level: i32,
     scratch_varint: &mut Vec<u8>,
     inline_postings: &mut Vec<u8>,
-    raw_sections: &mut Vec<Vec<u8>>,
+    raw_sections: &mut Vec<(Vec<u8>, i32)>,
     overflow_section_indices: &mut Vec<usize>,
     total_uncompressed: &mut u64,
 ) -> CompactPosting {
@@ -2848,7 +3005,7 @@ fn encode_bucket_posting(
         ov_buf.extend_from_slice(scratch_varint);
         *total_uncompressed += ov_buf.len() as u64;
         let sec_idx = raw_sections.len();
-        raw_sections.push(ov_buf);
+        raw_sections.push((ov_buf, zstd_level));
         let overflow_idx = overflow_section_indices.len() as u32;
         overflow_section_indices.push(sec_idx);
         CompactPosting::ExternalOverflow { overflow_idx }
@@ -2860,11 +3017,117 @@ fn encode_bucket_posting(
     }
 }
 
+fn build_doc_block_sections_v5(
+    string_arena: &[u8],
+    docs: &[BaseDocMeta],
+    modules: &[ModuleBucket],
+    raw_sections: &mut Vec<(Vec<u8>, i32)>,
+    total_uncompressed: &mut u64,
+) -> Result<Vec<PendingDocBlock>, String> {
+    let arena_str = |off: u32, len: u32| -> &str {
+        let s = off as usize;
+        let e = s + len as usize;
+        std::str::from_utf8(&string_arena[s..e]).unwrap_or("")
+    };
+    let mut pending_doc_blocks = Vec::with_capacity(docs.len().div_ceil(DOC_BLOCK_SIZE));
+    for (chunk_idx, chunk) in docs.chunks(DOC_BLOCK_SIZE).enumerate() {
+        let first_doc_id = (chunk_idx * DOC_BLOCK_SIZE) as u32;
+        let mut local_mods: Vec<(u32, &str)> = Vec::new();
+        let mut mod_to_local: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
+        for d in chunk {
+            if (d.flags & !0x3f) != 0 {
+                return Err(format!(
+                    "Unsupported search doc flags 0x{:02x} for v5 block encoding",
+                    d.flags
+                ));
+            }
+            mod_to_local.entry(d.module_idx).or_insert_with(|| {
+                let local_idx = local_mods.len() as u32;
+                let m = &modules[d.module_idx as usize];
+                local_mods.push((d.module_idx, arena_str(m.raw_off, m.raw_len)));
+                local_idx
+            });
+        }
+        let first_mod = &modules[chunk[0].module_idx as usize];
+        let first_module_raw = arena_str(first_mod.raw_off, first_mod.raw_len).to_owned();
+        let first_name = arena_str(chunk[0].name_off, chunk[0].name_len).to_owned();
+        let first_node_id = arena_str(chunk[0].node_id_off, chunk[0].node_id_len).to_owned();
+
+        let mut buf = Vec::with_capacity(chunk.len() * 32 + local_mods.len() * 24 + 16);
+        write_varint_u32(local_mods.len() as u32, &mut buf);
+        let mut prev_mod = "";
+        for &(mod_idx, mraw) in &local_mods {
+            write_varint_u32(mod_idx, &mut buf);
+            let shared = shared_prefix_utf8_bytes(prev_mod, mraw);
+            let suffix = &mraw.as_bytes()[shared..];
+            write_varint_u32(shared as u32, &mut buf);
+            write_varint_u32(suffix.len() as u32, &mut buf);
+            buf.extend_from_slice(suffix);
+            prev_mod = mraw;
+        }
+
+        write_varint_u32(chunk.len() as u32, &mut buf);
+        let mut prev_local_mod = u32::MAX;
+        let mut prev_file_idx = NONE_IDX;
+        let mut prev_node_id = "";
+        let mut prev_name = "";
+        for d in chunk {
+            let local_mod_idx = mod_to_local[&d.module_idx];
+            let mod_changed = local_mod_idx != prev_local_mod;
+            let file_changed = d.file_idx != prev_file_idx;
+            let hdr = (d.flags & 0x3f)
+                | if mod_changed { 0x40 } else { 0 }
+                | if file_changed { 0x80 } else { 0 };
+            buf.push(hdr);
+            if mod_changed {
+                write_varint_u32(local_mod_idx, &mut buf);
+                prev_local_mod = local_mod_idx;
+            }
+            if file_changed {
+                write_varint_u32(d.file_idx.wrapping_add(1), &mut buf);
+                prev_file_idx = d.file_idx;
+            }
+            let nid = arena_str(d.node_id_off, d.node_id_len);
+            let nid_shared = shared_prefix_utf8_bytes(prev_node_id, nid);
+            let nid_suffix = &nid.as_bytes()[nid_shared..];
+            write_varint_u32(nid_shared as u32, &mut buf);
+            write_varint_u32(nid_suffix.len() as u32, &mut buf);
+            buf.extend_from_slice(nid_suffix);
+            prev_node_id = nid;
+
+            let name = arena_str(d.name_off, d.name_len);
+            let name_shared = shared_prefix_utf8_bytes(prev_name, name);
+            let name_suffix = &name.as_bytes()[name_shared..];
+            write_varint_u32(name_shared as u32, &mut buf);
+            write_varint_u32(name_suffix.len() as u32, &mut buf);
+            buf.extend_from_slice(name_suffix);
+            prev_name = name;
+
+            write_varint_u32(d.kind_bits, &mut buf);
+            write_varint_u32(d.scope_idx.wrapping_add(1), &mut buf);
+        }
+
+        *total_uncompressed += buf.len() as u64;
+        let section_idx = raw_sections.len();
+        raw_sections.push((buf, COMPACT_ZSTD_LEVEL_V5));
+        pending_doc_blocks.push(PendingDocBlock {
+            first_doc_id,
+            doc_count: chunk.len() as u32,
+            first_module_raw,
+            first_name,
+            first_node_id,
+            section_idx,
+        });
+    }
+    Ok(pending_doc_blocks)
+}
+
 fn build_doc_block_sections(
     string_arena: &[u8],
     docs: &[BaseDocMeta],
     modules: &[ModuleBucket],
-    raw_sections: &mut Vec<Vec<u8>>,
+    raw_sections: &mut Vec<(Vec<u8>, i32)>,
     total_uncompressed: &mut u64,
 ) -> Vec<PendingDocBlock> {
     let arena_str = |off: u32, len: u32| -> &str {
@@ -2931,7 +3194,7 @@ fn build_doc_block_sections(
         }
         *total_uncompressed += buf.len() as u64;
         let section_idx = raw_sections.len();
-        raw_sections.push(buf);
+        raw_sections.push((buf, SEARCH_ZSTD_LEVEL));
         pending_doc_blocks.push(PendingDocBlock {
             first_doc_id,
             doc_count: chunk.len() as u32,
@@ -2944,12 +3207,91 @@ fn build_doc_block_sections(
     pending_doc_blocks
 }
 
+fn build_trigram_block_sections_v5(
+    trigram_entries: &[TrigramEntry],
+    posting_bytes: &[u8],
+    bitset_words: &[u64],
+    bitset_word_len: usize,
+    raw_sections: &mut Vec<(Vec<u8>, i32)>,
+    total_uncompressed: &mut u64,
+) -> Vec<PendingTrigramBlock> {
+    let mut pending_tg_blocks = Vec::new();
+    let mut cur_start = 0usize;
+    let mut cur_bytes = 0usize;
+    let mut flush_tg_range = |start: usize, end: usize| {
+        if start >= end {
+            return;
+        }
+        let slice = &trigram_entries[start..end];
+        let mut local_postings = Vec::new();
+        let mut local_bitsets: Vec<u64> = Vec::new();
+        let mut hdr_buf = Vec::with_capacity(slice.len() * 8 + 8);
+        write_varint_u32(slice.len() as u32, &mut hdr_buf);
+        let mut prev_trigram: Option<u32> = None;
+        for te in slice {
+            let tg_delta = match prev_trigram {
+                Some(prev) => te.trigram - prev,
+                None => te.trigram,
+            };
+            prev_trigram = Some(te.trigram);
+            write_varint_u32(tg_delta, &mut hdr_buf);
+            let packed_count = (u64::from(te.count) << 1) | u64::from(te.is_bitset != 0);
+            write_varint_u64(packed_count, &mut hdr_buf);
+            if te.is_bitset != 0 {
+                let src_start = te.offset as usize;
+                local_bitsets
+                    .extend_from_slice(&bitset_words[src_start..src_start + bitset_word_len]);
+            } else {
+                write_varint_u32(te.byte_len, &mut hdr_buf);
+                let src_start = te.offset as usize;
+                local_postings
+                    .extend_from_slice(&posting_bytes[src_start..src_start + te.byte_len as usize]);
+            }
+        }
+        let mut buf = Vec::with_capacity(
+            hdr_buf.len() + 16 + local_postings.len() + local_bitsets.len() * 8,
+        );
+        buf.extend_from_slice(&hdr_buf);
+        write_varint_u32(local_postings.len() as u32, &mut buf);
+        buf.extend_from_slice(&local_postings);
+        write_varint_u32(local_bitsets.len() as u32, &mut buf);
+        for &w in &local_bitsets {
+            write_u64_le(&mut buf, w);
+        }
+        *total_uncompressed += buf.len() as u64;
+        let section_idx = raw_sections.len();
+        raw_sections.push((buf, SEARCH_ZSTD_LEVEL));
+        pending_tg_blocks.push(PendingTrigramBlock {
+            first_trigram: slice[0].trigram,
+            last_trigram: slice[slice.len() - 1].trigram,
+            section_idx,
+        });
+    };
+
+    for (idx, te) in trigram_entries.iter().enumerate() {
+        let est = 8
+            + if te.is_bitset != 0 {
+                bitset_word_len * 8
+            } else {
+                te.byte_len as usize
+            };
+        if idx > cur_start && cur_bytes + est > TRIGRAM_BLOCK_TARGET_BYTES {
+            flush_tg_range(cur_start, idx);
+            cur_start = idx;
+            cur_bytes = 0;
+        }
+        cur_bytes += est;
+    }
+    flush_tg_range(cur_start, trigram_entries.len());
+    pending_tg_blocks
+}
+
 fn build_trigram_block_sections(
     trigram_entries: &[TrigramEntry],
     posting_bytes: &[u8],
     bitset_words: &[u64],
     bitset_word_len: usize,
-    raw_sections: &mut Vec<Vec<u8>>,
+    raw_sections: &mut Vec<(Vec<u8>, i32)>,
     total_uncompressed: &mut u64,
 ) -> Vec<PendingTrigramBlock> {
     let mut pending_tg_blocks = Vec::new();
@@ -3009,7 +3351,7 @@ fn build_trigram_block_sections(
         }
         *total_uncompressed += buf.len() as u64;
         let section_idx = raw_sections.len();
-        raw_sections.push(buf);
+        raw_sections.push((buf, SEARCH_ZSTD_LEVEL));
         pending_tg_blocks.push(PendingTrigramBlock {
             first_trigram: slice[0].trigram,
             last_trigram: slice[slice.len() - 1].trigram,
@@ -3038,14 +3380,14 @@ fn build_trigram_block_sections(
 type CompressedSection = (Vec<u8>, u32, [u8; 32]);
 
 fn compress_sections_parallel(
-    raw_sections: &[Vec<u8>],
+    raw_sections: &[(Vec<u8>, i32)],
 ) -> Result<Vec<CompressedSection>, String> {
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
         .min(16)
         .min(raw_sections.len().max(1));
-    let compress_one = |raw: &Vec<u8>| -> Result<CompressedSection, String> {
-        let comp = ket_lang::zstd_compress_block(raw, SEARCH_ZSTD_LEVEL)
+    let compress_one = |(raw, level): &(Vec<u8>, i32)| -> Result<CompressedSection, String> {
+        let comp = ket_lang::zstd_compress_block(raw, *level)
             .map_err(|e| format!("Compress search segment block: {e}"))?;
         let sha = fast_sha256(&comp);
         let uncomp_len = u32::try_from(raw.len())
@@ -3147,12 +3489,13 @@ fn persist_segment_and_manifest(
     format_version: u32,
     seg_magic: [u8; 8],
     ext_tag: &str,
+    hdr_zstd_level: i32,
     hdr_raw: &[u8],
     comp_sections: &[CompressedSection],
     rel_cur: u64,
     mut total_uncompressed: u64,
 ) -> Result<PathBuf, String> {
-    let hdr_comp = ket_lang::zstd_compress_block(hdr_raw, SEARCH_ZSTD_LEVEL)
+    let hdr_comp = ket_lang::zstd_compress_block(hdr_raw, hdr_zstd_level)
         .map_err(|e| format!("Compress search {ext_tag} header: {e}"))?;
     let seg_file_len = (SEG_PREAMBLE_LEN + hdr_comp.len()) as u64 + rel_cur;
     total_uncompressed += hdr_raw.len() as u64;
@@ -3222,7 +3565,8 @@ fn persist_segment_and_manifest(
 }
 
 pub(super) fn is_search_segment_filename(name: &str) -> bool {
-    name.starts_with("seg-") && (name.ends_with(".v3.bin") || name.ends_with(".v4.bin"))
+    name.starts_with("seg-")
+        && (name.ends_with(".v3.bin") || name.ends_with(".v4.bin") || name.ends_with(".v5.bin"))
 }
 
 fn prune_stale_search_segments(dir: &Path, active_name: &str) {
@@ -3239,10 +3583,10 @@ fn prune_stale_search_segments(dir: &Path, active_name: &str) {
 }
 
 fn is_safe_segment_filename(name: &str, version: u32) -> bool {
-    let expected_suffix = if version == BASE_FORMAT_VERSION_V4 {
-        ".v4.bin"
-    } else {
-        ".v3.bin"
+    let expected_suffix = match version {
+        BASE_FORMAT_VERSION_V5 => ".v5.bin",
+        BASE_FORMAT_VERSION_V4 => ".v4.bin",
+        _ => ".v3.bin",
     };
     name.starts_with("seg-")
         && name.ends_with(expected_suffix)
@@ -3303,6 +3647,14 @@ fn shared_prefix_utf8_bytes(a: &str, b: &str) -> usize {
 }
 
 fn write_varint_u32(mut v: u32, dst: &mut Vec<u8>) {
+    while v >= 0x80 {
+        dst.push(((v as u8) & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    dst.push(v as u8);
+}
+
+fn write_varint_u64(mut v: u64, dst: &mut Vec<u8>) {
     while v >= 0x80 {
         dst.push(((v as u8) & 0x7f) | 0x80);
         v >>= 7;
@@ -3797,6 +4149,153 @@ fn parse_files_section(raw: &[u8], doc_count: usize) -> Result<LoadedFiles, Stri
     })
 }
 
+fn parse_doc_block_v5(
+    raw: &[u8],
+    first_doc_id: u32,
+    expected_count: usize,
+    module_count: usize,
+    file_count: usize,
+    scope_count: usize,
+) -> Result<DecodedDocBlock, String> {
+    let mut r = ByteReader::new(raw);
+    let local_mod_count = r.read_varint_u32()? as usize;
+    if expected_count > 0 && local_mod_count == 0 {
+        return Err("Search v5 doc block has zero local modules".into());
+    }
+    if local_mod_count > expected_count.max(1) {
+        return Err("Search v5 doc block local module count exceeds doc count".into());
+    }
+    let mut string_arena: Vec<u8> = Vec::with_capacity(raw.len().min(MAX_SEG_BLOCK_UNCOMP_BYTES));
+    let mut local_mods: Vec<(u32, u32, u32)> = Vec::with_capacity(local_mod_count);
+    let mut prev_mod_span: Option<(usize, usize)> = None;
+    for _ in 0..local_mod_count {
+        let mod_idx = r.read_varint_u32()?;
+        if (mod_idx as usize) >= module_count {
+            return Err("Search v5 doc block module_idx out of bounds".into());
+        }
+        let shared = r.read_varint_u32()? as usize;
+        let suffix_len = r.read_varint_u32()? as usize;
+        let suffix = r.read_slice(suffix_len)?;
+        let start = string_arena.len();
+        if let Some((ps, pe)) = prev_mod_span {
+            if shared > pe - ps {
+                return Err("Search v5 doc block module prefix out of bounds".into());
+            }
+            string_arena.reserve(shared + suffix_len);
+            string_arena.extend_from_within(ps..ps + shared);
+        } else if shared != 0 {
+            return Err("Search v5 doc block first module has non-zero prefix".into());
+        }
+        string_arena.extend_from_slice(suffix);
+        let end = string_arena.len();
+        let _ = std::str::from_utf8(&string_arena[start..end])
+            .map_err(|_| "Invalid UTF-8 in search v5 doc module".to_string())?;
+        prev_mod_span = Some((start, end));
+        local_mods.push((mod_idx, start as u32, (end - start) as u32));
+    }
+
+    let count = r.read_varint_u32()? as usize;
+    if count != expected_count {
+        return Err("Search v5 doc block count mismatch".into());
+    }
+    let mut docs = Vec::with_capacity(count);
+    let mut module_spans = Vec::with_capacity(count);
+    let mut cur_local_mod: Option<usize> = None;
+    let mut cur_file_idx = NONE_IDX;
+    let mut prev_nid_span: Option<(usize, usize)> = None;
+    let mut prev_name_span: Option<(usize, usize)> = None;
+
+    for _ in 0..count {
+        let hdr = r.read_u8()?;
+        let flags = hdr & 0x3f;
+        if (hdr & 0x40) != 0 {
+            let lm = r.read_varint_u32()? as usize;
+            if lm >= local_mods.len() {
+                return Err("Search v5 doc local module index out of bounds".into());
+            }
+            cur_local_mod = Some(lm);
+        }
+        let lm = cur_local_mod.ok_or_else(|| "Search v5 doc missing initial module".to_string())?;
+        let (module_idx, moff, mlen) = local_mods[lm];
+
+        if (hdr & 0x80) != 0 {
+            let f_enc = r.read_varint_u32()?;
+            cur_file_idx = f_enc.wrapping_sub(1);
+            if cur_file_idx != NONE_IDX && (cur_file_idx as usize) >= file_count {
+                return Err("Search v5 doc file_idx out of bounds".into());
+            }
+        }
+
+        let nid_shared = r.read_varint_u32()? as usize;
+        let nid_suffix_len = r.read_varint_u32()? as usize;
+        let nid_suffix = r.read_slice(nid_suffix_len)?;
+        let nid_start = string_arena.len();
+        if let Some((ps, pe)) = prev_nid_span {
+            if nid_shared > pe - ps {
+                return Err("Search v5 doc node_id prefix out of bounds".into());
+            }
+            string_arena.reserve(nid_shared + nid_suffix_len);
+            string_arena.extend_from_within(ps..ps + nid_shared);
+        } else if nid_shared != 0 {
+            return Err("Search v5 doc first node_id has non-zero prefix".into());
+        }
+        string_arena.extend_from_slice(nid_suffix);
+        let nid_end = string_arena.len();
+        let _ = std::str::from_utf8(&string_arena[nid_start..nid_end])
+            .map_err(|_| "Invalid UTF-8 in search v5 doc node_id".to_string())?;
+        prev_nid_span = Some((nid_start, nid_end));
+
+        let name_shared = r.read_varint_u32()? as usize;
+        let name_suffix_len = r.read_varint_u32()? as usize;
+        let name_suffix = r.read_slice(name_suffix_len)?;
+        let name_start = string_arena.len();
+        if let Some((ps, pe)) = prev_name_span {
+            if name_shared > pe - ps {
+                return Err("Search v5 doc name prefix out of bounds".into());
+            }
+            string_arena.reserve(name_shared + name_suffix_len);
+            string_arena.extend_from_within(ps..ps + name_shared);
+        } else if name_shared != 0 {
+            return Err("Search v5 doc first name has non-zero prefix".into());
+        }
+        string_arena.extend_from_slice(name_suffix);
+        let name_end = string_arena.len();
+        let _ = std::str::from_utf8(&string_arena[name_start..name_end])
+            .map_err(|_| "Invalid UTF-8 in search v5 doc name".to_string())?;
+        prev_name_span = Some((name_start, name_end));
+
+        let kind_bits = r.read_varint_u32()?;
+        let scope_enc = r.read_varint_u32()?;
+        let scope_idx = scope_enc.wrapping_sub(1);
+        if scope_idx != NONE_IDX && (scope_idx as usize) >= scope_count {
+            return Err("Search v5 doc scope_idx out of bounds".into());
+        }
+
+        docs.push(BaseDocMeta {
+            node_id_off: nid_start as u32,
+            node_id_len: (nid_end - nid_start) as u32,
+            name_off: name_start as u32,
+            name_len: (name_end - name_start) as u32,
+            module_idx,
+            file_idx: cur_file_idx,
+            kind_bits,
+            scope_idx,
+            flags,
+        });
+        module_spans.push((moff, mlen));
+    }
+
+    if r.remaining() != 0 {
+        return Err("Trailing bytes in search v5 doc block".into());
+    }
+    Ok(DecodedDocBlock {
+        first_doc_id,
+        string_arena,
+        docs,
+        module_spans,
+    })
+}
+
 fn parse_doc_block(
     raw: &[u8],
     first_doc_id: u32,
@@ -3861,6 +4360,85 @@ fn parse_doc_block(
         string_arena,
         docs,
         module_spans,
+    })
+}
+
+fn parse_trigram_block_v5(
+    raw: &[u8],
+    bitset_word_len: usize,
+) -> Result<DecodedTrigramBlock, String> {
+    let mut r = ByteReader::new(raw);
+    let count = r.read_varint_u32()? as usize;
+    let mut entries = Vec::with_capacity(count.min(r.remaining() / 2));
+    let mut prev_trigram: Option<u32> = None;
+    let mut posting_cursor = 0u64;
+    let mut bitset_cursor = 0u64;
+    for _ in 0..count {
+        let delta = r.read_varint_u32()?;
+        let trigram = match prev_trigram {
+            Some(prev) => {
+                if delta == 0 {
+                    return Err("Search v5 trigram block not strictly ascending".into());
+                }
+                prev.checked_add(delta)
+                    .ok_or_else(|| "Search v5 trigram overflow".to_string())?
+            }
+            None => delta,
+        };
+        prev_trigram = Some(trigram);
+        let packed = r.read_varint_u64()?;
+        let is_bitset = (packed & 1) as u8;
+        let doc_count = u32::try_from(packed >> 1)
+            .map_err(|_| "Search v5 trigram doc count overflow".to_string())?;
+        if is_bitset != 0 {
+            let offset = bitset_cursor;
+            bitset_cursor = bitset_cursor
+                .checked_add(bitset_word_len as u64)
+                .ok_or_else(|| "Search v5 trigram bitset cursor overflow".to_string())?;
+            entries.push(TrigramEntry {
+                trigram,
+                count: doc_count,
+                is_bitset: 1,
+                offset,
+                byte_len: 0,
+            });
+        } else {
+            let byte_len = r.read_varint_u32()?;
+            let offset = posting_cursor;
+            posting_cursor = posting_cursor
+                .checked_add(u64::from(byte_len))
+                .ok_or_else(|| "Search v5 trigram posting cursor overflow".to_string())?;
+            entries.push(TrigramEntry {
+                trigram,
+                count: doc_count,
+                is_bitset: 0,
+                offset,
+                byte_len,
+            });
+        }
+    }
+    let posting_len = r.read_varint_u32()? as usize;
+    if posting_cursor != posting_len as u64 {
+        return Err("Search v5 trigram posting length mismatch".into());
+    }
+    let posting_bytes = r.read_slice(posting_len)?.to_vec();
+    let bitset_len = r.read_varint_u32()? as usize;
+    if bitset_cursor != bitset_len as u64 {
+        return Err("Search v5 trigram bitset length mismatch".into());
+    }
+    let bitset_bytes = r.read_slice(bitset_len.checked_mul(8).ok_or("bitset overflow")?)?;
+    let mut bitset_words = Vec::with_capacity(bitset_len);
+    for chunk in bitset_bytes.as_chunks::<8>().0 {
+        bitset_words.push(u64::from_le_bytes(*chunk));
+    }
+    if r.remaining() != 0 {
+        return Err("Trailing bytes in search v5 trigram block".into());
+    }
+    Ok(DecodedTrigramBlock {
+        entries,
+        posting_bytes,
+        bitset_words,
+        bitset_word_len,
     })
 }
 
@@ -4079,6 +4657,23 @@ impl<'a> ByteReader<'a> {
             shift += 7;
         }
         Err("Unterminated varint u32 in search segment".into())
+    }
+
+    fn read_varint_u64(&mut self) -> Result<u64, String> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        for step in 0..10 {
+            let b = self.read_u8()?;
+            if step == 9 && b > 0x01 {
+                return Err("Search segment varint u64 overflow".into());
+            }
+            value |= u64::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+        Err("Unterminated varint u64 in search segment".into())
     }
 
     fn read_string(&mut self) -> Result<String, String> {

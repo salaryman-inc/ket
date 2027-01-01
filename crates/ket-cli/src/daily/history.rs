@@ -340,6 +340,7 @@ pub(super) fn print(
         return Err(format!("Unknown patch or frontier {}", revision.unwrap()));
     }
     verified(ws)?;
+    let diag_opts = crate::cli_contract::diagnostic_options();
     if jsonl {
         crate::cli_contract::emit_jsonl_value(&serde_json::json!({
             "type": "summary",
@@ -347,13 +348,42 @@ pub(super) fn print(
             "entryCount": history.audit_entry_count,
             "genesisNodes": ws.genesis_graph.nodes.len(),
         }))?;
+        if !diag_opts.is_disabled() {
+            let (exp, diag) = crate::cli_contract::build_log_explanation_and_diagnostics(
+                history.audit_entry_count,
+                ws.genesis_graph.nodes.len(),
+                "standalone",
+                0.0,
+            );
+            if let Some(ref exp) = exp {
+                crate::cli_contract::emit_jsonl_explanation(exp)?;
+            }
+            if let Some(ref diag) = diag {
+                crate::cli_contract::emit_jsonl_diagnostics(diag)?;
+            }
+        }
         return Ok(());
     }
     if json {
-        println!(
-            "{}",
-            serde_json::json!({"entries":entries,"auditVerified":true,"genesisNodes":ws.genesis_graph.nodes.len()})
-        );
+        let mut doc = serde_json::json!({
+            "entries": entries,
+            "auditVerified": true,
+            "genesisNodes": ws.genesis_graph.nodes.len(),
+        });
+        if !diag_opts.is_disabled() {
+            let (exp, diag) = crate::cli_contract::build_log_explanation_and_diagnostics(
+                history.audit_entry_count,
+                ws.genesis_graph.nodes.len(),
+                "standalone",
+                0.0,
+            );
+            crate::cli_contract::attach_json_diagnostics_and_explanation(
+                &mut doc,
+                exp.as_ref(),
+                diag.as_ref(),
+            );
+        }
+        println!("{doc}");
         return Ok(());
     }
     if !quiet {
@@ -361,6 +391,20 @@ pub(super) fn print(
             "Audit verified: {} entries, SHA-512 chain and ML-DSA-87 signatures",
             history.audit_entry_count
         );
+    }
+    if !diag_opts.is_disabled() {
+        let (exp, diag) = crate::cli_contract::build_log_explanation_and_diagnostics(
+            history.audit_entry_count,
+            ws.genesis_graph.nodes.len(),
+            "standalone",
+            0.0,
+        );
+        if let Some(ref exp) = exp {
+            crate::cli_contract::emit_human_explanation(exp, false);
+        }
+        if let Some(ref diag) = diag {
+            crate::cli_contract::emit_human_diagnostics(diag);
+        }
     }
     Ok(())
 }
