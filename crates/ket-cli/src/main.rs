@@ -557,7 +557,7 @@ fn command_label(command: &Commands) -> &'static str {
             daily::Command::Log => "log",
             daily::Command::Show { .. } => "show",
             daily::Command::Resolve(_) => "resolve",
-            daily::Command::Revert { .. } => "revert",
+            daily::Command::Revert(_) => "revert",
             daily::Command::Checkout(_) => "checkout",
             daily::Command::Track { .. } => "track",
             daily::Command::Integrate(_) => "integrate",

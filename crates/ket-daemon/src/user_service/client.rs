@@ -13,7 +13,8 @@ use super::operations::{
     OP_LENS_LAND_SUBMIT_CHANGE_SET,
     OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
     OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
-    OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
+    OP_REVERT_PREPARE, OP_REVERT_PREVIEW, OP_REVERT_SUBMIT, OP_SUBSCRIPTION_SUBSCRIBE,
+    OP_SUPERPOSITION_INSPECT,
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
     OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
@@ -22,7 +23,8 @@ use super::operations::{
 use super::parity::{
     GoalPolicyRequest, GoalsQueryRequest, InventoryRequest, LensCloseRequest, LensInspectRequest,
     LensOpenRequest, LensRefreshAfterResolveRequest, LensSwitchGoalRequest, ProposalBundleRequest,
-    RangeDiffRequest, RevertPrepareRequest, RevertPrepareResponse, SuperpositionInspectRequest,
+    RangeDiffRequest, RevertPrepareRequest, RevertPrepareResponse, RevertPreviewIpcRequest,
+    RevertSubmitRequest, SuperpositionInspectRequest,
     WorkspaceCheckoutRequest, WorkspaceDepsRequest, WorkspaceLogRequest, WorkspacePlanStateRequest,
     WorkspaceRemotesRequest,
 };
@@ -1008,7 +1010,22 @@ impl UserServiceClient {
         )
     }
 
-    /// Prepare a verified unsigned inverse patch for client-signed `ket revert`.
+    /// Preview a frontier-pinned selective patch or whole-change-set revert (`ket revert --dry-run`).
+    pub fn preview_revert(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &RevertPreviewIpcRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<crate::RevertPreview> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode revert.preview: {e}")))?;
+        let val = self.dispatch_operation(store, signer, None, OP_REVERT_PREVIEW, payload, clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode revert.preview: {e}")))
+    }
+
+    /// Prepare a verified unsigned inverse patch or change set for client-signed `ket revert`.
     pub fn prepare_revert(
         &self,
         store: &CanonicalStoreIdentity,
@@ -1021,6 +1038,23 @@ impl UserServiceClient {
         let val = self.dispatch_operation(store, signer, None, OP_REVERT_PREPARE, payload, clock)?;
         serde_json::from_value(val)
             .map_err(|e| WorkspaceError::service_unavailable(format!("Decode revert.prepare: {e}")))
+    }
+
+    /// Submit a client-signed inverse change set or v1 inverse patch(es) (`ket revert` execution).
+    pub fn submit_revert(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        request_id: Option<String>,
+        req: &RevertSubmitRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<crate::RevertExecutionOutcome> {
+        let payload = serde_json::to_value(req)
+            .map_err(|e| WorkspaceError::general(format!("Encode revert.submit: {e}")))?;
+        let val =
+            self.dispatch_operation(store, signer, request_id, OP_REVERT_SUBMIT, payload, clock)?;
+        serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode revert.submit: {e}")))
     }
 
     /// Execute a proposal bundle operation (`ket proposal export|import|review-bundle|...`).

@@ -69,8 +69,8 @@ pub(super) enum Command {
     Show { revision: String },
     /// Compare competing variants and sign a resolution
     Resolve(Box<resolve::Args>),
-    /// Land a signed inverse without changing working files
-    Revert { patch: String },
+    /// Land a signed inverse change set or patch without changing working files
+    Revert(Box<RevertArgs>),
     /// Inspect a frontier or export it into a new directory
     Checkout(Box<CheckoutArgs>),
     /// Inspect, configure, and integrate tracks or manage proposals
@@ -89,6 +89,71 @@ pub(super) enum Command {
     Security(Box<SecurityArgs>),
     /// Excise a compromised actor and causally tainted changes
     Excise(Box<ExciseArgs>),
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub(crate) struct RevertArgs {
+    /// Patch ID(s) or a changeSetId (`cs1_...`) to revert
+    #[arg(value_name = "TARGET", required_unless_present = "change_set")]
+    pub(crate) targets: Vec<String>,
+    /// Revert all members of a specific change set (`cs1_...`)
+    #[arg(long, conflicts_with = "targets")]
+    pub(crate) change_set: Option<String>,
+    /// Preview affected nodes, siblings, dependents, overlaps, persistent invariants, and verification scope without mutating history
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+    /// Pin execution to an exact preview plan digest from `--dry-run` (rejects stale frontiers or changed scope)
+    #[arg(long, conflicts_with = "dry_run")]
+    pub(crate) plan: Option<String>,
+    /// Optional custom intent message for the signed inverse change set or patch
+    #[arg(short = 'm', long)]
+    pub(crate) message: Option<String>,
+    /// Destination landing track override (defaults to workspace default landing track)
+    #[arg(long)]
+    pub(crate) track: Option<String>,
+    /// Use a specific ML-DSA-87 signing key file for the reverting actor
+    #[arg(long)]
+    pub(crate) key_file: Option<PathBuf>,
+    /// Optional short-lived ML-DSA-87 certificate for the reverting actor
+    #[arg(long)]
+    pub(crate) cert_file: Option<PathBuf>,
+    /// Optional independent co-signer ML-DSA-87 key file (when track or policy requires independent approval)
+    #[arg(long)]
+    pub(crate) cosign_key_file: Option<PathBuf>,
+    /// Optional short-lived ML-DSA-87 certificate for the independent co-signer
+    #[arg(long)]
+    pub(crate) cosign_cert_file: Option<PathBuf>,
+}
+
+pub(crate) fn parse_revert_selection(
+    args: &RevertArgs,
+) -> Result<ket_daemon::RevertSelection, String> {
+    if let Some(ref cs) = args.change_set {
+        let trimmed = cs.trim();
+        if trimmed.is_empty() {
+            return Err("--change-set must not be empty".into());
+        }
+        return Ok(ket_daemon::RevertSelection::ChangeSet {
+            change_set_id: trimmed.to_owned(),
+        });
+    }
+    if args.targets.is_empty() {
+        return Err("Provide at least one patch ID or --change-set <changeSetId>".into());
+    }
+    if args.targets.len() == 1 && args.targets[0].trim().starts_with("cs1_") {
+        return Ok(ket_daemon::RevertSelection::ChangeSet {
+            change_set_id: args.targets[0].trim().to_owned(),
+        });
+    }
+    if args.targets.iter().any(|t| t.trim().starts_with("cs1_")) {
+        return Err(
+            "Cannot mix a changeSetId with individual patch IDs; use --change-set <changeSetId> or explicit patch IDs"
+                .into(),
+        );
+    }
+    Ok(ket_daemon::RevertSelection::Patches {
+        patch_ids: args.targets.iter().map(|t| t.trim().to_owned()).collect(),
+    })
 }
 
 #[derive(Debug, Default, clap::Args)]
@@ -532,6 +597,7 @@ pub(crate) fn call_signed_tool(
 
 fn extract_command_creds(command: &Command) -> (Option<&Path>, Option<&Path>) {
     match command {
+        Command::Revert(args) => (args.key_file.as_deref(), args.cert_file.as_deref()),
         Command::Security(args) => (args.key_file.as_deref(), args.cert_file.as_deref()),
         Command::Excise(args) => (args.key_file.as_deref(), args.cert_file.as_deref()),
         Command::Integrate(args) => (args.key_file.as_deref(), args.cert_file.as_deref()),
@@ -726,7 +792,7 @@ pub(super) fn run(command: Command) -> Result<(), String> {
             args.plugin_root.as_deref(),
             args.offline,
         ),
-        Command::Revert { patch } => history::revert(&mut ws, &patch),
+        Command::Revert(args) => history::revert(&mut ws, &lens_dir, manifest.as_ref(), &args),
         Command::Resolve(_) => unreachable!(),
         Command::Track { action } => {
             track::run(&mut ws, action.map_or(track::Action::List, |a| *a))

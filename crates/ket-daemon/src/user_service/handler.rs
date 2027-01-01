@@ -23,7 +23,8 @@ use super::operations::{
     LandChangeSetOutcomeResponse, LandChangeSetSubmitRequest, OP_LENS_LAND_SUBMIT_CHANGE_SET,
     OP_LENS_REFRESH_AFTER_RESOLVE, OP_LENS_SPAWN, OP_LENS_SWITCH_GOAL, OP_LENS_SYNC_WORKTREE,
     OP_MCP_RPC, OP_MCP_TOOL_CALL, OP_PROPOSAL_BUNDLE, OP_RANGE_DIFF, OP_REMOTE_SYNC,
-    OP_REVERT_PREPARE, OP_SUBSCRIPTION_SUBSCRIBE, OP_SUPERPOSITION_INSPECT,
+    OP_REVERT_PREPARE, OP_REVERT_PREVIEW, OP_REVERT_SUBMIT, OP_SUBSCRIPTION_SUBSCRIBE,
+    OP_SUPERPOSITION_INSPECT,
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
     OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
@@ -34,10 +35,12 @@ use super::parity::{
     execute_lens_close, execute_lens_inspect, execute_lens_list, execute_lens_open,
     execute_lens_refresh_after_resolve, execute_lens_switch_goal, execute_log, execute_metrics,
     execute_plan_state, execute_proposal_bundle, execute_range_diff, execute_remotes,
-    execute_revert_prepare, execute_superposition_inspect, GoalPolicyRequest, GoalsQueryRequest,
+    execute_revert_prepare, execute_revert_preview, execute_revert_submit,
+    execute_superposition_inspect, GoalPolicyRequest, GoalsQueryRequest,
     InventoryRequest, LensCloseRequest, LensInspectRequest, LensOpenRequest,
     LensRefreshAfterResolveRequest, LensSwitchGoalRequest, ProposalBundleRequest,
-    RangeDiffRequest, RevertPrepareRequest, SuperpositionInspectRequest, WorkspaceCheckoutRequest,
+    RangeDiffRequest, RevertPrepareRequest, RevertPreviewIpcRequest, RevertSubmitRequest,
+    SuperpositionInspectRequest, WorkspaceCheckoutRequest,
     WorkspaceDepsRequest, WorkspaceLogRequest, WorkspacePlanStateRequest, WorkspaceRemotesRequest,
 };
 use crate::server::{
@@ -1745,6 +1748,16 @@ impl UserServiceHandler {
                 let val = execute_lens_refresh_after_resolve(ws, &req)?;
                 Ok((val, None, None))
             }
+            OP_REVERT_PREVIEW => {
+                let req: RevertPreviewIpcRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.revert.preview request: {e}"
+                        ))
+                    })?;
+                let val = execute_revert_preview(ws, &ctx.verified_caller, &req)?;
+                Ok((val, None, None))
+            }
             OP_REVERT_PREPARE => {
                 let req: RevertPrepareRequest =
                     serde_json::from_value(request.payload.clone()).map_err(|e| {
@@ -1754,6 +1767,36 @@ impl UserServiceHandler {
                     })?;
                 let val = execute_revert_prepare(ws, &ctx.verified_caller, &req)?;
                 Ok((val, None, None))
+            }
+            OP_REVERT_SUBMIT => {
+                let req: RevertSubmitRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.revert.submit request: {e}"
+                        ))
+                    })?;
+                let outcome = execute_revert_submit(ws, &ctx.verified_caller, &req)?;
+                let receipt_status = MutationReceiptStatus::Committed {
+                    patch_id: outcome.inverse_patch_ids.first().cloned(),
+                    frontier: outcome.frontier.clone(),
+                    log_index: None,
+                    patch_digest_sha512: outcome.inverse_change_set_id.clone(),
+                };
+                let val = serde_json::to_value(&outcome).map_err(|e| {
+                    WorkspaceError::general(format!("Encode revert submit outcome: {e}"))
+                })?;
+                let event = json!({
+                    "operation": OP_REVERT_SUBMIT,
+                    "eventKind": "frontier.advanced",
+                    "frontier": outcome.frontier,
+                    "changeSetId": outcome.inverse_change_set_id,
+                    "memberPatchIds": outcome.inverse_patch_ids,
+                    "revertedPatchIds": outcome.reverted_patch_ids,
+                    "requestId": request.request_id,
+                    "actorId": verified_actor,
+                    "affectedTracks": vec![req.target_track],
+                });
+                Ok((val, Some(receipt_status), Some(event)))
             }
             OP_PROPOSAL_BUNDLE => {
                 let req: ProposalBundleRequest =
@@ -2414,6 +2457,33 @@ fn preflight_mutating_request_scope(
                     req.signed_change_set.envelope.header.author,
                     ctx.verified_caller.actor_id()
                 )));
+            }
+            Ok(())
+        }
+        OP_REVERT_SUBMIT => {
+            let req: RevertSubmitRequest =
+                serde_json::from_value(request.payload.clone()).map_err(|e| {
+                    WorkspaceError::invalid_invocation(format!(
+                        "Invalid workspace.revert.submit request: {e}"
+                    ))
+                })?;
+            if let Some(ref signed) = req.signed_change_set {
+                if signed.envelope.header.author != ctx.verified_caller.actor_id() {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Inverse change set author '{}' does not match authenticated caller '{}'",
+                        signed.envelope.header.author,
+                        ctx.verified_caller.actor_id()
+                    )));
+                }
+            }
+            for patch in &req.signed_v1_patches {
+                if patch.author != ctx.verified_caller.actor_id() {
+                    return Err(WorkspaceError::permission_denied(format!(
+                        "Inverse patch author '{}' does not match authenticated caller '{}'",
+                        patch.author,
+                        ctx.verified_caller.actor_id()
+                    )));
+                }
             }
             Ok(())
         }

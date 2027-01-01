@@ -603,9 +603,6 @@ impl KetWorkspaceServer {
                     ChangeSetError::new(ChangeSetErrorCode::PolicyViolation, e)
                 })?;
             }
-            self.check_pending_authorization(&patch).map_err(|e| {
-                ChangeSetError::new(ChangeSetErrorCode::PolicyViolation, e)
-            })?;
             for op in &patch.mutates {
                 if let GraphOp::ResolveSuperposition {
                     node_id,
@@ -1860,6 +1857,18 @@ impl KetWorkspaceServer {
             2,
         )?;
         Ok(act)
+    }
+
+    pub(super) fn check_committed_idempotency_public(
+        &self,
+        signed: &SignedChangeSet,
+        options: &ChangeSetPublicationOptions<'_>,
+    ) -> Result<Option<PublishedChangeSetReport>, ChangeSetError> {
+        self.check_committed_idempotency(
+            signed,
+            &options.verify,
+            Some(&self.change_set_verification_cache),
+        )
     }
 
     fn check_committed_idempotency(
