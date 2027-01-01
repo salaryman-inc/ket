@@ -243,11 +243,61 @@ pub(crate) fn build_and_persist_genesis_streaming_strict(
         file_backed_graph,
         max_workers,
         |on_node| {
-            crate::object_pack::stream_nodes_from_kpack_sequential(
+            crate::object_pack::stream_kpack_blocks_wave_parallel(
                 pack_path,
                 pack_id,
+                max_workers,
                 cancel,
-                on_node,
+                |nodes| {
+                    let mut candidates = Vec::new();
+                    for node in nodes {
+                        let plugin_candidate = !node.kind.is_secret()
+                            && !node.is_opaque_scope()
+                            && registry.may_discover_plugin_tests(&node.language);
+                        let is_candidate = if plugin_candidate {
+                            true
+                        } else if node.file_path.is_none() {
+                            false
+                        } else if node.kind == ket_core::NodeKind::Asset {
+                            node.file_path.as_deref().is_some_and(|p| {
+                                Path::new(p)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|ext| {
+                                        ext.eq_ignore_ascii_case("ts")
+                                            || ext.eq_ignore_ascii_case("tsx")
+                                            || ext.eq_ignore_ascii_case("js")
+                                            || ext.eq_ignore_ascii_case("jsx")
+                                            || ext.eq_ignore_ascii_case("mjs")
+                                            || ext.eq_ignore_ascii_case("cjs")
+                                            || ext.eq_ignore_ascii_case("py")
+                                    })
+                            })
+                        } else {
+                            node.language == "rs"
+                                && match node.kind {
+                                    ket_core::NodeKind::Function => {
+                                        node.leading_trivia
+                                            .as_deref()
+                                            .is_some_and(ket_lang::rust_lang::has_test_attribute)
+                                            || node.body.contains("#[test]")
+                                    }
+                                    ket_core::NodeKind::Statement => node.body.contains("#[test]"),
+                                    _ => false,
+                                }
+                        };
+                        if is_candidate {
+                            candidates.push(node.clone());
+                        }
+                    }
+                    Ok(candidates)
+                },
+                |candidates| {
+                    for node in candidates {
+                        on_node(node)?;
+                    }
+                    Ok(())
+                },
             )
         },
     );

@@ -1054,39 +1054,174 @@ impl LanguageRegistry {
         let mut nodes_streamed = 0usize;
         let mut edges_resolved = 0usize;
 
-        for (lang_id, adapter, paths) in &loaded_adapters {
-            check_cancel(&format!("language {lang_id}"))?;
-            let t_lang = std::time::Instant::now();
-            let mut lang_nodes = 0usize;
-            let stats = adapter.ingest_files_streaming_with_budget(
-                root_dir,
-                paths.as_slice(),
-                skip_prefilter,
-                budget,
-                &gate,
-                cancel,
-                &mut |node| {
-                    if let Some(ref fp) = node.file_path {
-                        represented_files.insert(fp.as_str().to_owned());
-                    }
-                    lang_nodes += 1;
-                    nodes_streamed += 1;
-                    on_node(node)
-                },
-            );
-            let _ = adapter.retire_idle_worker();
-            let stats = stats?;
-            ket_core::startup_profile_span(
-                &format!("ingest.worker.{lang_id}"),
-                t_lang,
-                &format!("files={} nodes={lang_nodes}", stats.files_ingested),
-            );
-            if stats.files_ingested > 0 || !skip_prefilter {
-                languages_detected.push(lang_id.clone());
+        let max_lang_conc = budget
+            .max_concurrent_languages
+            .max(1)
+            .min(loaded_adapters.len().max(1));
+
+        if max_lang_conc == 1 || loaded_adapters.len() <= 1 {
+            for (lang_id, adapter, paths) in &loaded_adapters {
+                check_cancel(&format!("language {lang_id}"))?;
+                let t_lang = std::time::Instant::now();
+                let mut lang_nodes = 0usize;
+                let stats = adapter.ingest_files_streaming_with_budget(
+                    root_dir,
+                    paths.as_slice(),
+                    skip_prefilter,
+                    budget,
+                    &gate,
+                    cancel,
+                    &mut |node| {
+                        if let Some(ref fp) = node.file_path {
+                            represented_files.insert(fp.as_str().to_owned());
+                        }
+                        lang_nodes += 1;
+                        nodes_streamed += 1;
+                        on_node(node)
+                    },
+                );
+                let _ = adapter.retire_idle_worker();
+                let stats = stats?;
+                ket_core::startup_profile_span(
+                    &format!("ingest.worker.{lang_id}"),
+                    t_lang,
+                    &format!("files={} nodes={lang_nodes}", stats.files_ingested),
+                );
+                if stats.files_ingested > 0 || !skip_prefilter {
+                    languages_detected.push(lang_id.clone());
+                }
+                files_ingested += stats.files_ingested;
+                assets_ingested += stats.assets_ingested;
+                edges_resolved += stats.edges_resolved;
             }
-            files_ingested += stats.files_ingested;
-            assets_ingested += stats.assets_ingested;
-            edges_resolved += stats.edges_resolved;
+        } else {
+            let next_lang_idx = std::sync::atomic::AtomicUsize::new(0);
+            let (batch_tx, batch_rx) = std::sync::mpsc::sync_channel::<Vec<SemanticNode>>(4);
+            let adapters_ref = &loaded_adapters;
+            let gate_ref = &gate;
+            let next_ref = &next_lang_idx;
+            let mut per_lang_stats: Vec<Option<LanguageIngestStreamStats>> =
+                vec![None; loaded_adapters.len()];
+
+            let stream_res: Result<Vec<(usize, LanguageIngestStreamStats)>, String> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(max_lang_conc);
+                    for _ in 0..max_lang_conc {
+                        let tx = batch_tx.clone();
+                        handles.push(scope.spawn(move || {
+                            let mut finished = Vec::new();
+                            loop {
+                                if cancel.is_some_and(|c| {
+                                    c.load(std::sync::atomic::Ordering::Relaxed)
+                                }) {
+                                    return Err("Ingestion cancelled during language dispatch".into());
+                                }
+                                let idx =
+                                    next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= adapters_ref.len() {
+                                    break;
+                                }
+                                let (lang_id, adapter, paths) = &adapters_ref[idx];
+                                let t_lang = std::time::Instant::now();
+                                let mut lang_nodes = 0usize;
+                                let mut batch = Vec::with_capacity(64);
+                                let stats = adapter.ingest_files_streaming_with_budget(
+                                    root_dir,
+                                    paths.as_slice(),
+                                    skip_prefilter,
+                                    budget,
+                                    gate_ref,
+                                    cancel,
+                                    &mut |node| {
+                                        lang_nodes += 1;
+                                        batch.push(node);
+                                        if batch.len() >= 64 {
+                                            let send_batch = std::mem::replace(
+                                                &mut batch,
+                                                Vec::with_capacity(64),
+                                            );
+                                            tx.send(send_batch).map_err(|_| {
+                                                "Streaming ingestion consumer stopped".to_string()
+                                            })?;
+                                        }
+                                        Ok(())
+                                    },
+                                );
+                                let _ = adapter.retire_idle_worker();
+                                let stats = stats?;
+                                if !batch.is_empty() {
+                                    tx.send(batch).map_err(|_| {
+                                        "Streaming ingestion consumer stopped".to_string()
+                                    })?;
+                                }
+                                ket_core::startup_profile_span(
+                                    &format!("ingest.worker.{lang_id}"),
+                                    t_lang,
+                                    &format!("files={} nodes={lang_nodes}", stats.files_ingested),
+                                );
+                                finished.push((idx, stats));
+                            }
+                            Ok::<_, String>(finished)
+                        }));
+                    }
+                    drop(batch_tx);
+
+                    let mut consumer_err: Option<String> = None;
+                    for batch in batch_rx {
+                        if consumer_err.is_some() {
+                            continue;
+                        }
+                        for node in batch {
+                            if let Some(ref fp) = node.file_path {
+                                represented_files.insert(fp.as_str().to_owned());
+                            }
+                            nodes_streamed += 1;
+                            if let Err(e) = on_node(node) {
+                                consumer_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+
+                    let mut all_stats = Vec::with_capacity(adapters_ref.len());
+                    let mut worker_err: Option<String> = None;
+                    for h in handles {
+                        match h.join() {
+                            Ok(Ok(part)) => all_stats.extend(part),
+                            Ok(Err(e)) => {
+                                if worker_err.is_none() {
+                                    worker_err = Some(e);
+                                }
+                            }
+                            Err(_) => {
+                                if worker_err.is_none() {
+                                    worker_err =
+                                        Some("Streaming language worker thread panicked".into());
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = consumer_err {
+                        return Err(e);
+                    }
+                    if let Some(e) = worker_err {
+                        return Err(e);
+                    }
+                    Ok(all_stats)
+                });
+            for (idx, stats) in stream_res? {
+                per_lang_stats[idx] = Some(stats);
+            }
+            for ((lang_id, _, _), stats_opt) in loaded_adapters.iter().zip(per_lang_stats) {
+                if let Some(stats) = stats_opt {
+                    if stats.files_ingested > 0 || !skip_prefilter {
+                        languages_detected.push(lang_id.clone());
+                    }
+                    files_ingested += stats.files_ingested;
+                    assets_ingested += stats.assets_ingested;
+                    edges_resolved += stats.edges_resolved;
+                }
+            }
         }
 
         check_cancel("non-language assets")?;

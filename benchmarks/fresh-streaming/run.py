@@ -172,7 +172,7 @@ def check_disk_capacity(path: Path, min_free_gib: float = 4.0) -> float:
     return round(free_gib, 2)
 
 
-def copy_ket_repo(repo_root: Path, dest: Path) -> dict:
+def copy_ket_repo(repo_root: Path, dest: Path, hardlink: bool = False) -> dict:
     ignore_dirs = {".git", ".ket", ".ket-lens", "target", "node_modules", ".pytest_cache"}
     files_copied = 0
     total_bytes = 0
@@ -186,7 +186,13 @@ def copy_ket_repo(repo_root: Path, dest: Path) -> dict:
             if src.is_symlink():
                 continue
             dst = target_dir / fname
-            shutil.copy2(src, dst)
+            if hardlink:
+                try:
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copy2(src, dst)
+            else:
+                shutil.copy2(src, dst)
             files_copied += 1
             total_bytes += src.stat().st_size
     return {
@@ -522,6 +528,20 @@ def run_standalone_ingest(binary: Path, workspace_dir: Path, extra_env: dict) ->
             proc.wait(timeout=10)
 
 
+def aggregate_samples(runs: list[dict], numeric_keys: tuple[str, ...]) -> dict:
+    if len(runs) == 1:
+        return runs[0]
+    base = dict(runs[-1])
+    base["sample_count"] = len(runs)
+    for key in numeric_keys:
+        vals = [r[key] for r in runs if key in r and isinstance(r[key], (int, float))]
+        if vals:
+            base[key] = round(statistics.median(vals), 3)
+            base[f"{key}_min"] = round(min(vals), 3)
+            base[f"{key}_max"] = round(max(vals), 3)
+    return base
+
+
 def main():
     parser = argparse.ArgumentParser(description="Benchmark #382 streaming fresh ingestion")
     parser.add_argument("--before-bin", type=Path, required=True)
@@ -535,6 +555,9 @@ def main():
     parser.add_argument("--query", type=str, default=None)
     parser.add_argument("--modules", type=int, default=1200)
     parser.add_argument("--idle-secs", type=float, default=15.0)
+    parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--hardlink-copy", action="store_true")
+    parser.add_argument("--skip-ingest", action="store_true")
     parser.add_argument("--profiles", nargs="+", default=["8gib", "16gib", "32gib"])
     parser.add_argument("--scratch-dir", type=Path, default=Path("/var/tmp/ket382-bench"))
     parser.add_argument("--keep-scratch", action="store_true")
@@ -547,35 +570,68 @@ def main():
     corpus_dir = run_dir / "corpus"
     corpus_dir.mkdir(parents=True, exist_ok=True)
 
+    serve_keys = (
+        "first_search_ms",
+        "warm_search_p50_ms",
+        "files_per_sec",
+        "nodes_per_sec",
+        "peak_tree_rss_mib",
+        "peak_tree_pss_mib",
+        "idle_rss_mib",
+        "idle_pss_mib",
+        "final_ket_mib",
+        "peak_temp_mib",
+        "peak_temp_ratio",
+        "disk_overshoot_mib",
+    )
+    ingest_keys = ("elapsed_ms", "nodes_per_sec", "peak_tree_rss_mib", "peak_tree_pss_mib")
+
     try:
         if args.corpus == "ket-repo":
-            corpus_info = copy_ket_repo(repo_root, corpus_dir)
+            corpus_info = copy_ket_repo(repo_root, corpus_dir, hardlink=args.hardlink_copy)
         elif args.corpus == "synthetic-skewed":
             corpus_info = generate_synthetic_skewed_corpus(corpus_dir, args.modules)
         else:
             if not args.fixture_dir or not args.fixture_dir.is_dir():
                 raise RuntimeError("--fixture-dir is required for --corpus custom")
-            corpus_info = copy_ket_repo(args.fixture_dir, corpus_dir)
+            corpus_info = copy_ket_repo(args.fixture_dir, corpus_dir, hardlink=args.hardlink_copy)
             corpus_info["name"] = args.fixture_dir.name
         if args.query:
             corpus_info["query"] = args.query
+
+        before_serve_runs = [
+            run_fresh_serve(
+                args.before_bin,
+                corpus_dir,
+                corpus_info["query"],
+                args.idle_secs if s == args.samples - 1 else 0.2,
+                {},
+                corpus_info["files"],
+            )
+            for s in range(args.samples)
+        ]
+        before_serve = aggregate_samples(before_serve_runs, serve_keys)
+        before_serve["idle_rss_mib"] = before_serve_runs[-1]["idle_rss_mib"]
+        before_serve["idle_pss_mib"] = before_serve_runs[-1]["idle_pss_mib"]
+
+        before_ingest = None
+        if not args.skip_ingest:
+            before_ingest_runs = [
+                run_standalone_ingest(args.before_bin, corpus_dir, {})
+                for _ in range(args.samples)
+            ]
+            before_ingest = aggregate_samples(before_ingest_runs, ingest_keys)
 
         results = {
             "host": {
                 "platform": platform.platform(),
                 "cpu_count": os.cpu_count(),
                 "free_disk_gib_before": free_gib,
+                "samples": args.samples,
             },
             "corpus": corpus_info,
-            "before_serve": run_fresh_serve(
-                args.before_bin,
-                corpus_dir,
-                corpus_info["query"],
-                args.idle_secs,
-                {},
-                corpus_info["files"],
-            ),
-            "before_ingest": run_standalone_ingest(args.before_bin, corpus_dir, {}),
+            "before_serve": before_serve,
+            "before_ingest": before_ingest,
             "after_serve_by_profile": {},
             "after_ingest_by_profile": {},
         }
@@ -585,14 +641,20 @@ def main():
                 "KET_INGEST_BUDGET_PROFILE": prof,
                 "KET_INGEST_SPOOL_THRESHOLD": "1",
             }
-            serve_res = run_fresh_serve(
-                args.after_bin,
-                corpus_dir,
-                corpus_info["query"],
-                args.idle_secs,
-                env,
-                corpus_info["files"],
-            )
+            serve_runs = [
+                run_fresh_serve(
+                    args.after_bin,
+                    corpus_dir,
+                    corpus_info["query"],
+                    args.idle_secs if s == args.samples - 1 else 0.2,
+                    env,
+                    corpus_info["files"],
+                )
+                for s in range(args.samples)
+            ]
+            serve_res = aggregate_samples(serve_runs, serve_keys)
+            serve_res["idle_rss_mib"] = serve_runs[-1]["idle_rss_mib"]
+            serve_res["idle_pss_mib"] = serve_runs[-1]["idle_pss_mib"]
             ceiling = HOST_PROFILE_CEILINGS_MIB.get(prof, 3072.0)
             serve_res["ceiling_mib"] = ceiling
             serve_res["within_peak_ceiling"] = serve_res["peak_tree_rss_mib"] <= ceiling
@@ -602,9 +664,14 @@ def main():
                 serve_res["merkle_root"] == results["before_serve"]["merkle_root"]
             )
             results["after_serve_by_profile"][prof] = serve_res
-            results["after_ingest_by_profile"][prof] = run_standalone_ingest(
-                args.after_bin, corpus_dir, env
-            )
+            if not args.skip_ingest:
+                ingest_runs = [
+                    run_standalone_ingest(args.after_bin, corpus_dir, env)
+                    for _ in range(args.samples)
+                ]
+                results["after_ingest_by_profile"][prof] = aggregate_samples(
+                    ingest_runs, ingest_keys
+                )
 
         encoded = json.dumps(results, indent=2)
         if args.output_json:

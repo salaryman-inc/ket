@@ -2428,6 +2428,7 @@ impl ContentObjectStore {
         &self,
         spool: &mut ket_lang::StagedNodeSpool,
         links: &ket_lang::StagedCrossFileLinks,
+        max_workers: usize,
         cancel: Option<&AtomicBool>,
     ) -> Result<StreamedGenesisPackStage, String> {
         let t_pack = std::time::Instant::now();
@@ -2435,6 +2436,7 @@ impl ContentObjectStore {
             &self.packs_dir,
             spool,
             links,
+            max_workers,
             cancel,
         )?;
         ket_core::startup_profile_span(

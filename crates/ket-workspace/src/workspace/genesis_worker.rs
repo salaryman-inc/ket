@@ -546,6 +546,7 @@ pub(crate) fn publish_streaming_genesis_locked(
         let pack_stage = match object_store.stage_genesis_from_spool_locked(
             &mut staged_ingest.spool,
             &staged_ingest.links,
+            budget.max_workers,
             cancel,
         ) {
             Ok(stage) => stage,

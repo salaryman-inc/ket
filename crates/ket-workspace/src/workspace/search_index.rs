@@ -176,12 +176,16 @@ fn extract_node_trigrams(
     scratch.dedup();
 }
 
-/// Zero-copy fast path for `render_safe_node_code` that borrows `&node.body` when the node is
-/// public and span projection leaves the source bytes unchanged.
-pub(crate) fn render_safe_node_code_cow<'a>(
+/// Zero-copy fast path for `render_safe_node_code` using an O(1) caller-supplied name map
+/// before falling back to `graph`, avoiding file-backed `.kgraph` lookups on span-indexed nodes.
+fn render_safe_node_code_cow_with_names<'a, F>(
     node: &'a SemanticNode,
+    lookup_name: F,
     graph: &SemanticGraph,
-) -> Result<Cow<'a, str>, String> {
+) -> Result<Cow<'a, str>, String>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
     if node.is_opaque_scope() || node.is_body_only() || node.kind.is_secret() {
         return render_safe_node_code(node, graph).map(Cow::Owned);
     }
@@ -235,7 +239,9 @@ pub(crate) fn render_safe_node_code_cow<'a>(
             let target_name = match &span.target {
                 SymbolRefTarget::SelfDecl => node.name.as_str(),
                 SymbolRefTarget::Node { node_id } => {
-                    if graph.is_file_backed() {
+                    if let Some(fast) = lookup_name(node_id) {
+                        fast
+                    } else if graph.is_file_backed() {
                         target_name_owned = graph.try_get_node_name(node_id)?.ok_or_else(|| {
                             format!("Dangling symbol reference {node_id} during projection")
                         })?;
@@ -275,6 +281,15 @@ pub(crate) fn render_safe_node_code_cow<'a>(
         return Ok(Cow::Borrowed(node.body.as_str()));
     }
     ket_core::render_node_body(node, graph).map(Cow::Owned)
+}
+
+/// Zero-copy fast path for `render_safe_node_code` that borrows `&node.body` when the node is
+/// public and span projection leaves the source bytes unchanged.
+pub(crate) fn render_safe_node_code_cow<'a>(
+    node: &'a SemanticNode,
+    graph: &SemanticGraph,
+) -> Result<Cow<'a, str>, String> {
+    render_safe_node_code_cow_with_names(node, |_| None, graph)
 }
 
 const fn node_kind_bit(kind: &NodeKind) -> u32 {
@@ -4003,6 +4018,12 @@ impl SearchIndexCache {
             effective_file: Option<String>,
         }
 
+        struct BlockSearchOut {
+            docs: Vec<(u32, StreamDocInfo)>,
+            part_pairs: [Vec<(u32, u32)>; NUM_PARTITIONS],
+            total_pairs: usize,
+        }
+
         let Some(ref dir) = self.persist_dir else {
             return Ok(());
         };
@@ -4031,69 +4052,101 @@ impl SearchIndexCache {
             .collect();
         let spill_budget = budget.search_spill_buffer_bytes.max(256 * 1024);
         let mut buffered_bytes: usize = 0;
-        let mut tg_scratch: Vec<u32> = Vec::with_capacity(512);
 
-        crate::object_pack::stream_nodes_from_kpack_sequential(
+        let id_to_doc_ref = &id_to_doc;
+        crate::object_pack::stream_kpack_blocks_wave_parallel(
             pack_path,
             pack_id,
+            budget.max_workers,
             cancel,
-            |node| {
-                let Some(&doc_id) = id_to_doc.get(node.id.as_str()) else {
-                    return Ok(());
-                };
-                let mut flags = 0u8;
-                let mut scope_id = None;
-                let mut body_only_sig_refs = Vec::new();
-                if node.is_opaque_scope() {
-                    flags |= FLAG_OPAQUE_SCOPE;
-                    scope_id = node.confidentiality_scope().map(str::to_owned);
-                } else if node.is_body_only() {
-                    flags |= FLAG_BODY_ONLY;
-                    body_only_sig_refs =
-                        extract_contract_refs(&node.contract, node.is_span_indexed());
-                } else if node.kind.is_secret() {
-                    flags |= FLAG_SECRET;
-                    if let Some(ref meta) = node.secret_metadata {
-                        flags |= FLAG_HAS_SECRET_META_SCOPE;
-                        scope_id = Some(meta.scope_id.clone());
+            |nodes| {
+                let mut local_docs = Vec::with_capacity(nodes.len());
+                let mut local_parts: [Vec<(u32, u32)>; NUM_PARTITIONS] =
+                    std::array::from_fn(|_| Vec::new());
+                let mut tg_scratch: Vec<u32> = Vec::with_capacity(512);
+                let mut total_pairs = 0usize;
+
+                for node in nodes {
+                    let Some(&doc_id) = id_to_doc_ref.get(node.id.as_str()) else {
+                        continue;
+                    };
+                    let mut flags = 0u8;
+                    let mut scope_id = None;
+                    let mut body_only_sig_refs = Vec::new();
+                    if node.is_opaque_scope() {
+                        flags |= FLAG_OPAQUE_SCOPE;
+                        scope_id = node.confidentiality_scope().map(str::to_owned);
+                    } else if node.is_body_only() {
+                        flags |= FLAG_BODY_ONLY;
+                        body_only_sig_refs =
+                            extract_contract_refs(&node.contract, node.is_span_indexed());
+                    } else if node.kind.is_secret() {
+                        flags |= FLAG_SECRET;
+                        if let Some(ref meta) = node.secret_metadata {
+                            flags |= FLAG_HAS_SECRET_META_SCOPE;
+                            scope_id = Some(meta.scope_id.clone());
+                        }
+                    }
+                    let kind_bits = compute_kind_bits(node);
+                    let effective_file =
+                        ket_core::effective_file_path_for_node_cow(node).map(Cow::into_owned);
+
+                    if let Ok(rendered) = render_safe_node_code_cow_with_names(
+                        node,
+                        |nid| id_to_doc_ref.get(nid).map(|&d| doc_order[d as usize].1.as_str()),
+                        file_backed_graph,
+                    ) {
+                        if !node.is_opaque_scope()
+                            && !node.is_body_only()
+                            && !node.kind.is_secret()
+                            && rendered.as_ref() == node.body.as_str()
+                        {
+                            flags |= FLAG_RENDER_MATCHES_BODY;
+                        }
+                        extract_node_trigrams(
+                            &node.module,
+                            &node.name,
+                            &node.contract.signature,
+                            rendered.as_ref(),
+                            &mut tg_scratch,
+                        );
+                        for &tg in &tg_scratch {
+                            let p = trigram_partition(tg);
+                            local_parts[p].push((tg, doc_id));
+                        }
+                        total_pairs += tg_scratch.len();
+                    } else {
+                        flags |= FLAG_HAS_RENDER_ERROR;
+                    }
+
+                    local_docs.push((
+                        doc_id,
+                        StreamDocInfo {
+                            kind_bits,
+                            scope_id,
+                            flags,
+                            body_only_sig_refs,
+                            effective_file,
+                        },
+                    ));
+                }
+                Ok(BlockSearchOut {
+                    docs: local_docs,
+                    part_pairs: local_parts,
+                    total_pairs,
+                })
+            },
+            |block_out| {
+                for (doc_id, info) in block_out.docs {
+                    raw_docs[doc_id as usize] = info;
+                }
+                for (p, mut pairs) in block_out.part_pairs.into_iter().enumerate() {
+                    if !pairs.is_empty() {
+                        partitions[p].pairs.append(&mut pairs);
                     }
                 }
-                let kind_bits = compute_kind_bits(&node);
-                let effective_file =
-                    ket_core::effective_file_path_for_node_cow(&node).map(Cow::into_owned);
-
-                if let Ok(rendered) = render_safe_node_code_cow(&node, file_backed_graph) {
-                    if !node.is_opaque_scope()
-                        && !node.is_body_only()
-                        && !node.kind.is_secret()
-                        && rendered.as_ref() == node.body.as_str()
-                    {
-                        flags |= FLAG_RENDER_MATCHES_BODY;
-                    }
-                    extract_node_trigrams(
-                        &node.module,
-                        &node.name,
-                        &node.contract.signature,
-                        rendered.as_ref(),
-                        &mut tg_scratch,
-                    );
-                    for &tg in &tg_scratch {
-                        let p = trigram_partition(tg);
-                        partitions[p].pairs.push((tg, doc_id));
-                    }
-                    buffered_bytes = buffered_bytes
-                        .saturating_add(tg_scratch.len() * std::mem::size_of::<(u32, u32)>());
-                } else {
-                    flags |= FLAG_HAS_RENDER_ERROR;
-                }
-
-                raw_docs[doc_id as usize] = StreamDocInfo {
-                    kind_bits,
-                    scope_id,
-                    flags,
-                    body_only_sig_refs,
-                    effective_file,
-                };
+                buffered_bytes = buffered_bytes
+                    .saturating_add(block_out.total_pairs * std::mem::size_of::<(u32, u32)>());
 
                 while buffered_bytes >= spill_budget {
                     let Some((largest_idx, _)) = partitions
@@ -4113,7 +4166,6 @@ impl SearchIndexCache {
             },
         )?;
         drop(id_to_doc);
-        drop(tg_scratch);
 
         let mut mod_groups: BTreeMap<(String, ket_core::SharedStr), (Vec<u32>, bool)> =
             BTreeMap::new();

@@ -588,6 +588,65 @@ fn record_link_result_deltas(
     }
 }
 
+struct NeedlePrefilter {
+    single_bytes: [bool; 256],
+    has_single: bool,
+    by_prefix2: HashMap<[u8; 2], Vec<Vec<u8>>>,
+}
+
+impl NeedlePrefilter {
+    fn build(needles: &BTreeSet<String>) -> Option<Self> {
+        if needles.is_empty() {
+            return None;
+        }
+        let mut single_bytes = [false; 256];
+        let mut has_single = false;
+        let mut by_prefix2: HashMap<[u8; 2], Vec<Vec<u8>>> = HashMap::new();
+        for n in needles {
+            let lower: Vec<u8> = n.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            if lower.is_empty() {
+                continue;
+            }
+            if lower.len() == 1 {
+                single_bytes[lower[0] as usize] = true;
+                has_single = true;
+            } else {
+                let key = [lower[0], lower[1]];
+                by_prefix2.entry(key).or_default().push(lower);
+            }
+        }
+        Some(Self {
+            single_bytes,
+            has_single,
+            by_prefix2,
+        })
+    }
+
+    fn matches_str(&self, text: &str, lower_buf: &mut Vec<u8>) -> bool {
+        lower_buf.clear();
+        lower_buf.extend(text.bytes().map(|b| b.to_ascii_lowercase()));
+        if self.has_single && lower_buf.iter().any(|&b| self.single_bytes[b as usize]) {
+            return true;
+        }
+        if lower_buf.len() < 2 || self.by_prefix2.is_empty() {
+            return false;
+        }
+        let limit = lower_buf.len() - 1;
+        for i in 0..limit {
+            let key = [lower_buf[i], lower_buf[i + 1]];
+            if let Some(cands) = self.by_prefix2.get(&key) {
+                let tail = &lower_buf[i..];
+                for cand in cands {
+                    if tail.starts_with(cand) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Resolve built-in resource contracts and polyglot linkers in bounded memory.
 ///
 /// Covers Markdown links, structured data contracts, the 5 built-in polyglot contract
@@ -745,32 +804,83 @@ pub fn resolve_builtin_links_streaming(
     }
 
     if active_tauri || active_openapi || active_sql || active_graphql || active_env {
+        let mut needles: BTreeSet<String> = BTreeSet::new();
+        if active_tauri {
+            needles.insert("invoke".to_string());
+        }
+        for node in out.added_nodes.values().chain(seed_nodes.iter()) {
+            match node.kind {
+                NodeKind::TauriCommand if active_tauri && !node.name.is_empty() => {
+                    needles.insert(node.name.clone());
+                }
+                NodeKind::HttpRoute if active_openapi => {
+                    let path_part = node
+                        .name
+                        .split_once(' ')
+                        .map_or(node.name.as_str(), |(_, rest)| rest);
+                    let static_prefix = path_part
+                        .split(['{', ':'])
+                        .next()
+                        .unwrap_or(path_part)
+                        .trim_end_matches('/');
+                    if !static_prefix.is_empty() {
+                        needles.insert(static_prefix.to_owned());
+                    } else if !path_part.is_empty() {
+                        needles.insert("/".to_string());
+                    }
+                    for tag in &node.contract.behavior_tags {
+                        if let Some(op_id) = tag.strip_prefix("operation_id:") {
+                            if !op_id.is_empty() {
+                                needles.insert(op_id.to_owned());
+                            }
+                        }
+                    }
+                }
+                NodeKind::DbTable if active_sql && !node.name.is_empty() => {
+                    needles.insert(node.name.clone());
+                }
+                NodeKind::GraphQlType if active_graphql && !node.name.is_empty() => {
+                    needles.insert(node.name.clone());
+                }
+                NodeKind::GraphQlOperation if active_graphql => {
+                    let short = node
+                        .name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(node.name.as_str());
+                    if !short.is_empty() {
+                        needles.insert(short.to_owned());
+                    }
+                }
+                NodeKind::EnvVar | NodeKind::Secret if active_env && !node.name.is_empty() => {
+                    needles.insert(node.name.clone());
+                }
+                _ => {}
+            }
+        }
+        let prefilter = NeedlePrefilter::build(&needles);
+        let mut lower_buf: Vec<u8> = Vec::with_capacity(4096);
+
         let seed_base_nodes = seed_nodes;
         let mut block_deltas: Vec<PolyglotResourceLinkResult> = Vec::new();
         let mut block_consumer_ids: Vec<BTreeSet<NodeId>> = Vec::new();
-        spool.for_each_block_nodes(cancel, |block_nodes| {
-            let mut consumer_ids = BTreeSet::new();
+        let mut pending_consumers: Vec<SemanticNode> = Vec::new();
+        let mut pending_ids: BTreeSet<NodeId> = BTreeSet::new();
+
+        let flush_consumers = |pending_consumers: &mut Vec<SemanticNode>,
+                               pending_ids: &mut BTreeSet<NodeId>,
+                               block_deltas: &mut Vec<PolyglotResourceLinkResult>,
+                               block_consumer_ids: &mut Vec<BTreeSet<NodeId>>| {
+            if pending_consumers.is_empty() {
+                return;
+            }
             let mut mini_nodes: Vec<SemanticNode> =
-                Vec::with_capacity(seed_base_nodes.len() + block_nodes.len());
+                Vec::with_capacity(seed_base_nodes.len() + pending_consumers.len());
             for s in &seed_base_nodes {
                 mini_nodes.push(s.clone());
             }
-            for n in block_nodes {
-                if n.kind == NodeKind::Asset
-                    || n.kind.is_polyglot_resource()
-                    || n.kind.is_secret()
-                    || n.kind.is_resource_semantic()
-                {
-                    continue;
-                }
-                if !seed_id_set.contains(&n.id) {
-                    consumer_ids.insert(n.id.clone());
-                    mini_nodes.push(n.clone());
-                }
-            }
-            if consumer_ids.is_empty() {
-                return Ok(());
-            }
+            mini_nodes.append(pending_consumers);
+            let consumer_ids = std::mem::take(pending_ids);
             let mini_graph = SemanticGraph::new(mini_nodes);
             let mut combined = PolyglotResourceLinkResult::default();
             if active_tauri {
@@ -802,8 +912,46 @@ pub fn resolve_builtin_links_streaming(
                 block_deltas.push(combined);
                 block_consumer_ids.push(consumer_ids);
             }
+        };
+
+        spool.for_each_block_nodes(cancel, |block_nodes| {
+            for n in block_nodes {
+                if n.kind == NodeKind::Asset
+                    || n.kind.is_polyglot_resource()
+                    || n.kind.is_secret()
+                    || n.kind.is_resource_semantic()
+                {
+                    continue;
+                }
+                if seed_id_set.contains(&n.id) {
+                    continue;
+                }
+                if let Some(ref pf) = prefilter {
+                    if !pf.matches_str(&n.body, &mut lower_buf)
+                        && !pf.matches_str(&n.contract.signature, &mut lower_buf)
+                    {
+                        continue;
+                    }
+                }
+                pending_ids.insert(n.id.clone());
+                pending_consumers.push(n.clone());
+                if pending_consumers.len() >= 512 {
+                    flush_consumers(
+                        &mut pending_consumers,
+                        &mut pending_ids,
+                        &mut block_deltas,
+                        &mut block_consumer_ids,
+                    );
+                }
+            }
             Ok(())
         })?;
+        flush_consumers(
+            &mut pending_consumers,
+            &mut pending_ids,
+            &mut block_deltas,
+            &mut block_consumer_ids,
+        );
         for (res, allowed) in block_deltas.into_iter().zip(block_consumer_ids.iter()) {
             record_link_result_deltas(res, spool, &mut out, false, Some(allowed));
         }
