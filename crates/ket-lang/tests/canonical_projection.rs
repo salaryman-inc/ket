@@ -5,8 +5,8 @@
 
 use ket_core::{
     BodyOnlyExportPolicy, CanonicalProjectionConfig, CanonicalProjectionOptions,
-    CanonicalVisibilityContext, GraphOp, IndentStyle, LineEnding, RustFormatterBackend,
-    RustTrailingComma, SemanticGraph, TsArrowParens, TsFormatterBackend, TsQuoteStyle,
+    CanonicalVisibilityContext, GraphOp, IndentStyle, LineEnding,
+    RustTrailingComma, TsArrowParens, TsQuoteStyle,
     TsSemicolons, TsTrailingComma, Witness,
 };
 use ket_lang::{
@@ -468,6 +468,7 @@ fn configuration_changes_and_cache_reuse_invalidation_across_all_key_dimensions(
 #[cfg(unix)]
 #[test]
 fn pinned_external_backends_trust_boundary_upgrade_mismatch_and_unavailable_failures() {
+    use ket_core::{RustFormatterBackend, SemanticGraph, TsFormatterBackend};
     use std::os::unix::fs::PermissionsExt;
 
     if !ket_lang::probe_sandbox_capabilities().full_isolation() {
