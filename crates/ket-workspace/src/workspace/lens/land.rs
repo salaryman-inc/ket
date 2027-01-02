@@ -7084,6 +7084,7 @@ fn prepare_dry_check_human_lens_locked(
                 (!audit.ok).then(|| audit.errors.join(", "))
             };
             let verifier = server.detached_verifier_for_lens_check(
+                Some(work_dir),
                 options.actor_id.as_deref(),
                 options.cert.as_ref(),
                 options.fresh,
@@ -7230,6 +7231,7 @@ fn prepare_dry_check_human_lens_locked(
                     None
                 };
             let verifier = server.detached_verifier_for_lens_check(
+                Some(work_dir),
                 effective_actor.as_deref(),
                 effective_cert.as_ref(),
                 options.fresh,
