@@ -11,7 +11,7 @@ use super::state::Dispatcher;
 use crate::workspace::{
     DaemonCleanResolutionRequest, DaemonLandPatchRequest,
     DaemonLandPrepareRequest, DaemonLandReconcileRequest,
-    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome,
+    LensCheckEditReport, LensCheckEditRequest, LensPatchSubmission,
 };
 use crate::{
     HostedWorkspaceEngine, KetWorkspaceServer, WorkspaceError, IPC_ERROR_CATEGORY_HEADER,
@@ -361,7 +361,7 @@ async fn land(State(state): State<Shared>, Json(payload): Json<LensLandPayload>)
         LensLandPayload::WithCert { patch, cert, fresh } => (*patch, cert.map(|c| *c), fresh),
         LensLandPayload::Patch(patch) => (*patch, None, false),
     };
-    let result: Result<LensPatchOutcome, String> = state.land_lens(patch, cert, fresh).await;
+    let result: Result<LensPatchSubmission, String> = state.land_lens(patch, cert, fresh).await;
     ipc_result_response(result)
 }
 

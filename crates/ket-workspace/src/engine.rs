@@ -12,7 +12,8 @@ use crate::workspace::bundles::ProposalReviewView;
 use crate::workspace::{
     check_tool_profile, classify_node_read_access, dry_check_human_lens, evaluate_lens_check_edit,
     KetWorkspaceServer, LensCheckEditReport, LensCheckEditRequest, LensCheckReport,
-    LensPatchOutcome, NodeReadAccess, ReadOnlyWorkspaceSnapshot, ReviewedOffer,
+    LensPatchOutcome, LensPatchSubmission, NodeReadAccess, ReadOnlyWorkspaceSnapshot,
+    ReviewedOffer,
 };
 use ket_core::{
     CausalPatch, FrontierId, PersistedTrackState, RedactionRegistry, SemanticGraph, SemanticNode,
@@ -145,6 +146,30 @@ pub trait WorkspaceSubmissionTransport {
         fresh: bool,
     ) -> WorkspaceResult<LensPatchOutcome> {
         self.land_signed_patch_with_options(patch, cert, fresh)
+            .map_err(WorkspaceError::from_legacy_message)
+    }
+
+    /// Submit a signed patch with options and return any actual verification evidence reported by
+    /// the transport. Transports that do not report evidence leave `evidence` as `None`.
+    fn land_signed_patch_with_evidence(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> Result<LensPatchSubmission, String> {
+        self.land_signed_patch_with_options(patch, cert, fresh)
+            .map(LensPatchSubmission::without_evidence)
+    }
+
+    /// Submit a signed patch with options and return any actual verification evidence, returning a
+    /// structured [`WorkspaceError`] on failure.
+    fn land_signed_patch_with_evidence_typed(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> WorkspaceResult<LensPatchSubmission> {
+        self.land_signed_patch_with_evidence(patch, cert, fresh)
             .map_err(WorkspaceError::from_legacy_message)
     }
 

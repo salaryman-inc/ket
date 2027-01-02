@@ -3,7 +3,7 @@ use crate::workspace::{
     DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
     DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
     DaemonLandReconcileResponse, LensBinding, LensCheckEditReport, LensCheckEditRequest,
-    LensMaterializationMode, LensMaterializationSummary, LensPatchOutcome,
+    LensMaterializationMode, LensMaterializationSummary, LensPatchOutcome, LensPatchSubmission,
     ObservedUpstreamFrontier, RemoteFreshnessReport,
 };
 use ket_lang::MaterializerPolicy;
@@ -658,15 +658,41 @@ impl DaemonClient {
         cert: Option<&ShortLivedCert>,
         fresh: bool,
     ) -> WorkspaceResult<LensPatchOutcome> {
+        self.land_with_evidence_typed(patch, cert, fresh)
+            .map(|submission| submission.outcome)
+    }
+
+    /// Submit a client-signed lens patch, optional certificate, and fresh-verification option,
+    /// returning the solver outcome together with any actual verification evidence summary.
+    pub fn land_with_evidence(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> Result<LensPatchSubmission, String> {
+        self.land_with_evidence_typed(patch, cert, fresh)
+            .map_err(WorkspaceError::into_message)
+    }
+
+    pub(crate) fn land_with_evidence_typed(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> WorkspaceResult<LensPatchSubmission> {
         let _rpc_guard = ket_core::startup_profile_guard("daemon.rpc", || "op=land".to_owned());
-        if cert.is_some() || fresh {
+        let submission: LensPatchSubmission = if cert.is_some() || fresh {
             self.post(
                 "/api/lens/land",
                 json!({ "patch": patch, "cert": cert, "fresh": fresh }),
-            )
+            )?
         } else {
-            self.post("/api/lens/land", patch)
-        }
+            self.post("/api/lens/land", patch)?
+        };
+        Ok(LensPatchSubmission::new(
+            submission.outcome,
+            submission.evidence,
+        ))
     }
 
     /// Submit a client-signed `ket-change-set-v1` lens change set to an active daemon.
@@ -894,6 +920,24 @@ impl ket_workspace::WorkspaceSubmissionTransport for DaemonClient {
         fresh: bool,
     ) -> WorkspaceResult<LensPatchOutcome> {
         self.land_with_options_typed(patch, cert, fresh)
+    }
+
+    fn land_signed_patch_with_evidence(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> Result<LensPatchSubmission, String> {
+        self.land_with_evidence(patch, cert, fresh)
+    }
+
+    fn land_signed_patch_with_evidence_typed(
+        &self,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> WorkspaceResult<LensPatchSubmission> {
+        self.land_with_evidence_typed(patch, cert, fresh)
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<Value, String> {

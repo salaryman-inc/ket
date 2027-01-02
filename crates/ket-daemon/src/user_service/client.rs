@@ -61,7 +61,8 @@ use crate::workspace::{
     DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
     DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
     DaemonLandReconcileResponse, LensCheckEditReport, LensCheckEditRequest, LensCheckReport,
-    LensPatchOutcome, WorkspaceFilesystemMaterializeRequest, WorkspaceFilesystemProbeRequest,
+    LensPatchOutcome, LensPatchSubmission, WorkspaceFilesystemMaterializeRequest,
+    WorkspaceFilesystemProbeRequest,
     WorkspaceReadinessReport, WorkspaceReadinessRequest,
 };
 use crate::{
@@ -912,6 +913,23 @@ impl UserServiceClient {
         fresh: bool,
         clock: &dyn LifecycleClock,
     ) -> WorkspaceResult<LensPatchOutcome> {
+        self.land_with_evidence(store, signer, request_id, patch, cert, fresh, clock)
+            .map(|submission| submission.outcome)
+    }
+
+    /// Submit a client-signed lens patch with a durable `request_id` (`ket.operationId`),
+    /// returning the solver outcome together with any actual verification evidence summary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn land_with_evidence(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        request_id: String,
+        patch: &CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<LensPatchSubmission> {
         let req = LandSubmitRequest {
             patch: patch.clone(),
             cert: cert.cloned(),
@@ -928,8 +946,12 @@ impl UserServiceClient {
             payload,
             clock,
         )?;
-        serde_json::from_value(val)
-            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode land submit: {e}")))
+        let submission: LensPatchSubmission = serde_json::from_value(val)
+            .map_err(|e| WorkspaceError::service_unavailable(format!("Decode land submit: {e}")))?;
+        Ok(LensPatchSubmission::new(
+            submission.outcome,
+            submission.evidence,
+        ))
     }
 
     /// Submit a client-signed `ket-change-set-v1` lens change set with a durable `request_id`

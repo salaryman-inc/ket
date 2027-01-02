@@ -23,7 +23,7 @@ use crate::workspace::{
     DaemonLandPatchRequest, DaemonLandPrepareRequest, DaemonLandPrepareResponse,
     DaemonLandReconcileRequest, DaemonLandReconcileResponse, DirectExploreInput, DirectStatusInput,
     DiscoveredWitnessIndex, KetWorkspaceServer, LensCheckEditReport, LensCheckEditRequest,
-    LensPatchOutcome, LensProjectionSnapshot, McpProfile, NodeChangeProvenance,
+    LensPatchSubmission, LensProjectionSnapshot, McpProfile, NodeChangeProvenance,
     ObservedUpstreamFrontier, PreparedCheck, ReadAuthoritySnapshot, ReadContextData,
     ReadOnlyWorkspaceSnapshot, ReadTracking, RegisteredWitnesses, SearchIndexCache,
     WorkspaceDirFingerprint, WorkspaceOpenSpec, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
@@ -3818,7 +3818,7 @@ impl Dispatcher {
         patch: CausalPatch,
         cert: Option<ket_crypto::ShortLivedCert>,
         fresh: bool,
-    ) -> Result<LensPatchOutcome, String> {
+    ) -> Result<LensPatchSubmission, String> {
         let _write_guard = self.enter_write();
         let mut initial_frontier: Option<String> = None;
         let mut latest_frontier;
@@ -3855,7 +3855,7 @@ impl Dispatcher {
 
             let Some(job) = maybe_job else {
                 return self
-                    .write(move |ws| ws.land_signed_lens_with_options(patch, cert.as_ref(), fresh))
+                    .write(move |ws| ws.land_signed_lens_with_evidence(patch, cert.as_ref(), fresh))
                     .await;
             };
 
@@ -3868,7 +3868,7 @@ impl Dispatcher {
             let patch_for_commit = patch.clone();
             let cert_for_commit = cert.clone();
             let (committed, seen_frontier) = tokio::task::spawn_blocking(
-                move || -> Result<(Option<LensPatchOutcome>, String), String> {
+                move || -> Result<(Option<LensPatchSubmission>, String), String> {
                     let _permit = permit;
                     let (mut ws, recovered) = active.lock_workspace_recovered()?;
                     let lock = ws.lock_current()?;
@@ -3879,7 +3879,7 @@ impl Dispatcher {
                         return Ok((None, ws.repo.frontier_id()));
                     }
                     let res = ws.with_preverified_results(preverified.results, |ws| {
-                        ws.land_signed_lens_with_lock(
+                        ws.land_signed_lens_with_lock_and_evidence(
                             lock,
                             patch_for_commit,
                             cert_for_commit.as_ref(),
@@ -3889,14 +3889,14 @@ impl Dispatcher {
                     let _lock = ws.lock_current()?;
                     let frontier = ws.repo.frontier_id();
                     active.publish_snapshot_if_needed(&state.events, &ws, recovered)?;
-                    res.map(|outcome| (Some(outcome), frontier))
+                    res.map(|submission| (Some(submission), frontier))
                 },
             )
             .await
             .map_err(|e| format!("Lens commit task failed: {e}"))??;
 
-            if let Some(outcome) = committed {
-                return Ok(outcome);
+            if let Some(submission) = committed {
+                return Ok(submission);
             }
             latest_frontier = seen_frontier;
             if attempts >= retry_policy.max_attempts() {
