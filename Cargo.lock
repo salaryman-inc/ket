@@ -1838,7 +1838,6 @@ dependencies = [
  "hmac 0.12.1",
  "ket-core",
  "ket-crypto",
- "ket-daemon",
  "ket-lang",
  "ket-workspace",
  "ket-workspace-host",

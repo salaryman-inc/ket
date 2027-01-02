@@ -13,9 +13,9 @@ use ket_crypto::change_set::{
 use ket_crypto::{
     sign_cert, ActorKeyPair, CapabilityPolicy, CertScope, OrgCapabilityPolicy, ShortLivedCert,
 };
-use ket_daemon::remote::{self, RemoteAuth};
-use ket_daemon::workspace::{ChangeSetPublicationOptions, ChangeSetPublicationOutcome};
-use ket_daemon::{init_ket_workspace_with_options, InitKeyMode, KetWorkspaceServer, McpProfile};
+use ket_workspace::remote::{self, RemoteAuth};
+use ket_workspace::workspace::{ChangeSetPublicationOptions, ChangeSetPublicationOutcome};
+use ket_workspace::{init_ket_workspace_with_options, InitKeyMode, KetWorkspaceServer, McpProfile};
 use ket_server::tenant::{ApproveProposalRequest, CreateProposalRequest, TenantCaller};
 use ket_server::{KetServerConfig, KetServerHandle};
 use serde_json::json;

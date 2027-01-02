@@ -10,9 +10,9 @@ use ket_crypto::{
     ActorEncryptionKeyPair, ActorKeyPair, CapabilityPolicy, KeyRegistry, KeyringManifest,
     OrgCapabilityPolicy, RepoCapabilityOverride,
 };
-use ket_daemon::remote::{self, RemoteAuth};
-use ket_daemon::workspace::maintenance::fsck;
-use ket_daemon::{
+use ket_workspace::remote::{self, RemoteAuth};
+use ket_workspace::workspace::maintenance::fsck;
+use ket_workspace::{
     init_ket_workspace_in, land_human_lens, open_human_lens, KetWorkspaceServer, McpProfile,
 };
 use ket_lang::sha512_hex;

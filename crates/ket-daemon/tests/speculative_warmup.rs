@@ -683,7 +683,7 @@ fn debounce_burst_coalescing_and_irrelevant_path_filtering() {
             &signer,
             &WarmupEnableRequest {
                 policy: SpeculativeWarmupPolicy {
-                    debounce_ms: 150,
+                    debounce_ms: 1_000,
                     foreground_cooldown_ms: 0,
                     watched_lens_dirs: BTreeSet::from([fs::canonicalize(&repo_dir).unwrap()]),
                     ..SpeculativeWarmupPolicy::default()
@@ -735,7 +735,6 @@ fn debounce_burst_coalescing_and_irrelevant_path_filtering() {
             )
             .unwrap();
         assert!(res.scheduled);
-        std::thread::sleep(Duration::from_millis(5));
     }
 
     assert!(wait_until(Duration::from_secs(10), || {
@@ -745,7 +744,8 @@ fn debounce_burst_coalescing_and_irrelevant_path_filtering() {
 
     let st = server.speculative_warmup().status_for_store(&store);
     assert_eq!(st.telemetry.triggers_received_total, 15);
-    assert!(st.telemetry.triggers_coalesced_total >= 14);
+    assert_eq!(st.telemetry.triggers_coalesced_total, 14);
+    assert_eq!(st.telemetry.runs_started_total, 1);
     assert_eq!(st.telemetry.runs_completed_total, 1);
 
     server.stop_intentionally(BoundedWaitPolicy::default()).unwrap();
