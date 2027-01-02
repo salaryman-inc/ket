@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
-export * from "./change-set.js";
+export * from "./change-set.ts";
 
 export type ConnectionState = "connected" | "reconnecting" | "disconnected";
 
