@@ -1029,7 +1029,7 @@ pub(super) fn plan_file_with_store(
     let source = std::str::from_utf8(bytes).map_err(|e| format!("{rel}: {e}"))?;
     let script = merge::script(lang, source).ok_or_else(|| format!("Missing script in {rel}"))?;
     let module = first.map_or_else(|| module_name(rel, lang), |n| n.module.to_string());
-    let bound = registry.get_adapter(lang)?.bind_edit(
+    let bound = registry.get_adapter(lang)?.bind_edit_for_path(
         graph,
         &LanguageBindRequest {
             module,
@@ -1037,6 +1037,7 @@ pub(super) fn plan_file_with_store(
             target_node_id: None,
             behavior_tags: vec![],
         },
+        Some(rel),
     )?;
     let previous = manifest.effective_base_declarations(rel);
     let local = merge::hashes(registry, lang, source);
@@ -3448,7 +3449,7 @@ fn derive_local_file_model(
         .ok_or_else(|| format!("Cannot locate script section in local file '{rel}'"))?;
     let module = module_name(rel, lang);
     let empty = SemanticGraph::default();
-    let bound = registry.get_adapter(lang)?.bind_edit(
+    let bound = registry.get_adapter(lang)?.bind_edit_for_path(
         &empty,
         &LanguageBindRequest {
             module: module.clone(),
@@ -3456,6 +3457,7 @@ fn derive_local_file_model(
             target_node_id: None,
             behavior_tags: vec![],
         },
+        Some(rel),
     )?;
     let mut by_name = BTreeMap::new();
     let mut by_id = BTreeMap::new();

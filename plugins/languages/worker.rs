@@ -60,6 +60,7 @@ trait Adapter: Sync {
         &self,
         graph: &SemanticGraph,
         input: &LanguageBindRequest,
+        file_path: Option<&str>,
     ) -> Result<LanguageBindResult, String>;
     fn project_modules(
         &self,
@@ -953,6 +954,10 @@ fn dispatch_value(
                     }
                 }
             }
+            let file_path = p
+                .get("filePath")
+                .and_then(|v| serde_json::from_value::<Option<String>>(v.clone()).ok())
+                .flatten();
             let r = adapter.bind_edit(
                 context.as_ref().ok_or("Missing graph")?,
                 &LanguageBindRequest {
@@ -961,6 +966,7 @@ fn dispatch_value(
                     target_node_id: decode(&p["targetNodeId"])?,
                     behavior_tags: decode(&p["behaviorTags"])?,
                 },
+                file_path.as_deref(),
             )?;
             Ok(DispatchResult::Value(
                 json!({"ops":r.ops,"assumes":r.assumes,"boundSymbols":r.bound_symbols}),

@@ -553,6 +553,17 @@ struct RevokeTokenBody {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CaRevokeBody {
+    #[serde(flatten)]
+    request: RevokeCertRequest,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    plan_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ObjectQuery {
     #[serde(default = "default_ext_json")]
     ext: String,
@@ -956,15 +967,48 @@ async fn ca_delegate(
 async fn ca_revoke(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<RevokeCertRequest>,
+    Query(query): Query<PlanActionQuery>,
+    Json(body): Json<CaRevokeBody>,
 ) -> Response {
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
+    if let (Some(body_plan), Some(query_plan)) = (&body.plan_id, &query.plan_id) {
+        if body_plan.trim() != query_plan.trim() {
+            return error_response(&TenantError::BadRequest(
+                "conflicting planId values in body and query".into(),
+            ));
+        }
+    }
+    let dry_run = body.dry_run || query.dry_run;
+    let plan_id = body.plan_id.or(query.plan_id);
+    if dry_run && plan_id.is_some() {
+        return error_response(&TenantError::BadRequest(
+            "cannot specify both dryRun and planId".into(),
+        ));
+    }
     let state_clone = state.clone();
-    match run_blocking(&state, move || match state_clone.manager.revoke_cert(req) {
-        Ok(crl) => (StatusCode::OK, Json(crl)).into_response(),
-        Err(err) => ca_error_response(&err),
+    match run_blocking(&state, move || {
+        if dry_run {
+            match state_clone.manager.preview_revoke_cert(&body.request) {
+                Ok(preview) => (StatusCode::OK, Json(preview)).into_response(),
+                Err(err) => error_response(&err),
+            }
+        } else {
+            match state_clone
+                .manager
+                .revoke_cert_with_plan(body.request, plan_id.as_deref())
+            {
+                Ok((crl, applied_plan_id)) => {
+                    let mut val = serde_json::to_value(crl).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("planId".into(), json!(applied_plan_id));
+                    }
+                    (StatusCode::OK, Json(val)).into_response()
+                }
+                Err(err) => error_response(&err),
+            }
+        }
     })
     .await
     {
@@ -1030,29 +1074,43 @@ async fn update_org_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(org): Path<String>,
+    Query(query): Query<PlanActionQuery>,
     Json(policy): Json<OrgCapabilityPolicy>,
 ) -> Response {
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
+    if query.dry_run && query.plan_id.is_some() {
+        return error_response(&TenantError::BadRequest(
+            "cannot specify both dryRun and planId".into(),
+        ));
+    }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        let display = state_clone
-            .manager
-            .metadata
-            .get_org(&org)
-            .ok()
-            .flatten()
-            .map_or_else(|| org.clone(), |o| o.display_name);
-        match state_clone
-            .manager
-            .create_or_update_org(&org, &display, policy)
-        {
-            Ok(record) => {
-                let _ = state_clone.workspace_host.refresh_org_scopes(&org);
-                (StatusCode::OK, Json(record)).into_response()
+        if query.dry_run {
+            match state_clone
+                .manager
+                .preview_update_org_policy(&org, &policy)
+            {
+                Ok(preview) => (StatusCode::OK, Json(preview)).into_response(),
+                Err(err) => error_response(&err),
             }
-            Err(err) => error_response(&err),
+        } else {
+            match state_clone.manager.update_org_policy_with_plan(
+                &org,
+                &policy,
+                query.plan_id.as_deref(),
+            ) {
+                Ok((record, applied_plan_id)) => {
+                    let _ = state_clone.workspace_host.refresh_org_scopes(&org);
+                    let mut val = serde_json::to_value(record).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("planId".into(), json!(applied_plan_id));
+                    }
+                    (StatusCode::OK, Json(val)).into_response()
+                }
+                Err(err) => error_response(&err),
+            }
         }
     })
     .await
@@ -1217,22 +1275,44 @@ async fn update_repo_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
+    Query(query): Query<PlanActionQuery>,
     Json(repo_override): Json<RepoCapabilityOverride>,
 ) -> Response {
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
+    if query.dry_run && query.plan_id.is_some() {
+        return error_response(&TenantError::BadRequest(
+            "cannot specify both dryRun and planId".into(),
+        ));
+    }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone
-            .manager
-            .update_repo_policy(&org, &repo, repo_override)
-        {
-            Ok(record) => {
-                let _ = state_clone.workspace_host.refresh_repo_scope(&org, &repo);
-                (StatusCode::OK, Json(public_record(record))).into_response()
+        if query.dry_run {
+            match state_clone
+                .manager
+                .preview_update_repo_policy(&org, &repo, &repo_override)
+            {
+                Ok(preview) => (StatusCode::OK, Json(preview)).into_response(),
+                Err(err) => error_response(&err),
             }
-            Err(err) => error_response(&err),
+        } else {
+            match state_clone.manager.update_repo_policy_with_plan(
+                &org,
+                &repo,
+                &repo_override,
+                query.plan_id.as_deref(),
+            ) {
+                Ok((record, applied_plan_id)) => {
+                    let _ = state_clone.workspace_host.refresh_repo_scope(&org, &repo);
+                    let mut val = serde_json::to_value(public_record(record)).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("planId".into(), json!(applied_plan_id));
+                    }
+                    (StatusCode::OK, Json(val)).into_response()
+                }
+                Err(err) => error_response(&err),
+            }
         }
     })
     .await
@@ -3641,19 +3721,42 @@ async fn update_org_retention(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(org): Path<String>,
+    Query(query): Query<PlanActionQuery>,
     Json(policy): Json<RetentionQuotaPolicy>,
 ) -> Response {
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
+    if query.dry_run && query.plan_id.is_some() {
+        return error_response(&TenantError::BadRequest(
+            "cannot specify both dryRun and planId".into(),
+        ));
+    }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone
-            .manager
-            .update_org_retention_policy(&org, policy)
-        {
-            Ok(record) => (StatusCode::OK, Json(record)).into_response(),
-            Err(err) => error_response(&err),
+        if query.dry_run {
+            match state_clone
+                .manager
+                .preview_update_org_retention_policy(&org, &policy)
+            {
+                Ok(preview) => (StatusCode::OK, Json(preview)).into_response(),
+                Err(err) => error_response(&err),
+            }
+        } else {
+            match state_clone.manager.update_org_retention_policy_with_plan(
+                &org,
+                &policy,
+                query.plan_id.as_deref(),
+            ) {
+                Ok((record, applied_plan_id)) => {
+                    let mut val = serde_json::to_value(record).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("planId".into(), json!(applied_plan_id));
+                    }
+                    (StatusCode::OK, Json(val)).into_response()
+                }
+                Err(err) => error_response(&err),
+            }
         }
     })
     .await
@@ -3703,19 +3806,46 @@ async fn update_repo_retention(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((org, repo)): Path<(String, String)>,
+    Query(query): Query<PlanActionQuery>,
     Json(retention_override): Json<RepoRetentionQuotaOverride>,
 ) -> Response {
     if let Err(err) = require_admin(&state, &headers) {
         return error_response(&err);
     }
+    if query.dry_run && query.plan_id.is_some() {
+        return error_response(&TenantError::BadRequest(
+            "cannot specify both dryRun and planId".into(),
+        ));
+    }
     let state_clone = state.clone();
     match run_blocking(&state, move || {
-        match state_clone
-            .manager
-            .update_repo_retention_override(&org, &repo, retention_override)
-        {
-            Ok(status) => (StatusCode::OK, Json(status)).into_response(),
-            Err(err) => error_response(&err),
+        if query.dry_run {
+            match state_clone.manager.preview_update_repo_retention_override(
+                &org,
+                &repo,
+                &retention_override,
+            ) {
+                Ok(preview) => (StatusCode::OK, Json(preview)).into_response(),
+                Err(err) => error_response(&err),
+            }
+        } else {
+            match state_clone
+                .manager
+                .update_repo_retention_override_with_plan(
+                    &org,
+                    &repo,
+                    retention_override,
+                    query.plan_id.as_deref(),
+                ) {
+                Ok((status, applied_plan_id)) => {
+                    let mut val = serde_json::to_value(status).unwrap_or_default();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("planId".into(), json!(applied_plan_id));
+                    }
+                    (StatusCode::OK, Json(val)).into_response()
+                }
+                Err(err) => error_response(&err),
+            }
         }
     })
     .await

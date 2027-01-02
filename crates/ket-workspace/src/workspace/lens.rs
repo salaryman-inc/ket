@@ -20,11 +20,11 @@ mod registry;
 
 pub use check_edit::{
     capture_conflicts_sidecar_snapshot_locked, check_lens_edit_offline, compute_node_provenance,
-    evaluate_lens_check_edit, load_lens_conflicts_sidecar, refresh_lens_conflicts_sidecar,
-    refresh_lens_conflicts_sidecar_from_snapshot, update_lens_conflicts_sidecar,
-    ConcurrentChangeKind, ConcurrentModificationWarning, ConflictsSidecarSnapshot,
-    ContractDriftWarning, LensCheckEditReport, LensCheckEditRequest, LensConflictsSidecar,
-    LensFileConflicts, NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
+    compute_node_provenance_from_audit, evaluate_lens_check_edit, load_lens_conflicts_sidecar,
+    refresh_lens_conflicts_sidecar, refresh_lens_conflicts_sidecar_from_snapshot,
+    update_lens_conflicts_sidecar, ConcurrentChangeKind, ConcurrentModificationWarning,
+    ConflictsSidecarSnapshot, ContractDriftWarning, LensCheckEditReport, LensCheckEditRequest,
+    LensConflictsSidecar, LensFileConflicts, NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
 };
 pub use drift::{
     compute_lens_drift, compute_remote_freshness, compute_remote_freshness_multi, LensDriftReport,
@@ -915,6 +915,56 @@ pub fn human_lens_status(
     Ok((manifest.base_frontier, dirty))
 }
 
+fn projected_file_nodes<'a>(
+    graph: &'a SemanticGraph,
+    lang: &str,
+    module_name: &str,
+    rel: &str,
+    projected_count_for_module: usize,
+) -> Vec<&'a ket_core::SemanticNode> {
+    let lang_nodes: Vec<&ket_core::SemanticNode> = graph
+        .get_nodes_by_module(module_name)
+        .into_iter()
+        .filter(|node| {
+            node.language == lang
+                && !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+                && !node.is_opaque_scope()
+                && !node.kind.is_resource_semantic()
+        })
+        .collect();
+    if lang_nodes.is_empty() {
+        return lang_nodes;
+    }
+    let mut explicit_paths = BTreeSet::new();
+    for node in &lang_nodes {
+        if let Some(fp) = node.file_path.as_deref() {
+            explicit_paths.insert(fp);
+        }
+    }
+    if explicit_paths.is_empty() && projected_count_for_module <= 1 {
+        return lang_nodes;
+    }
+    let fallback_path = if explicit_paths.len() == 1 {
+        (*explicit_paths
+            .iter()
+            .next()
+            .expect("single explicit path"))
+        .to_owned()
+    } else {
+        ket_lang::official::default_path(lang, module_name)
+    };
+    lang_nodes
+        .into_iter()
+        .filter(|node| {
+            let expected = node.file_path.as_deref().unwrap_or(fallback_path.as_str());
+            expected == rel
+                || (node.is_body_only()
+                    && ket_lang::contract_stub_file_path(lang, expected) == rel)
+        })
+        .collect()
+}
+
 fn project(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
@@ -1032,6 +1082,12 @@ fn project(
         let _decl_guard = ket_core::startup_profile_guard("lens.project", || {
             format!("part=declarations lang={lang} modules={}", modules.len())
         });
+        let mut projected_count_by_module: BTreeMap<String, usize> = BTreeMap::new();
+        for module in &modules {
+            *projected_count_by_module
+                .entry(module.module_name.clone())
+                .or_insert(0) += 1;
+        }
         for module in modules {
             let rel = module.file_path.unwrap_or(module.file_name);
             ket_core::validate_relative_path(&rel)
@@ -1039,17 +1095,17 @@ fn project(
             if ignores.ignored(Path::new(&rel), false)? {
                 continue;
             }
-            let module_nodes: Vec<_> = graph
-                .get_nodes_by_module(&module.module_name)
-                .into_iter()
-                .filter(|node| {
-                    node.language == lang
-                        && !node.kind.is_polyglot_resource()
-                        && !node.kind.is_secret()
-                        && !node.is_opaque_scope()
-                        && !node.kind.is_resource_semantic()
-                })
-                .collect();
+            let projected_count = projected_count_by_module
+                .get(&module.module_name)
+                .copied()
+                .unwrap_or(1);
+            let module_nodes = projected_file_nodes(
+                graph,
+                lang,
+                &module.module_name,
+                &rel,
+                projected_count,
+            );
             let nodes: BTreeMap<NodeId, String> = module_nodes
                 .iter()
                 .map(|node| (node.id.clone(), digest(&node.body)))

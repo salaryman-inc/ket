@@ -16,7 +16,8 @@ use crate::outbox::{
 };
 use crate::plan::{
     compute_server_plan_digest, sha256_canonical_json, verify_server_plan,
-    ConfirmationRequiredError, ServerActorRevokePreview, ServerReleaseRootRevokePreview,
+    ConfirmationRequiredError, ServerActorRevokePreview, ServerCaRevokePreview,
+    ServerOrgPolicyUpdatePreview, ServerReleaseRootRevokePreview, ServerRepoPolicyUpdatePreview,
     ServerTokenRevokePreview, ServerTokenRevokeResult, StalePlanError,
 };
 use crate::storage::{
@@ -1308,8 +1309,80 @@ impl TenantManager {
         }
         let org_lock = self.write_lock(org_id)?;
         let _org_guard = org_lock.enter();
-        let existing_repos = self.metadata.list_repos(org_id)?;
-        for repo in &existing_repos {
+        let mut existing_repos = self.metadata.list_repos(org_id)?;
+        existing_repos.sort_by(|a, b| a.repo.cmp(&b.repo));
+        self.validate_org_policy_against_repos(&policy, &existing_repos)?;
+        let now = unix_now();
+        let existing_org = self.metadata.get_org(org_id)?;
+        if let Some(existing) = existing_org {
+            let expected_version = existing.version;
+            let expected_repo_versions: Vec<(String, u64)> = existing_repos
+                .iter()
+                .map(|r| (r.repo.clone(), r.version))
+                .collect();
+            let record = OrgRecord {
+                org_id: org_id.to_string(),
+                display_name: display_name.to_string(),
+                version: existing.version,
+                policy,
+                retention_policy: existing.retention_policy,
+                created_at: existing.created_at,
+            };
+            let staged_events = existing_repos
+                .into_iter()
+                .map(|r| {
+                    PendingRepoEvent::public(
+                        r.namespace(),
+                        event_types::SECURITY_ACCESS_CHANGED,
+                        Some("admin".to_string()),
+                        None,
+                        json!({
+                            "action": "org_policy_updated",
+                            "org": org_id,
+                        }),
+                    )
+                })
+                .collect();
+            let (updated, committed) = self
+                .metadata
+                .compare_and_swap_org_with_repo_checks_and_events(
+                    expected_version,
+                    record,
+                    &expected_repo_versions,
+                    staged_events,
+                    self.outbox_retention(),
+                )
+                .map_err(map_storage_error)?;
+            self.notify_committed_events(&committed);
+            Ok(updated)
+        } else {
+            let record = OrgRecord {
+                org_id: org_id.to_string(),
+                display_name: display_name.to_string(),
+                version: 0,
+                policy,
+                retention_policy: RetentionQuotaPolicy::default(),
+                created_at: now,
+            };
+            if !self
+                .metadata
+                .create_org_if_absent(record.clone())
+                .map_err(map_storage_error)?
+            {
+                return Err(TenantError::Conflict(format!(
+                    "org '{org_id}' already exists"
+                )));
+            }
+            Ok(record)
+        }
+    }
+
+    fn validate_org_policy_against_repos(
+        &self,
+        policy: &OrgCapabilityPolicy,
+        existing_repos: &[RepoRecord],
+    ) -> Result<(), TenantError> {
+        for repo in existing_repos {
             if let Err(err) = policy.merge_repo_override(&repo.repo, &repo.repo_override) {
                 self.record_security_denial(
                     "capability_escalation",
@@ -1337,47 +1410,141 @@ impl TenantManager {
                 }
             }
         }
-        let now = unix_now();
-        let existing_org = self.metadata.get_org(org_id)?;
-        let is_update = existing_org.is_some();
-        let record = OrgRecord {
-            org_id: org_id.to_string(),
-            display_name: display_name.to_string(),
-            policy,
-            retention_policy: existing_org
-                .as_ref()
-                .map_or_else(RetentionQuotaPolicy::default, |e| {
-                    e.retention_policy.clone()
-                }),
-            created_at: existing_org.map_or(now, |existing| existing.created_at),
-        };
-        let staged_events = if is_update {
-            self.metadata
-                .list_repos(org_id)?
-                .into_iter()
-                .map(|r| {
-                    PendingRepoEvent::public(
-                        r.namespace(),
-                        event_types::SECURITY_ACCESS_CHANGED,
-                        Some("admin".to_string()),
-                        None,
-                        json!({
-                            "action": "org_policy_updated",
-                            "org": org_id,
-                        }),
-                    )
+        Ok(())
+    }
+
+    fn compute_org_policy_update_state(
+        &self,
+        org_id: &str,
+        policy: &OrgCapabilityPolicy,
+    ) -> Result<(OrgRecord, Vec<RepoRecord>, ServerOrgPolicyUpdatePreview), TenantError> {
+        if policy.org_id != org_id {
+            return Err(TenantError::BadRequest(
+                "org policy orgId does not match path org".into(),
+            ));
+        }
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let mut existing_repos = self.metadata.list_repos(org_id)?;
+        existing_repos.sort_by(|a, b| a.repo.cmp(&b.repo));
+        self.validate_org_policy_against_repos(policy, &existing_repos)?;
+        let current_policy_digest = sha256_canonical_json(&org.policy);
+        let proposed_policy_digest = sha256_canonical_json(policy);
+        let repo_states: Vec<Value> = existing_repos
+            .iter()
+            .map(|r| {
+                json!({
+                    "repo": r.repo,
+                    "version": r.version,
+                    "repoOverrideDigest": sha256_canonical_json(&r.repo_override),
                 })
-                .collect()
-        } else {
-            Vec::new()
+            })
+            .collect();
+        let affected_repos: Vec<String> = existing_repos.iter().map(RepoRecord::namespace).collect();
+        let canonical = json!({
+            "org": org_id,
+            "orgVersion": org.version,
+            "currentPolicyDigest": current_policy_digest,
+            "proposedPolicyDigest": proposed_policy_digest,
+            "retentionPolicyDigest": sha256_canonical_json(&org.retention_policy),
+            "repos": repo_states,
+        });
+        let plan_id = compute_server_plan_digest("server-org-policy-update", &canonical);
+        let preview = ServerOrgPolicyUpdatePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            org_version: org.version,
+            unchanged: org.policy == *policy,
+            current_policy: org.policy.clone(),
+            proposed_policy: policy.clone(),
+            current_policy_digest,
+            proposed_policy_digest,
+            affected_repo_count: affected_repos.len(),
+            affected_repos,
         };
-        let committed = self.metadata.upsert_org_with_events(
-            record.clone(),
-            staged_events,
-            self.outbox_retention(),
-        )?;
+        Ok((org, existing_repos, preview))
+    }
+
+    /// Preview updating an organization's [`OrgCapabilityPolicy`], validating all existing
+    /// repository ceilings and emitting a deterministic server-side `planId` without mutating state.
+    pub fn preview_update_org_policy(
+        &self,
+        org_id: &str,
+        policy: &OrgCapabilityPolicy,
+    ) -> Result<ServerOrgPolicyUpdatePreview, TenantError> {
+        validate_identifier(org_id, "org")?;
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let (_, _, preview) = self.compute_org_policy_update_state(org_id, policy)?;
+        Ok(preview)
+    }
+
+    /// Update an organization's [`OrgCapabilityPolicy`], atomically revalidating repo ceilings
+    /// and `expected_plan_id` (when supplied) under versioned org CAS.
+    pub fn update_org_policy_with_plan(
+        &self,
+        org_id: &str,
+        policy: &OrgCapabilityPolicy,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(OrgRecord, String), TenantError> {
+        validate_identifier(org_id, "org")?;
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let (mut org, existing_repos, preview) =
+            self.compute_org_policy_update_state(org_id, policy)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server org policy", supplied, &preview.plan_id)?;
+        }
+        let expected_version = org.version;
+        let expected_repo_versions: Vec<(String, u64)> = existing_repos
+            .iter()
+            .map(|r| (r.repo.clone(), r.version))
+            .collect();
+        org.policy = policy.clone();
+        let staged_events = existing_repos
+            .into_iter()
+            .map(|r| {
+                PendingRepoEvent::public(
+                    r.namespace(),
+                    event_types::SECURITY_ACCESS_CHANGED,
+                    Some("admin".to_string()),
+                    None,
+                    json!({
+                        "action": "org_policy_updated",
+                        "org": org_id,
+                    }),
+                )
+            })
+            .collect();
+        let (updated, committed) = match self
+            .metadata
+            .compare_and_swap_org_with_repo_checks_and_events(
+                expected_version,
+                org,
+                &expected_repo_versions,
+                staged_events,
+                self.outbox_retention(),
+            ) {
+            Ok(res) => res,
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let (_, _, fresh) = self.compute_org_policy_update_state(org_id, policy)?;
+                verify_server_plan(
+                    "server org policy",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh.plan_id,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent metadata update on org '{org_id}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        };
         self.notify_committed_events(&committed);
-        Ok(record)
+        Ok((updated, preview.plan_id))
     }
 
     /// Create a repository namespace under `org` after verifying its [`RepoCapabilityOverride`]
@@ -1393,6 +1560,7 @@ impl TenantManager {
 
     /// Create a repository namespace under `org` with an optional declarative [`TracksConfig`],
     /// validating both [`RepoCapabilityOverride`] and track topology against org ceilings.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn create_repo_with_tracks(
         &self,
         org_id: &str,
@@ -1400,32 +1568,18 @@ impl TenantManager {
         repo_override: RepoCapabilityOverride,
         tracks: Option<&TracksConfig>,
     ) -> Result<RepoRecord, TenantError> {
+        const MAX_CREATE_REPO_CAS_ATTEMPTS: usize = 8;
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
         let org_lock = self.write_lock(org_id)?;
         let _org_guard = org_lock.enter();
-        let org = self
-            .metadata
-            .get_org(org_id)?
-            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
-        if let Err(err) = org.policy.merge_repo_override(repo_name, &repo_override) {
-            self.record_security_denial(
-                "capability_escalation",
-                "admin",
-                &err,
-                Some(format!("{org_id}/{repo_name}")),
-            );
-            return Err(TenantError::Forbidden(err));
-        }
-        let track_mgr = if let Some(track_cfg) = tracks {
-            let (allowed_tracks, _) = org
-                .policy
-                .effective_scope_bounds(repo_name, &repo_override)
-                .map_err(TenantError::Forbidden)?;
-            if let Err(err) =
-                org.policy
-                    .validate_tracks_config(repo_name, track_cfg, &allowed_tracks)
-            {
+        for attempt in 0..MAX_CREATE_REPO_CAS_ATTEMPTS {
+            let org = self
+                .metadata
+                .get_org(org_id)?
+                .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+            let expected_org_version = org.version;
+            if let Err(err) = org.policy.merge_repo_override(repo_name, &repo_override) {
                 self.record_security_denial(
                     "capability_escalation",
                     "admin",
@@ -1434,51 +1588,75 @@ impl TenantManager {
                 );
                 return Err(TenantError::Forbidden(err));
             }
-            TrackManager::from_config(SemanticGraph::default(), track_cfg)
-                .map_err(TenantError::BadRequest)?
-        } else {
-            TrackManager::new(SemanticGraph::default())
-        };
-        let record = RepoRecord {
-            advisory_leases: BTreeMap::new(),
-            intake: crate::tenant::intake::Intake::default(),
-            private_lenses: BTreeMap::new(),
-            retired_lenses: std::collections::BTreeSet::new(),
-            restrictions: ket_workspace::security::Restrictions::default(),
-            org: org_id.to_string(),
-            repo: repo_name.to_string(),
-            version: 0,
-            repo_override,
-            retention_override: RepoRetentionQuotaOverride::default(),
-            gc_state: RepoGcState::default(),
-            head: None,
-            inventory: None,
-            latest_frontier: None,
-            latest_merkle_root: None,
-            audit_tip_hash: None,
-            audit_entry_count: 0,
-            tip_state: None,
-            release_trust_roots: Vec::new(),
-            release_attestations: Vec::new(),
-            track_state: track_mgr.export_persisted_state(),
-            github_repository_id: None,
-            enrolled_keys: BTreeMap::new(),
-            enrolled_policies: BTreeMap::new(),
-            format_activation: None,
-            partial_sync_policy: ket_workspace::remote::change_set::PartialSyncDisclosurePolicy::default(),
-            verifier: crate::tenant::verifier::Queue::default(),
-            created_at: unix_now(),
-        };
-        if !self
-            .metadata
-            .create_repo_if_absent(record.clone())
-            .map_err(map_storage_error)?
-        {
-            return Err(TenantError::Conflict(format!(
-                "repo '{org_id}/{repo_name}' already exists"
-            )));
+            let track_mgr = if let Some(track_cfg) = tracks {
+                let (allowed_tracks, _) = org
+                    .policy
+                    .effective_scope_bounds(repo_name, &repo_override)
+                    .map_err(TenantError::Forbidden)?;
+                if let Err(err) =
+                    org.policy
+                        .validate_tracks_config(repo_name, track_cfg, &allowed_tracks)
+                {
+                    self.record_security_denial(
+                        "capability_escalation",
+                        "admin",
+                        &err,
+                        Some(format!("{org_id}/{repo_name}")),
+                    );
+                    return Err(TenantError::Forbidden(err));
+                }
+                TrackManager::from_config(SemanticGraph::default(), track_cfg)
+                    .map_err(TenantError::BadRequest)?
+            } else {
+                TrackManager::new(SemanticGraph::default())
+            };
+            let record = RepoRecord {
+                advisory_leases: BTreeMap::new(),
+                intake: crate::tenant::intake::Intake::default(),
+                private_lenses: BTreeMap::new(),
+                retired_lenses: std::collections::BTreeSet::new(),
+                restrictions: ket_workspace::security::Restrictions::default(),
+                org: org_id.to_string(),
+                repo: repo_name.to_string(),
+                version: 0,
+                repo_override: repo_override.clone(),
+                retention_override: RepoRetentionQuotaOverride::default(),
+                gc_state: RepoGcState::default(),
+                head: None,
+                inventory: None,
+                latest_frontier: None,
+                latest_merkle_root: None,
+                audit_tip_hash: None,
+                audit_entry_count: 0,
+                tip_state: None,
+                release_trust_roots: Vec::new(),
+                release_attestations: Vec::new(),
+                track_state: track_mgr.export_persisted_state(),
+                github_repository_id: None,
+                enrolled_keys: BTreeMap::new(),
+                enrolled_policies: BTreeMap::new(),
+                format_activation: None,
+                partial_sync_policy: ket_workspace::remote::change_set::PartialSyncDisclosurePolicy::default(),
+                verifier: crate::tenant::verifier::Queue::default(),
+                created_at: unix_now(),
+            };
+            match self
+                .metadata
+                .create_repo_if_absent_with_org_cas(expected_org_version, record.clone())
+            {
+                Ok(true) => return Ok(record),
+                Ok(false) => {
+                    return Err(TenantError::Conflict(format!(
+                        "repo '{org_id}/{repo_name}' already exists"
+                    )));
+                }
+                Err(StorageError::Conflict(_)) if attempt + 1 < MAX_CREATE_REPO_CAS_ATTEMPTS => {}
+                Err(err) => return Err(map_storage_error(err)),
+            }
         }
-        Ok(record)
+        Err(TenantError::Conflict(format!(
+            "concurrent metadata update on org '{org_id}' while creating '{org_id}/{repo_name}'"
+        )))
     }
 
     /// Return the active declarative [`TracksConfig`] and [`PersistedTrackState`] for `<org>/<repo>`.
@@ -1551,13 +1729,63 @@ impl TenantManager {
         Ok(committed)
     }
 
-    /// Update a repository's [`RepoCapabilityOverride`], failing closed on any escalation beyond org policy.
-    pub fn update_repo_policy(
+    fn compute_repo_policy_update_state(
         &self,
         org_id: &str,
         repo_name: &str,
-        repo_override: RepoCapabilityOverride,
-    ) -> Result<RepoRecord, TenantError> {
+        repo_override: &RepoCapabilityOverride,
+    ) -> Result<(OrgRecord, RepoRecord, ServerRepoPolicyUpdatePreview), TenantError> {
+        let ns = format!("{org_id}/{repo_name}");
+        let org = self
+            .metadata
+            .get_org(org_id)?
+            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+        let repo = self
+            .metadata
+            .get_repo(org_id, repo_name)?
+            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
+        let (effective_policy, effective_require_approval) = org
+            .policy
+            .merge_repo_override(repo_name, repo_override)
+            .map_err(|err| {
+                self.record_security_denial("capability_escalation", "admin", &err, Some(ns));
+                TenantError::Forbidden(err)
+            })?;
+        let canonical = json!({
+            "org": org_id,
+            "repo": repo_name,
+            "orgVersion": org.version,
+            "orgPolicyDigest": sha256_canonical_json(&org.policy),
+            "repoVersion": repo.version,
+            "currentRepoOverrideDigest": sha256_canonical_json(&repo.repo_override),
+            "proposedRepoOverrideDigest": sha256_canonical_json(repo_override),
+        });
+        let plan_id = compute_server_plan_digest("server-repo-policy-update", &canonical);
+        let preview = ServerRepoPolicyUpdatePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            repo: repo_name.to_owned(),
+            org_version: org.version,
+            repo_version: repo.version,
+            unchanged: repo.repo_override == *repo_override,
+            current_repo_override: repo.repo_override.clone(),
+            proposed_repo_override: repo_override.clone(),
+            effective_policy,
+            effective_require_approval,
+        };
+        Ok((org, repo, preview))
+    }
+
+    /// Preview updating a repository's [`RepoCapabilityOverride`], validating against the live
+    /// organization ceiling and returning a deterministic server-side `planId` without mutating state.
+    pub fn preview_update_repo_policy(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        repo_override: &RepoCapabilityOverride,
+    ) -> Result<ServerRepoPolicyUpdatePreview, TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
         let ns = format!("{org_id}/{repo_name}");
@@ -1565,22 +1793,49 @@ impl TenantManager {
         let _org_guard = org_lock.enter();
         let repo_lock = self.write_lock(&ns)?;
         let _repo_guard = repo_lock.enter();
-        let org = self
-            .metadata
-            .get_org(org_id)?
-            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
-        let mut repo = self
-            .metadata
-            .get_repo(org_id, repo_name)?
-            .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
-        let expected_version = repo.version;
-        if let Err(err) = org.policy.merge_repo_override(repo_name, &repo_override) {
-            self.record_security_denial("capability_escalation", "admin", &err, Some(ns));
-            return Err(TenantError::Forbidden(err));
+        let (_, _, preview) =
+            self.compute_repo_policy_update_state(org_id, repo_name, repo_override)?;
+        Ok(preview)
+    }
+
+    /// Update a repository's [`RepoCapabilityOverride`], failing closed on any escalation beyond org policy.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn update_repo_policy(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        repo_override: RepoCapabilityOverride,
+    ) -> Result<RepoRecord, TenantError> {
+        self.update_repo_policy_with_plan(org_id, repo_name, &repo_override, None)
+            .map(|(record, _)| record)
+    }
+
+    /// Update a repository's [`RepoCapabilityOverride`], atomically revalidating org ceilings and
+    /// `expected_plan_id` (when supplied) against live org and repository versions.
+    pub fn update_repo_policy_with_plan(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        repo_override: &RepoCapabilityOverride,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(RepoRecord, String), TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (org, mut repo, preview) =
+            self.compute_repo_policy_update_state(org_id, repo_name, repo_override)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server repo policy", supplied, &preview.plan_id)?;
         }
-        repo.repo_override = repo_override;
+        let expected_version = repo.version;
+        let expected_org_version = org.version;
+        repo.repo_override = repo_override.clone();
         let staged = vec![PendingRepoEvent::public(
-            ns,
+            ns.clone(),
             event_types::SECURITY_ACCESS_CHANGED,
             Some("admin".to_string()),
             None,
@@ -1590,22 +1845,36 @@ impl TenantManager {
                 "repo": repo_name,
             }),
         )];
-        let ns_for_inval = format!("{org_id}/{repo_name}");
-        let (updated, committed) = self
+        let (updated, committed) = match self
             .metadata
-            .compare_and_swap_repo_with_events(
+            .compare_and_swap_repo_with_org_check_and_events(
                 expected_version,
+                expected_org_version,
                 repo,
                 staged,
                 self.outbox_retention(),
-            )
-            .map_err(map_storage_error)?;
+            ) {
+            Ok(res) => res,
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let (_, _, fresh) =
+                    self.compute_repo_policy_update_state(org_id, repo_name, repo_override)?;
+                verify_server_plan(
+                    "server repo policy",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh.plan_id,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent metadata update on '{ns}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        };
         self.tip_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .invalidate_tenant(&ns_for_inval);
+            .invalidate_tenant(&ns);
         self.notify_committed_events(&committed);
-        Ok(updated)
+        Ok((updated, preview.plan_id))
     }
 
     /// Enroll an actor's public ML-DSA-87 key (and optional attenuated capability policy)
@@ -2903,12 +3172,10 @@ impl TenantManager {
         }
         let mut contract_stubs = Vec::new();
         for (module, language) in stub_groups {
-            if let Some(projected) =
-                ket_lang::project_contract_stub_module(&latest_graph, &module, &language)
-                    .map_err(TenantError::Internal)?
-            {
-                contract_stubs.push(projected);
-            }
+            contract_stubs.extend(
+                ket_lang::project_contract_stub_modules(&latest_graph, &module, &language)
+                    .map_err(TenantError::Internal)?,
+            );
         }
 
         let filtered_inventory = repo.inventory.clone().map(|mut inv| {
@@ -4815,69 +5082,221 @@ impl TenantManager {
         Ok(())
     }
 
+    fn compute_ca_revoke_state(
+        &self,
+        req: &crate::oidc::RevokeCertRequest,
+        crl: &SignedCrl,
+        cert: Option<&ShortLivedCert>,
+        cert_org: Option<&str>,
+    ) -> Result<(Option<String>, Vec<String>, ServerCaRevokePreview), TenantError> {
+        if req.cert_id.trim().is_empty() {
+            return Err(TenantError::BadRequest("certId must not be empty".into()));
+        }
+        if let Some(ref org) = req.org {
+            validate_identifier(org, "org")?;
+            if let Some(known_org) = cert_org {
+                if org != known_org {
+                    return Err(TenantError::BadRequest(format!(
+                        "requested org '{org}' does not match certificate organization '{known_org}'"
+                    )));
+                }
+            }
+        }
+        let target_org = req.org.clone().or_else(|| cert_org.map(str::to_owned));
+        let org_version = match target_org.as_deref() {
+            Some(org) => self.metadata.get_org(org)?.map(|o| o.version),
+            None => None,
+        };
+        let mut org_repos: Vec<String> = match target_org.as_deref() {
+            Some(org) => self
+                .metadata
+                .list_repos(org)?
+                .into_iter()
+                .map(|r| r.namespace())
+                .collect(),
+            None => Vec::new(),
+        };
+        org_repos.sort();
+
+        let mut affected_set: BTreeSet<String> = org_repos.iter().cloned().collect();
+        if let Some(cert) = cert {
+            for ns in cert
+                .scope
+                .iter()
+                .flat_map(|s| &s.allowed_repos)
+                .filter(|s| s.contains('/') && !s.contains('*'))
+            {
+                affected_set.insert(ns.clone());
+            }
+        }
+        let affected_repos: Vec<String> = affected_set.into_iter().collect();
+        let resolved_actor_id = req
+            .actor_id
+            .clone()
+            .or_else(|| cert.map(|c| c.actor_id.clone()));
+        let resolved_expires_at = req.expires_at.or_else(|| {
+            if req.actor_id.is_none() && !req.excise_history {
+                cert.map(|c| c.not_after)
+            } else {
+                None
+            }
+        });
+        let existing_entry = crl.entries.iter().find(|e| e.cert_id == req.cert_id);
+        let canonical = json!({
+            "certId": req.cert_id,
+            "actorId": req.actor_id,
+            "resolvedActorId": resolved_actor_id,
+            "reason": req.reason,
+            "org": target_org,
+            "orgVersion": org_version,
+            "expiresAt": resolved_expires_at,
+            "exciseHistory": req.excise_history,
+            "crlIssuerId": crl.issuer_id,
+            "crlSequence": crl.sequence,
+            "crlEntriesDigest": sha256_canonical_json(&crl.entries),
+            "alreadyRevoked": existing_entry.is_some(),
+            "existingEntryDigest": existing_entry.map(sha256_canonical_json),
+            "knownCertificate": cert.is_some(),
+            "affectedRepos": affected_repos,
+        });
+        let plan_id = compute_server_plan_digest("server-ca-revoke", &canonical);
+        let preview = ServerCaRevokePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            cert_id: req.cert_id.clone(),
+            actor_id: req.actor_id.clone(),
+            resolved_actor_id,
+            org: target_org.clone(),
+            org_version,
+            reason: req.reason.clone(),
+            expires_at: resolved_expires_at,
+            excise_history: req.excise_history,
+            crl_issuer_id: crl.issuer_id.clone(),
+            crl_sequence: crl.sequence,
+            already_revoked: existing_entry.is_some(),
+            known_certificate: cert.is_some(),
+            affected_repo_count: affected_repos.len(),
+            affected_repos,
+        };
+        Ok((target_org, org_repos, preview))
+    }
+
+    /// Preview revoking an OIDC/SSO short-lived certificate without mutating the signed CRL,
+    /// returning a deterministic server-side `planId`.
+    pub fn preview_revoke_cert(
+        &self,
+        req: &crate::oidc::RevokeCertRequest,
+    ) -> Result<ServerCaRevokePreview, TenantError> {
+        if req.cert_id.trim().is_empty() {
+            return Err(TenantError::BadRequest("certId must not be empty".into()));
+        }
+        let (crl, cert, cert_org) = self.ca.inspect_crl_and_cert(&req.cert_id)?;
+        let (_, _, preview) =
+            self.compute_ca_revoke_state(req, &crl, cert.as_ref(), cert_org.as_deref())?;
+        Ok(preview)
+    }
+
     /// Revoke a certificate and persist the signed CRL together with org-scoped `crl.excision`
     /// and repo-scoped `security.cert_lifecycle` outbox events in one atomic transaction.
     pub fn revoke_cert(&self, req: crate::oidc::RevokeCertRequest) -> Result<SignedCrl, CaError> {
+        self.revoke_cert_with_plan(req, None)
+            .map(|(crl, _)| crl)
+            .map_err(|err| match err {
+                TenantError::Ca(ca_err) => ca_err,
+                TenantError::BadRequest(msg) => CaError::BadRequest(msg),
+                TenantError::Forbidden(msg) => CaError::Forbidden(msg),
+                other => CaError::Internal(other.to_string()),
+            })
+    }
+
+    /// Revoke a certificate and persist the signed CRL atomically, verifying `expected_plan_id`
+    /// against live CRL and organization state under CAS when supplied.
+    pub fn revoke_cert_with_plan(
+        &self,
+        req: crate::oidc::RevokeCertRequest,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(SignedCrl, String), TenantError> {
+        let req_for_plan = req.clone();
+        let req_for_conflict = req.clone();
         let actor_for_broadcast = req.actor_id.clone();
-        let cert = self.ca.certificate(&req.cert_id);
-        let target_org = req.org.clone().or_else(|| self.ca.cert_org(&req.cert_id));
-        let org_repos: Vec<String> = target_org
-            .as_deref()
-            .and_then(|org| self.metadata.list_repos(org).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| r.namespace())
-            .collect();
-        let (crl, committed) = self.ca.revoke_cert_with_events(
-            req.cert_id,
-            req.actor_id,
-            req.reason,
-            req.expires_at,
-            req.excise_history,
-            |signed_crl| {
-                let mut staged = Vec::new();
-                if let Some(target_org) = target_org.as_deref() {
-                    let payload = json!({
-                        "org": target_org,
-                        "sequence": signed_crl.sequence,
-                        "issuerId": signed_crl.issuer_id,
-                        "excisedActor": actor_for_broadcast.as_deref(),
-                    });
-                    for ns in &org_repos {
-                        staged.push(PendingRepoEvent::public(
-                            ns.clone(),
-                            event_types::CRL_EXCISION,
-                            Some(signed_crl.issuer_id.clone()),
-                            None,
-                            payload.clone(),
-                        ));
+        let (crl, committed, (target_org, _org_repos, _cert, plan_id)) =
+            self.ca.revoke_cert_atomic_with_events(
+                &req.cert_id,
+                req.actor_id,
+                req.reason,
+                req.expires_at,
+                req.excise_history,
+                |live_crl, cert, cert_org| {
+                    let (target_org, org_repos, preview) =
+                        self.compute_ca_revoke_state(&req_for_plan, live_crl, cert, cert_org)?;
+                    if let Some(supplied) = expected_plan_id {
+                        verify_server_plan("server ca revoke", supplied, &preview.plan_id)?;
                     }
-                }
-                if let Some(ref cert) = cert {
-                    let (name, payload) = ket_workspace::security::signal(
-                        ket_workspace::security::Kind::CertLifecycle,
-                        &ket_workspace::security::Context::default().certificate(Some(cert)),
-                        "revoked",
-                    );
-                    for ns in cert
-                        .scope
-                        .iter()
-                        .flat_map(|s| &s.allowed_repos)
-                        .filter(|s| s.contains('/') && !s.contains('*'))
-                    {
-                        staged.push(PendingRepoEvent::public(
-                            ns.clone(),
-                            name.clone(),
-                            Some(cert.actor_id.clone()),
-                            None,
-                            payload.clone(),
-                        ));
+                    Ok((target_org, org_repos, cert.cloned(), preview.plan_id))
+                },
+                |signed_crl, (target_org, org_repos, cert, _plan_id)| {
+                    let mut staged = Vec::new();
+                    if let Some(target_org) = target_org.as_deref() {
+                        let payload = json!({
+                            "org": target_org,
+                            "sequence": signed_crl.sequence,
+                            "issuerId": signed_crl.issuer_id,
+                            "excisedActor": actor_for_broadcast.as_deref(),
+                        });
+                        for ns in org_repos {
+                            staged.push(PendingRepoEvent::public(
+                                ns.clone(),
+                                event_types::CRL_EXCISION,
+                                Some(signed_crl.issuer_id.clone()),
+                                None,
+                                payload.clone(),
+                            ));
+                        }
                     }
-                }
-                staged
-            },
-            self.outbox_retention(),
-        )?;
+                    if let Some(cert) = cert {
+                        let (name, payload) = ket_workspace::security::signal(
+                            ket_workspace::security::Kind::CertLifecycle,
+                            &ket_workspace::security::Context::default().certificate(Some(cert)),
+                            "revoked",
+                        );
+                        for ns in cert
+                            .scope
+                            .iter()
+                            .flat_map(|s| &s.allowed_repos)
+                            .filter(|s| s.contains('/') && !s.contains('*'))
+                        {
+                            staged.push(PendingRepoEvent::public(
+                                ns.clone(),
+                                name.clone(),
+                                Some(cert.actor_id.clone()),
+                                None,
+                                payload.clone(),
+                            ));
+                        }
+                    }
+                    staged
+                },
+                |fresh_crl, fresh_cert, fresh_org| {
+                    if let Some(supplied) = expected_plan_id {
+                        let fresh_plan = self
+                            .compute_ca_revoke_state(
+                                &req_for_conflict,
+                                fresh_crl,
+                                fresh_cert,
+                                fresh_org,
+                            )
+                            .map_or_else(|_| "unknown".to_owned(), |(_, _, p)| p.plan_id);
+                        match verify_server_plan("server ca revoke", supplied, &fresh_plan) {
+                            Err(err) => err,
+                            Ok(()) => TenantError::Conflict("concurrent CRL update".into()),
+                        }
+                    } else {
+                        TenantError::Conflict("concurrent CRL update".into())
+                    }
+                },
+                self.outbox_retention(),
+            )?;
         if let Some(ref org) = target_org {
             self.tip_cache
                 .lock()
@@ -4893,7 +5312,7 @@ impl TenantManager {
         if target_org.is_none() {
             self.notify_all_intake_repos();
         }
-        Ok(crl)
+        Ok((crl, plan_id))
     }
 
     /// Broadcast an emergency actor excision / CRL update strictly scoped to channels within `org`.

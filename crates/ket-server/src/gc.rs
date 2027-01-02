@@ -3,7 +3,8 @@
 
 use crate::plan::{
     compute_server_plan_digest, sha256_canonical_json, verify_server_plan,
-    ConfirmationRequiredError, StalePlanError,
+    ConfirmationRequiredError, ServerOrgRetentionUpdatePreview, ServerRepoRetentionUpdatePreview,
+    StalePlanError,
 };
 use crate::storage::{
     validate_identifier, validate_object_key, BatchDeleteError, OrgRecord, RepoGcState,
@@ -331,6 +332,12 @@ fn commit_shredded_keyring(
     Ok(())
 }
 
+type OrgRetentionUpdateState = (
+    OrgRecord,
+    Vec<(String, u64)>,
+    ServerOrgRetentionUpdatePreview,
+);
+
 impl TenantManager {
     /// Retrieve an organization's [`RetentionQuotaPolicy`].
     pub fn get_org_retention_policy(
@@ -345,22 +352,19 @@ impl TenantManager {
         Ok(org.retention_policy)
     }
 
-    /// Update an organization's [`RetentionQuotaPolicy`], failing closed if any existing
-    /// repository override violates the new organization storage quota ceiling.
-    pub fn update_org_retention_policy(
+    fn compute_org_retention_update_state(
         &self,
         org_id: &str,
-        policy: RetentionQuotaPolicy,
-    ) -> Result<OrgRecord, TenantError> {
-        validate_identifier(org_id, "org")?;
-        let org_lock = self.write_lock(org_id)?;
-        let _org_guard = org_lock.enter();
-        let mut org = self
+        policy: &RetentionQuotaPolicy,
+    ) -> Result<OrgRetentionUpdateState, TenantError> {
+        let org = self
             .metadata
             .get_org(org_id)?
             .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
-        for repo in self.metadata.list_repos(org_id)? {
-            if let Err(err) = repo.retention_override.merge_with_org(&policy) {
+        let mut existing_repos = self.metadata.list_repos(org_id)?;
+        existing_repos.sort_by(|a, b| a.repo.cmp(&b.repo));
+        for repo in &existing_repos {
+            if let Err(err) = repo.retention_override.merge_with_org(policy) {
                 self.record_security_denial_metric(
                     "quota_escalation",
                     "admin",
@@ -370,9 +374,116 @@ impl TenantManager {
                 return Err(TenantError::Forbidden(err));
             }
         }
-        org.retention_policy = policy;
-        self.metadata.upsert_org(org.clone())?;
-        Ok(org)
+        let expected_repo_versions: Vec<(String, u64)> = existing_repos
+            .iter()
+            .map(|r| (r.repo.clone(), r.version))
+            .collect();
+        let repo_states: Vec<serde_json::Value> = existing_repos
+            .iter()
+            .map(|r| {
+                json!({
+                    "repo": r.repo,
+                    "version": r.version,
+                    "retentionOverrideDigest": sha256_canonical_json(&r.retention_override),
+                })
+            })
+            .collect();
+        let affected_repos: Vec<String> = existing_repos
+            .iter()
+            .map(crate::storage::RepoRecord::namespace)
+            .collect();
+        let canonical = json!({
+            "org": org_id,
+            "orgVersion": org.version,
+            "orgPolicyDigest": sha256_canonical_json(&org.policy),
+            "currentRetentionDigest": sha256_canonical_json(&org.retention_policy),
+            "proposedRetentionDigest": sha256_canonical_json(policy),
+            "repos": repo_states,
+        });
+        let plan_id = compute_server_plan_digest("server-org-retention-update", &canonical);
+        let preview = ServerOrgRetentionUpdatePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            org_version: org.version,
+            unchanged: org.retention_policy == *policy,
+            current_retention_policy: org.retention_policy.clone(),
+            proposed_retention_policy: policy.clone(),
+            affected_repo_count: affected_repos.len(),
+            affected_repos,
+        };
+        Ok((org, expected_repo_versions, preview))
+    }
+
+    /// Preview updating an organization's [`RetentionQuotaPolicy`], validating all existing
+    /// repository quota ceilings and returning a deterministic server-side `planId`.
+    pub fn preview_update_org_retention_policy(
+        &self,
+        org_id: &str,
+        policy: &RetentionQuotaPolicy,
+    ) -> Result<ServerOrgRetentionUpdatePreview, TenantError> {
+        validate_identifier(org_id, "org")?;
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let (_, _, preview) = self.compute_org_retention_update_state(org_id, policy)?;
+        Ok(preview)
+    }
+
+    /// Update an organization's [`RetentionQuotaPolicy`], failing closed if any existing
+    /// repository override violates the new organization storage quota ceiling.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn update_org_retention_policy(
+        &self,
+        org_id: &str,
+        policy: RetentionQuotaPolicy,
+    ) -> Result<OrgRecord, TenantError> {
+        self.update_org_retention_policy_with_plan(org_id, &policy, None)
+            .map(|(org, _)| org)
+    }
+
+    /// Update an organization's [`RetentionQuotaPolicy`], atomically revalidating repo quota
+    /// ceilings and `expected_plan_id` (when supplied) under versioned org CAS.
+    pub fn update_org_retention_policy_with_plan(
+        &self,
+        org_id: &str,
+        policy: &RetentionQuotaPolicy,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(OrgRecord, String), TenantError> {
+        validate_identifier(org_id, "org")?;
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let (mut org, expected_repo_versions, preview) =
+            self.compute_org_retention_update_state(org_id, policy)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server org retention", supplied, &preview.plan_id)?;
+        }
+        let expected_version = org.version;
+        org.retention_policy = policy.clone();
+        let (updated, _) = match self
+            .metadata
+            .compare_and_swap_org_with_repo_checks_and_events(
+                expected_version,
+                org,
+                &expected_repo_versions,
+                Vec::new(),
+                self.outbox_retention(),
+            ) {
+            Ok(res) => res,
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let (_, _, fresh) = self.compute_org_retention_update_state(org_id, policy)?;
+                verify_server_plan(
+                    "server org retention",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh.plan_id,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent metadata update on org '{org_id}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        };
+        Ok((updated, preview.plan_id))
     }
 
     /// Retrieve effective retention policy, quota limits, and current storage usage for `<org>/<repo>`.
@@ -416,29 +527,29 @@ impl TenantManager {
         })
     }
 
-    /// Update a repository's [`RepoRetentionQuotaOverride`], failing closed on quota escalation.
-    pub fn update_repo_retention_override(
+    fn compute_repo_retention_update_state(
         &self,
         org_id: &str,
         repo_name: &str,
-        retention_override: RepoRetentionQuotaOverride,
-    ) -> Result<RepoRetentionStatus, TenantError> {
-        validate_identifier(org_id, "org")?;
-        validate_identifier(repo_name, "repo")?;
+        retention_override: &RepoRetentionQuotaOverride,
+    ) -> Result<
+        (
+            OrgRecord,
+            crate::storage::RepoRecord,
+            RetentionQuotaPolicy,
+            ServerRepoRetentionUpdatePreview,
+        ),
+        TenantError,
+    > {
         let ns = format!("{org_id}/{repo_name}");
-        let org_lock = self.write_lock(org_id)?;
-        let _org_guard = org_lock.enter();
-        let repo_lock = self.write_lock(&ns)?;
-        let _repo_guard = repo_lock.enter();
         let org = self
             .metadata
             .get_org(org_id)?
             .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
-        let mut repo = self
+        let repo = self
             .metadata
             .get_repo(org_id, repo_name)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
-        let expected_version = repo.version;
         let effective = retention_override
             .merge_with_org(&org.retention_policy)
             .map_err(|err| {
@@ -446,14 +557,119 @@ impl TenantManager {
                     "quota_escalation",
                     "admin",
                     &err,
-                    Some(ns.clone()),
+                    Some(ns),
                 );
                 TenantError::Forbidden(err)
             })?;
+        let canonical = json!({
+            "org": org_id,
+            "repo": repo_name,
+            "orgVersion": org.version,
+            "orgRetentionDigest": sha256_canonical_json(&org.retention_policy),
+            "repoVersion": repo.version,
+            "currentRepoRetentionDigest": sha256_canonical_json(&repo.retention_override),
+            "proposedRepoRetentionDigest": sha256_canonical_json(retention_override),
+        });
+        let plan_id = compute_server_plan_digest("server-repo-retention-update", &canonical);
+        let preview = ServerRepoRetentionUpdatePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            repo: repo_name.to_owned(),
+            org_version: org.version,
+            repo_version: repo.version,
+            unchanged: repo.retention_override == *retention_override,
+            org_policy: org.retention_policy.clone(),
+            current_repo_override: repo.retention_override.clone(),
+            proposed_repo_override: retention_override.clone(),
+            effective_policy: effective.clone(),
+        };
+        Ok((org, repo, effective, preview))
+    }
+
+    /// Preview updating a repository's [`RepoRetentionQuotaOverride`], validating against the live
+    /// organization quota ceiling and returning a deterministic server-side `planId`.
+    pub fn preview_update_repo_retention_override(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        retention_override: &RepoRetentionQuotaOverride,
+    ) -> Result<ServerRepoRetentionUpdatePreview, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (_, _, _, preview) =
+            self.compute_repo_retention_update_state(org_id, repo_name, retention_override)?;
+        Ok(preview)
+    }
+
+    /// Update a repository's [`RepoRetentionQuotaOverride`], failing closed on quota escalation.
+    pub fn update_repo_retention_override(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        retention_override: RepoRetentionQuotaOverride,
+    ) -> Result<RepoRetentionStatus, TenantError> {
+        self.update_repo_retention_override_with_plan(org_id, repo_name, retention_override, None)
+            .map(|(status, _)| status)
+    }
+
+    /// Update a repository's [`RepoRetentionQuotaOverride`], atomically revalidating org quota
+    /// ceilings and `expected_plan_id` (when supplied) against live org and repository versions.
+    pub fn update_repo_retention_override_with_plan(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        retention_override: RepoRetentionQuotaOverride,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(RepoRetentionStatus, String), TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (org, mut repo, effective, preview) =
+            self.compute_repo_retention_update_state(org_id, repo_name, &retention_override)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server repo retention", supplied, &preview.plan_id)?;
+        }
+        let expected_version = repo.version;
+        let expected_org_version = org.version;
         repo.retention_override = retention_override.clone();
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
-            .map_err(map_storage_error)?;
+        match self
+            .metadata
+            .compare_and_swap_repo_with_org_check_and_events(
+                expected_version,
+                expected_org_version,
+                repo,
+                Vec::new(),
+                self.outbox_retention(),
+            ) {
+            Ok(_) => {}
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let (_, _, _, fresh) = self.compute_repo_retention_update_state(
+                    org_id,
+                    repo_name,
+                    &retention_override,
+                )?;
+                verify_server_plan(
+                    "server repo retention",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh.plan_id,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent metadata update on '{ns}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        }
         let objs = self.objects.list_objects_with_sizes(&ns, "")?;
         let object_count = objs.len() as u64;
         let used_bytes: u64 = objs.iter().map(|(_, s)| *s).sum();
@@ -463,15 +679,18 @@ impl TenantManager {
             object_count,
             effective.max_storage_bytes,
         );
-        Ok(RepoRetentionStatus {
-            org: org_id.to_string(),
-            repo: repo_name.to_string(),
-            org_policy: org.retention_policy,
-            repo_override: retention_override,
-            effective_policy: effective,
-            used_bytes,
-            object_count,
-        })
+        Ok((
+            RepoRetentionStatus {
+                org: org_id.to_string(),
+                repo: repo_name.to_string(),
+                org_policy: org.retention_policy,
+                repo_override: retention_override,
+                effective_policy: effective,
+                used_bytes,
+                object_count,
+            },
+            preview.plan_id,
+        ))
     }
 
     /// Atomically enforce the repository's effective `max_storage_bytes` quota, store `bytes`

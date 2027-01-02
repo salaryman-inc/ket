@@ -378,6 +378,14 @@ macro_rules! proxy {
         ) -> Result<LanguageBindResult, String> {
             crate::official::worker($id)?.bind_edit(g, input)
         }
+        fn bind_edit_for_path(
+            &self,
+            g: &SemanticGraph,
+            input: &LanguageBindRequest,
+            file_path: Option<&str>,
+        ) -> Result<LanguageBindResult, String> {
+            crate::official::worker($id)?.bind_edit_for_path(g, input, file_path)
+        }
         fn project(&self, g: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
             self.project_modules(g, &g.get_modules().into_iter().collect())
         }
@@ -449,7 +457,7 @@ pub fn module(id: &str, path: &str) -> Option<String> {
         clean
     })
 }
-pub(crate) fn default_path(id: &str, module: &str) -> String {
+pub fn default_path(id: &str, module: &str) -> String {
     match id {
         "rs" => format!("src/{module}.rs"),
         "svelte" => format!("{module}.svelte"),

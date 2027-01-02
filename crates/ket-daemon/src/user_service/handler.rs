@@ -75,10 +75,11 @@ use crate::service_ipc::{
 };
 use crate::workspace::{
     build_next_lens_patch, capture_conflicts_sidecar_snapshot_locked,
-    capture_lens_projection_snapshot, compute_node_provenance, compute_remote_freshness_multi,
-    evaluate_lens_check_edit, human_lens_status, open_human_lens, prepare_clean_resolution,
-    prepare_dry_check_human_lens, prepare_lens_land, reconcile_lens_land_snapshot,
-    refresh_lens_conflicts_sidecar_from_snapshot, register_lens, replay_frontier_graph_readonly,
+    capture_lens_projection_snapshot, compute_node_provenance_from_audit,
+    compute_remote_freshness_multi, evaluate_lens_check_edit, human_lens_status, open_human_lens,
+    prepare_clean_resolution, prepare_dry_check_human_lens, prepare_lens_land,
+    reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar_from_snapshot, register_lens,
+    replay_frontier_graph_from_audit_readonly,
     DaemonCleanResolutionRequest, DaemonLandPatchRequest, DaemonLandPrepareRequest,
     DaemonLandReconcileRequest, KetWorkspaceServer, LensCheckEditRequest, LensLock,
     LensPatchOutcome, LensProjectionSnapshot, LensRegistryEntry, ObservedUpstreamFrontier,
@@ -2544,13 +2545,11 @@ impl UserServiceHandler {
                     })?;
                 enforce_check_edit_scope(ws, &ctx.verified_caller, &req)?;
                 let frontier = ws.repo.frontier_id();
-                let entries = ws
-                    .log
-                    .entries
-                    .try_as_slice()
+                let audit_entries = ws
+                    .authenticated_audit_entries()
                     .map_err(WorkspaceError::from_legacy_message)?;
-                let provenance = compute_node_provenance(
-                    entries,
+                let provenance = compute_node_provenance_from_audit(
+                    &audit_entries,
                     &ws.excised_patch_ids,
                     &ws.repo.frontier_tips,
                 );
@@ -2566,11 +2565,11 @@ impl UserServiceHandler {
                         if let Some(graph) = ws.repo.frontier_snapshots.get(fid) {
                             return Ok(Some(graph.clone()));
                         }
-                        replay_frontier_graph_readonly(
+                        replay_frontier_graph_from_audit_readonly(
                             &ws.registry,
                             &ws.genesis_graph,
                             &ws.store_root,
-                            entries,
+                            &audit_entries,
                             &ws.excised_patch_ids,
                             &ws.repo.frontier_tips,
                             ws.repo.frontier_index,

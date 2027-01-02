@@ -383,45 +383,26 @@ pub fn render_node_meta_contract_stub(
     }
 }
 
-/// Project an entire module as a compilable contract stub (`ProjectedModule`) suitable for
-/// unauthorized lenses and caller-side type checking.
-pub fn project_contract_stub_module(
+/// Project a specific source file's nodes as a compilable contract stub (`ProjectedModule`)
+/// suitable for unauthorized lenses and caller-side type checking.
+pub fn project_contract_stub_module_for_nodes(
     graph: &SemanticGraph,
     module: &str,
     lang: &str,
+    original_path: &str,
+    raw_nodes: &[&SemanticNode],
 ) -> Result<Option<ProjectedModule>, String> {
-    let mut nodes: Vec<&SemanticNode> = graph
-        .get_nodes_by_module(module)
-        .into_iter()
-        .filter(|n| {
-            n.language == lang
-                && n.kind != NodeKind::Asset
-                && !n.kind.is_polyglot_resource()
-                && !n.kind.is_secret()
-                && !n.is_opaque_scope()
-        })
-        .collect();
-    if nodes.is_empty() {
+    if raw_nodes.is_empty() {
         return Ok(None);
     }
+    let mut nodes: Vec<&SemanticNode> = raw_nodes.to_vec();
     if lang == "ts" || lang == "tsx" {
         nodes = graph.order_module_nodes(&nodes);
     } else {
         nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
     }
 
-    let default_path = match lang {
-        "ts" | "tsx" => format!("{}.ts", module.replace("__", "/")),
-        "svelte" => format!("{}.svelte", module.replace("__", "/")),
-        "py" => format!("{}.py", module.replace("__", "/")),
-        "rs" => format!("src/{module}.rs"),
-        _ => format!("{module}.{lang}"),
-    };
-    let original_path = nodes
-        .iter()
-        .find_map(|n| n.file_path.as_deref().map(str::to_owned))
-        .unwrap_or(default_path);
-    let stub_path = contract_stub_file_path(lang, &original_path);
+    let stub_path = contract_stub_file_path(lang, original_path);
 
     let mut generated_imports = Vec::new();
     let mut seen_imports = BTreeSet::new();
@@ -530,6 +511,58 @@ pub fn project_contract_stub_module(
         generated_imports,
         code: format!("{}\n", sections.join("\n\n")),
     }))
+}
+
+/// Project all distinct source files sharing `(module, lang)` as compilable contract stubs.
+pub fn project_contract_stub_modules(
+    graph: &SemanticGraph,
+    module: &str,
+    lang: &str,
+) -> Result<Vec<ProjectedModule>, String> {
+    let nodes: Vec<&SemanticNode> = graph
+        .get_nodes_by_module(module)
+        .into_iter()
+        .filter(|n| {
+            n.language == lang
+                && n.kind != NodeKind::Asset
+                && !n.kind.is_polyglot_resource()
+                && !n.kind.is_secret()
+                && !n.is_opaque_scope()
+        })
+        .collect();
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let default_path = match lang {
+        "ts" | "tsx" => format!("{}.ts", module.replace("__", "/")),
+        "svelte" => format!("{}.svelte", module.replace("__", "/")),
+        "py" => format!("{}.py", module.replace("__", "/")),
+        "rs" => format!("src/{module}.rs"),
+        _ => format!("{module}.{lang}"),
+    };
+    let mut out = Vec::new();
+    for (original_path, group_nodes) in
+        crate::registry::group_module_nodes_by_path(&nodes, || default_path)
+    {
+        if let Some(projected) =
+            project_contract_stub_module_for_nodes(graph, module, lang, &original_path, &group_nodes)?
+        {
+            out.push(projected);
+        }
+    }
+    Ok(out)
+}
+
+/// Project an entire module as a compilable contract stub (`ProjectedModule`) suitable for
+/// unauthorized lenses and caller-side type checking.
+pub fn project_contract_stub_module(
+    graph: &SemanticGraph,
+    module: &str,
+    lang: &str,
+) -> Result<Option<ProjectedModule>, String> {
+    Ok(project_contract_stub_modules(graph, module, lang)?
+        .into_iter()
+        .next())
 }
 
 fn relative_path_between(from_file_path: &str, to_file_path: &str) -> String {

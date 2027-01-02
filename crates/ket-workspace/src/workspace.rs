@@ -127,8 +127,8 @@ pub use witness_index::{
     DiscoveredWitnessIndex,
 };
 pub use readonly::{
-    replay_frontier_graph_readonly, FileMetadataStamp, ReadOnlyWorkspaceSnapshot,
-    WorkspaceDirFingerprint,
+    replay_frontier_graph_from_audit_readonly, replay_frontier_graph_readonly, FileMetadataStamp,
+    ReadOnlyWorkspaceSnapshot, WorkspaceDirFingerprint,
 };
 pub use secrets::{
     DecryptedGraphView, GrantScopeReport, RevokeScopeReport, ScopeAuditEntry, SecretAuditReport,
@@ -4251,6 +4251,29 @@ impl KetWorkspaceServer {
                 .map(ket_crypto::change_set::AuditLogEntry::V1)
                 .collect())
         }
+    }
+
+    /// Return all committed audit log entries (v1 and v2) in log order after verifying
+    /// hash-chain, signature, repository-binding, certificate, and downgrade-guard integrity.
+    pub fn authenticated_audit_entries(
+        &self,
+    ) -> Result<Vec<ket_crypto::change_set::AuditLogEntry>, String> {
+        let entries = self.audit_entries()?;
+        let expected_repo = self.repository_binding().map_err(|e| e.to_string())?;
+        let integrity = ket_crypto::change_set::verify_mixed_audit_log_integrity(
+            &entries,
+            Some(&expected_repo),
+            Some(&self.keys),
+            Some(&self.access.issued_certs),
+            self.format_activation.as_ref(),
+        );
+        if !integrity.ok {
+            return Err(format!(
+                "Audit verification failed: {}",
+                integrity.errors.join(", ")
+            ));
+        }
+        Ok(entries)
     }
 
     fn history_hash(&self, count: usize) -> String {
@@ -16668,7 +16691,7 @@ pub use lens::{
     build_next_lens_patch, capture_conflicts_sidecar_snapshot_locked,
     capture_lens_projection_snapshot, capture_lens_projection_snapshot_for_actor_id,
     check_lens_edit_offline, clear_lens_reads, compute_lens_drift, compute_node_provenance,
-    compute_remote_freshness, compute_remote_freshness_multi, dry_check_human_lens,
+    compute_node_provenance_from_audit, compute_remote_freshness, compute_remote_freshness_multi, dry_check_human_lens,
     dry_check_human_lens_with_options, enrich_causal_conflicts_from_symbols, ensure_in_place_lens,
     evaluate_lens_check_edit, human_lens_status, hydrate_lens_asset, hydrate_lens_cone,
     land_human_lens, land_human_lens_detailed, land_human_lens_with_transport,

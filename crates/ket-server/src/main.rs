@@ -382,6 +382,7 @@ mod tests {
             .upsert_org(ket_server::OrgRecord {
                 org_id: "acme".to_string(),
                 display_name: "Acme".to_string(),
+                version: 0,
                 policy: ket_crypto::OrgCapabilityPolicy::new(
                     "acme",
                     ket_crypto::CapabilityPolicy::default(),
