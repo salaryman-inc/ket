@@ -9,14 +9,22 @@
 use crate::rust_scope::{exceeds_safe_syn_depth, render_rust_node_capture_safe};
 use ket_core::{
     compute_module_projection_digest, compute_node_projection_digest, NodeId, NodeKind,
-    SemanticGraph, SemanticNode, SourceImportDep, SourceLayout, SpanBindingMode, SymbolRefTarget,
+    SemanticGraph, SemanticNode, SharedStr, SourceImportDep, SourceLayout, SpanBindingMode,
+    SymbolRefTarget,
 };
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{Item, UseTree, Visibility};
 
-pub(crate) type RustLookupEntry = (NodeId, String, NodeKind, String, String);
+#[derive(Debug, Clone)]
+pub(crate) struct RustLookupEntry {
+    pub id: SharedStr,
+    pub module: SharedStr,
+    pub kind: NodeKind,
+    pub file_path: SharedStr,
+    pub name: String,
+}
 
 /// Advance past horizontal whitespace, an optional same-line `//` comment, and one line ending.
 pub(crate) const fn advance_past_line_ending(source: &str, mut pos: usize) -> usize {
@@ -102,7 +110,7 @@ pub(crate) fn attach_rust_source_layouts(
     header_end_floor: usize,
     offsets: &[(usize, usize, usize)],
     nodes: &mut [SemanticNode],
-    resolved_targets: &BTreeMap<NodeId, RustLookupEntry>,
+    resolved_targets: &BTreeMap<SharedStr, RustLookupEntry>,
     imported_bindings: &[(String, String, RustLookupEntry)],
 ) {
     let layout_valid = !nodes.is_empty() && {
@@ -127,20 +135,20 @@ pub(crate) fn attach_rust_source_layouts(
         return;
     }
 
-    let mut used_ids = BTreeSet::new();
+    let mut used_ids: BTreeSet<SharedStr> = BTreeSet::new();
     for n in nodes.iter() {
         for e in &n.edges {
-            if let Some((id, target_mod, _, _, _)) = resolved_targets.get(e.to.as_str()) {
-                if target_mod != module {
-                    used_ids.insert(id.clone());
+            if let Some(target) = resolved_targets.get(e.to.as_str()) {
+                if target.module != module {
+                    used_ids.insert(target.id.clone());
                 }
             }
         }
         for span in &n.symbol_spans {
             if let Some(target_id) = span.target_node_id() {
-                if let Some((id, target_mod, _, _, _)) = resolved_targets.get(target_id) {
-                    if target_mod != module {
-                        used_ids.insert(id.clone());
+                if let Some(target) = resolved_targets.get(target_id) {
+                    if target.module != module {
+                        used_ids.insert(target.id.clone());
                     }
                 }
             }
@@ -148,23 +156,23 @@ pub(crate) fn attach_rust_source_layouts(
     }
 
     let mut dep_set = BTreeSet::new();
-    let mut imported_node_ids = BTreeSet::new();
-    for (local_name, mod_path, (id, target_mod, kind, fp, sym_name)) in imported_bindings {
-        if target_mod == module {
+    let mut imported_node_ids: BTreeSet<SharedStr> = BTreeSet::new();
+    for (local_name, mod_path, target) in imported_bindings {
+        if target.module == module {
             continue;
         }
-        imported_node_ids.insert(id.clone());
-        let alias = (local_name != sym_name).then(|| local_name.clone());
+        imported_node_ids.insert(target.id.clone());
+        let alias = (local_name != &target.name).then(|| local_name.clone());
         dep_set.insert(SourceImportDep {
-            node_id: ket_core::SharedStr::new(id),
-            module: ket_core::SharedStr::new(target_mod),
-            file_path: Some(ket_core::SharedStr::new(fp)),
-            name: sym_name.clone(),
-            kind: kind.clone(),
-            used: used_ids.contains(id),
+            node_id: target.id.clone(),
+            module: target.module.clone(),
+            file_path: Some(target.file_path.clone()),
+            name: target.name.clone(),
+            kind: target.kind.clone(),
+            used: used_ids.contains(&target.id),
             target_is_body_only: false,
             local_name: alias,
-            specifier: Some(ket_core::SharedStr::from(format!(
+            specifier: Some(SharedStr::from(format!(
                 "crate::{}",
                 mod_path.replace("__", "::")
             ))),
@@ -176,14 +184,14 @@ pub(crate) fn attach_rust_source_layouts(
         if imported_node_ids.contains(used_id) {
             continue;
         }
-        if let Some((id, target_mod, kind, fp, sym_name)) = resolved_targets.get(used_id) {
-            if target_mod != module {
+        if let Some(target) = resolved_targets.get(used_id) {
+            if target.module != module {
                 dep_set.insert(SourceImportDep {
-                    node_id: ket_core::SharedStr::new(id),
-                    module: ket_core::SharedStr::new(target_mod),
-                    file_path: Some(ket_core::SharedStr::new(fp)),
-                    name: sym_name.clone(),
-                    kind: kind.clone(),
+                    node_id: target.id.clone(),
+                    module: target.module.clone(),
+                    file_path: Some(target.file_path.clone()),
+                    name: target.name.clone(),
+                    kind: target.kind.clone(),
                     used: true,
                     target_is_body_only: false,
                     local_name: None,

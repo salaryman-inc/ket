@@ -7,7 +7,7 @@ use ket_core::{
     WitnessIndex, WitnessResult,
 };
 use ket_crypto::{sign_cert, ActorKeyPair, CertScope, ShortLivedCert};
-use ket_daemon::{ContentObjectStore, KetWorkspaceServer, McpProfile};
+use ket_workspace::{ContentObjectStore, KetWorkspaceServer, McpProfile};
 use ket_lang::{
     create_default_language_registry, VerificationCache, VerificationCacheConfig,
     WarmVerificationPool,

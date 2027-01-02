@@ -104,7 +104,7 @@ jobs:
           cargo build --release --locked --target "$TARGET" -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           export KET_BUNDLED_LANGUAGE_DIGESTS
           KET_BUNDLED_LANGUAGE_DIGESTS=$(python3 packaging/language-digests.py "target/$TARGET/release")
-          cargo build --release --locked --target "$TARGET" -p ket-cli -p ket-server
+          cargo build --release --locked --target "$TARGET" -p ket-cli -p ket-daemon -p ket-server
 
       - name: Stage native candidates for the language registry
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -125,13 +125,15 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/${TARGET}/release/ket"
+          DAEMON_BIN="target/${TARGET}/release/ket-daemon"
           SERVER_BIN="target/${TARGET}/release/ket-server"
-          chmod 0755 "$BIN" "$SERVER_BIN"
+          chmod 0755 "$BIN" "$DAEMON_BIN" "$SERVER_BIN"
           HOST_ARCH="$(uname -m)"
           if [ "$TARGET" = "x86_64-unknown-linux-gnu" ] || \
              [ "$TARGET" = "aarch64-unknown-linux-gnu" ] || \
              { [ "$TARGET" = "aarch64-apple-darwin" ] && [ "$HOST_ARCH" = "arm64" ]; }; then
             "$BIN" --version
+            "$DAEMON_BIN" --version
             "$SERVER_BIN" --version
           fi
           STAGE="$(mktemp -d)"
@@ -144,8 +146,9 @@ jobs:
           cp "target/${TARGET}/release/ket-lang-container" "$STAGE/server/"
           cp "target/${TARGET}/release/ket-lang-kubernetes" "$STAGE/server/"
           cp "$BIN" "$STAGE/cli/ket"
+          cp "$DAEMON_BIN" "$STAGE/cli/ket-daemon"
           cp README.md "$STAGE/cli/README.md"
-          tar -czf "dist/ket-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/cli" ket ket-lang-hcl ket-lang-container ket-lang-kubernetes README.md
+          tar -czf "dist/ket-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/cli" ket ket-daemon ket-lang-hcl ket-lang-container ket-lang-kubernetes README.md
           cp "$SERVER_BIN" "$STAGE/server/ket-server"
           cp README.md "$STAGE/server/README.md"
           tar -czf "dist/ket-server-${RELEASE_TAG}-${TARGET}.tar.gz" -C "$STAGE/server" ket-server ket-lang-hcl ket-lang-container ket-lang-kubernetes README.md
@@ -159,8 +162,10 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $bin = "target\$env:TARGET\release\ket.exe"
+          $daemonBin = "target\$env:TARGET\release\ket-daemon.exe"
           $serverBin = "target\$env:TARGET\release\ket-server.exe"
           & $bin --version
+          & $daemonBin --version
           & $serverBin --version
           $stage = Join-Path $env:RUNNER_TEMP "ket-stage-$env:TARGET"
           $serverStage = Join-Path $env:RUNNER_TEMP "ket-server-stage-$env:TARGET"
@@ -172,13 +177,14 @@ jobs:
           Copy-Item "target\$env:TARGET\release\ket-lang-container.exe" $serverStage
           Copy-Item "target\$env:TARGET\release\ket-lang-kubernetes.exe" $serverStage
           Copy-Item $bin (Join-Path $stage "ket.exe")
+          Copy-Item $daemonBin (Join-Path $stage "ket-daemon.exe")
           Copy-Item "README.md" (Join-Path $stage "README.md")
           Copy-Item $serverBin (Join-Path $serverStage "ket-server.exe")
           Copy-Item "README.md" (Join-Path $serverStage "README.md")
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           $archive = "dist\ket-$env:RELEASE_TAG-$env:TARGET.zip"
           $serverArchive = "dist\ket-server-$env:RELEASE_TAG-$env:TARGET.zip"
-          Compress-Archive -Path (Join-Path $stage "ket.exe"), (Join-Path $stage "README.md"), (Join-Path $stage "ket-lang-hcl.exe"), (Join-Path $stage "ket-lang-container.exe"), (Join-Path $stage "ket-lang-kubernetes.exe") -DestinationPath $archive -Force
+          Compress-Archive -Path (Join-Path $stage "ket.exe"), (Join-Path $stage "ket-daemon.exe"), (Join-Path $stage "README.md"), (Join-Path $stage "ket-lang-hcl.exe"), (Join-Path $stage "ket-lang-container.exe"), (Join-Path $stage "ket-lang-kubernetes.exe") -DestinationPath $archive -Force
           Compress-Archive -Path (Join-Path $serverStage "ket-server.exe"), (Join-Path $serverStage "README.md"), (Join-Path $serverStage "ket-lang-hcl.exe"), (Join-Path $serverStage "ket-lang-container.exe"), (Join-Path $serverStage "ket-lang-kubernetes.exe") -DestinationPath $serverArchive -Force
 
       - name: Upload release archive artifact

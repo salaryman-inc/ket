@@ -1,6 +1,6 @@
 use ket_core::CausalPatch;
 use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
 

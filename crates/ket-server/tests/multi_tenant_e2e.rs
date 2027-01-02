@@ -22,9 +22,9 @@ use ket_crypto::{
     RepoCapabilityOverride, ShortLivedCert, SignedCrl, SlsaProvenanceBundle, IN_TOTO_STATEMENT_V1,
     SLSA_PROVENANCE_V1,
 };
-use ket_daemon::remote::{self, RemoteAuth};
-use ket_daemon::workspace::canonical_proposal_approval_payload;
-use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
+use ket_workspace::remote::{self, RemoteAuth};
+use ket_workspace::workspace::canonical_proposal_approval_payload;
+use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 use ket_lang::{
     create_default_language_registry, SandboxPolicy, VerificationCache, VerificationCacheConfig,
     WarmVerificationPool,
@@ -3847,7 +3847,7 @@ fn postgres_two_replica_pop_live_sse_and_replay() {
     let mut client = ket_server::PostgresSqlBackend::connect(&url).unwrap().session().unwrap();
     let schema = format!(
         "ket_{}",
-        ket_daemon::generate_action_nonce()
+        ket_workspace::generate_action_nonce()
             .unwrap()
             .replace('-', "_")
     );
@@ -4077,12 +4077,12 @@ fn exercise_excision(database: Option<&str>) {
     let pull1 = remote::pull_url(&mut ws_b, &repo_url, Some(&RemoteAuth::bearer(&tok))).unwrap();
     assert_eq!(pull1.frontier, "F2");
 
-    let nonce = ket_daemon::generate_action_nonce().unwrap();
+    let nonce = ket_workspace::generate_action_nonce().unwrap();
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let sig = ket_daemon::sign_rpc_action(
+    let sig = ket_workspace::sign_rpc_action(
         "ket_excise_actor",
         &ws_a.workspace_id(),
         &ws_a.repo.frontier_id(),
@@ -4267,7 +4267,7 @@ fn signed_hosted_response_rejects_replay_and_cross_tenant_access() {
 #[test]
 fn sensitive_path_crosses_languages_and_handles_cycles() {
     use ket_core::{Edge, EdgeKind};
-    use ket_daemon::security::effects;
+    use ket_workspace::security::effects;
     let mut source = make_fn_node("a", "sensitive", "a", "");
     let mut mid = make_fn_node("b", "bridge", "b", "");
     mid.language = "rust".into();
@@ -4335,7 +4335,7 @@ fn signed_release_registry_enforces_authority_and_replays_events() {
     ws.create_release(
         "nightly",
         "F1",
-        ket_daemon::releases::Details::default(),
+        ket_workspace::releases::Details::default(),
         None,
         &public,
         |m| key.sign_release_persisted(&path, m),

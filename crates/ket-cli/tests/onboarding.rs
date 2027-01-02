@@ -1,5 +1,5 @@
 use ket_crypto::{CapabilityPolicy, CertScope, OrgCapabilityPolicy, RepoCapabilityOverride};
-use ket_daemon::{
+use ket_workspace::{
     remote::{self, RemoteAuth},
     KetWorkspaceServer, McpProfile,
 };

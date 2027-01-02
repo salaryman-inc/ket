@@ -379,12 +379,13 @@ fn corrupt_truncated_and_symlinked_backing_files_fail_closed_and_heal_derived_ca
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".v3.bin"))
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("seg-")
+                    && (n.ends_with(".v5.bin") || n.ends_with(".v4.bin") || n.ends_with(".v3.bin"))
+            })
         })
         .collect();
-    assert_eq!(segs.len(), 1, "expected one v3 search segment file");
+    assert_eq!(segs.len(), 1, "expected one v5/v4/v3 search segment file");
     let seg_path = &segs[0];
     let mut seg_bytes = fs::read(seg_path).unwrap();
     let tail = seg_bytes.len() - 16;

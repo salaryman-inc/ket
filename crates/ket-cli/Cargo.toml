@@ -24,6 +24,7 @@ ket-agent.workspace = true
 ket-core.workspace = true
 ket-crypto.workspace = true
 ket-lang.workspace = true
+ket-workspace.workspace = true
 ket-daemon.workspace = true
 base64.workspace = true
 clap.workspace = true

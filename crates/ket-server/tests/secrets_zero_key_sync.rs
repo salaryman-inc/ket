@@ -2,8 +2,8 @@
 
 use ket_core::SecretValueKind;
 use ket_crypto::{CapabilityPolicy, OrgCapabilityPolicy, RepoCapabilityOverride};
-use ket_daemon::remote::{push_target, RemoteAuth};
-use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile, SetSecretRequest};
+use ket_workspace::remote::{push_target, RemoteAuth};
+use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile, SetSecretRequest};
 use ket_server::{KetServerConfig, KetServerHandle};
 use std::fs;
 use std::sync::Arc;
