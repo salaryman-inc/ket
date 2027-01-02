@@ -690,3 +690,43 @@ fn spawn_with_watch_auto_syncs_over_sse_and_close_stops_watcher_and_prunes_missi
 
     drop(daemon);
 }
+
+#[test]
+fn large_spawn_preserves_source_and_declaration_bases_across_dirty_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = Harness {
+        root: tmp.path().join("repo"),
+        ket_home: tmp.path().join("home"),
+        lenses_root: tmp.path().join("lenses"),
+        _tmp: tmp,
+    };
+    fs::create_dir_all(&h.root).unwrap();
+    fs::create_dir_all(&h.lenses_root).unwrap();
+    for i in 0..40 {
+        fs::write(
+            h.root.join(format!("file{i}.rs")),
+            format!("pub fn value_{i}() -> usize {{ {i} }}\n"),
+        )
+        .unwrap();
+    }
+    h.ket(&h.root, &["init", "--actor", "operator"]);
+    let lens = h.lenses_root.join("agent");
+    h.ket(&h.root, &["lens", "spawn", "agent", lens.to_str().unwrap()]);
+    let base = LocalLensManifest::load(&lens).unwrap();
+    for i in 0..40 {
+        let path = format!("file{i}.rs");
+        assert_eq!(
+            fs::read(lens.join(&path)).unwrap(),
+            fs::read(h.root.join(&path)).unwrap()
+        );
+        assert!(base.base_declarations[&path].contains_key(&format!("value_{i}")));
+    }
+    let dirty = "pub fn value_39() -> usize { 100 }\n";
+    fs::write(lens.join("file39.rs"), dirty).unwrap();
+    h.ket(&lens, &["sync"]);
+    assert_eq!(fs::read_to_string(lens.join("file39.rs")).unwrap(), dirty);
+    assert_eq!(
+        LocalLensManifest::load(&lens).unwrap().base_declarations,
+        base.base_declarations
+    );
+}

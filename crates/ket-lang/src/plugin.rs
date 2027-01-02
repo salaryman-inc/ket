@@ -720,6 +720,13 @@ impl ExternalPluginAdapter {
         graph: &SemanticGraph,
         modules: &[&ModuleName],
     ) -> Result<Vec<ProjectedModule>, String> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ProjectParams<'a> {
+            modules: &'a [&'a ModuleName],
+            nodes: &'a [&'a SemanticNode],
+            max_output_bytes: usize,
+        }
         let mut nodes = BTreeMap::new();
         for module in modules {
             for node in graph.get_nodes_by_module(module).into_iter().filter(|n| {
@@ -783,15 +790,17 @@ impl ExternalPluginAdapter {
             return Ok(vec![]);
         }
         let nodes = nodes.into_values().collect::<Vec<_>>();
-        let (mut v, _) = self.invoke_rpc(
-            "plugin/project_files",
-            &json!({
-                "modules": modules,
-                "nodes": nodes,
-                "maxOutputBytes": self.sandbox_policy.max_output_bytes,
-            }),
-            None,
-        )?;
+        let params = ProjectParams {
+            modules,
+            nodes: &nodes,
+            max_output_bytes: self.sandbox_policy.max_output_bytes,
+        };
+        let mut v = if self.capabilities()?.protocol == V2 {
+            let targets = modules.iter().map(|m| (*m).clone()).collect::<Vec<_>>();
+            self.session.project_sources(self, &params, &targets)?
+        } else {
+            self.invoke_rpc("plugin/project_files", &json!(params), None)?.0
+        };
         let out: Vec<ProjectedModule> =
             serde_json::from_value(v["files"].take()).map_err(|e| e.to_string())?;
         let mut seen = BTreeSet::new();
