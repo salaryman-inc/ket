@@ -428,7 +428,7 @@ pub(crate) fn parse_rust_source_syn_index_only(source: &str) -> Result<Vec<(Node
 }
 
 /// Parse a Rust source file losslessly using `syn` + `proc-macro2` byte spans.
-pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, String> {
+pub(crate) fn parse_rust_source_syn(source: &str) -> Result<(ParsedRustFile, Vec<Option<Item>>), String> {
     if exceeds_safe_syn_depth(source) {
         return Err("source exceeds safe syn nesting depth".into());
     }
@@ -454,8 +454,10 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
     }
 
     let mut seq = 0i64;
-    for item in &file.items {
-        let outer_attrs = item_outer_attrs(item);
+    let original_offsets = file.shebang.is_none() && !source.starts_with('\u{feff}');
+    let mut syntax = Vec::with_capacity(file.items.len());
+    for item in file.items {
+        let outer_attrs = item_outer_attrs(&item);
         let attrs_end = outer_attrs
             .iter()
             .filter(|a| matches!(a.style, syn::AttrStyle::Outer))
@@ -492,7 +494,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
         let raw_with_trivia = source[cursor..full_end].trim().to_string();
         cursor = full_end;
 
-        match item {
+        match &item {
             Item::Use(u) => {
                 if out.items.is_empty() {
                     out.header_end_floor =
@@ -755,9 +757,17 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
                 });
             }
         }
+        if syntax.len() < out.items.len() {
+            let reusable = original_offsets
+                && full_start != 0
+                && attrs_end == 0
+                && item_start == full_start
+                && item_end == full_end;
+            syntax.push(reusable.then_some(item));
+        }
     }
 
-    Ok(out)
+    Ok((out, syntax))
 }
 
 pub(crate) const fn rust_signature_byte_end(item_text: &str) -> usize {
@@ -1435,6 +1445,7 @@ where
 /// Bind a Rust item body using `syn` + `proc-macro2` span-indexed AST scope analysis.
 pub(crate) fn bind_rust_body_scoped<F>(
     body: &str,
+    parsed: Option<(&Item, usize)>,
     self_id: &str,
     self_name: &str,
     allow_self_bind: bool,
@@ -1443,11 +1454,18 @@ pub(crate) fn bind_rust_body_scoped<F>(
 where
     F: Fn(&str, Option<&str>) -> Option<(NodeId, ModuleName, NodeKind)>,
 {
-    if exceeds_safe_syn_depth(body) {
-        return (Vec::new(), Vec::new(), Vec::new());
-    }
-    let Ok(item) = syn::parse_str::<Item>(body) else {
-        return (Vec::new(), Vec::new(), Vec::new());
+    let standalone;
+    let (item, offset) = if let Some(parsed) = parsed {
+        parsed
+    } else {
+        if exceeds_safe_syn_depth(body) {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+        let Ok(item) = syn::parse_str::<Item>(body) else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        standalone = item;
+        (&standalone, 0)
     };
 
     let mut collector = RustBindCollector {
@@ -1460,7 +1478,17 @@ where
         edges_map: BTreeMap::new(),
         bound: Vec::new(),
     };
-    collector.visit_item(&item);
+    collector.visit_item(item);
+    if offset != 0 {
+        collector.spans.retain_mut(|span| {
+            if span.start < offset || span.end < offset {
+                return false;
+            }
+            span.start -= offset;
+            span.end -= offset;
+            true
+        });
+    }
 
     collector.spans.sort_by_key(|s| (s.start, s.end));
     let mut deduped = Vec::with_capacity(collector.spans.len());

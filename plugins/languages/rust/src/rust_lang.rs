@@ -208,7 +208,7 @@ const fn read_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> usize
 }
 
 fn parse_rust_source(source: &str) -> ParsedRustFile {
-    if let Ok(parsed) = parse_rust_source_syn(source) {
+    if let Ok((parsed, _)) = parse_rust_source_syn(source) {
         return parsed;
     }
     parse_rust_source_fallback(source)
@@ -812,12 +812,22 @@ impl RustStagedParse {
         }
     }
 
+    /// Keep syntax local to the emitting thread. Only entire, untrimmed items
+    /// can reuse file-relative spans. Other items use the standalone parser.
+    fn parse_and_bind_file(&self, rel: &str, module: &str, src: &str) -> Vec<SemanticNode> {
+        match parse_rust_source_syn(src) {
+            Ok((parsed, syntax)) => self.bind_parsed_file(rel, module, src, parsed, &syntax),
+            Err(_) => self.bind_parsed_file(rel, module, src, parse_rust_source_fallback(src), &[]),
+        }
+    }
+
     fn bind_parsed_file(
         &self,
         rel: &str,
         module: &str,
         source: &str,
         parsed: ParsedRustFile,
+        syntax: &[Option<syn::Item>],
     ) -> Vec<SemanticNode> {
         if parsed.items.is_empty() {
             return Vec::new();
@@ -852,6 +862,7 @@ impl RustStagedParse {
             let item_resolved = std::cell::RefCell::new(Vec::<RustLookupEntry>::new());
             let (symbol_spans, edges, _) = bind_rust_body_scoped(
                 &item.body,
+                syntax.get(idx).and_then(Option::as_ref).map(|ast| (ast, item.start_offset)),
                 &self_id,
                 &item.name,
                 item.allow_self_bind,
@@ -975,7 +986,7 @@ impl RustStagedParse {
                             bucket
                                 .into_iter()
                                 .map(|(rel, module, src, parsed)| {
-                                    self.bind_parsed_file(&rel, &module, src, parsed)
+                                    self.bind_parsed_file(&rel, &module, src, parsed, &[])
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -1000,7 +1011,7 @@ impl RustStagedParse {
         } else {
             Ok(parsed_files
                 .into_iter()
-                .map(|(rel, module, src, parsed)| self.bind_parsed_file(&rel, &module, src, parsed))
+                .map(|(rel, module, src, parsed)| self.bind_parsed_file(&rel, &module, src, parsed, &[]))
                 .collect())
         }
     }
@@ -1103,8 +1114,7 @@ impl crate::StagedParse for RustStagedParse {
             let rel = rel_posix(&self.root, abs);
             let module = file_to_rust_mod(&self.root, abs);
             let src = *sources.get(abs).ok_or("Missing source")?;
-            let parsed = parse_rust_source(src);
-            Ok(self.bind_parsed_file(&rel, &module, src, parsed))
+            Ok(self.parse_and_bind_file(&rel, &module, src))
         };
         let workers = self.effective_workers(files.len());
         if files.len() >= PARALLEL_FILE_THRESHOLD && workers > 1 {
@@ -1131,10 +1141,9 @@ impl crate::StagedParse for RustStagedParse {
                                         let rel = rel_posix(&this.root, abs);
                                         let module = file_to_rust_mod(&this.root, abs);
                                         let src = *sources.get(abs).ok_or("Missing source")?;
-                                        let parsed = parse_rust_source(src);
                                         part.push((
                                             start + offset,
-                                            this.bind_parsed_file(&rel, &module, src, parsed),
+                                            this.parse_and_bind_file(&rel, &module, src),
                                         ));
                                     }
                                 }
@@ -1173,8 +1182,7 @@ impl crate::StagedParse for RustStagedParse {
         let emit_one = |this: &Self, abs: &Path, src: &str| -> Result<Vec<String>, String> {
             let rel = rel_posix(&this.root, abs);
             let module = file_to_rust_mod(&this.root, abs);
-            let parsed = parse_rust_source(src);
-            let nodes = this.bind_parsed_file(&rel, &module, src, parsed);
+            let nodes = this.parse_and_bind_file(&rel, &module, src);
             let mut encoded = Vec::with_capacity(nodes.len());
             for node in &nodes {
                 encoded.push(serde_json::to_string(node).map_err(|e| e.to_string())?);
@@ -1333,6 +1341,7 @@ impl crate::Adapter for RustLanguageAdapter {
 
             let (symbol_spans, mut edges, bound) = bind_rust_body_scoped(
                 &item.body,
+                None,
                 &node_id,
                 &item.name,
                 item.allow_self_bind,
@@ -1721,6 +1730,47 @@ impl crate::Adapter for RustLanguageAdapter {
 mod tests {
     use super::*;
     use crate::{Adapter as _, StagedParse as _};
+
+    #[test]
+    fn staged_file_spans_match_standalone_binding() {
+        let path = PathBuf::from("src/sample.rs");
+        let src = concat!(
+            "use std::fmt;\r\n",
+            "pub fn café() -> usize { 1 }\r\n",
+            "#[inline] pub fn decorated() -> usize { café() }\r\n",
+            "pub fn caller() -> usize { dbg!(café()) + decorated() }\r\n",
+        );
+        let root = PathBuf::new();
+        let mut staged = RustStagedParse::new(root.clone());
+        staged.index_files_owned(&[(path.clone(), src.into())]).unwrap();
+        let encoded = staged.emit_files_serialized(&[(path.clone(), src.into())]).unwrap();
+        let expected = staged.bind_parsed_file(
+            "src/sample.rs",
+            &file_to_rust_mod(&root, &path),
+            src,
+            parse_rust_source(src),
+            &[],
+        );
+        assert_eq!(expected.len(), 3);
+        assert!(!expected[2].edges.is_empty());
+        assert_eq!(encoded[0].len(), expected.len());
+        for (node, wire) in expected.iter().zip(&encoded[0]) {
+            assert_eq!(&serde_json::to_string(node).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn adjusted_and_synthetic_spans_use_standalone_binding() {
+        for src in [
+            "#!/usr/bin/env rust-script\nfn main() {}",
+            "\u{feff}pub fn main() {}",
+            "pub fn helper() {}\nfn second<T, 'a>() { helper() }",
+        ] {
+            let (parsed, syntax) = parse_rust_source_syn(src).unwrap();
+            assert!(!parsed.items.is_empty());
+            assert!(syntax.last().unwrap().is_none());
+        }
+    }
 
     #[test]
     fn staged_parse_interns_shared_paths_and_releases_used_ids_on_emit() {

@@ -4032,13 +4032,13 @@ impl SearchIndexCache {
         }
 
         impl SpillPartition {
+            /// Keep runs in arrival order. Trigrams are already unique within each
+            /// document and the encoder sorts the combined partition once.
             fn spill_to_disk(&mut self) -> Result<usize, String> {
                 if self.pairs.is_empty() {
                     return Ok(0);
                 }
                 let freed_bytes = self.pairs.len() * std::mem::size_of::<(u32, u32)>();
-                self.pairs.sort_unstable();
-                self.pairs.dedup();
                 let mut raw = Vec::with_capacity(self.pairs.len() * 8);
                 for &(tg, doc_id) in &self.pairs {
                     raw.extend_from_slice(&tg.to_le_bytes());

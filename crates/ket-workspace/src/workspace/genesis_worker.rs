@@ -280,11 +280,10 @@ pub fn scrubbed_genesis_env(unsafe_unsandboxed_witnesses: bool) -> Vec<(OsString
                 env_pairs.push((OsString::from(key), val));
             }
         } else {
-            for key in [
-                "MALLOC_ARENA_MAX",
-                "MALLOC_MMAP_THRESHOLD_",
-                "MALLOC_TRIM_THRESHOLD_",
-            ] {
+            let arena_max = std::env::var_os("MALLOC_ARENA_MAX")
+                .unwrap_or_else(|| OsString::from("12"));
+            env_pairs.push((OsString::from("MALLOC_ARENA_MAX"), arena_max));
+            for key in ["MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_"] {
                 if let Some(val) = std::env::var_os(key) {
                     env_pairs.push((OsString::from(key), val));
                 }
