@@ -74,7 +74,7 @@ flowchart LR
 - [ ] Multi-actor proposals reference immutable change sets without signature consolidation; proposal revisions and approvals (`ket-proposal-approve-v3:`) bind exact selections and invalidate stale approvals (`#394`).
 - [ ] Partial change-set sync verifies Merkle inclusion proofs offline, enforces read ACLs and header privacy hygiene, distinguishes membership from permission to apply, and rejects tampered/missing evidence (`#395`).
 - [ ] Migration & monotonic downgrade protection (`FormatActivationRecord`, `PROTOCOL_DOWNGRADE_FORBIDDEN`) tested across mixed histories, `ket backup`/`restore`, `ket fsck`, native sync, and `ket-server`.
-- [ ] Lean 4 formal model (`spec/KetSpec/`) and cross-client/docs-only CI vector checks completed ([#503](https://github.com/salaryman-inc/ket/issues/503)) with zero `sorry` placeholders.
+- [x] Lean 4 formal model (`spec/KetSpec/ChangeSet.lean`) and cross-client/docs-only CI vector checks completed ([#503](https://github.com/salaryman-inc/ket/issues/503)) with zero `sorry` placeholders.
 
 ---
 

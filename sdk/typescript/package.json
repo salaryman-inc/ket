@@ -9,7 +9,7 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "build": "tsc --strict --module nodenext --target es2022 --declaration --outDir dist index.ts",
-    "test": "npm run build && node --test test.mjs"
+    "test": "npm run build && node --test test.mjs change-set.vectors.test.mjs"
   },
   "devDependencies": {
     "@types/node": "24.10.1",
