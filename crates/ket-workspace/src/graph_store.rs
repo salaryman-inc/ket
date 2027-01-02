@@ -545,8 +545,65 @@ pub(crate) fn verify_kgraph_file(path: &Path, packs_dir: &Path) -> Result<(), St
     Ok(())
 }
 
-/// Verify the full streaming SHA-384 digest of an open `.kpack` file against `expected_pack_id`
-/// using a fixed 256 KiB buffer (zero retained heap).
+/// Overlap positional I/O with a single ordered digest. Two recycled buffers
+/// bound the read-ahead to one chunk even on a fast filesystem.
+fn hash_pack_payload(kpack: &PositionalFile, len: u64) -> Result<[u8; 48], String> {
+    if len < 8 * 1024 * 1024 {
+        return hash_pack_serial(kpack, len);
+    }
+
+    std::thread::scope(|scope| {
+        let mut buf = vec![0u8; STREAM_HASH_BUF_BYTES];
+        let (ready, chunks) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let (recycle, buffers) = std::sync::mpsc::sync_channel(2);
+        let mut digest_state = FastSha384::new();
+        let Ok(digest) = std::thread::Builder::new().spawn_scoped(scope, move || {
+            for chunk in chunks {
+                digest_state.update(&chunk);
+                if recycle.send(chunk).is_err() {
+                    break;
+                }
+            }
+            digest_state.finalize()
+        }) else {
+            return hash_pack_serial(kpack, len);
+        };
+        let mut spare = Some(vec![0u8; STREAM_HASH_BUF_BYTES]);
+        let mut offset = 0;
+        loop {
+            buf.truncate((len - offset).min(buf.len() as u64) as usize);
+            kpack.read_exact_at(offset, &mut buf)?;
+            offset += buf.len() as u64;
+            ready.send(buf).map_err(|_| "Pack verifier stopped")?;
+            if offset == len {
+                break;
+            }
+            buf = match spare.take() {
+                Some(next) => next,
+                None => buffers.recv().map_err(|_| "Pack verifier stopped")?,
+            };
+        }
+        drop(ready);
+        digest
+            .join()
+            .map_err(|_| "Pack verifier panicked".to_string())
+    })
+}
+
+fn hash_pack_serial(kpack: &PositionalFile, len: u64) -> Result<[u8; 48], String> {
+    let mut hasher = FastSha384::new();
+    let mut buf = vec![0u8; STREAM_HASH_BUF_BYTES];
+    let mut offset = 0;
+    while offset < len {
+        let take = (len - offset).min(buf.len() as u64) as usize;
+        kpack.read_exact_at(offset, &mut buf[..take])?;
+        hasher.update(&buf[..take]);
+        offset += take as u64;
+    }
+    Ok(hasher.finalize())
+}
+
+/// Verify the full streaming SHA-384 digest of an open pack against its ID and footer.
 fn verify_kpack_streaming_sha384(
     kpack: &PositionalFile,
     expected_pack_id: &[u8; 48],
@@ -556,15 +613,7 @@ fn verify_kpack_streaming_sha384(
         return Err(format!("Truncated object pack {}", kpack.path().display()));
     }
     let hashed_len = kpack.len() - FOOTER_LEN;
-    let mut hasher = FastSha384::new();
-    let mut buf = vec![0u8; STREAM_HASH_BUF_BYTES];
-    let mut offset = 0u64;
-    while offset < hashed_len {
-        let take = ((hashed_len - offset) as usize).min(buf.len());
-        kpack.read_exact_at(offset, &mut buf[..take])?;
-        hasher.update(&buf[..take]);
-        offset += take as u64;
-    }
+    let computed = hash_pack_payload(kpack, hashed_len)?;
     let mut footer = [0u8; 56];
     kpack.read_exact_at(hashed_len, &mut footer)?;
     if &footer[48..56] != b"KPK1END\0" {
@@ -573,7 +622,6 @@ fn verify_kpack_streaming_sha384(
             kpack.path().display()
         ));
     }
-    let computed: [u8; 48] = hasher.finalize();
     if &computed != expected_pack_id || &footer[0..48] != expected_pack_id {
         return Err(format!(
             "SHA-384 mismatch for object pack {}",
@@ -5656,6 +5704,35 @@ fn read_opt_fixed_desc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_digest_covers_boundaries_and_rejects_modified_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.kpack");
+        let threshold = 8 * 1024 * 1024;
+        let mut bytes = vec![0u8; threshold + 17];
+        for (i, part) in bytes.chunks_mut(STREAM_HASH_BUF_BYTES).enumerate() {
+            part[0] = u8::try_from(i).unwrap();
+        }
+        let expected = fast_sha384(&bytes);
+        bytes.extend_from_slice(&expected);
+        bytes.extend_from_slice(b"KPK1END\0");
+        fs::write(&path, &bytes).unwrap();
+        let file = PositionalFile::open(&path).unwrap();
+        for len in [threshold - 1, threshold, threshold + 17] {
+            assert_eq!(
+                hash_pack_payload(&file, len as u64).unwrap(),
+                fast_sha384(&bytes[..len])
+            );
+        }
+        assert!(hash_pack_payload(&file, file.len() + 1).is_err());
+        verify_kpack_streaming_sha384(&file, &expected).unwrap();
+        drop(file);
+        bytes[threshold + 16] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        let file = PositionalFile::open(&path).unwrap();
+        assert!(verify_kpack_streaming_sha384(&file, &expected).is_err());
+    }
 
     #[test]
     #[ignore = "Manual profiler for real repositories; set KET_PROFILE_WORKSPACE=/path/to/repo"]
