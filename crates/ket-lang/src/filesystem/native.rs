@@ -513,8 +513,8 @@ fn windows_refs_clone_file(src: &Path, dst: &Path) -> Result<CloneOutcome, Clone
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-    let src_lmeta = fs::symlink_metadata(src).map_err(|e| CloneFailure::from_io(&e))?;
-    if is_meta_link_or_reparse(&src_lmeta) || !src_lmeta.file_type().is_file() {
+    let path_metadata = fs::symlink_metadata(src).map_err(|e| CloneFailure::from_io(&e))?;
+    if is_meta_link_or_reparse(&path_metadata) || !path_metadata.file_type().is_file() {
         return Err(CloneFailure::integrity(
             "Windows ReFS clone source is a reparse point or non-regular file",
         ));
@@ -525,13 +525,13 @@ fn windows_refs_clone_file(src: &Path, dst: &Path) -> Result<CloneOutcome, Clone
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(src)
         .map_err(|e| CloneFailure::from_io(&e))?;
-    let src_meta = src_file.metadata().map_err(|e| CloneFailure::from_io(&e))?;
-    if is_meta_link_or_reparse(&src_meta) || !src_meta.file_type().is_file() {
+    let handle_metadata = src_file.metadata().map_err(|e| CloneFailure::from_io(&e))?;
+    if is_meta_link_or_reparse(&handle_metadata) || !handle_metadata.file_type().is_file() {
         return Err(CloneFailure::integrity(
             "Windows ReFS clone source handle is a reparse point or non-regular file",
         ));
     }
-    let src_len = src_meta.len();
+    let src_len = handle_metadata.len();
 
     let dst_file = OpenOptions::new()
         .read(true)
