@@ -46,8 +46,8 @@ pub use registry::{
     WarmWorkerLaunchSpec,
 };
 pub use warm_worker::{
-    retire_all_warm_test_workers, retire_warm_test_workers_for_actor,
-    retire_warm_test_workers_for_store, run_on_warm_test_worker, warm_test_worker_stats,
-    WarmTestWorkerKey, WarmTestWorkerPoolStats, WarmWorkerExecResult,
-    PYTHON_PYTEST_WARM_WORKER_SCRIPT,
+    compute_warm_worker_environment_fingerprint, retire_all_warm_test_workers,
+    retire_warm_test_workers_for_actor, retire_warm_test_workers_for_store,
+    run_on_warm_test_worker, warm_test_worker_stats, WarmTestWorkerKey, WarmTestWorkerPoolStats,
+    WarmWorkerExecResult, PYTHON_PYTEST_WARM_WORKER_SCRIPT,
 };

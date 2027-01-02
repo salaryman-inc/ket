@@ -31,7 +31,7 @@ Test runner plugins are packaged as signed `ket.plugin/v2` packages declaring ca
 2. **`test_runner/discover`**: Receives only authorized, non-secret, non-opaque files and semantic symbols from the graph. Returns stable suite and case IDs, relative source locations, selectors, and semantic node bindings (`exact`, `inferred`, or `uncertain`). Ket rejects unauthorized node references, duplicate IDs, and path traversals.
 3. **`test_runner/plan`**: Receives Ket's selected targets, requested granularity, configured command argv, report directory, batching toggle, and execution mode. Returns validated `batches` (`program`, `args`, optional `cwd`, optional `reportPath`, `expectedSuiteIds`, `expectedCaseIds`, `caseIsolated`, `widened`, `useWarmWorker`). Ket validates executable identity against the configured command and enforces workspace/report directory containment. Unsupported narrower selectors safely widen (`case` -> `file` -> `suite`) or fail closed with an actionable error.
 4. **`test_runner/parse_results`**: Receives process exit status, timeout/cancellation state, stdout/stderr, and report file contents. Returns normalized per-suite and per-case outcomes (`passed`, `failed`, `error`, `timed_out`, `skipped`). Missing suites/cases in a batch, malformed reports, exit-code mismatches, and zero executed tests always fail closed and never count as passes.
-5. **`test_runner/warm_run`** (optional, negotiated via `supportsPersistentWorker: true`): Runs inside a dedicated sandboxed persistent worker process strictly scoped by `(pluginId, pluginVersion, sha512, config/toolchain fingerprint, SandboxPolicy, WorkerIsolationScope, runRole)`. Workers reset workspace files, environment variables, and module state between runs and return `isolationGuaranteed`. Whenever isolation cannot be guaranteed, a timeout/cancellation occurs, or a crash happens, Ket discards the worker immediately.
+5. **`test_runner/warm_run`** (optional, negotiated via `supportsPersistentWorker: true`): Runs inside a dedicated sandboxed persistent worker process strictly scoped by `(pluginId, pluginVersion, sha512, config/command fingerprint, toolchain/dependency environment fingerprint, SandboxPolicy, WorkerIsolationScope, runRole)`. On POSIX, both the first-party `pytest` warm worker and the sample `unittest` warm worker pre-import the runtime/framework once in a pristine parent process that never executes test code and `fork` a fresh isolated child process per request (`PR_SET_PDEATHSIG` + signal/EOF child cleanup on timeout or cancellation), ensuring `builtins`, baseline modules, fixtures, threads, and environment mutations never leak across sequential requests. Non-POSIX platforms or non-standard/wrapper `pytest` invocations safely fall back to one-shot execution preserving exact command semantics. Whenever `isolationGuaranteed` is `false` (for example, workspace file side effects), a timeout/cancellation occurs, a crash happens, or toolchain/dependency manifests or environment variables change in the same process, Ket discards or invalidates the worker immediately.
 
 ## First-Party Runners and Sample External Plugin
 
@@ -178,26 +178,27 @@ Reference measurements recorded in [`benchmarks/test-runners/reference-report.js
 
 - **Environment**: `Linux-7.0.0-56-generic-x86_64-with-glibc2.43`, 16 CPUs, Python `3.14.4`, `rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0 (6b5fa4792 2026-12-16)`, debug `ket` binary (`CARGO_PROFILE_DEV_DEBUG=0`, Linux `bubblewrap` OS sandbox active).
 - **Sample size**: `n = 7` for Python/`unittest` scenarios, `n = 5` for Cargo scenarios (`n = 1` for single cold daemon build).
+- **Process accounting**: Every `unittest_plugin_*_warm_worker` run executes inside a fresh forked child process spawned from 1 persistent pre-imported parent worker (`1` persistent worker spawned + `1` isolated child fork per batched run, verifying all expected cases passed), compared against `N` full cold interpreter startups in separate mode and `1` full cold startup in batched one-shot mode.
 
-| Scenario | Mode | Selected Tests | Samples | Invocations / Run | Median (ms) | p95 (ms) | Notes |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `unittest_plugin_1_tests_separate` | Separate one-shot | 1 | 7 | 1 | 26.87 | 27.51 | Direct `unittest` plugin |
-| `unittest_plugin_1_tests_batched` | Batched | 1 | 7 | 1 | 26.20 | 27.47 | 1 test batch |
-| `unittest_plugin_1_tests_warm_worker` | Persistent warm worker | 1 | 7 | 1 | 6.17 | 7.35 | 1 spawn, 7 reuses (4.4x faster) |
-| `unittest_plugin_8_tests_separate` | Separate one-shot | 8 | 7 | 8 | 216.07 | 216.76 | 8 process launches |
-| `unittest_plugin_8_tests_batched` | Batched | 8 | 7 | 1 | 26.99 | 27.07 | 1 launch (8.0x faster) |
-| `unittest_plugin_8_tests_warm_worker` | Persistent warm worker | 8 | 7 | 1 | 6.76 | 7.89 | 1 spawn, 7 reuses (32.0x faster) |
-| `cli_python_1_tests_separate_miss` | CLI `ket check` separate | 1 | 7 | 1 | 166.98 | 168.79 | End-to-end sandboxed check |
-| `cli_python_8_tests_separate_miss` | CLI `ket check` separate | 8 | 7 | 8 | 399.61 | 404.23 | 8 sandboxed runs |
-| `cli_python_8_tests_batched_miss` | CLI `ket check` batched | 8 | 7 | 1 | 174.45 | 175.75 | 1 sandboxed run (2.3x faster) |
-| `cli_python_8_tests_cache_hit` | CLI `ket check` cache hit | 8 | 7 | 0 | 115.00 | 115.61 | 8 evidence hits, 0 runs |
-| `cli_python_8_tests_check_then_land_check` | `check` -> `land` (`check`) | 8 | 7 | 1 | 172.99 | 173.36 | Populates deterministic cache |
-| `cli_python_8_tests_check_then_land_land` | `check` -> `land` (`land`) | 8 | 7 | 0 | 358.65 | 392.84 | Reuses 9 checks (median); includes signing/commit |
-| `cargo_6_tests_separate_no_artifact_reuse` | Separate `cargo test` | 6 | 5 | 6 | 529.07 | 530.65 | 6 Cargo invocations |
-| `cargo_6_tests_batched_artifact_reuse` | Compiled artifact + batch | 6 | 5 | 1 | 429.80 | 433.30 | 1 build + 1 batched binary launch |
-| `cargo_1_test_batched_artifact_reuse` | Compiled artifact + batch | 1 | 5 | 1 | 416.79 | 427.66 | 1 build + 1 binary launch |
-| `cargo_6_tests_service_cold_build` | Service cold build | 6 | 1 | 1 | 417.90 | 417.90 | 1 build + 1 batched binary launch |
-| `cargo_6_tests_service_cache_hit` | Service cache hit | 6 | 5 | 0 | 167.11 | 169.89 | 0 invocations |
+| Scenario | Mode | Selected Tests | Samples | Invocations / Run | Cold Procs / Run | Isolated Forks / Run | Median (ms) | p95 (ms) | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `unittest_plugin_1_tests_separate` | Separate one-shot | 1 | 7 | 1 | 1 | 0 | 29.79 | 30.37 | Direct `unittest` plugin, 1/1 case verified |
+| `unittest_plugin_1_tests_batched` | Batched | 1 | 7 | 1 | 1 | 0 | 30.65 | 31.84 | 1 test batch, 1/1 case verified |
+| `unittest_plugin_1_tests_warm_worker` | Fork-isolated warm worker | 1 | 7 | 1 | 0 | 1 | 3.14 | 3.40 | 1 persistent worker + 1 fork/run, 7 reuses (9.5x faster) |
+| `unittest_plugin_8_tests_separate` | Separate one-shot | 8 | 7 | 8 | 8 | 0 | 247.98 | 254.16 | 8 cold launches, 8/8 cases verified |
+| `unittest_plugin_8_tests_batched` | Batched | 8 | 7 | 1 | 1 | 0 | 31.36 | 32.62 | 1 cold launch, 8/8 cases verified (7.9x faster) |
+| `unittest_plugin_8_tests_warm_worker` | Fork-isolated warm worker | 8 | 7 | 1 | 0 | 1 | 3.79 | 4.14 | 1 persistent worker + 1 fork/run, 8/8 cases verified (65.4x vs separate, 8.3x vs batched) |
+| `cli_python_1_tests_separate_miss` | CLI `ket check` separate | 1 | 7 | 1 | 1 | 0 | 173.48 | 187.16 | End-to-end sandboxed check |
+| `cli_python_8_tests_separate_miss` | CLI `ket check` separate | 8 | 7 | 8 | 8 | 0 | 404.36 | 405.97 | 8 sandboxed runs |
+| `cli_python_8_tests_batched_miss` | CLI `ket check` batched | 8 | 7 | 1 | 1 | 0 | 180.26 | 181.62 | 1 sandboxed run (2.2x faster) |
+| `cli_python_8_tests_cache_hit` | CLI `ket check` cache hit | 8 | 7 | 0 | 0 | 0 | 119.88 | 122.90 | 8 evidence hits, 0 runs |
+| `cli_python_8_tests_check_then_land_check` | `check` -> `land` (`check`) | 8 | 7 | 1 | 1 | 0 | 178.52 | 190.47 | Populates deterministic cache |
+| `cli_python_8_tests_check_then_land_land` | `check` -> `land` (`land`) | 8 | 7 | 0 | 0 | 0 | 141.07 | 144.60 | Reuses 9 checks (median); includes signing/commit |
+| `cargo_6_tests_separate_no_artifact_reuse` | Separate `cargo test` | 6 | 5 | 6 | 6 | 0 | 568.02 | 579.44 | 6 Cargo invocations |
+| `cargo_6_tests_batched_artifact_reuse` | Compiled artifact + batch | 6 | 5 | 1 | 1 | 0 | 462.39 | 467.31 | 1 build + 1 batched binary launch |
+| `cargo_1_test_batched_artifact_reuse` | Compiled artifact + batch | 1 | 5 | 1 | 1 | 0 | 461.33 | 477.86 | 1 build + 1 binary launch |
+| `cargo_6_tests_service_cold_build` | Service cold build | 6 | 1 | 1 | 1 | 0 | 474.91 | 474.91 | 1 build + 1 batched binary launch |
+| `cargo_6_tests_service_cache_hit` | Service cache hit | 6 | 5 | 0 | 0 | 0 | 198.92 | 199.77 | 0 invocations |
 
 ## CI Example: Running Affected Tests Against a Known Base
 

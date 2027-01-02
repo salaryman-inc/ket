@@ -457,6 +457,7 @@ pub fn run_test_runner_conformance(
                 &identity.plugin_version,
                 identity.artifact_sha512.as_deref().unwrap_or("first-party"),
                 &spec.worker_fingerprint,
+                "conformance-env",
                 policy,
                 "conformance",
                 "conformance-slot",
@@ -471,6 +472,7 @@ pub fn run_test_runner_conformance(
                 selectors: selectors.clone(),
                 expected_suite_ids: expected_suites.clone(),
                 expected_case_ids: Vec::new(),
+                timeout_ms: None,
                 options: BTreeMap::new(),
             };
             let r1 = run_on_warm_test_worker(
@@ -497,6 +499,7 @@ pub fn run_test_runner_conformance(
                 selectors,
                 expected_suite_ids: expected_suites,
                 expected_case_ids: Vec::new(),
+                timeout_ms: None,
                 options: BTreeMap::new(),
             };
             let r2 = run_on_warm_test_worker(

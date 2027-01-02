@@ -13,7 +13,9 @@ use super::contract::{
     TestRunnerConfig, WarmRunRequest,
 };
 use super::registry::{check_overlapping_discovery, OverlapCheckEntry, TestRunnerPlugin};
-use super::warm_worker::{run_on_warm_test_worker, WarmTestWorkerKey};
+use super::warm_worker::{
+    compute_warm_worker_environment_fingerprint, run_on_warm_test_worker, WarmTestWorkerKey,
+};
 use crate::cache::{
     config_and_asset_digest_for_suite_checked, hash_plugin_suite_spec,
     sandbox_policy_bypass_reason, subgraph_nondeterminism_reason, suite_subgraph_nodes,
@@ -813,11 +815,18 @@ fn execute_runner_suites_batch(
         }
         if batch.use_warm_worker {
             if let Some(ref spec) = warm_spec {
+                let env_fingerprint = compute_warm_worker_environment_fingerprint(
+                    &spec.program,
+                    &entry.config.command,
+                    graph,
+                    &workspace.linked_dep_paths,
+                );
                 let (key, scope) = WarmTestWorkerKey::for_current_scope(
                     &identity.plugin_id,
                     &identity.plugin_version,
                     identity.artifact_sha512.as_deref().unwrap_or("first-party"),
                     &spec.worker_fingerprint,
+                    env_fingerprint,
                     &effective_policy,
                     run_role,
                     &entry.runner_key,
@@ -830,6 +839,7 @@ fn execute_runner_suites_batch(
                     selectors: batch.warm_selectors.clone().unwrap_or_default(),
                     expected_suite_ids: batch.expected_suite_ids.clone(),
                     expected_case_ids: batch.expected_case_ids.clone(),
+                    timeout_ms: None,
                     options: entry.config.options.clone(),
                 };
                 let warm_outcome = run_on_warm_test_worker(
@@ -860,6 +870,66 @@ fn execute_runner_suites_batch(
                 add_opt_ms(&mut metrics.test_execution_ms, warm_outcome.execution_ms);
 
                 let parse_start = Instant::now();
+                if let Some(fatal) = warm_outcome.response.diagnostics.iter().find(|d| d.fatal) {
+                    let msg = format!(
+                        "Warm runner '{}' failed [{}]: {}",
+                        entry.runner_key, fatal.code, fatal.message
+                    );
+                    for sid in &batch.expected_suite_ids {
+                        outcomes.insert(
+                            sid.clone(),
+                            SuiteExecutionOutcome {
+                                report: Err(msg.clone()),
+                                telemetry: Some(warm_outcome.telemetry.clone()),
+                            },
+                        );
+                    }
+                    add_opt_ms(
+                        &mut metrics.result_processing_ms,
+                        parse_start.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    continue;
+                }
+                if !warm_outcome.telemetry.violations.is_empty() {
+                    let msg = format!(
+                        "Sandbox violation in warm runner '{}': {:?}",
+                        entry.runner_key, warm_outcome.telemetry.violations
+                    );
+                    for sid in &batch.expected_suite_ids {
+                        outcomes.insert(
+                            sid.clone(),
+                            SuiteExecutionOutcome {
+                                report: Err(msg.clone()),
+                                telemetry: Some(warm_outcome.telemetry.clone()),
+                            },
+                        );
+                    }
+                    add_opt_ms(
+                        &mut metrics.result_processing_ms,
+                        parse_start.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    continue;
+                }
+                if let Err(consistency_err) = validate_warm_exit_consistency(
+                    &entry.runner_key,
+                    &entry.plugin_id,
+                    &warm_outcome.response,
+                ) {
+                    for sid in &batch.expected_suite_ids {
+                        outcomes.insert(
+                            sid.clone(),
+                            SuiteExecutionOutcome {
+                                report: Err(consistency_err.clone()),
+                                telemetry: Some(warm_outcome.telemetry.clone()),
+                            },
+                        );
+                    }
+                    add_opt_ms(
+                        &mut metrics.result_processing_ms,
+                        parse_start.elapsed().as_secs_f64() * 1000.0,
+                    );
+                    continue;
+                }
                 let validated = validate_batch_reports(
                     &entry.runner_key,
                     batch,
@@ -957,6 +1027,7 @@ fn execute_runner_suites_batch(
                 }
                 if let Err(consistency_err) = validate_exit_consistency(
                     &entry.runner_key,
+                    &entry.plugin_id,
                     &output,
                     &resp.suites,
                 ) {
@@ -1092,11 +1163,28 @@ fn plan_with_safe_widening(
 
 fn validate_exit_consistency(
     runner_key: &str,
+    plugin_id: &str,
     output: &crate::WitnessExecOutput,
     suites: &[NormalizedSuiteReport],
 ) -> Result<(), String> {
     if output.timed_out {
         return Err(format!("Runner '{runner_key}' timed out: {}", output.status_desc));
+    }
+    if !output.success && output.exit_code.is_none() {
+        return Err(format!(
+            "Runner '{runner_key}' terminated without an exit code: {}",
+            output.status_desc
+        ));
+    }
+    if plugin_id == "pytest" {
+        if let Some(code) = output.exit_code {
+            if !matches!(code, 0 | 1) {
+                return Err(format!(
+                    "Runner '{runner_key}' exited with unexpected pytest code {code}: {}",
+                    output.status_desc
+                ));
+            }
+        }
     }
     let any_problem = suites.iter().any(|s| {
         !s.suite_errors.is_empty()
@@ -1116,6 +1204,41 @@ fn validate_exit_consistency(
     if output.success && any_problem {
         return Err(format!(
             "Runner '{runner_key}' exited 0 but normalized report contains failures or errors"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_warm_exit_consistency(
+    runner_key: &str,
+    plugin_id: &str,
+    response: &super::contract::WarmRunResponse,
+) -> Result<(), String> {
+    let Some(code) = response.exit_code else {
+        return Ok(());
+    };
+    if plugin_id == "pytest" && !matches!(code, 0 | 1) {
+        return Err(format!(
+            "Warm runner '{runner_key}' exited with unexpected pytest code {code}"
+        ));
+    }
+    let any_problem = response.suites.iter().any(|s| {
+        !s.suite_errors.is_empty()
+            || s.cases.iter().any(|c| {
+                matches!(
+                    c.outcome,
+                    CaseOutcome::Failed | CaseOutcome::Error | CaseOutcome::TimedOut
+                )
+            })
+    });
+    if code != 0 && !any_problem {
+        return Err(format!(
+            "Warm runner '{runner_key}' exited non-zero ({code}) with no failing or errored cases in report"
+        ));
+    }
+    if code == 0 && any_problem {
+        return Err(format!(
+            "Warm runner '{runner_key}' exited 0 but normalized report contains failures or errors"
         ));
     }
     Ok(())

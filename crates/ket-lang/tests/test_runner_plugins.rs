@@ -933,37 +933,80 @@ fn warm_worker_reuse_timeout_cancellation_crash_recovery_invalidation_and_isolat
             );
         }
 
-        let cand_leak = SemanticGraph::new(vec![
+        let cand_mutate = SemanticGraph::new(vec![
             py_fn("f1", "m", "f", "m.py", "def f():\n    return 4\n", vec![]),
             asset_node(
                 "ut_w.py",
-                b"import os, unittest\nfrom m import f\nclass TestLeak(unittest.TestCase):\n    def test_leak(self):\n        os.environ['KET_LEAK_MARKER'] = 'dirty'\n        self.assertEqual(f(), 4)\n",
+                b"import builtins, json, os, threading, time, unittest\nfrom m import f\nclass TestMutate(unittest.TestCase):\n    def test_mutate(self):\n        builtins.ket_state = 42\n        json._ket_baseline_leak = 'dirty'\n        os.environ['KET_LEAK_MARKER'] = 'dirty'\n        t = threading.Thread(target=lambda: time.sleep(2), daemon=True)\n        t.start()\n        self.assertEqual(f(), 4)\n",
             ),
         ]);
-        let mut r_leak = fresh_result();
+        let mut r_mut = fresh_result();
         policy
-            .verify_suites(&registry, &base, &base, &cand_leak, &mut r_leak)
+            .verify_suites(&registry, &base, &base, &cand_mutate, &mut r_mut)
             .unwrap();
-        assert!(r_leak.ok);
+        assert!(r_mut.ok, "{r_mut:?}");
         assert_eq!(
-            r_leak.timings.runner_breakdown.as_ref().unwrap().worker_discards,
+            r_mut.timings.runner_breakdown.as_ref().unwrap().worker_reuses,
             1,
-            "env-mutating test must discard warm worker so state cannot leak"
+            "fork-isolated warm worker must safely reuse parent process"
+        );
+        assert_eq!(
+            r_mut.timings.runner_breakdown.as_ref().unwrap().worker_discards,
+            0
         );
 
         let cand_check_clean = SemanticGraph::new(vec![
             py_fn("f1", "m", "f", "m.py", "def f():\n    return 5\n", vec![]),
             asset_node(
                 "ut_w.py",
-                b"import os, unittest\nfrom m import f\nclass TestClean(unittest.TestCase):\n    def test_clean(self):\n        self.assertNotIn('KET_LEAK_MARKER', os.environ)\n        self.assertEqual(f(), 5)\n",
+                b"import builtins, json, os, threading, unittest\nfrom m import f\nclass TestClean(unittest.TestCase):\n    def test_clean(self):\n        self.assertFalse(hasattr(builtins, 'ket_state'))\n        self.assertFalse(hasattr(json, '_ket_baseline_leak'))\n        self.assertNotIn('KET_LEAK_MARKER', os.environ)\n        self.assertEqual(threading.active_count(), 1)\n        self.assertEqual(f(), 5)\n",
             ),
         ]);
         let mut r_clean = fresh_result();
         policy
             .verify_suites(&registry, &base, &base, &cand_check_clean, &mut r_clean)
             .unwrap();
-        assert!(r_clean.ok, "fresh worker after discard must not see leaked env: {r_clean:?}");
-        assert_eq!(r_clean.timings.runner_breakdown.as_ref().unwrap().worker_spawns, 1);
+        assert!(
+            r_clean.ok,
+            "reused fork-isolated warm worker must not leak builtins, baseline modules, env, or threads: {r_clean:?}"
+        );
+        assert_eq!(
+            r_clean.timings.runner_breakdown.as_ref().unwrap().worker_reuses,
+            1
+        );
+
+        let cand_dirty_fs = SemanticGraph::new(vec![
+            py_fn("f1", "m", "f", "m.py", "def f():\n    return 6\n", vec![]),
+            asset_node(
+                "ut_w.py",
+                b"import unittest\nfrom m import f\nclass TestDirtyFs(unittest.TestCase):\n    def test_dirty_fs(self):\n        with open('leaked_side_effect.txt', 'w', encoding='utf-8') as fh:\n            fh.write('dirty')\n        self.assertEqual(f(), 6)\n",
+            ),
+        ]);
+        let mut r_dirty = fresh_result();
+        policy
+            .verify_suites(&registry, &base, &base, &cand_dirty_fs, &mut r_dirty)
+            .unwrap();
+        assert!(r_dirty.ok, "{r_dirty:?}");
+        assert_eq!(
+            r_dirty.timings.runner_breakdown.as_ref().unwrap().worker_discards,
+            1,
+            "workspace-dirtying test must report isolationGuaranteed=false and discard warm worker"
+        );
+
+        let mut r_after_discard = fresh_result();
+        policy
+            .verify_suites(&registry, &base, &base, &cand_check_clean, &mut r_after_discard)
+            .unwrap();
+        assert!(r_after_discard.ok);
+        assert_eq!(
+            r_after_discard
+                .timings
+                .runner_breakdown
+                .as_ref()
+                .unwrap()
+                .worker_spawns,
+            1
+        );
 
         let cand_crash = SemanticGraph::new(vec![
             py_fn("f1", "m", "f", "m.py", "def f():\n    return 6\n", vec![]),
@@ -1562,4 +1605,572 @@ fn transitive_dependencies_deleted_tests_missing_executable_and_malformed_report
             "{err}"
         );
     });
+}
+
+#[test]
+fn unittest_warm_worker_direct_isolates_builtins_baseline_modules_and_terminates_children() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    fs::write(
+        ws.join("ut_b1.py"),
+        concat!(
+            "import builtins, json, os, threading, time, unittest\n",
+            "class TestB1(unittest.TestCase):\n",
+            "    def test_mutate_builtins(self):\n",
+            "        builtins.ket_state = 42\n",
+            "        json._ket_state = 'leaked'\n",
+            "        os.environ['KET_DIRECT_LEAK'] = '1'\n",
+            "        threading.Thread(target=lambda: time.sleep(2), daemon=True).start()\n",
+            "        self.assertEqual(builtins.ket_state, 42)\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("ut_b2.py"),
+        concat!(
+            "import builtins, json, os, threading, unittest\n",
+            "class TestB2(unittest.TestCase):\n",
+            "    def test_clean_builtins(self):\n",
+            "        self.assertFalse(hasattr(builtins, 'ket_state'))\n",
+            "        self.assertFalse(hasattr(json, '_ket_state'))\n",
+            "        self.assertNotIn('KET_DIRECT_LEAK', os.environ)\n",
+            "        self.assertEqual(threading.active_count(), 1)\n",
+        ),
+    )
+    .unwrap();
+    let marker_file = ws.join("child_survived.marker");
+    fs::write(
+        ws.join("ut_slow.py"),
+        format!(
+            "import time, unittest\nclass TestSlow(unittest.TestCase):\n    def test_slow(self):\n        time.sleep(0.5)\n        with open({:?}, 'w', encoding='utf-8') as fh:\n            fh.write('survived')\n",
+            marker_file.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(PYTHON)
+        .args(["-I", &unittest_plugin_path().display().to_string(), "--warm-worker"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let req1 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "test_runner/warm_run",
+        "params": {
+            "requestId": "req-1",
+            "runnerId": "unittest",
+            "workspaceRoot": ws.display().to_string(),
+            "granularity": "case",
+            "selectors": ["ut_b1.py"],
+            "expectedSuiteIds": ["unittest:ut_b1.py"],
+            "expectedCaseIds": [],
+            "options": {}
+        }
+    });
+    writeln!(stdin, "{req1}").unwrap();
+    stdin.flush().unwrap();
+    let mut line1 = String::new();
+    stdout.read_line(&mut line1).unwrap();
+    let resp1: serde_json::Value = serde_json::from_str(&line1).unwrap();
+    assert_eq!(resp1["result"]["isolationGuaranteed"], true, "{resp1}");
+    assert_eq!(resp1["result"]["childForks"], 1, "{resp1}");
+    assert_eq!(resp1["result"]["suites"][0]["cases"][0]["outcome"], "passed", "{resp1}");
+
+    let req2 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "test_runner/warm_run",
+        "params": {
+            "requestId": "req-2",
+            "runnerId": "unittest",
+            "workspaceRoot": ws.display().to_string(),
+            "granularity": "case",
+            "selectors": ["ut_b2.py"],
+            "expectedSuiteIds": ["unittest:ut_b2.py"],
+            "expectedCaseIds": [],
+            "options": {}
+        }
+    });
+    writeln!(stdin, "{req2}").unwrap();
+    stdin.flush().unwrap();
+    let mut line2 = String::new();
+    stdout.read_line(&mut line2).unwrap();
+    let resp2: serde_json::Value = serde_json::from_str(&line2).unwrap();
+    assert_eq!(resp2["result"]["isolationGuaranteed"], true, "{resp2}");
+    assert_eq!(resp2["result"]["childForks"], 1, "{resp2}");
+    assert_eq!(
+        resp2["result"]["suites"][0]["cases"][0]["outcome"], "passed",
+        "ut_b2.py must not observe builtins/baseline mutations from ut_b1.py: {resp2}"
+    );
+
+    let req_timeout = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "test_runner/warm_run",
+        "params": {
+            "requestId": "req-3",
+            "runnerId": "unittest",
+            "workspaceRoot": ws.display().to_string(),
+            "granularity": "case",
+            "selectors": ["ut_slow.py"],
+            "expectedSuiteIds": ["unittest:ut_slow.py"],
+            "expectedCaseIds": [],
+            "timeoutMs": 120,
+            "options": {}
+        }
+    });
+    writeln!(stdin, "{req_timeout}").unwrap();
+    stdin.flush().unwrap();
+    let mut line3 = String::new();
+    stdout.read_line(&mut line3).unwrap();
+    let resp3: serde_json::Value = serde_json::from_str(&line3).unwrap();
+    assert!(
+        resp3["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("timed out")),
+        "expected timeout error from warm worker: {resp3}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(
+        !marker_file.exists(),
+        "timed-out forked child must be terminated immediately and never finish writing marker"
+    );
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn builtin_pytest_warm_worker_isolation_flag_preservation_fallback_and_nonzero_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    retire_all_warm_test_workers();
+    let registry = create_default_language_registry();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let venv_dir = tmp.path().join("venv");
+    let status = Command::new(PYTHON)
+        .args(["-m", "venv", "--without-pip", &venv_dir.display().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "python3 -m venv --without-pip failed");
+
+    let venv_py = venv_dir.join("bin").join("python3");
+    let site_out = Command::new(&venv_py)
+        .args(["-c", "import sysconfig; print(sysconfig.get_path('purelib'))"])
+        .output()
+        .unwrap();
+    assert!(site_out.status.success());
+    let site_dir = PathBuf::from(String::from_utf8(site_out.stdout).unwrap().trim());
+
+    let fake_pytest_module = r"import importlib.util, os, pathlib, sys, xml.etree.ElementTree as ET
+
+def main(args=None):
+    args = list(sys.argv[1:] if args is None else args)
+    xml_path = None
+    k_filter = None
+    override_exit = None
+    targets = []
+    idx = 0
+    while idx < len(args):
+        a = args[idx]
+        if a.startswith('--junitxml='):
+            xml_path = a.split('=', 1)[1]
+            idx += 1
+        elif a == '--junitxml' and idx + 1 < len(args):
+            xml_path = args[idx + 1]
+            idx += 2
+        elif a == '-k' and idx + 1 < len(args):
+            k_filter = args[idx + 1]
+            idx += 2
+        elif a.startswith('-k') and len(a) > 2:
+            k_filter = a[2:]
+            idx += 1
+        elif a == '-o' and idx + 1 < len(args):
+            if args[idx + 1].startswith('force_exit='):
+                override_exit = int(args[idx + 1].split('=', 1)[1])
+            idx += 2
+        elif a.startswith('-'):
+            idx += 1
+        else:
+            targets.append(a)
+            idx += 1
+    root = ET.Element('testsuites')
+    ts = ET.SubElement(root, 'testsuite', name='pytest')
+    total = 0
+    failures = 0
+    for target in targets:
+        p = pathlib.Path(target)
+        spec = importlib.util.spec_from_file_location(p.stem, p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for name in sorted(dir(mod)):
+            if not name.startswith('test_'):
+                continue
+            if k_filter and k_filter not in name:
+                continue
+            total += 1
+            tc = ET.SubElement(ts, 'testcase', classname=p.stem, name=name)
+            try:
+                getattr(mod, name)()
+            except Exception as exc:
+                failures += 1
+                f = ET.SubElement(tc, 'failure', message=f'{type(exc).__name__}: {exc}')
+                f.text = str(exc)
+    ts.set('tests', str(total))
+    ts.set('failures', str(failures))
+    ts.set('errors', '0')
+    ts.set('skipped', '0')
+    if xml_path:
+        ET.ElementTree(root).write(xml_path, encoding='utf-8', xml_declaration=True)
+    if override_exit is not None:
+        return override_exit
+    return 1 if failures else 0
+
+def console_main():
+    return main()
+
+if __name__ == '__main__':
+    sys.exit(main())
+";
+    fs::write(site_dir.join("pytest.py"), fake_pytest_module).unwrap();
+
+    let venv_pytest = venv_dir.join("bin").join("pytest");
+    fs::write(
+        &venv_pytest,
+        format!(
+            "#!{}\nimport sys\nfrom pytest import console_main\nif __name__ == '__main__':\n    sys.exit(console_main())\n",
+            venv_py.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&venv_pytest, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let base = SemanticGraph::new(vec![
+        py_fn("f1", "calc", "val", "calc.py", "def val():\n    return 1\n", vec![]),
+        asset_node(
+            "test_iso.py",
+            b"from calc import val\ndef test_keep():\n    assert val() == 1\ndef test_drop():\n    assert False\n",
+        ),
+    ]);
+    let cand1 = SemanticGraph::new(vec![
+        py_fn("f1", "calc", "val", "calc.py", "def val():\n    return 2\n", vec![]),
+        asset_node(
+            "test_iso.py",
+            b"import builtins, json\nfrom calc import val\ndef test_keep():\n    builtins.ket_state = 42\n    json._ket_pytest_leak = 'dirty'\n    assert val() == 2\ndef test_drop():\n    raise AssertionError('configured -k flag must filter out test_drop')\n",
+        ),
+    ]);
+    let cand2 = SemanticGraph::new(vec![
+        py_fn("f1", "calc", "val", "calc.py", "def val():\n    return 3\n", vec![]),
+        asset_node(
+            "test_iso.py",
+            b"import builtins, json\nfrom calc import val\ndef test_keep():\n    assert not hasattr(builtins, 'ket_state')\n    assert not hasattr(json, '_ket_pytest_leak')\n    assert val() == 3\ndef test_drop():\n    raise AssertionError('configured -k flag must filter out test_drop')\n",
+        ),
+    ]);
+
+    let mut policy = TestPolicy {
+        warm_workers: Some(true),
+        ..TestPolicy::default()
+    };
+    policy.runner_plugins.insert(
+        "pytest".into(),
+        TestRunnerConfig {
+            command: vec![
+                venv_pytest.display().to_string(),
+                "-k".into(),
+                "test_keep".into(),
+            ],
+            warm_workers: Some(true),
+            granularity: Some(TestGranularity::File),
+            ..TestRunnerConfig::default()
+        },
+    );
+
+    let sb_policy = SandboxPolicy::default().with_extra_read_paths([venv_dir.clone()]);
+
+    with_trusted_runners(|| {
+        let scope = WorkerIsolationScope::new("store-p", "ws-p", "agent-p", "cert", "pol", "cred");
+        let _guard = enter_worker_scope(scope);
+
+        let mut r1 = fresh_result();
+        policy
+            .verify_suites_with_sandbox(&registry, &base, &base, &cand1, &sb_policy, &mut r1)
+            .unwrap();
+        assert!(
+            r1.ok,
+            "venv pytest console script with -k test_keep must pass in warm mode: {r1:?}"
+        );
+        let b1 = r1.timings.runner_breakdown.as_ref().unwrap();
+        assert_eq!(b1.worker_spawns, 1, "{b1:?}");
+        assert_eq!(b1.worker_reuses, 0, "{b1:?}");
+
+        let mut r2 = fresh_result();
+        policy
+            .verify_suites_with_sandbox(&registry, &base, &base, &cand2, &sb_policy, &mut r2)
+            .unwrap();
+        assert!(
+            r2.ok,
+            "reused pytest warm worker must isolate builtins/baseline modules AND preserve -k flag: {r2:?}"
+        );
+        let b2 = r2.timings.runner_breakdown.as_ref().unwrap();
+        assert_eq!(b2.worker_spawns, 0, "{b2:?}");
+        assert_eq!(b2.worker_reuses, 1, "{b2:?}");
+
+        let mut nonzero_warm_policy = TestPolicy {
+            warm_workers: Some(true),
+            ..TestPolicy::default()
+        };
+        nonzero_warm_policy.runner_plugins.insert(
+            "pytest".into(),
+            TestRunnerConfig {
+                command: vec![
+                    venv_py.display().to_string(),
+                    "-m".into(),
+                    "pytest".into(),
+                    "-k".into(),
+                    "test_keep".into(),
+                    "-o".into(),
+                    "force_exit=1".into(),
+                ],
+                warm_workers: Some(true),
+                granularity: Some(TestGranularity::File),
+                ..TestRunnerConfig::default()
+            },
+        );
+        let mut r_nz_warm = fresh_result();
+        nonzero_warm_policy
+            .verify_suites_with_sandbox(&registry, &base, &base, &cand2, &sb_policy, &mut r_nz_warm)
+            .unwrap();
+        assert!(
+            !r_nz_warm.ok,
+            "nonzero pytest exit (1) with partial green XML must FAIL CLOSED in warm mode: {r_nz_warm:?}"
+        );
+        assert!(
+            r_nz_warm.witness_results.iter().any(|w| w
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("exited non-zero"))),
+            "expected explicit nonzero exit rejection (not missing report): {r_nz_warm:?}"
+        );
+
+        let mut internal_err_policy = nonzero_warm_policy.clone();
+        internal_err_policy
+            .runner_plugins
+            .get_mut("pytest")
+            .unwrap()
+            .command = vec![
+            venv_py.display().to_string(),
+            "-m".into(),
+            "pytest".into(),
+            "-k".into(),
+            "test_keep".into(),
+            "-o".into(),
+            "force_exit=3".into(),
+        ];
+        let mut res_internal_err = fresh_result();
+        internal_err_policy
+            .verify_suites_with_sandbox(&registry, &base, &base, &cand2, &sb_policy, &mut res_internal_err)
+            .unwrap();
+        assert!(
+            !res_internal_err.ok,
+            "pytest exit code 3 with green XML must FAIL CLOSED in warm mode: {res_internal_err:?}"
+        );
+        assert!(
+            res_internal_err.witness_results.iter().any(|w| w
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("unexpected") && e.contains('3'))),
+            "expected explicit exit code 3 rejection: {res_internal_err:?}"
+        );
+
+        let mut nonzero_oneshot_policy = nonzero_warm_policy;
+        nonzero_oneshot_policy.warm_workers = Some(false);
+        nonzero_oneshot_policy
+            .runner_plugins
+            .get_mut("pytest")
+            .unwrap()
+            .warm_workers = Some(false);
+        let mut r_nz_oneshot = fresh_result();
+        nonzero_oneshot_policy
+            .verify_suites_with_sandbox(&registry, &base, &base, &cand2, &sb_policy, &mut r_nz_oneshot)
+            .unwrap();
+        assert!(
+            !r_nz_oneshot.ok,
+            "nonzero pytest exit (1) with partial green XML must FAIL CLOSED in one-shot mode: {r_nz_oneshot:?}"
+        );
+        assert!(
+            r_nz_oneshot.witness_results.iter().any(|w| w
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("exited non-zero"))),
+            "expected explicit nonzero exit rejection in one-shot mode: {r_nz_oneshot:?}"
+        );
+
+        let wrapper_script = tmp.path().join("pytest");
+        fs::write(
+            &wrapper_script,
+            format!(
+                "#!/bin/sh\nexport KET_WRAPPER_RAN=1\nexec {} -m pytest -k test_keep \"$@\"\n",
+                venv_py.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cand_wrapper = SemanticGraph::new(vec![
+            py_fn("f1", "calc", "val", "calc.py", "def val():\n    return 4\n", vec![]),
+            asset_node(
+                "test_iso.py",
+                b"import os\nfrom calc import val\ndef test_keep():\n    assert os.environ.get('KET_WRAPPER_RAN') == '1'\n    assert val() == 4\ndef test_drop():\n    assert False\n",
+            ),
+        ]);
+        let mut wrapper_policy = TestPolicy {
+            warm_workers: Some(true),
+            ..TestPolicy::default()
+        };
+        wrapper_policy.runner_plugins.insert(
+            "pytest".into(),
+            TestRunnerConfig {
+                command: vec![wrapper_script.display().to_string()],
+                warm_workers: Some(true),
+                granularity: Some(TestGranularity::File),
+                ..TestRunnerConfig::default()
+            },
+        );
+        let sb_wrapper = SandboxPolicy::default()
+            .with_extra_read_paths([venv_dir, tmp.path().to_path_buf()]);
+        let mut r_wrap = fresh_result();
+        wrapper_policy
+            .verify_suites_with_sandbox(&registry, &base, &base, &cand_wrapper, &sb_wrapper, &mut r_wrap)
+            .unwrap();
+        assert!(
+            r_wrap.ok,
+            "custom wrapper named pytest must fall back to one-shot instead of substituting python3: {r_wrap:?}"
+        );
+        let bw = r_wrap.timings.runner_breakdown.as_ref().unwrap();
+        assert_eq!(bw.worker_spawns, 0, "wrapper must fall back to one-shot: {bw:?}");
+        assert_eq!(bw.worker_reuses, 0, "{bw:?}");
+    });
+    retire_all_warm_test_workers();
+}
+
+#[test]
+fn warm_worker_same_process_invalidates_on_toolchain_and_dependency_changes() {
+    retire_all_warm_test_workers();
+    let registry = create_default_language_registry();
+    registry.register_test_runner_plugin(load_external_runner("unittest", &unittest_plugin_path()));
+
+    let base = SemanticGraph::new(vec![
+        asset_node("pyproject.toml", b"[project]\nname = \"demo\"\nversion = \"0.1.0\"\n"),
+        py_fn("f1", "m", "f", "m.py", "def f():\n    return 1\n", vec![]),
+        asset_node(
+            "ut_inv.py",
+            b"import unittest\nfrom m import f\nclass TestInv(unittest.TestCase):\n    def test_inv(self):\n        self.assertGreater(f(), 0)\n",
+        ),
+    ]);
+    let cand1 = SemanticGraph::new(vec![
+        asset_node("pyproject.toml", b"[project]\nname = \"demo\"\nversion = \"0.1.0\"\n"),
+        py_fn("f1", "m", "f", "m.py", "def f():\n    return 2\n", vec![]),
+        asset_node(
+            "ut_inv.py",
+            b"import unittest\nfrom m import f\nclass TestInv(unittest.TestCase):\n    def test_inv(self):\n        self.assertEqual(f(), 2)\n",
+        ),
+    ]);
+    let cand2 = SemanticGraph::new(vec![
+        asset_node("pyproject.toml", b"[project]\nname = \"demo\"\nversion = \"0.1.0\"\n"),
+        py_fn("f1", "m", "f", "m.py", "def f():\n    return 3\n", vec![]),
+        asset_node(
+            "ut_inv.py",
+            b"import unittest\nfrom m import f\nclass TestInv(unittest.TestCase):\n    def test_inv(self):\n        self.assertEqual(f(), 3)\n",
+        ),
+    ]);
+    let cand_dep_changed = SemanticGraph::new(vec![
+        asset_node(
+            "pyproject.toml",
+            b"[project]\nname = \"demo\"\nversion = \"0.2.0\"\ndependencies = [\"foo==1.0\"]\n",
+        ),
+        py_fn("f1", "m", "f", "m.py", "def f():\n    return 3\n", vec![]),
+        asset_node(
+            "ut_inv.py",
+            b"import unittest\nfrom m import f\nclass TestInv(unittest.TestCase):\n    def test_inv(self):\n        self.assertEqual(f(), 3)\n",
+        ),
+    ]);
+
+    let mut policy = TestPolicy {
+        warm_workers: Some(true),
+        ..TestPolicy::default()
+    };
+    policy.runner_plugins.insert(
+        "unittest".into(),
+        TestRunnerConfig {
+            command: vec![PYTHON.into()],
+            warm_workers: Some(true),
+            ..TestRunnerConfig::default()
+        },
+    );
+
+    with_trusted_runners(|| {
+        let scope = WorkerIsolationScope::new("store-i", "ws-i", "agent-i", "cert", "pol", "cred");
+        let _guard = enter_worker_scope(scope);
+
+        let mut r1 = fresh_result();
+        policy
+            .verify_suites(&registry, &base, &base, &cand1, &mut r1)
+            .unwrap();
+        assert!(r1.ok);
+        assert_eq!(r1.timings.runner_breakdown.as_ref().unwrap().worker_spawns, 1);
+
+        let mut r2 = fresh_result();
+        policy
+            .verify_suites(&registry, &base, &base, &cand2, &mut r2)
+            .unwrap();
+        assert!(r2.ok);
+        assert_eq!(
+            r2.timings.runner_breakdown.as_ref().unwrap().worker_reuses,
+            1,
+            "ordinary source edits must keep reusing warm worker"
+        );
+
+        let mut r_dep = fresh_result();
+        policy
+            .verify_suites(&registry, &base, &base, &cand_dep_changed, &mut r_dep)
+            .unwrap();
+        assert!(r_dep.ok);
+        assert_eq!(
+            r_dep.timings.runner_breakdown.as_ref().unwrap().worker_spawns,
+            1,
+            "dependency manifest change in same process must invalidate warm worker"
+        );
+        assert_eq!(r_dep.timings.runner_breakdown.as_ref().unwrap().worker_reuses, 0);
+
+        let prev_py_path = std::env::var_os("PYTHONPATH");
+        std::env::set_var("PYTHONPATH", "/var/tmp/ket-toolchain-change-v1");
+        let mut r_env = fresh_result();
+        let env_res = policy.verify_suites(&registry, &base, &base, &cand_dep_changed, &mut r_env);
+        match prev_py_path {
+            Some(v) => std::env::set_var("PYTHONPATH", v),
+            None => std::env::remove_var("PYTHONPATH"),
+        }
+        env_res.unwrap();
+        assert!(r_env.ok);
+        assert_eq!(
+            r_env.timings.runner_breakdown.as_ref().unwrap().worker_spawns,
+            1,
+            "toolchain/PYTHONPATH env change in same process must invalidate warm worker"
+        );
+        assert_eq!(r_env.timings.runner_breakdown.as_ref().unwrap().worker_reuses, 0);
+    });
+    retire_all_warm_test_workers();
 }

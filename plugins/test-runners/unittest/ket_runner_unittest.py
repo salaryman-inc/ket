@@ -2,12 +2,16 @@
 """Independent Ket test runner plugin for Python stdlib unittest (ket.test-runner/v1)."""
 
 import ast
+import ctypes
 import importlib
 import importlib.util
 import io
 import json
 import os
+import select
+import signal
 import sys
+import threading
 import time
 import traceback
 import unittest
@@ -390,7 +394,7 @@ def capabilities():
             "languages": ["py"],
             "granularities": ["case", "file", "suite"],
             "supportsBatching": True,
-            "supportsPersistentWorker": True,
+            "supportsPersistentWorker": hasattr(os, "fork"),
             "supportsCompiledArtifacts": False,
             "supportsPerCaseReport": True,
             "supportsRedToGreen": True,
@@ -442,22 +446,176 @@ class _WarmResult(unittest.TestResult):
 
 
 def _snapshot_tree(root):
-    snap = set()
+    snap = {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d != "__pycache__"]
         for fn in filenames:
             if fn.endswith(".pyc"):
                 continue
-            rel = os.path.relpath(os.path.join(dirpath, fn), root)
-            snap.add(rel)
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, root)
+            try:
+                st = os.stat(full)
+                snap[rel] = (st.st_size, st.st_mtime_ns)
+            except OSError:
+                snap[rel] = None
     return snap
 
 
+def _set_linux_pdeathsig():
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.prctl(1, signal.SIGKILL, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def _execute_warm_child(ws_root, specs, granularity):
+    os.chdir(ws_root)
+    if ws_root not in sys.path:
+        sys.path.insert(0, ws_root)
+
+    suites_out = []
+    any_problem = False
+    for entry in specs:
+        suite_id = entry["suiteId"]
+        file_path = entry["filePath"]
+        wanted_cases = entry.get("caseSelectors") or []
+        cases_out = []
+        suite_errors = []
+        try:
+            abs_path = os.path.abspath(file_path)
+            mod_name = "_ket_warm_ut_" + file_path.replace("/", "_").replace("\\", "_").replace(".", "_")
+            spec = importlib.util.spec_from_file_location(mod_name, abs_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load {file_path}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+
+            loader = unittest.TestLoader()
+            suite = unittest.TestSuite()
+            if wanted_cases:
+                for sel in wanted_cases:
+                    parts = sel.split("::")
+                    cls_name, method_name = parts[-2], parts[-1]
+                    cls_obj = getattr(mod, cls_name)
+                    suite.addTest(cls_obj(method_name))
+            else:
+                suite = loader.loadTestsFromModule(mod)
+
+            res = _WarmResult()
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                suite.run(res)
+            for err_test, err_tb in getattr(res, "errors", []):
+                if err_test.__class__.__name__ == "_ErrorHolder":
+                    suite_errors.append(str(err_tb).strip())
+                    any_problem = True
+            for case_key, (outcome, detail) in sorted(res.outcomes.items()):
+                if outcome in ("failed", "error", "timed_out"):
+                    any_problem = True
+                cases_out.append({
+                    "id": f"unittest:{file_path}:{case_key}",
+                    "caseKey": case_key,
+                    "group": case_key,
+                    "displayName": f"unittest {file_path}::{case_key}",
+                    "outcome": outcome,
+                    "detail": detail,
+                })
+        except Exception as exc:
+            any_problem = True
+            suite_errors.append(f"{type(exc).__name__}: {exc}")
+
+        suites_out.append({
+            "suiteId": suite_id,
+            "filePath": file_path,
+            "granularity": entry.get("granularity", granularity),
+            "caseIsolated": True,
+            "cases": cases_out,
+            "suiteErrors": suite_errors,
+        })
+
+    return {"suites": suites_out, "exitCode": 1 if any_problem else 0}
+
+
+def _kill_and_reap(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+
+
+def _read_forked_child_result(r_fd, pid, stdin_fd, timeout_ms):
+    chunks = []
+    poller = select.poll()
+    poller.register(r_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    if stdin_fd is not None and stdin_fd >= 0:
+        poller.register(stdin_fd, select.POLLHUP | select.POLLERR)
+    deadline = None if not timeout_ms else (time.monotonic() + (timeout_ms / 1000.0))
+
+    try:
+        while True:
+            wait_ms = 50
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    _kill_and_reap(pid)
+                    raise TimeoutError(f"warm worker child timed out after {timeout_ms}ms")
+                wait_ms = max(1, min(50, int(rem * 1000)))
+            events = poller.poll(wait_ms)
+            for fd, ev in events:
+                if fd == stdin_fd and (ev & (select.POLLHUP | select.POLLERR)):
+                    _kill_and_reap(pid)
+                    raise RuntimeError("warm worker stdin closed; terminated active child")
+                if fd == r_fd:
+                    if ev & select.POLLIN:
+                        data = os.read(r_fd, 65536)
+                        if not data:
+                            return b"".join(chunks)
+                        chunks.append(data)
+                    elif ev & (select.POLLHUP | select.POLLERR):
+                        while True:
+                            data = os.read(r_fd, 65536)
+                            if not data:
+                                break
+                            chunks.append(data)
+                        return b"".join(chunks)
+    finally:
+        try:
+            os.close(r_fd)
+        except OSError:
+            pass
+
+
 def run_warm_worker_loop():
-    baseline_env = dict(os.environ)
-    baseline_modules = set(sys.modules.keys())
-    baseline_path = list(sys.path)
-    base_cwd = os.getcwd()
+    active_child = [None]
+
+    def _on_signal(_signum, _frame):
+        pid = active_child[0]
+        if pid is not None:
+            _kill_and_reap(pid)
+        os._exit(128 + _signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass
+
+    try:
+        stdin_fd = sys.stdin.fileno()
+    except Exception:
+        stdin_fd = None
 
     for raw in sys.stdin:
         raw = raw.strip()
@@ -469,118 +627,115 @@ def run_warm_worker_loop():
         try:
             if method != "test_runner/warm_run":
                 raise ValueError(f"Unsupported warm worker method: {method}")
+            if not hasattr(os, "fork"):
+                raise RuntimeError("POSIX fork isolation is unavailable on this platform")
+            if threading.active_count() != 1:
+                raise RuntimeError("warm worker parent is not single-threaded; refusing unisolated fork")
+
             params = req.get("params") or {}
             ws_root = params["workspaceRoot"]
             selectors = params.get("selectors") or []
             expected_suites = params.get("expectedSuiteIds") or []
             granularity = params.get("granularity", "case")
+            timeout_ms = params.get("timeoutMs")
+
+            specs = []
+            for sel in selectors:
+                if isinstance(sel, str) and sel.startswith("{"):
+                    specs.append(json.loads(sel))
+                else:
+                    sid = f"unittest:{sel}"
+                    specs.append({
+                        "suiteId": sid,
+                        "filePath": sel,
+                        "granularity": granularity,
+                        "caseSelectors": [],
+                    })
+            if not specs and expected_suites:
+                for sid in expected_suites:
+                    fp = sid[len("unittest:"):] if sid.startswith("unittest:") else sid
+                    specs.append({
+                        "suiteId": sid,
+                        "filePath": fp,
+                        "granularity": granularity,
+                        "caseSelectors": [],
+                    })
 
             before_files = _snapshot_tree(ws_root)
             t0 = time.monotonic()
-            suites_out = []
+            parent_pid = os.getpid()
+            r_fd, w_fd = os.pipe()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            pid = os.fork()
+            if pid == 0:
+                os.close(r_fd)
+                _set_linux_pdeathsig()
+                if os.getppid() != parent_pid:
+                    os._exit(1)
+                try:
+                    devnull = os.open(os.devnull, os.O_RDONLY)
+                    os.dup2(devnull, 0)
+                    if devnull > 2:
+                        os.close(devnull)
+                except OSError:
+                    pass
+                try:
+                    payload = _execute_warm_child(ws_root, specs, granularity)
+                    encoded = json.dumps(payload).encode("utf-8")
+                    view = memoryview(encoded)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(w_fd, view[written:])
+                except BaseException as exc:
+                    err_payload = json.dumps({
+                        "error": f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+                    }).encode("utf-8")
+                    try:
+                        os.write(w_fd, err_payload)
+                    except OSError:
+                        pass
+                finally:
+                    try:
+                        os.close(w_fd)
+                    except OSError:
+                        pass
+                os._exit(0)
+
+            os.close(w_fd)
+            active_child[0] = pid
+            try:
+                raw_child = _read_forked_child_result(r_fd, pid, stdin_fd, timeout_ms)
+                _, status = os.waitpid(pid, 0)
+            finally:
+                active_child[0] = None
+
+            if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                raise RuntimeError(
+                    f"warm worker child exited unexpectedly (wait status {status})"
+                )
+            if not raw_child:
+                raise RuntimeError("warm worker child exited unexpectedly with empty result")
+
+            child_doc = json.loads(raw_child.decode("utf-8"))
+            if "error" in child_doc:
+                raise RuntimeError(child_doc["error"])
+
+            after_files = _snapshot_tree(ws_root)
             isolation_ok = True
             isolation_note = None
-
-            try:
-                os.chdir(ws_root)
-                if ws_root not in sys.path:
-                    sys.path.insert(0, ws_root)
-
-                specs = []
-                for sel in selectors:
-                    if isinstance(sel, str) and sel.startswith("{"):
-                        specs.append(json.loads(sel))
-                    else:
-                        sid = f"unittest:{sel}"
-                        specs.append({
-                            "suiteId": sid,
-                            "filePath": sel,
-                            "granularity": granularity,
-                            "caseSelectors": [],
-                        })
-                if not specs and expected_suites:
-                    for sid in expected_suites:
-                        fp = sid[len("unittest:"):] if sid.startswith("unittest:") else sid
-                        specs.append({
-                            "suiteId": sid,
-                            "filePath": fp,
-                            "granularity": granularity,
-                            "caseSelectors": [],
-                        })
-
-                for entry in specs:
-                    suite_id = entry["suiteId"]
-                    file_path = entry["filePath"]
-                    wanted_cases = entry.get("caseSelectors") or []
-                    cases_out = []
-                    suite_errors = []
-                    try:
-                        abs_path = os.path.abspath(file_path)
-                        mod_name = "_ket_warm_ut_" + file_path.replace("/", "_").replace("\\", "_").replace(".", "_")
-                        spec = importlib.util.spec_from_file_location(mod_name, abs_path)
-                        if spec is None or spec.loader is None:
-                            raise ImportError(f"Cannot load {file_path}")
-                        mod = importlib.util.module_from_spec(spec)
-                        sys.modules[mod_name] = mod
-                        spec.loader.exec_module(mod)
-
-                        loader = unittest.TestLoader()
-                        suite = unittest.TestSuite()
-                        if wanted_cases:
-                            for sel in wanted_cases:
-                                parts = sel.split("::")
-                                cls_name, method_name = parts[-2], parts[-1]
-                                cls_obj = getattr(mod, cls_name)
-                                suite.addTest(cls_obj(method_name))
-                        else:
-                            suite = loader.loadTestsFromModule(mod)
-
-                        res = _WarmResult()
-                        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                            suite.run(res)
-                        for case_key, (outcome, detail) in sorted(res.outcomes.items()):
-                            cases_out.append({
-                                "id": f"unittest:{file_path}:{case_key}",
-                                "caseKey": case_key,
-                                "group": case_key,
-                                "displayName": f"unittest {file_path}::{case_key}",
-                                "outcome": outcome,
-                                "detail": detail,
-                            })
-                    except Exception as exc:
-                        suite_errors.append(f"{type(exc).__name__}: {exc}")
-
-                    suites_out.append({
-                        "suiteId": suite_id,
-                        "filePath": file_path,
-                        "granularity": entry.get("granularity", granularity),
-                        "caseIsolated": True,
-                        "cases": cases_out,
-                        "suiteErrors": suite_errors,
-                    })
-            finally:
-                os.chdir(base_cwd)
-                after_files = _snapshot_tree(ws_root)
-                if after_files != before_files:
-                    isolation_ok = False
-                    isolation_note = "test created or modified workspace files; discarding warm worker"
-                if dict(os.environ) != baseline_env:
-                    isolation_ok = False
-                    isolation_note = "test mutated process environment; discarding warm worker"
-                    os.environ.clear()
-                    os.environ.update(baseline_env)
-                for mod_name in list(sys.modules.keys()):
-                    if mod_name not in baseline_modules:
-                        sys.modules.pop(mod_name, None)
-                sys.path[:] = list(baseline_path)
-                importlib.invalidate_caches()
+            if after_files != before_files:
+                isolation_ok = False
+                isolation_note = "test created or modified workspace files; discarding warm worker"
 
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             resp = {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "suites": suites_out,
+                    "suites": child_doc["suites"],
+                    "exitCode": child_doc.get("exitCode"),
+                    "childForks": 1,
                     "isolationGuaranteed": isolation_ok,
                     "isolationNote": isolation_note,
                     "durationMs": elapsed_ms,

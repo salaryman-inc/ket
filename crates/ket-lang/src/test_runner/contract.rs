@@ -635,6 +635,8 @@ pub struct WarmRunRequest {
     pub expected_suite_ids: Vec<String>,
     #[serde(default)]
     pub expected_case_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, String>,
 }
@@ -645,6 +647,10 @@ pub struct WarmRunRequest {
 pub struct WarmRunResponse {
     #[serde(default)]
     pub suites: Vec<NormalizedSuiteReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_forks: Option<u32>,
     #[serde(default)]
     pub isolation_guaranteed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

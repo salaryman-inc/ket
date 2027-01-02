@@ -148,6 +148,10 @@ def bench_python_cli_scenarios(ket_bin, tmp_root, samples):
                 proc, ms = run_cmd([ket_bin, "--json", "-v", "check", "."], repo, env)
                 doc = json.loads(proc.stdout)
                 assert doc["ok"] is True, doc
+                wits = doc.get("verification", {}).get("witnessResults", [])
+                assert len(wits) == count and all(w.get("passed") is True for w in wits), (
+                    f"Expected {count} passing witnesses, got {wits}"
+                )
                 rb = doc["diagnostics"]["timings"]["runnerBreakdown"]
                 inv_counts.append(rb["invocations"])
                 times.append(ms)
@@ -272,6 +276,10 @@ def bench_cargo_cli_scenarios(ket_bin, tmp_root, samples):
             proc, ms = run_cmd([ket_bin, "--json", "-v", "check", "."], repo, env)
             doc = json.loads(proc.stdout)
             assert doc["ok"] is True, doc
+            wits = doc.get("verification", {}).get("witnessResults", [])
+            assert len(wits) == count and all(w.get("passed") is True for w in wits), (
+                f"Expected {count} passing Cargo witnesses, got {wits}"
+            )
             rb = doc["diagnostics"]["timings"]["runnerBreakdown"]
             invs.append(rb["invocations"])
             art_builds.append(rb["artifactBuilds"])
@@ -361,6 +369,20 @@ def bench_warm_worker_direct(tmp_root, samples):
         )
         suites.append((f"unittest:{fp}", fp))
 
+    def assert_all_cases_passed(suites_out, selected):
+        expected_ids = [sid for sid, _ in selected]
+        by_id = {s["suiteId"]: s for s in suites_out}
+        assert len(suites_out) == len(expected_ids), f"Expected {len(expected_ids)} suites, got {suites_out}"
+        for idx_s, (sid, fp) in enumerate(selected, start=1):
+            assert sid in by_id, f"Missing suite {sid} in {suites_out}"
+            suite_rep = by_id[sid]
+            assert not suite_rep.get("suiteErrors"), f"Unexpected suite errors for {sid}: {suite_rep}"
+            cases = suite_rep.get("cases") or []
+            assert len(cases) == 1, f"Expected 1 case for {sid}, got {cases}"
+            case = cases[0]
+            assert case.get("outcome") == "passed", f"Case did not pass for {sid}: {case}"
+            assert case.get("caseKey") == f"TestB{idx_s}::test_v{idx_s}", f"Unexpected caseKey: {case}"
+
     def measure_warm(count):
         proc = subprocess.Popen(
             [sys.executable, "-I", str(UNITTEST_PLUGIN), "--warm-worker"],
@@ -372,6 +394,7 @@ def bench_warm_worker_direct(tmp_root, samples):
         assert proc.stdin and proc.stdout
         selected = suites[:count]
         times = []
+        child_forks_total = 0
         try:
             for idx in range(samples + 1):
                 req = {
@@ -395,13 +418,18 @@ def bench_warm_worker_direct(tmp_root, samples):
                 line = proc.stdout.readline()
                 ms = (time.perf_counter() - t0) * 1000.0
                 resp = json.loads(line)
-                assert resp["result"]["isolationGuaranteed"] is True, resp
+                result = resp["result"]
+                assert result["isolationGuaranteed"] is True, resp
+                assert result.get("exitCode") == 0, resp
+                assert result.get("childForks") == 1, resp
+                assert_all_cases_passed(result.get("suites") or [], selected)
                 if idx > 0:
                     times.append(ms)
+                    child_forks_total += int(result.get("childForks", 1))
         finally:
             proc.terminate()
             proc.wait(timeout=5)
-        return times
+        return times, child_forks_total
 
     def measure_oneshot(count, batched):
         selected = suites[:count]
@@ -449,9 +477,13 @@ def bench_warm_worker_direct(tmp_root, samples):
         times = []
         for _ in range(samples):
             t0 = time.perf_counter()
+            collected_suites = []
             for batch in plan["batches"]:
                 run_cmd([batch["program"]] + batch["args"], ws, os.environ.copy())
+                rep_doc = json.loads(Path(batch["reportPath"]).read_text(encoding="utf-8"))
+                collected_suites.extend(rep_doc.get("suites") or [])
             times.append((time.perf_counter() - t0) * 1000.0)
+            assert_all_cases_passed(collected_suites, selected)
         return times, len(plan["batches"])
 
     out = []
@@ -464,7 +496,13 @@ def bench_warm_worker_direct(tmp_root, samples):
                 count,
                 sep_times,
                 sep_invs,
-                {"workerReused": False},
+                {
+                    "workerReused": False,
+                    "coldProcessesPerRun": sep_invs,
+                    "persistentWorkersSpawned": 0,
+                    "isolatedChildForksPerRun": 0,
+                    "verifiedCasesPerRun": count,
+                },
             )
         )
         bat_times, bat_invs = measure_oneshot(count, True)
@@ -475,10 +513,16 @@ def bench_warm_worker_direct(tmp_root, samples):
                 count,
                 bat_times,
                 bat_invs,
-                {"workerReused": False},
+                {
+                    "workerReused": False,
+                    "coldProcessesPerRun": bat_invs,
+                    "persistentWorkersSpawned": 0,
+                    "isolatedChildForksPerRun": 0,
+                    "verifiedCasesPerRun": count,
+                },
             )
         )
-        warm_times = measure_warm(count)
+        warm_times, child_forks_total = measure_warm(count)
         out.append(
             summarize_samples(
                 f"unittest_plugin_{count}_tests_warm_worker",
@@ -486,7 +530,15 @@ def bench_warm_worker_direct(tmp_root, samples):
                 count,
                 warm_times,
                 1,
-                {"workerReused": True, "workerSpawns": 1, "workerReuses": samples},
+                {
+                    "workerReused": True,
+                    "workerSpawns": 1,
+                    "workerReuses": samples,
+                    "coldProcessesPerRun": 0,
+                    "persistentWorkersSpawned": 1,
+                    "isolatedChildForksPerRun": child_forks_total // samples,
+                    "verifiedCasesPerRun": count,
+                },
             )
         )
     return out

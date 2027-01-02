@@ -521,7 +521,7 @@ impl TestRunnerPlugin for PytestRunnerPlugin {
                 TestGranularity::Suite,
             ],
             supports_batching: true,
-            supports_persistent_worker: true,
+            supports_persistent_worker: cfg!(unix),
             supports_compiled_artifacts: false,
             supports_per_case_report: true,
             supports_red_to_green: true,
@@ -717,35 +717,25 @@ impl TestRunnerPlugin for PytestRunnerPlugin {
         command: &[String],
         options: &BTreeMap<String, String>,
     ) -> Result<Option<WarmWorkerLaunchSpec>, String> {
-        let Some((program, rest)) = command.split_first() else {
+        let Some(resolved) = resolve_pytest_warm_invocation(command) else {
             return Ok(None);
         };
-        let is_python = Path::new(program)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.starts_with("python"));
-        let is_pytest_module = is_python
-            && rest
-                .windows(2)
-                .any(|w| w[0] == "-m" && w[1] == "pytest");
-        let is_pytest_bin = Path::new(program)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("pytest"));
-        if !is_pytest_module && !is_pytest_bin {
-            return Ok(None);
-        }
-        let py = if is_python {
-            program.clone()
-        } else if cfg!(windows) {
-            "python".to_owned()
-        } else {
-            "python3".to_owned()
-        };
+        let extra_args_json = serde_json::to_string(&resolved.pytest_args)
+            .map_err(|e| format!("Serialize pytest warm args: {e}"))?;
         let mut h = Sha256::new();
-        h.update(b"ket-pytest-warm-worker-v1:");
-        h.update(py.as_bytes());
+        h.update(b"ket-pytest-warm-worker-v2:");
+        h.update(resolved.python_program.as_bytes());
         h.update([0u8]);
+        for arg in &resolved.python_pre_args {
+            h.update(arg.as_bytes());
+            h.update([0u8]);
+        }
+        h.update([1u8]);
+        for arg in &resolved.pytest_args {
+            h.update(arg.as_bytes());
+            h.update([0u8]);
+        }
+        h.update([2u8]);
         for arg in command {
             h.update(arg.as_bytes());
             h.update([0u8]);
@@ -757,9 +747,18 @@ impl TestRunnerPlugin for PytestRunnerPlugin {
             h.update([0u8]);
         }
         h.update(PYTHON_PYTEST_WARM_WORKER_SCRIPT.as_bytes());
+
+        let mut launch_args = resolved.python_pre_args;
+        if !launch_args.iter().any(|a| a == "-u") {
+            launch_args.push("-u".to_owned());
+        }
+        launch_args.push("{STAGED_WORKER}".to_owned());
+        launch_args.push("--pytest-args-json".to_owned());
+        launch_args.push(extra_args_json);
+
         Ok(Some(WarmWorkerLaunchSpec {
-            program: py,
-            args: vec!["-u".to_owned(), "{STAGED_WORKER}".to_owned()],
+            program: resolved.python_program,
+            args: launch_args,
             staged_file: Some((
                 "ket_pytest_warm_worker.py".to_owned(),
                 PYTHON_PYTEST_WARM_WORKER_SCRIPT.as_bytes().to_vec(),
@@ -767,6 +766,184 @@ impl TestRunnerPlugin for PytestRunnerPlugin {
             worker_fingerprint: hex::encode(h.finalize()),
         }))
     }
+}
+
+#[derive(Debug, Clone)]
+struct PytestWarmInvocation {
+    python_program: String,
+    python_pre_args: Vec<String>,
+    pytest_args: Vec<String>,
+}
+
+fn is_python_binary_name(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower == "python"
+                || lower == "python3"
+                || lower.starts_with("python3.")
+                || lower.starts_with("python2.")
+        })
+}
+
+fn is_pytest_binary_name(program: &str) -> bool {
+    Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
+            stem.eq_ignore_ascii_case("pytest")
+                || stem.eq_ignore_ascii_case("pytest-3")
+                || stem.eq_ignore_ascii_case("pytest3")
+        })
+}
+
+fn python_pre_args_safe_for_warm(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if matches!(arg, "-u" | "-B" | "-O" | "-OO" | "-v" | "-q") {
+            idx += 1;
+        } else if matches!(arg, "-W" | "-X") {
+            if idx + 1 >= args.len() {
+                return false;
+            }
+            idx += 2;
+        } else if (arg.starts_with("-W") || arg.starts_with("-X")) && arg.len() > 2 {
+            idx += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn pytest_args_safe_for_warm(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--"
+            || arg == "--junitxml"
+            || arg == "--junit-xml"
+            || arg.starts_with("--junitxml=")
+            || arg.starts_with("--junit-xml=")
+            || arg == "--basetemp"
+            || arg.starts_with("--basetemp=")
+            || matches!(
+                arg.as_str(),
+                "-h" | "--help" | "-V" | "--version" | "--co" | "--collect-only"
+                    | "--fixtures" | "--markers"
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_command_path(program: &str) -> Option<std::path::PathBuf> {
+    let p = Path::new(program);
+    if program.contains('/') || program.contains('\\') {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(program);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn parse_pytest_console_script_shebang(exec_path: &Path) -> Option<(String, Vec<String>)> {
+    use std::io::Read;
+    let mut fh = std::fs::File::open(exec_path).ok()?;
+    let mut buf = Vec::new();
+    (&mut fh).take(8192).read_to_end(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf).ok()?;
+    let mut lines = text.lines();
+    let first_line = lines.next()?.trim();
+    let shebang = first_line.strip_prefix("#!")?.trim();
+    if shebang.is_empty() {
+        return None;
+    }
+    let body = text;
+    if body.len() > 2048
+        || !body.contains("pytest")
+        || (!body.contains("console_main") && !body.contains("load_entry_point"))
+        || body.contains("os.environ")
+        || body.contains("subprocess")
+    {
+        return None;
+    }
+
+    let tokens: Vec<&str> = shebang.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let head_name = Path::new(tokens[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(tokens[0]);
+    if head_name == "env" {
+        let mut rest = &tokens[1..];
+        if rest.first().copied() == Some("-S") {
+            rest = &rest[1..];
+        }
+        let interp = *rest.first()?;
+        if !is_python_binary_name(interp) {
+            return None;
+        }
+        let pre: Vec<String> = rest[1..].iter().map(|s| (*s).to_owned()).collect();
+        if !python_pre_args_safe_for_warm(&pre) {
+            return None;
+        }
+        return Some((interp.to_owned(), pre));
+    }
+
+    if !is_python_binary_name(tokens[0]) {
+        return None;
+    }
+    let pre: Vec<String> = tokens[1..].iter().map(|s| (*s).to_owned()).collect();
+    if !python_pre_args_safe_for_warm(&pre) {
+        return None;
+    }
+    Some((tokens[0].to_owned(), pre))
+}
+
+fn resolve_pytest_warm_invocation(command: &[String]) -> Option<PytestWarmInvocation> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let (program, rest) = command.split_first()?;
+    if is_python_binary_name(program) {
+        let m_pos = rest
+            .windows(2)
+            .position(|w| w[0] == "-m" && w[1] == "pytest")?;
+        let pre_args = &rest[..m_pos];
+        let pytest_args = &rest[m_pos + 2..];
+        if !python_pre_args_safe_for_warm(pre_args) || !pytest_args_safe_for_warm(pytest_args) {
+            return None;
+        }
+        return Some(PytestWarmInvocation {
+            python_program: program.clone(),
+            python_pre_args: pre_args.to_vec(),
+            pytest_args: pytest_args.to_vec(),
+        });
+    }
+    if is_pytest_binary_name(program) {
+        if !pytest_args_safe_for_warm(rest) {
+            return None;
+        }
+        let exec_path = resolve_command_path(program)?;
+        let (python_program, python_pre_args) = parse_pytest_console_script_shebang(&exec_path)?;
+        return Some(PytestWarmInvocation {
+            python_program,
+            python_pre_args,
+            pytest_args: rest.to_vec(),
+        });
+    }
+    None
 }
 
 fn discover_js_suites(request: &DiscoveryRequest) -> Result<DiscoveryResponse, String> {
