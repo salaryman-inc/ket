@@ -112,6 +112,7 @@ fn git_import_tracks_identity_through_rename_move_and_restart() {
     assert_eq!(git::import(&mut ws, repo, None, "HEAD").unwrap(), sha);
     let price = ws.repo.graph.get_node("fn_lib_price").unwrap();
     assert_eq!(price.name, "cost");
+    assert_eq!(price.contract.signature, "export function cost(): number");
     assert_eq!(price.file_path.as_deref(), Some("src/new.ts"));
     assert!(price.previous_names.iter().any(|n| n == "price"));
     assert!(price.body.contains("return 4"));

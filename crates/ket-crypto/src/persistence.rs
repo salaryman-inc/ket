@@ -477,13 +477,52 @@ pub struct WorkspaceLock {
 
 impl WorkspaceLock {
     pub fn acquire(dir: &Path) -> Result<Self, String> {
-        Self::acquire_for(dir, Duration::from_secs(30))
+        Self::acquire_with_timeout(dir, Duration::from_secs(30))
     }
 
-    fn acquire_for(dir: &Path, timeout: Duration) -> Result<Self, String> {
-        ensure_directory(dir)?;
+    /// Acquire the workspace lock at `<dir>/lock` with an explicit timeout.
+    pub fn acquire_with_timeout(dir: &Path, timeout: Duration) -> Result<Self, String> {
+        Self::acquire_file(&dir.join("lock"), timeout)
+    }
+
+    /// Acquire an exclusive advisory lock on a specific lock file path (never unlinked),
+    /// refusing symlinks on the lock file itself.
+    pub fn acquire_file(path: &Path, timeout: Duration) -> Result<Self, String> {
+        Self::prepare_lock_path(path)?;
+        Self::lock_file(path, timeout, false)
+    }
+
+    /// Attempt to acquire the workspace lock without blocking.
+    ///
+    /// Returns `Ok(None)` when another process currently holds `.ket/lock`.
+    pub fn try_acquire(dir: &Path) -> Result<Option<Self>, String> {
         let path = dir.join("lock");
-        Self::lock_file(&path, timeout, false)
+        Self::prepare_lock_path(&path)?;
+        let err = |e| format!("Cannot lock {}: {e}", path.display());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(err)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(err(e)),
+        }
+    }
+
+    fn prepare_lock_path(path: &Path) -> Result<(), String> {
+        ensure_directory(parent_dir(path))?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => {
+                Err(format!("Refusing to lock symlink {}", path.display()))
+            }
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Inspect lock {}: {e}", path.display())),
+        }
     }
 
     /// A stable sibling lock survives atomic replacement and works across workspaces.
@@ -553,11 +592,20 @@ impl WorkspaceLock {
         }
         let file = options.open(path).map_err(err)?;
         let start = Instant::now();
+        let mut contended: u32 = 0;
         loop {
             match file.try_lock() {
                 Ok(()) => {
                     if private {
                         restrict_file_access(&file, path)?;
+                    }
+                    if ket_core::startup_profile_enabled() {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("lock");
+                        ket_core::startup_profile_span(
+                            "workspace.lock_wait",
+                            start,
+                            &format!("contended={contended} file={name}"),
+                        );
                     }
                     return Ok(Self { file });
                 }
@@ -568,7 +616,10 @@ impl WorkspaceLock {
                         path.display()
                     ));
                 }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                Err(TryLockError::WouldBlock) => {
+                    contended = contended.saturating_add(1);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
     }
@@ -642,10 +693,29 @@ mod tests {
     fn busy_lock_times_out_and_can_be_reacquired() {
         let dir = tempfile::tempdir().unwrap();
         let lock = WorkspaceLock::acquire(dir.path()).unwrap();
-        let err = WorkspaceLock::acquire_for(dir.path(), Duration::ZERO).unwrap_err();
+        assert!(WorkspaceLock::try_acquire(dir.path()).unwrap().is_none());
+        let err = WorkspaceLock::acquire_with_timeout(dir.path(), Duration::ZERO).unwrap_err();
         assert!(err.contains("busy") && err.contains("lock") && err.contains("timed out"));
         drop(lock);
+        let lock = WorkspaceLock::try_acquire(dir.path()).unwrap().unwrap();
+        assert!(WorkspaceLock::acquire_file(&dir.path().join("lock"), Duration::ZERO).is_err());
+        drop(lock);
         WorkspaceLock::acquire(dir.path()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_and_nonblocking_workspace_locks_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::os::unix::fs::symlink(&target, dir.path().join("lock")).unwrap();
+        assert!(WorkspaceLock::try_acquire(dir.path())
+            .unwrap_err()
+            .contains("symlink"));
+        assert!(WorkspaceLock::acquire(dir.path())
+            .unwrap_err()
+            .contains("symlink"));
+        assert!(!target.exists());
     }
 
     #[test]

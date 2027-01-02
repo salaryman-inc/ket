@@ -2,7 +2,7 @@ use super::vcs::{checked, History, Repo};
 use super::{body, micros, node, patch, Report, Result, Suite};
 use ket_core::{CausalPatch, Edge, EdgeKind, GraphOp, KetRepo, SemanticGraph, TrackManager};
 use ket_crypto::partition_for_excision;
-use ket_daemon::{ContentObjectStore, KetWorkspaceServer, McpProfile};
+use ket_workspace::{ContentObjectStore, KetWorkspaceServer, McpProfile};
 use ket_lang::{LanguageAdapter, RustLanguageAdapter};
 use serde_json::json;
 use std::fmt::Write;

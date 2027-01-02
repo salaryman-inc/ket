@@ -5,11 +5,13 @@
 //! modules and assets while staying fail-closed with cold verification.
 
 use crate::cache::{
-    changed_touches_langs_or_assets, config_and_asset_digest, dirty_cone_for_langs,
+    changed_touches_langs_or_assets, config_and_asset_digest_checked, dirty_cone_for_langs,
     dirty_cone_requires_full_graph, full_language_subgraph_digest, hash_inline_witness,
-    hash_typecheck_spec, hash_witness_batch, sandbox_policy_is_cacheable,
-    verifier_fingerprint_for_adapter, verifier_fingerprint_for_lang, witness_subgraph_nodes,
-    CachedVerificationPayload, DeterminismTier, VerificationCache, VerificationCacheKey,
+    hash_typecheck_spec, hash_witness_batch, sandbox_policy_bypass_reason,
+    subgraph_nondeterminism_reason,
+    verifier_fingerprint_for_adapter_checked, verifier_fingerprint_for_lang_checked,
+    witness_subgraph_nodes, CacheLookupResult, CachedVerificationPayload, DeterminismTier,
+    VerificationCache, VerificationCacheKey,
 };
 use crate::files::{output_path, verify_canonical_parent_within_root};
 use crate::python::{
@@ -36,8 +38,9 @@ use crate::verification::{
     ancestors_in, clone_overlay_for_witness, configs_in, link_dependencies_in, Workspace,
 };
 use ket_core::{
-    resolve_template, EdgeKind, ModuleName, NodeId, NodeKind, SandboxTelemetry, SemanticGraph,
-    VerificationResult, VerificationTimings, Witness, WitnessResult,
+    resolve_template, CheckDeterminismClass, EdgeKind, EvidenceDecision, EvidenceOutcome,
+    EvidenceReason, ModuleName, NodeId, NodeKind, SandboxTelemetry, SemanticGraph,
+    VerificationEvidenceSummary, VerificationResult, VerificationTimings, Witness, WitnessResult,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -277,7 +280,10 @@ fn global_npm_root() -> Option<&'static Path> {
     CACHE
         .get_or_init(|| {
             let cmd = if cfg!(windows) { "npm.cmd" } else { "npm" };
-            let out = Command::new(cmd).args(["root", "-g"]).output().ok()?;
+            let out = crate::sandbox::output_guarded_command(
+                Command::new(cmd).args(["root", "-g"]),
+            )
+            .ok()?;
             if !out.status.success() {
                 return None;
             }
@@ -775,7 +781,6 @@ impl Drop for PyWarmWorker {
 }
 
 struct TsWarmState {
-    _temp: tempfile::TempDir,
     root: PathBuf,
     sources: PathBuf,
     original: Option<PathBuf>,
@@ -784,10 +789,10 @@ struct TsWarmState {
     linked_dep_paths: BTreeSet<PathBuf>,
     dep_links: BTreeMap<PathBuf, PathBuf>,
     last_graph: Option<SemanticGraph>,
-    written_ts: BTreeMap<ModuleName, (PathBuf, String)>,
-    written_svelte: BTreeMap<ModuleName, (PathBuf, String)>,
+    written_ts: BTreeMap<(ModuleName, String), PathBuf>,
+    written_svelte: BTreeMap<(ModuleName, String), PathBuf>,
     written_assets: BTreeMap<NodeId, PathBuf>,
-    syntax_errors: BTreeMap<(String, ModuleName), Vec<String>>,
+    syntax_errors: BTreeMap<(String, ModuleName, String), Vec<String>>,
     cached_configs: BTreeSet<PathBuf>,
     workers: BTreeMap<PathBuf, TsWarmWorker>,
     has_svelte: bool,
@@ -795,6 +800,8 @@ struct TsWarmState {
     pending_added: Vec<PathBuf>,
     pending_removed: Vec<PathBuf>,
     pending_reload: bool,
+    /// Drop workers first so Windows releases their working directories before cleanup.
+    _temp: tempfile::TempDir,
 }
 
 impl std::fmt::Debug for TsWarmState {
@@ -885,21 +892,22 @@ impl TsWarmState {
 
         if !ts_dirty.is_empty() {
             let projected = TypeScriptLanguageAdapter.project_modules(graph, &ts_dirty)?;
-            let mut returned_mods = BTreeSet::new();
+            let mut returned_keys: BTreeSet<(ModuleName, String)> = BTreeSet::new();
             for module in &projected {
-                returned_mods.insert(module.module_name.clone());
                 let rel = module
                     .file_path
                     .as_deref()
                     .unwrap_or(&module.file_name)
                     .to_string();
+                let mod_key = (module.module_name.clone(), rel.clone());
+                returned_keys.insert(mod_key.clone());
                 let dest = output_path(&self.sources, &rel)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 verify_canonical_parent_within_root(&self.sources, &dest)?;
-                let prev_entry = self.written_ts.get(&module.module_name).cloned();
-                if let Some((old_path, _)) = &prev_entry {
+                let prev_path = self.written_ts.get(&mod_key).cloned();
+                if let Some(old_path) = &prev_path {
                     if old_path == &dest {
                         changed_files.push(dest.clone());
                     } else {
@@ -912,38 +920,43 @@ impl TsWarmState {
                 }
                 fs::write(&dest, &module.code).map_err(|e| e.to_string())?;
                 let syn_errs = check_projected_ts_syntax(std::slice::from_ref(module));
-                let key = ("ts".to_string(), module.module_name.clone());
+                let err_key = ("ts".to_string(), module.module_name.clone(), rel);
                 if syn_errs.is_empty() {
-                    self.syntax_errors.remove(&key);
+                    self.syntax_errors.remove(&err_key);
                 } else {
-                    self.syntax_errors.insert(key, syn_errs);
+                    self.syntax_errors.insert(err_key, syn_errs);
                 }
-                self.written_ts
-                    .insert(module.module_name.clone(), (dest, rel));
+                self.written_ts.insert(mod_key, dest);
             }
-            for dirty_mod in &ts_dirty {
-                if !returned_mods.contains(dirty_mod) {
-                    if let Some((old_path, _)) = self.written_ts.remove(dirty_mod) {
-                        remove_file_and_empty_parents(&old_path, &self.sources);
-                        removed_files.push(old_path);
-                    }
-                    self.syntax_errors
-                        .remove(&("ts".to_string(), dirty_mod.clone()));
+            let stale_ts: Vec<(ModuleName, String)> = self
+                .written_ts
+                .keys()
+                .filter(|(m, _)| ts_dirty.contains(m))
+                .filter(|k| !returned_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in stale_ts {
+                if let Some(old_path) = self.written_ts.remove(&key) {
+                    remove_file_and_empty_parents(&old_path, &self.sources);
+                    removed_files.push(old_path);
                 }
+                self.syntax_errors
+                    .remove(&("ts".to_string(), key.0, key.1));
             }
         }
 
         if !sv_dirty.is_empty() {
             let projected = SvelteLanguageAdapter.project_modules(graph, &sv_dirty)?;
-            let mut returned_mods = BTreeSet::new();
+            let mut returned_keys: BTreeSet<(ModuleName, String)> = BTreeSet::new();
             for mut module in projected {
                 let script = script(&module.code)?;
                 if script.is_empty() {
                     continue;
                 }
-                returned_mods.insert(module.module_name.clone());
                 let base_rel = module.file_path.as_deref().unwrap_or(&module.file_name);
                 let rel = format!("{base_rel}.ts");
+                let mod_key = (module.module_name.clone(), rel.clone());
+                returned_keys.insert(mod_key.clone());
                 module.file_path = Some(rel.clone());
                 module.code = script;
                 let dest = output_path(&self.sources, &rel)?;
@@ -951,8 +964,8 @@ impl TsWarmState {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 verify_canonical_parent_within_root(&self.sources, &dest)?;
-                let prev_entry = self.written_svelte.get(&module.module_name).cloned();
-                if let Some((old_path, _)) = &prev_entry {
+                let prev_path = self.written_svelte.get(&mod_key).cloned();
+                if let Some(old_path) = &prev_path {
                     if old_path == &dest {
                         changed_files.push(dest.clone());
                     } else {
@@ -964,15 +977,19 @@ impl TsWarmState {
                     added_files.push(dest.clone());
                 }
                 fs::write(&dest, &module.code).map_err(|e| e.to_string())?;
-                self.written_svelte
-                    .insert(module.module_name.clone(), (dest, rel));
+                self.written_svelte.insert(mod_key, dest);
             }
-            for dirty_mod in &sv_dirty {
-                if !returned_mods.contains(dirty_mod) {
-                    if let Some((old_path, _)) = self.written_svelte.remove(dirty_mod) {
-                        remove_file_and_empty_parents(&old_path, &self.sources);
-                        removed_files.push(old_path);
-                    }
+            let stale_sv: Vec<(ModuleName, String)> = self
+                .written_svelte
+                .keys()
+                .filter(|(m, _)| sv_dirty.contains(m))
+                .filter(|k| !returned_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in stale_sv {
+                if let Some(old_path) = self.written_svelte.remove(&key) {
+                    remove_file_and_empty_parents(&old_path, &self.sources);
+                    removed_files.push(old_path);
                 }
             }
         }
@@ -1040,15 +1057,9 @@ impl TsWarmState {
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_wit = Instant::now();
         let files: Vec<(ModuleName, String)> = if lang == "svelte" {
-            self.written_svelte
-                .iter()
-                .map(|(m, (_, rel))| (m.clone(), rel.clone()))
-                .collect()
+            self.written_svelte.keys().cloned().collect()
         } else {
-            self.written_ts
-                .iter()
-                .map(|(m, (_, rel))| (m.clone(), rel.clone()))
-                .collect()
+            self.written_ts.keys().cloned().collect()
         };
         let results = self.run_isolated_witnesses(graph, &files, witnesses, lang, policy)?;
         Ok((results, proj_ms, t_wit.elapsed().as_secs_f64() * 1000.0))
@@ -1090,7 +1101,7 @@ impl TsWarmState {
                     .written_ts
                     .values()
                     .chain(self.written_svelte.values())
-                    .map(|(p, _)| p.clone())
+                    .cloned()
                     .collect();
                 self.cached_configs =
                     ensure_ts_configs(graph, &self.root, &all_files, has_svelte)?;
@@ -1117,21 +1128,15 @@ impl TsWarmState {
         let mut witness_results = Vec::new();
         if type_errors.is_empty() && !witnesses.is_empty() {
             if has_ts {
-                let ts_files: Vec<(ModuleName, String)> = self
-                    .written_ts
-                    .iter()
-                    .map(|(m, (_, rel))| (m.clone(), rel.clone()))
-                    .collect();
+                let ts_files: Vec<(ModuleName, String)> =
+                    self.written_ts.keys().cloned().collect();
                 witness_results.extend(
                     self.run_isolated_witnesses(graph, &ts_files, witnesses, "ts", policy)?,
                 );
             }
             if has_svelte {
-                let sv_files: Vec<(ModuleName, String)> = self
-                    .written_svelte
-                    .iter()
-                    .map(|(m, (_, rel))| (m.clone(), rel.clone()))
-                    .collect();
+                let sv_files: Vec<(ModuleName, String)> =
+                    self.written_svelte.keys().cloned().collect();
                 witness_results.extend(
                     self.run_isolated_witnesses(graph, &sv_files, witnesses, "svelte", policy)?,
                 );
@@ -1328,8 +1333,8 @@ struct RustWarmState {
     incremental_dir: PathBuf,
     project_fingerprint: String,
     last_graph: Option<SemanticGraph>,
-    written_rs: BTreeMap<ModuleName, PathBuf>,
-    written_standalone: BTreeSet<ModuleName>,
+    written_rs: BTreeMap<(ModuleName, String), PathBuf>,
+    written_standalone: BTreeMap<(ModuleName, String), String>,
     written_assets: BTreeMap<NodeId, PathBuf>,
     cached_cargo_roots: Option<BTreeSet<PathBuf>>,
 }
@@ -1362,7 +1367,7 @@ impl RustWarmState {
             project_fingerprint,
             last_graph: None,
             written_rs: BTreeMap::new(),
-            written_standalone: BTreeSet::new(),
+            written_standalone: BTreeMap::new(),
             written_assets: BTreeMap::new(),
             cached_cargo_roots: None,
         })
@@ -1392,30 +1397,38 @@ impl RustWarmState {
         let mut projected_dirty = Vec::new();
         if !dirty_mods.is_empty() {
             projected_dirty = RustLanguageAdapter.project_modules(graph, &dirty_mods)?;
-            let mut returned_mods = BTreeSet::new();
+            let mut returned_keys: BTreeSet<(ModuleName, String)> = BTreeSet::new();
             for m in &projected_dirty {
-                returned_mods.insert(m.module_name.clone());
-                let dest = output_path(
-                    &self.sources,
-                    m.file_path.as_deref().unwrap_or(&m.file_name),
-                )?;
+                let rel = m
+                    .file_path
+                    .as_deref()
+                    .unwrap_or(&m.file_name)
+                    .to_string();
+                let key = (m.module_name.clone(), rel.clone());
+                returned_keys.insert(key.clone());
+                let dest = output_path(&self.sources, &rel)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 verify_canonical_parent_within_root(&self.sources, &dest)?;
-                if let Some(old) = self.written_rs.get(&m.module_name) {
+                if let Some(old) = self.written_rs.get(&key) {
                     if old != &dest {
                         remove_file_and_empty_parents(old, &self.sources);
                     }
                 }
                 fs::write(&dest, &m.code).map_err(|e| e.to_string())?;
-                self.written_rs.insert(m.module_name.clone(), dest);
+                self.written_rs.insert(key, dest);
             }
-            for dirty_mod in &dirty_mods {
-                if !returned_mods.contains(dirty_mod) {
-                    if let Some(old) = self.written_rs.remove(dirty_mod) {
-                        remove_file_and_empty_parents(&old, &self.sources);
-                    }
+            let stale_rs: Vec<(ModuleName, String)> = self
+                .written_rs
+                .keys()
+                .filter(|(m, _)| dirty_mods.contains(m))
+                .filter(|k| !returned_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in stale_rs {
+                if let Some(old) = self.written_rs.remove(&key) {
+                    remove_file_and_empty_parents(&old, &self.sources);
                 }
             }
         }
@@ -1431,42 +1444,65 @@ impl RustWarmState {
         fs::create_dir_all(&self.incremental_dir).map_err(|e| e.to_string())?;
         let mut standalone_layout_changed = !self.standalone_src.join("lib.rs").is_file();
 
-        for m in projected_dirty {
-            if m.module_name == "lib" || m.module_name == "main" {
-                continue;
-            }
-            let standalone: String = m
-                .code
-                .lines()
-                .filter(|line| !line.trim().starts_with("#[tauri::command"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            fs::write(
-                self.standalone_src.join(format!("{}.rs", m.module_name)),
-                standalone,
-            )
-            .map_err(|e| e.to_string())?;
-            if self.written_standalone.insert(m.module_name.clone()) {
-                standalone_layout_changed = true;
-            }
-        }
-        let stale_standalone: Vec<ModuleName> = self
+        let desired_names = crate::rust_lang::assign_standalone_rust_mod_names(
+            self.written_rs
+                .keys()
+                .map(|(m, rel)| (m.as_str(), rel.as_str())),
+        );
+        let dirty_by_key: BTreeMap<(ModuleName, String), &ket_core::ProjectedModule> =
+            projected_dirty
+                .iter()
+                .map(|m| {
+                    let rel = m
+                        .file_path
+                        .as_deref()
+                        .unwrap_or(&m.file_name)
+                        .to_string();
+                    ((m.module_name.clone(), rel), m)
+                })
+                .collect();
+
+        let stale_standalone: Vec<((ModuleName, String), String)> = self
             .written_standalone
             .iter()
-            .filter(|m| !self.written_rs.contains_key(*m))
-            .cloned()
+            .filter(|(k, old_ident)| desired_names.get(*k) != Some(*old_ident))
+            .map(|(k, old_ident)| (k.clone(), old_ident.clone()))
             .collect();
-        for m in stale_standalone {
-            let _ = fs::remove_file(self.standalone_src.join(format!("{m}.rs")));
-            self.written_standalone.remove(&m);
+        for (key, old_ident) in stale_standalone {
+            let _ = fs::remove_file(self.standalone_src.join(format!("{old_ident}.rs")));
+            self.written_standalone.remove(&key);
             standalone_layout_changed = true;
+        }
+
+        for (key, mod_ident) in desired_names {
+            let needs_write =
+                dirty_by_key.contains_key(&key) || !self.written_standalone.contains_key(&key);
+            if needs_write {
+                let raw_code = if let Some(m) = dirty_by_key.get(&key) {
+                    m.code.clone()
+                } else if let Some(src_path) = self.written_rs.get(&key) {
+                    fs::read_to_string(src_path).map_err(|e| e.to_string())?
+                } else {
+                    continue;
+                };
+                let standalone: String = raw_code
+                    .lines()
+                    .filter(|line| !line.trim().starts_with("#[tauri::command"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                fs::write(self.standalone_src.join(format!("{mod_ident}.rs")), standalone)
+                    .map_err(|e| e.to_string())?;
+            }
+            if self.written_standalone.insert(key, mod_ident).is_none() {
+                standalone_layout_changed = true;
+            }
         }
 
         let lib_path = self.standalone_src.join("lib.rs");
         let lib_header = {
             let mod_decls: Vec<String> = self
                 .written_standalone
-                .iter()
+                .values()
                 .map(|m| format!("pub mod {m};"))
                 .collect();
             format!(
@@ -1494,7 +1530,7 @@ impl RustWarmState {
         let inc_arg = format!("incremental={}", self.incremental_dir.display());
         let mod_uses: String = self
             .written_standalone
-            .iter()
+            .values()
             .map(|m| format!("  use crate::{m}::*;"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -1847,17 +1883,18 @@ impl RustWarmState {
 }
 
 struct PyWarmState {
-    _temp: tempfile::TempDir,
     root: PathBuf,
     sources: PathBuf,
     original: Option<PathBuf>,
     project_fingerprint: String,
     last_graph: Option<SemanticGraph>,
-    written_py: BTreeMap<ModuleName, PathBuf>,
+    written_py: BTreeMap<(ModuleName, String), PathBuf>,
     written_assets: BTreeMap<NodeId, PathBuf>,
     failing_modules: BTreeSet<ModuleName>,
     pending_check_mods: BTreeSet<ModuleName>,
     workers: BTreeMap<String, PyWarmWorker>,
+    /// Drop workers first so Windows releases their working directories before cleanup.
+    _temp: tempfile::TempDir,
 }
 
 impl std::fmt::Debug for PyWarmState {
@@ -1930,18 +1967,23 @@ impl PyWarmState {
 
         if !dirty_mods.is_empty() {
             let projected = PythonLanguageAdapter.project_modules(graph, &dirty_mods)?;
+            let mut returned_keys: BTreeSet<(ModuleName, String)> = BTreeSet::new();
             let mut returned_mods = BTreeSet::new();
             for m in &projected {
+                let rel = m
+                    .file_path
+                    .as_deref()
+                    .unwrap_or(&m.file_name)
+                    .to_string();
+                let key = (m.module_name.clone(), rel.clone());
+                returned_keys.insert(key.clone());
                 returned_mods.insert(m.module_name.clone());
-                let dest = output_path(
-                    &self.sources,
-                    m.file_path.as_deref().unwrap_or(&m.file_name),
-                )?;
+                let dest = output_path(&self.sources, &rel)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 verify_canonical_parent_within_root(&self.sources, &dest)?;
-                if let Some(old) = self.written_py.get(&m.module_name) {
+                if let Some(old) = self.written_py.get(&key) {
                     if old != &dest {
                         remove_file_and_empty_parents(old, &self.sources);
                     }
@@ -1953,13 +1995,22 @@ impl PyWarmState {
                         fs::write(&companion_py, &m.code).map_err(|e| e.to_string())?;
                     }
                 }
-                self.written_py.insert(m.module_name.clone(), dest);
+                self.written_py.insert(key, dest);
+            }
+            let stale_py: Vec<(ModuleName, String)> = self
+                .written_py
+                .keys()
+                .filter(|(m, _)| dirty_mods.contains(m))
+                .filter(|k| !returned_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in stale_py {
+                if let Some(old) = self.written_py.remove(&key) {
+                    remove_file_and_empty_parents(&old, &self.sources);
+                }
             }
             for dirty_mod in &dirty_mods {
                 if !returned_mods.contains(dirty_mod) {
-                    if let Some(old) = self.written_py.remove(dirty_mod) {
-                        remove_file_and_empty_parents(&old, &self.sources);
-                    }
                     self.failing_modules.remove(dirty_mod);
                     self.pending_check_mods.remove(dirty_mod);
                     check_mods.remove(dirty_mod);
@@ -1984,7 +2035,13 @@ impl PyWarmState {
             ephemeral.path(),
             &BTreeMap::new(),
         )?;
-        let module_names: Vec<ModuleName> = self.written_py.keys().cloned().collect();
+        let module_names: Vec<ModuleName> = self
+            .written_py
+            .keys()
+            .map(|(m, _)| m.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let first_rel = self
             .written_py
             .values()
@@ -2056,19 +2113,21 @@ impl PyWarmState {
         let mut groups: BTreeMap<(String, PathBuf, bool), Vec<(ModuleName, PathBuf)>> =
             BTreeMap::new();
         for module in &check_mods {
-            let Some(file) = self.written_py.get(module) else {
-                continue;
-            };
-            let interpreter = python_interpreter_in(&self.root, self.original.as_deref(), file);
-            let project = ancestors_in(&self.root, file)
-                .find(|dir| dir.join("pyproject.toml").is_file())
-                .map(Path::to_path_buf);
-            let check_imports = project.is_some() || Path::new(&interpreter).is_absolute();
-            let cwd = project.unwrap_or_else(|| self.root.clone());
-            groups
-                .entry((interpreter, cwd, check_imports))
-                .or_default()
-                .push((module.clone(), file.clone()));
+            for ((written_mod, _), file) in &self.written_py {
+                if written_mod != module {
+                    continue;
+                }
+                let interpreter = python_interpreter_in(&self.root, self.original.as_deref(), file);
+                let project = ancestors_in(&self.root, file)
+                    .find(|dir| dir.join("pyproject.toml").is_file())
+                    .map(Path::to_path_buf);
+                let check_imports = project.is_some() || Path::new(&interpreter).is_absolute();
+                let cwd = project.unwrap_or_else(|| self.root.clone());
+                groups
+                    .entry((interpreter, cwd, check_imports))
+                    .or_default()
+                    .push((module.clone(), file.clone()));
+            }
         }
 
         for ((interpreter, cwd, check_imports), items) in groups {
@@ -2695,7 +2754,7 @@ impl WarmVerifier {
         let _workers = crate::official::Scope::enter(registry, graph)?;
         let present_langs = self.update_present_languages(graph);
         let changed_ids = base.map_or_default(|b| b.diff_node_ids(graph));
-        let salt = cache.fingerprint_salt();
+        let salt = Some(cache.effective_salt_for_policy(policy));
 
         let mut all_ok = true;
         let mut type_errors = Vec::new();
@@ -2706,6 +2765,7 @@ impl WarmVerifier {
         let mut wit_ms = 0.0;
         let mut cache_hits = 0u32;
         let mut cache_misses = 0u32;
+        let mut evidence = VerificationEvidenceSummary::default();
 
         let has_ts = present_langs.contains("ts") && registry.has_adapter("ts");
         let has_svelte = present_langs.contains("svelte") && registry.has_adapter("svelte");
@@ -2723,12 +2783,18 @@ impl WarmVerifier {
                     .to_owned(),
             );
         }
-        let force_bypass_typecheck = policy.force_unavailable_for_test
-            || policy.bypass_verification_cache
-            || policy.has_redactions();
+        let typecheck_bypass_reason = if policy.has_redactions() {
+            Some(EvidenceReason::ConfidentialOrSecretBypass)
+        } else if policy.bypass_verification_cache {
+            Some(EvidenceReason::FreshBypass)
+        } else if policy.force_unavailable_for_test {
+            Some(EvidenceReason::PolicyChanged)
+        } else {
+            None
+        };
         if has_ts || has_svelte {
             let langs: &[&str] = &["ts", "svelte"];
-            let cfg_digest = config_and_asset_digest(graph, TsWarmState::MARKERS, None);
+            let cfg_digest = config_and_asset_digest_checked(graph, TsWarmState::MARKERS, None);
             let ts_ok = if skip_typecheck {
                 true
             } else {
@@ -2740,9 +2806,10 @@ impl WarmVerifier {
                     base_known_clean,
                     &changed_ids,
                     graph,
-                    &cfg_digest,
+                    cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                     salt.as_deref(),
-                    force_bypass_typecheck,
+                    policy,
+                    typecheck_bypass_reason,
                     || {
                         self.ensure_ts_state(graph)?;
                         let res = self
@@ -2769,6 +2836,7 @@ impl WarmVerifier {
                 type_ms += tc_outcome.type_ms;
                 cache_hits += tc_outcome.hits;
                 cache_misses += tc_outcome.misses;
+                evidence.record(tc_outcome.decision);
                 compiler_telemetry =
                     merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
                 let ok = tc_outcome.type_errors.is_empty();
@@ -2784,7 +2852,7 @@ impl WarmVerifier {
                         langs,
                         graph,
                         witnesses,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
                         policy,
                         |missed| {
@@ -2801,6 +2869,7 @@ impl WarmVerifier {
                     wit_ms += wit.wit_ms;
                     cache_hits += wit.hits;
                     cache_misses += wit.misses;
+                    evidence.merge(wit.evidence);
                     witness_results.extend(wit.results);
                 }
                 if has_svelte {
@@ -2810,7 +2879,7 @@ impl WarmVerifier {
                         langs,
                         graph,
                         witnesses,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
                         policy,
                         |missed| {
@@ -2829,6 +2898,7 @@ impl WarmVerifier {
                     wit_ms += wit.wit_ms;
                     cache_hits += wit.hits;
                     cache_misses += wit.misses;
+                    evidence.merge(wit.evidence);
                     witness_results.extend(wit.results);
                 }
             }
@@ -2839,7 +2909,7 @@ impl WarmVerifier {
         if present_langs.contains("rs") {
             if registry.has_adapter("rs") {
                 let langs: &[&str] = &["rs"];
-                let cfg_digest = config_and_asset_digest(graph, RustWarmState::MARKERS, None);
+                let cfg_digest = config_and_asset_digest_checked(graph, RustWarmState::MARKERS, None);
                 let rs_ok = if skip_typecheck {
                     true
                 } else {
@@ -2851,9 +2921,10 @@ impl WarmVerifier {
                         base_known_clean,
                         &changed_ids,
                         graph,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
-                        force_bypass_typecheck,
+                        policy,
+                        typecheck_bypass_reason,
                         || {
                             self.ensure_rust_state(graph)?;
                             let res = self.rust.as_mut().unwrap().verify(graph, &[], policy)?;
@@ -2876,6 +2947,7 @@ impl WarmVerifier {
                     type_ms += tc_outcome.type_ms;
                     cache_hits += tc_outcome.hits;
                     cache_misses += tc_outcome.misses;
+                    evidence.record(tc_outcome.decision);
                     compiler_telemetry =
                         merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
                     let ok = tc_outcome.type_errors.is_empty();
@@ -2890,7 +2962,7 @@ impl WarmVerifier {
                         langs,
                         graph,
                         witnesses,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
                         policy,
                         |missed| {
@@ -2905,6 +2977,7 @@ impl WarmVerifier {
                     wit_ms += wit.wit_ms;
                     cache_hits += wit.hits;
                     cache_misses += wit.misses;
+                    evidence.merge(wit.evidence);
                     type_errors.extend(wit.extra_errors);
                     witness_results.extend(wit.results);
                 }
@@ -2923,7 +2996,7 @@ impl WarmVerifier {
         if present_langs.contains("py") {
             if registry.has_adapter("py") {
                 let langs: &[&str] = &["py"];
-                let cfg_digest = config_and_asset_digest(graph, PyWarmState::MARKERS, None);
+                let cfg_digest = config_and_asset_digest_checked(graph, PyWarmState::MARKERS, None);
                 let py_ok = if skip_typecheck {
                     true
                 } else {
@@ -2935,9 +3008,10 @@ impl WarmVerifier {
                         base_known_clean,
                         &changed_ids,
                         graph,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
-                        force_bypass_typecheck,
+                        policy,
+                        typecheck_bypass_reason,
                         || {
                             self.ensure_py_state(graph)?;
                             let res = self.python.as_mut().unwrap().verify(graph, &[], policy)?;
@@ -2960,6 +3034,7 @@ impl WarmVerifier {
                     type_ms += tc_outcome.type_ms;
                     cache_hits += tc_outcome.hits;
                     cache_misses += tc_outcome.misses;
+                    evidence.record(tc_outcome.decision);
                     compiler_telemetry =
                         merge_sandbox_telemetry(compiler_telemetry, tc_outcome.sandbox);
                     let ok = tc_outcome.type_errors.is_empty();
@@ -2974,7 +3049,7 @@ impl WarmVerifier {
                         langs,
                         graph,
                         witnesses,
-                        &cfg_digest,
+                        cfg_digest.as_ref().map(String::as_str).map_err(|r| *r),
                         salt.as_deref(),
                         policy,
                         |missed| {
@@ -2991,6 +3066,7 @@ impl WarmVerifier {
                     wit_ms += wit.wit_ms;
                     cache_hits += wit.hits;
                     cache_misses += wit.misses;
+                    evidence.merge(wit.evidence);
                     witness_results.extend(wit.results);
                 }
             } else {
@@ -3024,7 +3100,46 @@ impl WarmVerifier {
                     let langs_arr = [lang.as_str()];
                     let (sub_digest, has_net) =
                         full_language_subgraph_digest(graph, &lang, &langs_arr);
-                    if has_net || !sandbox_policy_is_cacheable(policy) {
+                    let lang_ids: BTreeSet<NodeId> = graph
+                        .nodes
+                        .values()
+                        .filter(|n| n.kind != NodeKind::Asset && n.language == lang)
+                        .map(|n| n.id.clone())
+                        .collect();
+                    let bypass_info = if has_net {
+                        Some((
+                            CheckDeterminismClass::NonDeterministic,
+                            EvidenceReason::NonDeterministicCheck,
+                        ))
+                    } else if let Some(r) = subgraph_nondeterminism_reason(graph, &lang_ids) {
+                        Some(r)
+                    } else {
+                        sandbox_policy_bypass_reason(policy)
+                    };
+                    let check_id = format!("adapter:{lang}");
+                    let key_res = if bypass_info.is_none() {
+                        let tier = DeterminismTier::DeterministicUnit;
+                        let fp = verifier_fingerprint_for_adapter_checked(
+                            "adapter",
+                            adapter.as_ref(),
+                            graph,
+                            tier,
+                            salt.as_deref(),
+                            policy,
+                        );
+                        let cfg = config_and_asset_digest_checked(graph, &[], None);
+                        fp.and_then(|verifier_fingerprint| {
+                            cfg.map(|config_and_asset_digest| VerificationCacheKey {
+                                verifier_fingerprint,
+                                witness_or_suite_hash: hash_witness_batch(&lang, witnesses),
+                                transitive_subgraph_digest: sub_digest,
+                                config_and_asset_digest,
+                            })
+                        })
+                    } else {
+                        Err(EvidenceReason::UnknownInput)
+                    };
+                    if let Some((class, reason)) = bypass_info {
                         cache.record_bypass();
                         let res = self.verify_adapter(
                             registry,
@@ -3049,77 +3164,158 @@ impl WarmVerifier {
                         proj_ms += res.timings.projection_ms;
                         type_ms += res.timings.typecheck_ms;
                         wit_ms += res.timings.witnesses_ms;
-                    } else {
-                        let tier = DeterminismTier::DeterministicUnit;
-                        let key = VerificationCacheKey {
-                            verifier_fingerprint: verifier_fingerprint_for_adapter(
-                                "adapter",
-                                adapter.as_ref(),
-                                graph,
-                                tier,
-                                salt.as_deref(),
-                            ),
-                            witness_or_suite_hash: hash_witness_batch(&lang, witnesses),
-                            transitive_subgraph_digest: sub_digest,
-                            config_and_asset_digest: config_and_asset_digest(graph, &[], None),
-                        };
-                        if let Some(CachedVerificationPayload::FullVerification {
-                            ok: cached_ok,
-                            type_errors: errs,
-                            witness_results: wrs,
-                            sandbox: cached_sandbox,
-                        }) = cache.get(&key, tier)
+                        evidence.record(EvidenceDecision {
+                            check_id,
+                            class,
+                            outcome: EvidenceOutcome::Bypassed,
+                            reason,
+                            actual_executed: true,
+                            detail: None,
+                        });
+                    } else if let Err(reason) = key_res {
+                        cache.record_bypass();
+                        let res = self.verify_adapter(
+                            registry,
+                            adapter.as_ref(),
+                            graph,
+                            witnesses,
+                            policy,
+                        )?;
+                        all_ok &= res.ok;
+                        if !res.ok
+                            && res.type_errors.is_empty()
+                            && res.witness_results.iter().all(|w| w.passed)
                         {
-                            cache_hits += 1;
-                            all_ok &= cached_ok;
-                            if !cached_ok
-                                && errs.is_empty()
-                                && wrs.iter().all(|w| w.passed)
+                            type_errors.push(format!(
+                                "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                            ));
+                        }
+                        type_errors.extend(res.type_errors);
+                        witness_results.extend(res.witness_results);
+                        compiler_telemetry =
+                            merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
+                        proj_ms += res.timings.projection_ms;
+                        type_ms += res.timings.typecheck_ms;
+                        wit_ms += res.timings.witnesses_ms;
+                        evidence.record(EvidenceDecision {
+                            check_id,
+                            class: CheckDeterminismClass::EnvironmentDependent,
+                            outcome: EvidenceOutcome::Bypassed,
+                            reason,
+                            actual_executed: true,
+                            detail: None,
+                        });
+                    } else if let Ok(key) = key_res {
+                        let tier = DeterminismTier::DeterministicUnit;
+                        match cache.get_detailed(&key, tier) {
+                            CacheLookupResult::Hit(payload)
+                                if matches!(
+                                    *payload,
+                                    CachedVerificationPayload::FullVerification { .. }
+                                ) =>
                             {
-                                type_errors.push(format!(
-                                    "Verifier for language \"{lang}\" returned ok: false without diagnostics"
-                                ));
+                                let CachedVerificationPayload::FullVerification {
+                                    ok: cached_ok,
+                                    type_errors: errs,
+                                    witness_results: wrs,
+                                    sandbox: cached_sandbox,
+                                } = *payload
+                                else {
+                                    unreachable!();
+                                };
+                                cache_hits += 1;
+                                all_ok &= cached_ok;
+                                if !cached_ok
+                                    && errs.is_empty()
+                                    && wrs.iter().all(|w| w.passed)
+                                {
+                                    type_errors.push(format!(
+                                        "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                                    ));
+                                }
+                                type_errors.extend(errs);
+                                witness_results.extend(wrs);
+                                compiler_telemetry =
+                                    merge_sandbox_telemetry(compiler_telemetry, cached_sandbox);
+                                evidence.record(EvidenceDecision {
+                                    check_id,
+                                    class: CheckDeterminismClass::EnvironmentDependent,
+                                    outcome: EvidenceOutcome::Reused,
+                                    reason: if cached_ok {
+                                        EvidenceReason::CacheHitFull
+                                    } else {
+                                        EvidenceReason::CacheHitNegative
+                                    },
+                                    actual_executed: false,
+                                    detail: None,
+                                });
                             }
-                            type_errors.extend(errs);
-                            witness_results.extend(wrs);
-                            compiler_telemetry =
-                                merge_sandbox_telemetry(compiler_telemetry, cached_sandbox);
-                        } else {
-                            cache_misses += 1;
-                            let res = self.verify_adapter(
-                                registry,
-                                adapter.as_ref(),
-                                graph,
-                                witnesses,
-                                policy,
-                            )?;
-                            let mut errs = res.type_errors;
-                            if !res.ok
-                                && errs.is_empty()
-                                && res.witness_results.iter().all(|w| w.passed)
-                            {
-                                errs.push(format!(
-                                    "Verifier for language \"{lang}\" returned ok: false without diagnostics"
-                                ));
+                            lookup => {
+                                let (outcome, reason) = match lookup {
+                                    CacheLookupResult::Corrupt => {
+                                        cache_misses += 1;
+                                        (
+                                            EvidenceOutcome::Recomputed,
+                                            EvidenceReason::TamperedOrCorrupt,
+                                        )
+                                    }
+                                    CacheLookupResult::Expired => {
+                                        cache_misses += 1;
+                                        (EvidenceOutcome::Recomputed, EvidenceReason::ExpiredTtl)
+                                    }
+                                    CacheLookupResult::Bypassed(r) => {
+                                        (EvidenceOutcome::Bypassed, r)
+                                    }
+                                    CacheLookupResult::Miss | CacheLookupResult::Hit(_) => {
+                                        cache_misses += 1;
+                                        (EvidenceOutcome::Recomputed, EvidenceReason::CacheMiss)
+                                    }
+                                };
+                                let res = self.verify_adapter(
+                                    registry,
+                                    adapter.as_ref(),
+                                    graph,
+                                    witnesses,
+                                    policy,
+                                )?;
+                                let mut errs = res.type_errors;
+                                if !res.ok
+                                    && errs.is_empty()
+                                    && res.witness_results.iter().all(|w| w.passed)
+                                {
+                                    errs.push(format!(
+                                        "Verifier for language \"{lang}\" returned ok: false without diagnostics"
+                                    ));
+                                }
+                                all_ok &= res.ok;
+                                if outcome != EvidenceOutcome::Bypassed {
+                                    cache.put(
+                                        &key,
+                                        tier,
+                                        CachedVerificationPayload::FullVerification {
+                                            ok: res.ok,
+                                            type_errors: errs.clone(),
+                                            witness_results: res.witness_results.clone(),
+                                            sandbox: res.sandbox.clone(),
+                                        },
+                                    );
+                                }
+                                type_errors.extend(errs);
+                                witness_results.extend(res.witness_results);
+                                compiler_telemetry =
+                                    merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
+                                proj_ms += res.timings.projection_ms;
+                                type_ms += res.timings.typecheck_ms;
+                                wit_ms += res.timings.witnesses_ms;
+                                evidence.record(EvidenceDecision {
+                                    check_id,
+                                    class: CheckDeterminismClass::EnvironmentDependent,
+                                    outcome,
+                                    reason,
+                                    actual_executed: true,
+                                    detail: None,
+                                });
                             }
-                            all_ok &= res.ok;
-                            cache.put(
-                                &key,
-                                tier,
-                                CachedVerificationPayload::FullVerification {
-                                    ok: res.ok,
-                                    type_errors: errs.clone(),
-                                    witness_results: res.witness_results.clone(),
-                                    sandbox: res.sandbox.clone(),
-                                },
-                            );
-                            type_errors.extend(errs);
-                            witness_results.extend(res.witness_results);
-                            compiler_telemetry =
-                                merge_sandbox_telemetry(compiler_telemetry, res.sandbox);
-                            proj_ms += res.timings.projection_ms;
-                            type_ms += res.timings.typecheck_ms;
-                            wit_ms += res.timings.witnesses_ms;
                         }
                     }
                 }
@@ -3146,6 +3342,7 @@ impl WarmVerifier {
                 total_ms: t_all.elapsed().as_secs_f64() * 1000.0,
                 cache_hits,
                 cache_misses,
+                evidence,
             },
             sandbox,
         };
@@ -3201,6 +3398,7 @@ struct CachedTypecheckOutcome {
     hits: u32,
     misses: u32,
     sandbox: Option<SandboxTelemetry>,
+    decision: EvidenceDecision,
 }
 
 type WarmTypecheckResult = Result<(Vec<String>, f64, f64, Option<SandboxTelemetry>), String>;
@@ -3214,13 +3412,15 @@ fn cached_typecheck_for_lang(
     base_known_clean: bool,
     changed_ids: &BTreeSet<NodeId>,
     graph: &SemanticGraph,
-    cfg_digest: &str,
+    cfg_digest: Result<&str, EvidenceReason>,
     salt: Option<&str>,
-    bypass_cache: bool,
+    policy: &SandboxPolicy,
+    bypass_reason: Option<EvidenceReason>,
     run_warm: impl FnOnce() -> WarmTypecheckResult,
 ) -> Result<CachedTypecheckOutcome, String> {
     let tier = DeterminismTier::DeterministicTypecheck;
-    if bypass_cache {
+    let check_id = format!("typecheck:{lang_group}");
+    if let Some(reason) = bypass_reason {
         cache.record_bypass();
         let (errs, proj_ms, type_ms, sandbox) = run_warm()?;
         return Ok(CachedTypecheckOutcome {
@@ -3230,8 +3430,71 @@ fn cached_typecheck_for_lang(
             hits: 0,
             misses: 0,
             sandbox,
+            decision: EvidenceDecision {
+                check_id,
+                class: CheckDeterminismClass::EnvironmentDependent,
+                outcome: EvidenceOutcome::Bypassed,
+                reason,
+                actual_executed: true,
+                detail: None,
+            },
         });
     }
+    let cfg_digest = match cfg_digest {
+        Ok(d) => d,
+        Err(reason) => {
+            cache.record_bypass();
+            let (errs, proj_ms, type_ms, sandbox) = run_warm()?;
+            return Ok(CachedTypecheckOutcome {
+                type_errors: errs,
+                proj_ms,
+                type_ms,
+                hits: 0,
+                misses: 0,
+                sandbox,
+                decision: EvidenceDecision {
+                    check_id,
+                    class: CheckDeterminismClass::EnvironmentDependent,
+                    outcome: EvidenceOutcome::Bypassed,
+                    reason,
+                    actual_executed: true,
+                    detail: None,
+                },
+            });
+        }
+    };
+
+    let (full_digest, full_has_net) = full_language_subgraph_digest(graph, lang_group, langs);
+    let fp = match verifier_fingerprint_for_lang_checked(
+        "typecheck",
+        lang_group,
+        graph,
+        tier,
+        salt,
+        policy,
+    ) {
+        Ok(fp) => fp,
+        Err(reason) => {
+            cache.record_bypass();
+            let (errs, proj_ms, type_ms, sandbox) = run_warm()?;
+            return Ok(CachedTypecheckOutcome {
+                type_errors: errs,
+                proj_ms,
+                type_ms,
+                hits: 0,
+                misses: 0,
+                sandbox,
+                decision: EvidenceDecision {
+                    check_id,
+                    class: CheckDeterminismClass::EnvironmentDependent,
+                    outcome: EvidenceOutcome::Bypassed,
+                    reason,
+                    actual_executed: true,
+                    detail: None,
+                },
+            });
+        }
+    };
     if base_known_clean {
         if let Some(prev) = base {
             if !changed_ids.is_empty()
@@ -3244,13 +3507,19 @@ fn cached_typecheck_for_lang(
                     hits: 1,
                     misses: 0,
                     sandbox: None,
+                    decision: EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason: EvidenceReason::CacheHitDirtyCone,
+                        actual_executed: false,
+                        detail: Some("unchanged language group on verified base".to_owned()),
+                    },
                 });
             }
         }
     }
 
-    let (full_digest, full_has_net) = full_language_subgraph_digest(graph, lang_group, langs);
-    let fp = verifier_fingerprint_for_lang("typecheck", lang_group, graph, tier, salt);
     let full_key = VerificationCacheKey {
         verifier_fingerprint: fp.clone(),
         witness_or_suite_hash: hash_typecheck_spec(lang_group, "full"),
@@ -3296,25 +3565,27 @@ fn cached_typecheck_for_lang(
             hits: 0,
             misses: 0,
             sandbox,
+            decision: EvidenceDecision {
+                check_id,
+                class: CheckDeterminismClass::NonDeterministic,
+                outcome: EvidenceOutcome::Bypassed,
+                reason: EvidenceReason::NonDeterministicCheck,
+                actual_executed: true,
+                detail: None,
+            },
         });
     }
 
-    if let Some(CachedVerificationPayload::Typecheck { type_errors }) = cache.get(&full_key, tier) {
-        return Ok(CachedTypecheckOutcome {
-            type_errors,
-            proj_ms: 0.0,
-            type_ms: 0.0,
-            hits: 1,
-            misses: 0,
-            sandbox: None,
-        });
-    }
-
-    if base_known_clean {
-        if let Some((ref cone_key, false)) = dirty_info {
-            if let Some(CachedVerificationPayload::Typecheck { type_errors }) =
-                cache.get(cone_key, tier)
-            {
+    let mut miss_reason = EvidenceReason::CacheMiss;
+    let mut cache_disabled = false;
+    match cache.get_detailed(&full_key, tier) {
+        CacheLookupResult::Hit(payload) => {
+            if let CachedVerificationPayload::Typecheck { type_errors } = *payload {
+                let reason = if type_errors.is_empty() {
+                    EvidenceReason::CacheHitFull
+                } else {
+                    EvidenceReason::CacheHitNegative
+                };
                 return Ok(CachedTypecheckOutcome {
                     type_errors,
                     proj_ms: 0.0,
@@ -3322,7 +3593,65 @@ fn cached_typecheck_for_lang(
                     hits: 1,
                     misses: 0,
                     sandbox: None,
+                    decision: EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason,
+                        actual_executed: false,
+                        detail: None,
+                    },
                 });
+            }
+        }
+        CacheLookupResult::Corrupt => {
+            miss_reason = EvidenceReason::TamperedOrCorrupt;
+        }
+        CacheLookupResult::Expired => {
+            miss_reason = EvidenceReason::ExpiredTtl;
+        }
+        CacheLookupResult::Bypassed(r) => {
+            miss_reason = r;
+            cache_disabled = true;
+        }
+        CacheLookupResult::Miss => {}
+    }
+
+    if !cache_disabled && base_known_clean {
+        if let Some((ref cone_key, false)) = dirty_info {
+            match cache.get_detailed(cone_key, tier) {
+                CacheLookupResult::Hit(payload) => {
+                    if let CachedVerificationPayload::Typecheck { type_errors } = *payload {
+                        let reason = if type_errors.is_empty() {
+                            EvidenceReason::CacheHitDirtyCone
+                        } else {
+                            EvidenceReason::CacheHitNegative
+                        };
+                        return Ok(CachedTypecheckOutcome {
+                            type_errors,
+                            proj_ms: 0.0,
+                            type_ms: 0.0,
+                            hits: 1,
+                            misses: 0,
+                            sandbox: None,
+                            decision: EvidenceDecision {
+                                check_id,
+                                class: CheckDeterminismClass::EnvironmentDependent,
+                                outcome: EvidenceOutcome::Reused,
+                                reason,
+                                actual_executed: false,
+                                detail: None,
+                            },
+                        });
+                    }
+                }
+                CacheLookupResult::Corrupt => {
+                    miss_reason = EvidenceReason::TamperedOrCorrupt;
+                }
+                CacheLookupResult::Expired if miss_reason == EvidenceReason::CacheMiss => {
+                    miss_reason = EvidenceReason::ExpiredTtl;
+                }
+                _ => {}
             }
         }
     }
@@ -3331,12 +3660,14 @@ fn cached_typecheck_for_lang(
     let payload = CachedVerificationPayload::Typecheck {
         type_errors: errs.clone(),
     };
-    if !full_has_net {
-        cache.put(&full_key, tier, payload.clone());
-    }
-    if let Some((ref cone_key, false)) = dirty_info {
-        if base_known_clean || errs.is_empty() {
-            cache.put(cone_key, tier, payload);
+    if !cache_disabled {
+        if !full_has_net {
+            cache.put(&full_key, tier, payload.clone());
+        }
+        if let Some((ref cone_key, false)) = dirty_info {
+            if base_known_clean || errs.is_empty() {
+                cache.put(cone_key, tier, payload);
+            }
         }
     }
     Ok(CachedTypecheckOutcome {
@@ -3344,8 +3675,20 @@ fn cached_typecheck_for_lang(
         proj_ms,
         type_ms,
         hits: 0,
-        misses: 1,
+        misses: u32::from(!cache_disabled),
         sandbox,
+        decision: EvidenceDecision {
+            check_id,
+            class: CheckDeterminismClass::EnvironmentDependent,
+            outcome: if cache_disabled {
+                EvidenceOutcome::Bypassed
+            } else {
+                EvidenceOutcome::Recomputed
+            },
+            reason: miss_reason,
+            actual_executed: true,
+            detail: None,
+        },
     })
 }
 
@@ -3356,11 +3699,12 @@ struct CachedWitnessOutcome {
     wit_ms: f64,
     hits: u32,
     misses: u32,
+    evidence: VerificationEvidenceSummary,
 }
 
 enum WitnessSlot {
     Hit(Box<WitnessResult>),
-    Miss(usize, Option<VerificationCacheKey>),
+    Miss(usize, Option<VerificationCacheKey>, EvidenceDecision),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3370,7 +3714,7 @@ fn cached_witnesses_for_lang(
     closure_langs: &[&str],
     graph: &SemanticGraph,
     witnesses: &[Witness],
-    cfg_digest: &str,
+    cfg_digest: Result<&str, EvidenceReason>,
     salt: Option<&str>,
     policy: &SandboxPolicy,
     run_missed: impl FnOnce(&[Witness]) -> Result<(Vec<String>, Vec<WitnessResult>, f64, f64), String>,
@@ -3392,40 +3736,134 @@ fn cached_witnesses_for_lang(
             wit_ms: 0.0,
             hits: 0,
             misses: 0,
+            evidence: VerificationEvidenceSummary::default(),
         });
     }
 
     let tier = DeterminismTier::DeterministicUnit;
-    let fp = verifier_fingerprint_for_lang("witness", sub_lang, graph, tier, salt);
+    let fp_res = verifier_fingerprint_for_lang_checked("witness", sub_lang, graph, tier, salt, policy);
+    let policy_bypass = sandbox_policy_bypass_reason(policy);
     let mut slots = Vec::with_capacity(relevant.len());
     let mut pending_witnesses = Vec::new();
     let mut hit_count = 0u32;
     let mut miss_count = 0u32;
+    let mut evidence = VerificationEvidenceSummary::default();
 
     for w in relevant {
+        let check_id = format!("witness:{}", w.id);
         let cone = witness_subgraph_nodes(graph, w, Some(closure_langs));
-        let has_net = graph.has_effect_in_subgraph(&cone, &EdgeKind::EffectNet);
-        if has_net || !sandbox_policy_is_cacheable(policy) {
+        let nondet_reason = subgraph_nondeterminism_reason(graph, &cone);
+        if let Some((class, reason)) = nondet_reason.or(policy_bypass) {
             cache.record_bypass();
             let idx = pending_witnesses.len();
             pending_witnesses.push(w.clone());
-            slots.push(WitnessSlot::Miss(idx, None));
+            slots.push(WitnessSlot::Miss(
+                idx,
+                None,
+                EvidenceDecision {
+                    check_id,
+                    class,
+                    outcome: EvidenceOutcome::Bypassed,
+                    reason,
+                    actual_executed: true,
+                    detail: None,
+                },
+            ));
             continue;
         }
+        let (fp, cfg) = match (fp_res.as_deref().map_err(|r| *r), cfg_digest) {
+            (Ok(fp), Ok(cfg)) => (fp.to_owned(), cfg),
+            (Err(reason), _) | (_, Err(reason)) => {
+                cache.record_bypass();
+                let idx = pending_witnesses.len();
+                pending_witnesses.push(w.clone());
+                slots.push(WitnessSlot::Miss(
+                    idx,
+                    None,
+                    EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Bypassed,
+                        reason,
+                        actual_executed: true,
+                        detail: None,
+                    },
+                ));
+                continue;
+            }
+        };
         let key = VerificationCacheKey {
-            verifier_fingerprint: fp.clone(),
+            verifier_fingerprint: fp,
             witness_or_suite_hash: hash_inline_witness(sub_lang, w),
             transitive_subgraph_digest: graph.subgraph_digest(&cone),
-            config_and_asset_digest: cfg_digest.to_owned(),
+            config_and_asset_digest: cfg.to_owned(),
         };
-        if let Some(CachedVerificationPayload::InlineWitness { result }) = cache.get(&key, tier) {
-            hit_count += 1;
-            slots.push(WitnessSlot::Hit(Box::new(result)));
-        } else {
-            miss_count += 1;
-            let idx = pending_witnesses.len();
-            pending_witnesses.push(w.clone());
-            slots.push(WitnessSlot::Miss(idx, Some(key)));
+        match cache.get_detailed(&key, tier) {
+            CacheLookupResult::Hit(payload)
+                if matches!(*payload, CachedVerificationPayload::InlineWitness { .. }) =>
+            {
+                let CachedVerificationPayload::InlineWitness { result } = *payload else {
+                    unreachable!();
+                };
+                hit_count += 1;
+                let reason = if result.passed {
+                    EvidenceReason::CacheHitFull
+                } else {
+                    EvidenceReason::CacheHitNegative
+                };
+                evidence.record(EvidenceDecision {
+                    check_id,
+                    class: CheckDeterminismClass::EnvironmentDependent,
+                    outcome: EvidenceOutcome::Reused,
+                    reason,
+                    actual_executed: false,
+                    detail: None,
+                });
+                slots.push(WitnessSlot::Hit(Box::new(result)));
+            }
+            lookup => {
+                let (outcome, reason, key_opt) = match lookup {
+                    CacheLookupResult::Corrupt => {
+                        miss_count += 1;
+                        (
+                            EvidenceOutcome::Recomputed,
+                            EvidenceReason::TamperedOrCorrupt,
+                            Some(key),
+                        )
+                    }
+                    CacheLookupResult::Expired => {
+                        miss_count += 1;
+                        (
+                            EvidenceOutcome::Recomputed,
+                            EvidenceReason::ExpiredTtl,
+                            Some(key),
+                        )
+                    }
+                    CacheLookupResult::Bypassed(r) => (EvidenceOutcome::Bypassed, r, None),
+                    CacheLookupResult::Miss | CacheLookupResult::Hit(_) => {
+                        miss_count += 1;
+                        (
+                            EvidenceOutcome::Recomputed,
+                            EvidenceReason::CacheMiss,
+                            Some(key),
+                        )
+                    }
+                };
+                let idx = pending_witnesses.len();
+                pending_witnesses.push(w.clone());
+                slots.push(WitnessSlot::Miss(
+                    idx,
+                    key_opt,
+                    EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome,
+                        reason,
+                        actual_executed: true,
+                        detail: None,
+                    },
+                ));
+            }
         }
     }
 
@@ -3434,7 +3872,7 @@ fn cached_witnesses_for_lang(
             .into_iter()
             .filter_map(|s| match s {
                 WitnessSlot::Hit(r) => Some(*r),
-                WitnessSlot::Miss(_, _) => None,
+                WitnessSlot::Miss(_, _, _) => None,
             })
             .collect();
         return Ok(CachedWitnessOutcome {
@@ -3444,6 +3882,7 @@ fn cached_witnesses_for_lang(
             wit_ms: 0.0,
             hits: hit_count,
             misses: miss_count,
+            evidence,
         });
     }
 
@@ -3452,7 +3891,8 @@ fn cached_witnesses_for_lang(
     for slot in slots {
         match slot {
             WitnessSlot::Hit(r) => results.push(*r),
-            WitnessSlot::Miss(idx, key_opt) => {
+            WitnessSlot::Miss(idx, key_opt, decision) => {
+                evidence.record(decision);
                 if let Some(res) = fresh_results.get(idx).cloned() {
                     if extra_errors.is_empty() {
                         if let Some(key) = key_opt {
@@ -3477,12 +3917,19 @@ fn cached_witnesses_for_lang(
         wit_ms,
         hits: hit_count,
         misses: miss_count,
+        evidence,
     })
 }
 
-/// Returns `true` when every code language group present in `graph` already has a verified
-/// positive full-graph typecheck entry in `cache`.
-pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &VerificationCache) -> bool {
+fn is_graph_typecheck_cached_clean_with_salt(
+    graph: &SemanticGraph,
+    cache: &VerificationCache,
+    policy: &SandboxPolicy,
+    salt: &str,
+) -> bool {
+    if sandbox_policy_bypass_reason(policy).is_some() {
+        return false;
+    }
     let mut has_ts_or_svelte = false;
     let mut has_rs = false;
     let mut has_py = false;
@@ -3506,23 +3953,30 @@ pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &Verificati
         return false;
     }
     let tier = DeterminismTier::DeterministicTypecheck;
-    let salt = cache.fingerprint_salt();
     let check_group = |lang_group: &str, langs: &[&str], markers: &[&str]| -> bool {
         let (full_digest, has_net) = full_language_subgraph_digest(graph, lang_group, langs);
         if has_net {
             return false;
         }
+        let Ok(verifier_fingerprint) = verifier_fingerprint_for_lang_checked(
+            "typecheck",
+            lang_group,
+            graph,
+            tier,
+            Some(salt),
+            policy,
+        ) else {
+            return false;
+        };
+        let Ok(config_and_asset_digest) = config_and_asset_digest_checked(graph, markers, None)
+        else {
+            return false;
+        };
         let key = VerificationCacheKey {
-            verifier_fingerprint: verifier_fingerprint_for_lang(
-                "typecheck",
-                lang_group,
-                graph,
-                tier,
-                salt.as_deref(),
-            ),
+            verifier_fingerprint,
             witness_or_suite_hash: hash_typecheck_spec(lang_group, "full"),
             transitive_subgraph_digest: full_digest,
-            config_and_asset_digest: config_and_asset_digest(graph, markers, None),
+            config_and_asset_digest,
         };
         cache.has_positive_entry(&key, tier)
     };
@@ -3536,6 +3990,74 @@ pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &Verificati
         return false;
     }
     true
+}
+
+/// Compute a token binding an in-process "verified clean" memo to the current environment.
+///
+/// Covers the toolchain, environment variables, extra read inputs, generated/native inputs, and
+/// official adapter identities of every code language group present in `graph`.
+///
+/// Fails closed with [`EvidenceReason::UnknownInput`] whenever any input cannot be fingerprinted,
+/// so callers never memoize or trust a clean verdict under an uncertain environment.
+pub fn graph_verification_environment_token(
+    graph: &SemanticGraph,
+    policy: &SandboxPolicy,
+    salt: &str,
+) -> Result<String, EvidenceReason> {
+    use sha2::Digest as _;
+    let mut groups: BTreeSet<(String, &'static [&'static str])> = BTreeSet::new();
+    for node in graph.nodes.values() {
+        if node.kind == NodeKind::Asset
+            || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
+            || node.kind.is_resource_semantic()
+        {
+            continue;
+        }
+        let group: (String, &'static [&'static str]) = match node.language.as_str() {
+            "ts" | "svelte" => ("ts+svelte".to_owned(), TsWarmState::MARKERS),
+            "rs" => ("rs".to_owned(), RustWarmState::MARKERS),
+            "py" => ("py".to_owned(), PyWarmState::MARKERS),
+            other => (other.to_owned(), &[]),
+        };
+        groups.insert(group);
+    }
+    let mut h = sha2::Sha256::new();
+    h.update(b"ket-clean-root-env-v1:");
+    for (group, markers) in &groups {
+        for (kind, tier) in [
+            ("typecheck", DeterminismTier::DeterministicTypecheck),
+            ("witness", DeterminismTier::DeterministicUnit),
+        ] {
+            let fp =
+                verifier_fingerprint_for_lang_checked(kind, group, graph, tier, Some(salt), policy)?;
+            h.update((fp.len() as u64).to_be_bytes());
+            h.update(fp.as_bytes());
+        }
+        let cfg = config_and_asset_digest_checked(graph, markers, None)?;
+        h.update((cfg.len() as u64).to_be_bytes());
+        h.update(cfg.as_bytes());
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Returns `true` when every code language group present in `graph` already has a verified
+/// positive full-graph typecheck entry in `cache` for the explicit `policy`.
+pub fn is_graph_typecheck_cached_clean_for_policy(
+    graph: &SemanticGraph,
+    cache: &VerificationCache,
+    policy: &SandboxPolicy,
+) -> bool {
+    let salt = cache.effective_salt_for_policy(policy);
+    is_graph_typecheck_cached_clean_with_salt(graph, cache, policy, &salt)
+}
+
+/// Returns `true` when every code language group present in `graph` already has a verified
+/// positive full-graph typecheck entry in `cache`.
+pub fn is_graph_typecheck_cached_clean(graph: &SemanticGraph, cache: &VerificationCache) -> bool {
+    let default_policy = SandboxPolicy::default();
+    let salt = cache.effective_salt_for_default_policy();
+    is_graph_typecheck_cached_clean_with_salt(graph, cache, &default_policy, &salt)
 }
 
 type SessionEntry = (u64, Arc<Mutex<WarmVerifier>>);
@@ -3552,9 +4074,24 @@ impl WarmVerificationPool {
         Self::default()
     }
 
-    /// Return the warm verifier session for `scope`, evicting the least-recently-used scope
-    /// if the pool exceeds `MAX_POOLED_SCOPES`.
+    /// Return the warm verifier session for `scope` (bound to the active worker isolation
+    /// trust boundary when present), evicting the least-recently-used scope if the pool
+    /// exceeds `MAX_POOLED_SCOPES`.
+    ///
+    /// On a service worker thread without an explicit non-standalone scope, returns a fresh
+    /// unpooled verifier instead of falling back to any shared standalone session.
     pub fn session(&self, scope: &str) -> Arc<Mutex<WarmVerifier>> {
+        let Ok(active_scope) = crate::worker_pool::current_worker_scope_checked() else {
+            return Arc::new(Mutex::new(WarmVerifier::new()));
+        };
+        let effective_key = if active_scope.is_standalone() {
+            scope.to_owned()
+        } else {
+            format!(
+                "{scope}@{}#{}",
+                active_scope.actor_id, active_scope.trust_boundary_digest
+            )
+        };
         let tick = {
             let mut clk = self
                 .clock
@@ -3567,7 +4104,7 @@ impl WarmVerificationPool {
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((last_used, verifier)) = map.get_mut(scope) {
+        if let Some((last_used, verifier)) = map.get_mut(&effective_key) {
             *last_used = tick;
             return Arc::clone(verifier);
         }
@@ -3581,7 +4118,7 @@ impl WarmVerificationPool {
             }
         }
         let verifier = Arc::new(Mutex::new(WarmVerifier::new()));
-        map.insert(scope.to_owned(), (tick, Arc::clone(&verifier)));
+        map.insert(effective_key, (tick, Arc::clone(&verifier)));
         verifier
     }
 
@@ -3701,6 +4238,18 @@ impl WarmVerificationPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.clear();
+    }
+
+    /// Clear all pooled warm verification sessions matching `actor_id` (used on revocation).
+    pub fn clear_for_actor(&self, actor_id: &str) -> usize {
+        let marker = format!("@{actor_id}#");
+        let mut map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = map.len();
+        map.retain(|k, _| !k.contains(&marker));
+        before.saturating_sub(map.len())
     }
 }
 
@@ -3860,12 +4409,15 @@ mod tests {
         assert!(cold_del.is_err() || !cold_del.as_ref().unwrap().ok);
 
         let session = pool.session("py");
-        let guard = session.lock().unwrap();
+        let mut guard = session.lock().unwrap();
         let py_state = guard.python.as_ref().unwrap();
         assert!(
             !py_state.sources.join("_ket_witness_0.py").exists(),
             "temporary witness harness must be cleaned up"
         );
+        let scratch = py_state.root.clone();
+        guard.reset();
+        assert!(!scratch.try_exists().unwrap(), "worker scratch leaked: {scratch:?}");
     }
 
     #[test]
@@ -4160,12 +4712,15 @@ mod tests {
         assert!(warm_del.is_err() || !warm_del.as_ref().unwrap().ok);
 
         let session = pool.session("ts");
-        let guard = session.lock().unwrap();
+        let mut guard = session.lock().unwrap();
         let ts_state = guard.ts.as_ref().unwrap();
         assert!(
             !ts_state.sources.join("__ket_witness_0.mts").exists(),
             "temporary TS witness harness must be cleaned up"
         );
+        let scratch = ts_state.root.clone();
+        guard.reset();
+        assert!(!scratch.try_exists().unwrap(), "worker scratch leaked: {scratch:?}");
     }
 
     #[test]

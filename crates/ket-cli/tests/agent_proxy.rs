@@ -1,7 +1,7 @@
 use ket_agent::AgentSigner;
 use ket_core::{BindingContext, BINDING_CONTEXT_VERSION};
 use ket_crypto::{issue_signed_cert, sign_cert, ActorKeyPair, CertScope, ShortLivedCert};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -3234,7 +3234,7 @@ fn agent_signer_verifies_take_and_base_variant_resolve_and_rejects_tampered_daem
     let bob = AgentSigner::new(bob_key, bob_cert).unwrap();
 
     let op_key = ActorKeyPair::generate("op-solver-190").unwrap();
-    ws.enroll_actor(&op_key, ket_daemon::workspace::ActorRole::Human)
+    ws.enroll_actor(&op_key, ket_workspace::workspace::ActorRole::Human)
         .unwrap();
     let solve_pending = |ws: &mut KetWorkspaceServer| {
         let s_prep = ws
@@ -3451,7 +3451,7 @@ fn agent_proxy_and_stdio_serve_emit_rendered_superpositions_take_resolve_and_fro
     let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Agent).unwrap();
     let ca = ActorKeyPair::generate("ca").unwrap();
     ws.add_trusted_ca(&ca);
-    ws.enroll_actor(&ca, ket_daemon::workspace::ActorRole::Human)
+    ws.enroll_actor(&ca, ket_workspace::workspace::ActorRole::Human)
         .unwrap();
     for actor in ["alice", "bob"] {
         let key = ActorKeyPair::generate(actor).unwrap();

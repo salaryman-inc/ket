@@ -4,16 +4,21 @@
 
 use ket_core::RedactionRegistry;
 use ket_lang::filesystem::{
-    classify_io_error, compute_target_unix_mode, probe_filesystem_capabilities,
-    probe_filesystem_capabilities_with, sweep_interrupted_staging, CapabilityCache,
-    CapabilityCacheConfig, CapabilityStatus, CloneBackend, CloneBackendChain, CloneFailure,
-    CloneFailureKind, CloneOutcome, DataClass, FallbackReason, FileConfidentiality,
+    classify_apfs_errno, classify_io_error, classify_linux_ficlone_errno,
+    classify_windows_refs_error, compute_target_unix_mode, is_generated_transient_ket_fs_file,
+    native_clone_backend, parse_transient_ket_fs_file, probe_filesystem_capabilities,
+    probe_filesystem_capabilities_with, sweep_interrupted_staging,
+    sweep_stale_interrupted_staging_in_dirs, ApfsCloneBackend, CapabilityCache,
+    CapabilityCacheConfig, CapabilityStatus, CloneAttemptResult, CloneBackend, CloneBackendChain,
+    CloneFailure, CloneFailureKind, CloneOutcome, DataClass, FallbackReason, FileConfidentiality,
     FileMaterializeRequest, FilesystemMaterializer, ForcedFallbackCloneBackend,
-    ImmutabilityMechanism, MaterializationErrorKind, MaterializationStrategy, MaterializerConfig,
-    MaterializerPolicy, OsVolumeDetector, PathAccessStatus, PermissionPolicy, ProbeOptions,
-    SourceImmutabilityProof, StreamMaterializeRequest, ToolLinkSemantics, UnsupportedCloneBackend,
-    VolumeDetector, VolumeRelationship, FILESYSTEM_REPORT_SCHEMA_VERSION, PROBE_FILE_PREFIX,
-    STAGING_FILE_PREFIX,
+    ImmutabilityMechanism, LinuxFicloneBackend, MaterializationErrorKind, MaterializationStrategy,
+    MaterializerConfig, MaterializerPolicy, OsVolumeDetector, PathAccessStatus, PermissionPolicy,
+    ProbeOptions, RecordingCloneBackend, SourceImmutabilityProof, StreamMaterializeRequest,
+    ToolLinkSemantics, TransientKetFsKind, UnsupportedCloneBackend, VolumeDetector,
+    VolumeRelationship, WindowsRefsCloneBackend, APFS_BACKEND_ID, DEFAULT_TRANSIENT_STALE_AFTER,
+    FILESYSTEM_REPORT_SCHEMA_VERSION, LINUX_FICLONE_BACKEND_ID, PROBE_FILE_PREFIX,
+    STAGING_FILE_PREFIX, WINDOWS_REFS_BACKEND_ID,
 };
 use sha2::{Digest, Sha512};
 use std::fs::{self, OpenOptions};
@@ -253,21 +258,72 @@ fn disposable_probe_reports_actual_capabilities_leaves_no_files_and_supports_jso
     assert_eq!(default_report.cache_access, PathAccessStatus::Writable);
     assert_eq!(default_report.destination_access, PathAccessStatus::Writable);
     assert_eq!(default_report.hardlink_capability.status, CapabilityStatus::Verified);
-    assert_eq!(default_report.clone_capability.status, CapabilityStatus::Unsupported);
+    let expected_backend = if cfg!(target_os = "macos") {
+        APFS_BACKEND_ID
+    } else if cfg!(target_os = "linux") {
+        LINUX_FICLONE_BACKEND_ID
+    } else if cfg!(target_os = "windows") {
+        WINDOWS_REFS_BACKEND_ID
+    } else {
+        "none"
+    };
     assert_eq!(
-        default_report.clone_capability.reason,
+        default_report.clone_capability.backend_id.as_deref(),
+        Some(expected_backend)
+    );
+    match default_report.clone_capability.status {
+        CapabilityStatus::Verified => {
+            assert_eq!(
+                default_report.strategies.source.strategy,
+                MaterializationStrategy::NativeCopyOnWrite
+            );
+            assert_eq!(
+                default_report.strategies.build_output.strategy,
+                MaterializationStrategy::NativeCopyOnWrite
+            );
+            assert_eq!(
+                default_report.strategies.dependency.strategy,
+                MaterializationStrategy::NativeCopyOnWrite
+            );
+        }
+        CapabilityStatus::Unsupported => {
+            assert_eq!(
+                default_report.clone_capability.reason,
+                Some(FallbackReason::CloneUnsupportedByFilesystem)
+            );
+            assert_eq!(
+                default_report.strategies.source.strategy,
+                MaterializationStrategy::PrivateCopy
+            );
+            assert_eq!(
+                default_report.strategies.build_output.strategy,
+                MaterializationStrategy::PrivateCopy
+            );
+            assert_eq!(
+                default_report.strategies.dependency.strategy,
+                MaterializationStrategy::PrivateCopy
+            );
+        }
+        other => panic!("unexpected default clone_capability status: {other:?}"),
+    }
+
+    let no_backend_report = probe_filesystem_capabilities_with(
+        &cache,
+        &lens,
+        &ProbeOptions::for_doctor(),
+        &UnsupportedCloneBackend,
+        &OsVolumeDetector,
+    );
+    assert_eq!(
+        no_backend_report.clone_capability.status,
+        CapabilityStatus::Unsupported
+    );
+    assert_eq!(
+        no_backend_report.clone_capability.reason,
         Some(FallbackReason::NoNativeCloneBackend)
     );
     assert_eq!(
-        default_report.strategies.source.strategy,
-        MaterializationStrategy::PrivateCopy
-    );
-    assert_eq!(
-        default_report.strategies.build_output.strategy,
-        MaterializationStrategy::PrivateCopy
-    );
-    assert_eq!(
-        default_report.strategies.dependency.strategy,
+        no_backend_report.strategies.source.strategy,
         MaterializationStrategy::PrivateCopy
     );
     assert_eq!(count_transient_files(&cache), 0);
@@ -836,7 +892,10 @@ fn never_hardlinks_mutable_or_same_user_readonly_or_disallowed_or_private_files(
         fs::set_permissions(&src, fs::Permissions::from_mode(0o444)).unwrap();
     }
 
-    let mat = FilesystemMaterializer::default();
+    let mat = FilesystemMaterializer::with_backend(
+        MaterializerConfig::default(),
+        Arc::new(UnsupportedCloneBackend),
+    );
 
     let mut mutable_req = FileMaterializeRequest::editable(&src, &lens, "deps/mutable.wasm");
     mutable_req.data_class = DataClass::ImmutableDependency;
@@ -904,6 +963,17 @@ fn never_hardlinks_mutable_or_same_user_readonly_or_disallowed_or_private_files(
     };
     let out6 = mat.materialize_from_file(&editable_req).unwrap();
     assert_eq!(out6.strategy, MaterializationStrategy::PrivateCopy);
+
+    let default_mat = FilesystemMaterializer::default();
+    let mut default_dep_req = FileMaterializeRequest::editable(&src, &lens, "deps/default_ro_bits.wasm");
+    default_dep_req.data_class = DataClass::ImmutableDependency;
+    default_dep_req.link_semantics = ToolLinkSemantics::AllowImmutableLinks;
+    default_dep_req.source_protection = SourceImmutabilityProof::ReadOnlyBitsOnly;
+    let default_out = default_mat.materialize_from_file(&default_dep_req).unwrap();
+    assert_ne!(
+        default_out.strategy,
+        MaterializationStrategy::ProtectedImmutableHardlink
+    );
 
     #[cfg(unix)]
     {
@@ -1446,4 +1516,822 @@ fn stress_concurrent_multi_lens_materialization_isolation() {
     for (src_path, _, expected) in sources.iter() {
         assert_eq!(fs::read(src_path).unwrap(), *expected);
     }
+}
+
+fn native_test_tempdir() -> tempfile::TempDir {
+    if let Some(dir) = std::env::var_os("KET_TEST_NATIVE_CLONE_DIR") {
+        let base = PathBuf::from(dir);
+        fs::create_dir_all(&base).unwrap();
+        tempfile::tempdir_in(&base).unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    }
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| {
+        let s = v.to_string_lossy();
+        s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn create_sparse_test_file(path: &Path) -> Vec<u8> {
+    const TOTAL_LEN: usize = 256 * 1024;
+    const HOLE_END: usize = 256 * 1024 - 17;
+    let head = b"KET-SPARSE-HEADER";
+    let tail = b"KET-SPARSE-FOOTER";
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
+    file.write_all(head).unwrap();
+    file.seek(SeekFrom::Start(HOLE_END as u64)).unwrap();
+    file.write_all(tail).unwrap();
+    file.flush().unwrap();
+    drop(file);
+
+    let mut expected = vec![0u8; TOTAL_LEN];
+    expected[..head.len()].copy_from_slice(head);
+    expected[HOLE_END..HOLE_END + tail.len()].copy_from_slice(tail);
+    assert_eq!(fs::read(path).unwrap(), expected);
+    expected
+}
+
+#[test]
+fn native_backend_error_classification_covers_apfs_linux_and_windows_codes() {
+    assert_eq!(ApfsCloneBackend.id(), APFS_BACKEND_ID);
+    assert_eq!(LinuxFicloneBackend.id(), LINUX_FICLONE_BACKEND_ID);
+    assert_eq!(WindowsRefsCloneBackend.id(), WINDOWS_REFS_BACKEND_ID);
+    assert_eq!(
+        ApfsCloneBackend.is_available_on_platform(),
+        cfg!(target_os = "macos")
+    );
+    assert_eq!(
+        LinuxFicloneBackend.is_available_on_platform(),
+        cfg!(target_os = "linux")
+    );
+    assert_eq!(
+        WindowsRefsCloneBackend.is_available_on_platform(),
+        cfg!(target_os = "windows")
+    );
+
+    assert_eq!(
+        classify_apfs_errno(18, "EXDEV").kind,
+        CloneFailureKind::CrossVolume
+    );
+    for code in [22, 31, 45, 78, 102] {
+        let f = classify_apfs_errno(code, "unsupported");
+        assert_eq!(f.kind, CloneFailureKind::Unsupported);
+        assert_eq!(f.reason, FallbackReason::CloneUnsupportedByFilesystem);
+        assert!(f.is_fallback_eligible());
+    }
+    for code in [1, 13] {
+        let f = classify_apfs_errno(code, "denied");
+        assert_eq!(f.kind, CloneFailureKind::PermissionDenied);
+        assert!(!f.is_fallback_eligible());
+    }
+    for code in [5, 28, 30, 69] {
+        let f = classify_apfs_errno(code, "storage");
+        assert_eq!(f.kind, CloneFailureKind::StorageFailure);
+        assert!(!f.is_fallback_eligible());
+    }
+
+    assert_eq!(
+        classify_linux_ficlone_errno(18, "EXDEV").kind,
+        CloneFailureKind::CrossVolume
+    );
+    for code in [21, 22, 25, 26, 38, 95] {
+        let f = classify_linux_ficlone_errno(code, "unsupported");
+        assert_eq!(f.kind, CloneFailureKind::Unsupported);
+        assert_eq!(f.reason, FallbackReason::CloneUnsupportedByFilesystem);
+        assert!(f.is_fallback_eligible());
+    }
+    for code in [1, 13] {
+        let f = classify_linux_ficlone_errno(code, "denied");
+        assert_eq!(f.kind, CloneFailureKind::PermissionDenied);
+        assert!(!f.is_fallback_eligible());
+    }
+    for code in [5, 28, 30, 122] {
+        let f = classify_linux_ficlone_errno(code, "storage");
+        assert_eq!(f.kind, CloneFailureKind::StorageFailure);
+        assert!(!f.is_fallback_eligible());
+    }
+
+    assert_eq!(
+        classify_windows_refs_error(io::ErrorKind::CrossesDevices, None, "exdev").kind,
+        CloneFailureKind::CrossVolume
+    );
+    assert_eq!(
+        classify_windows_refs_error(io::ErrorKind::Other, Some(17), "ERROR_NOT_SAME_DEVICE").kind,
+        CloneFailureKind::CrossVolume
+    );
+    assert_eq!(
+        classify_windows_refs_error(io::ErrorKind::Unsupported, None, "ntfs").kind,
+        CloneFailureKind::Unsupported
+    );
+    for code in [1, 50, 87, 344, 665] {
+        let f = classify_windows_refs_error(io::ErrorKind::Other, Some(code), "unsupported");
+        assert_eq!(f.kind, CloneFailureKind::Unsupported);
+        assert_eq!(f.reason, FallbackReason::CloneUnsupportedByFilesystem);
+        assert!(f.is_fallback_eligible());
+    }
+    assert_eq!(
+        classify_windows_refs_error(
+            io::ErrorKind::Other,
+            None,
+            "Cluster size of source must either be 4K or 64K (restricted by ReFS)"
+        )
+        .kind,
+        CloneFailureKind::Unsupported
+    );
+    for code in [5, 1314] {
+        let f = classify_windows_refs_error(io::ErrorKind::Other, Some(code), "denied");
+        assert_eq!(f.kind, CloneFailureKind::PermissionDenied);
+        assert!(!f.is_fallback_eligible());
+    }
+    for code in [19, 39, 112] {
+        let f = classify_windows_refs_error(io::ErrorKind::Other, Some(code), "storage");
+        assert_eq!(f.kind, CloneFailureKind::StorageFailure);
+        assert!(!f.is_fallback_eligible());
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src.bin");
+    fs::write(&src, b"cross-os-check").unwrap();
+    #[cfg(not(target_os = "macos"))]
+    {
+        let err = ApfsCloneBackend
+            .clone_file(&src, &tmp.path().join("apfs.out"))
+            .unwrap_err();
+        assert_eq!(err.reason, FallbackReason::NoNativeCloneBackend);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let err = LinuxFicloneBackend
+            .clone_file(&src, &tmp.path().join("linux.out"))
+            .unwrap_err();
+        assert_eq!(err.reason, FallbackReason::NoNativeCloneBackend);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let err = WindowsRefsCloneBackend
+            .clone_file(&src, &tmp.path().join("refs.out"))
+            .unwrap_err();
+        assert_eq!(err.reason, FallbackReason::NoNativeCloneBackend);
+    }
+}
+
+#[test]
+fn native_clone_preserves_an_existing_destination_on_failure() {
+    let tmp = native_test_tempdir();
+    let src = tmp.path().join("source");
+    let dst = tmp.path().join("existing");
+    fs::write(&src, b"source bytes").unwrap();
+    fs::write(&dst, b"keep these bytes").unwrap();
+
+    assert!(native_clone_backend().clone_file(&src, &dst).is_err());
+    assert_eq!(fs::read(&dst).unwrap(), b"keep these bytes");
+    assert_eq!(fs::read(&src).unwrap(), b"source bytes");
+}
+
+#[test]
+fn native_clone_handles_empty_unaligned_sparse_metadata_and_records_actual_operations() {
+    let tmp = native_test_tempdir();
+    let cache = tmp.path().join("cache");
+    let lens = tmp.path().join("lens");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&lens).unwrap();
+
+    let expected_backend_id = if cfg!(target_os = "macos") {
+        APFS_BACKEND_ID
+    } else if cfg!(target_os = "linux") {
+        LINUX_FICLONE_BACKEND_ID
+    } else if cfg!(target_os = "windows") {
+        WINDOWS_REFS_BACKEND_ID
+    } else {
+        "none"
+    };
+
+    let recorder = Arc::new(RecordingCloneBackend::new(native_clone_backend()));
+    let materializer = FilesystemMaterializer::with_backend(
+        MaterializerConfig::default(),
+        recorder.clone(),
+    );
+
+    let report = materializer.probe(&cache, &lens, &ProbeOptions::default());
+    assert_eq!(report.volume_relationship, VolumeRelationship::SameVolume);
+    assert_eq!(
+        report.clone_capability.backend_id.as_deref(),
+        Some(expected_backend_id)
+    );
+
+    let native_verified = report.clone_capability.status == CapabilityStatus::Verified;
+    let require_native = env_flag_enabled("KET_TEST_REQUIRE_NATIVE_CLONE")
+        || (cfg!(target_os = "macos") && !env_flag_enabled("KET_TEST_ALLOW_NON_APFS"));
+    if require_native {
+        assert!(
+            native_verified,
+            "native copy-on-write was required on this volume, but fallback occurred: {report:?}"
+        );
+    }
+
+    let empty_src = cache.join("empty.dat");
+    fs::write(&empty_src, b"").unwrap();
+
+    let tiny_bytes = vec![0x42u8];
+    let tiny_src = cache.join("tiny_1b.dat");
+    fs::write(&tiny_src, &tiny_bytes).unwrap();
+
+    let small_tail_bytes: Vec<u8> = (0..4097usize).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+    let small_tail_src = cache.join("unaligned_4097.dat");
+    fs::write(&small_tail_src, &small_tail_bytes).unwrap();
+
+    let large_tail_bytes: Vec<u8> = (0..65_549usize)
+        .map(|i| ((i * 37 + 11) & 0xff) as u8)
+        .collect();
+    let large_tail_src = cache.join("unaligned_65549.dat");
+    fs::write(&large_tail_src, &large_tail_bytes).unwrap();
+
+    let sparse_src = cache.join("sparse_256k.dat");
+    let sparse_bytes = create_sparse_test_file(&sparse_src);
+
+    let exec_src = cache.join("tool.sh");
+    let exec_bytes = b"#!/bin/sh\necho ok\n".to_vec();
+    fs::write(&exec_src, &exec_bytes).unwrap();
+
+    let ro_src = cache.join("readonly.txt");
+    let ro_bytes = b"immutable-source-bytes-kept-intact".to_vec();
+    fs::write(&ro_src, &ro_bytes).unwrap();
+    let original_permissions = fs::metadata(&ro_src).unwrap().permissions();
+
+    let private_src = cache.join("private_owner_only.env");
+    let private_bytes = b"SECRET_KEY=owner-only\n".to_vec();
+    fs::write(&private_src, &private_bytes).unwrap();
+
+    let world_secret_src = cache.join("world_secret.env");
+    let world_secret_bytes = b"SECRET_KEY=world-readable\n".to_vec();
+    fs::write(&world_secret_src, &world_secret_bytes).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exec_src, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ro_src, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&private_src, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&world_secret_src, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let mut perms = original_permissions.clone();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_src, perms).unwrap();
+    }
+
+    let fixtures: Vec<(&Path, &str, &[u8], PermissionPolicy, bool)> = vec![
+        (&empty_src, "shapes/empty.dat", b"", PermissionPolicy::standard(), true),
+        (&tiny_src, "shapes/tiny_1b.dat", &tiny_bytes, PermissionPolicy::standard(), true),
+        (
+            &small_tail_src,
+            "shapes/unaligned_4097.dat",
+            &small_tail_bytes,
+            PermissionPolicy::standard(),
+            true,
+        ),
+        (
+            &large_tail_src,
+            "shapes/unaligned_65549.dat",
+            &large_tail_bytes,
+            PermissionPolicy::standard(),
+            true,
+        ),
+        (
+            &sparse_src,
+            "shapes/sparse_256k.dat",
+            &sparse_bytes,
+            PermissionPolicy::standard(),
+            true,
+        ),
+        (
+            &exec_src,
+            "bin/tool.sh",
+            &exec_bytes,
+            PermissionPolicy::standard(),
+            true,
+        ),
+        (
+            &ro_src,
+            "docs/readonly.txt",
+            &ro_bytes,
+            PermissionPolicy::standard(),
+            true,
+        ),
+        (
+            &private_src,
+            "secrets/private_owner_only.env",
+            &private_bytes,
+            PermissionPolicy::private(),
+            cfg!(unix),
+        ),
+        (
+            &world_secret_src,
+            "secrets/world_secret.env",
+            &world_secret_bytes,
+            PermissionPolicy::private(),
+            false,
+        ),
+    ];
+
+    for (src_path, rel_path, expected_bytes, perms, native_eligible) in &fixtures {
+        let digest = sha512_hex(expected_bytes);
+        let mut req = FileMaterializeRequest::editable(src_path, &lens, rel_path);
+        req.authorized_source_root = Some(&cache);
+        req.expected_sha512 = Some(&digest);
+        req.permissions = *perms;
+
+        let outcome = materializer.materialize_from_file(&req).unwrap();
+        assert_eq!(outcome.bytes_written, expected_bytes.len() as u64);
+        assert_eq!(outcome.sha512.as_deref(), Some(digest.as_str()));
+        assert_eq!(fs::read(&outcome.destination).unwrap(), *expected_bytes);
+
+        if native_verified && *native_eligible {
+            assert_eq!(
+                outcome.strategy,
+                MaterializationStrategy::NativeCopyOnWrite,
+                "expected native CoW for {rel_path}"
+            );
+            assert_eq!(outcome.backend_id.as_deref(), Some(expected_backend_id));
+            assert!(outcome.fallback_reasons.is_empty());
+        } else {
+            assert_eq!(
+                outcome.strategy,
+                MaterializationStrategy::PrivateCopy,
+                "expected PrivateCopy fallback for {rel_path}"
+            );
+            assert_eq!(outcome.backend_id, None);
+            if *native_eligible {
+                assert!(outcome
+                    .fallback_reasons
+                    .contains(&FallbackReason::CloneUnsupportedByFilesystem));
+            } else {
+                assert!(outcome
+                    .fallback_reasons
+                    .contains(&FallbackReason::ConfidentialityRequiresPrivateCopy));
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let src_meta = fs::symlink_metadata(src_path).unwrap();
+            let dst_meta = fs::symlink_metadata(&outcome.destination).unwrap();
+            assert_ne!(
+                (src_meta.dev(), src_meta.ino()),
+                (dst_meta.dev(), dst_meta.ino()),
+                "materialized file {rel_path} must have an isolated inode"
+            );
+            assert_eq!(dst_meta.nlink(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(lens.join("bin/tool.sh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(lens.join("docs/readonly.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(lens.join("secrets/private_owner_only.env"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(lens.join("secrets/world_secret.env"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let records = recorder.records();
+    if native_verified {
+        let expected_min_native = if cfg!(unix) { 9 } else { 8 };
+        assert!(
+            recorder.native_success_count() >= expected_min_native,
+            "expected at least {expected_min_native} native clone successes, got {}: {records:?}",
+            recorder.native_success_count()
+        );
+        assert!(records
+            .iter()
+            .any(|r| r.backend_id == expected_backend_id
+                && matches!(r.result, CloneAttemptResult::NativeSucceeded { .. })));
+    } else {
+        assert_eq!(
+            recorder.native_success_count(),
+            0,
+            "fallback volume must record zero native clone successes"
+        );
+        assert!(
+            recorder.fallback_eligible_count() >= 1,
+            "expected real native backend attempt returning fallback-eligible error: {records:?}"
+        );
+        assert!(records.iter().any(|r| r.backend_id == expected_backend_id
+            && matches!(
+                r.result,
+                CloneAttemptResult::FallbackEligible {
+                    kind: CloneFailureKind::Unsupported,
+                    reason: FallbackReason::CloneUnsupportedByFilesystem,
+                    ..
+                }
+            )));
+    }
+
+    let mut sparse_edit = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lens.join("shapes/sparse_256k.dat"))
+        .unwrap();
+    sparse_edit.seek(SeekFrom::Start(65_536)).unwrap();
+    sparse_edit.write_all(b"MUTATED-IN-HOLE").unwrap();
+    sparse_edit.flush().unwrap();
+    drop(sparse_edit);
+
+    fs::write(lens.join("shapes/empty.dat"), b"now-non-empty").unwrap();
+    fs::write(lens.join("shapes/unaligned_65549.dat"), b"mutated-tail").unwrap();
+    fs::write(lens.join("docs/readonly.txt"), b"edited-copy").unwrap();
+
+    assert_eq!(fs::read(&empty_src).unwrap(), b"");
+    assert_eq!(fs::read(&large_tail_src).unwrap(), large_tail_bytes);
+    assert_eq!(fs::read(&sparse_src).unwrap(), sparse_bytes);
+    assert_eq!(fs::read(&ro_src).unwrap(), ro_bytes);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&ro_src).unwrap().permissions().mode() & 0o777, 0o444);
+    }
+    #[cfg(windows)]
+    {
+        assert!(fs::metadata(&ro_src).unwrap().permissions().readonly());
+    }
+    fs::set_permissions(&ro_src, original_permissions).unwrap();
+
+    assert_eq!(count_transient_files(&cache), 0);
+    assert_eq!(count_transient_files(&lens), 0);
+}
+
+#[test]
+fn native_clone_failure_cleanup_cross_volume_and_symlink_rejection() {
+    let tmp = native_test_tempdir();
+    let backend = native_clone_backend();
+
+    let src = tmp.path().join("source.bin");
+    fs::write(&src, b"source-payload-bytes").unwrap();
+
+    let existing_dst = tmp.path().join("already-exists.bin");
+    fs::write(&existing_dst, b"preserve-existing").unwrap();
+    let existing_err = backend.clone_file(&src, &existing_dst).unwrap_err();
+    assert_eq!(
+        fs::read(&existing_dst).unwrap(),
+        b"preserve-existing",
+        "existing destination must never be overwritten or corrupted on clone error: {existing_err}"
+    );
+
+    let missing_dst = tmp.path().join("from-missing.bin");
+    assert!(backend
+        .clone_file(&tmp.path().join("does-not-exist.bin"), &missing_dst)
+        .is_err());
+    assert!(
+        !missing_dst.exists(),
+        "failed clone from missing source must leave no partial destination file"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_src = tmp.path().join("sym-source.bin");
+        symlink(&src, &sym_src).unwrap();
+        let sym_dst = tmp.path().join("from-symlink.bin");
+        assert!(backend.clone_file(&sym_src, &sym_dst).is_err());
+        assert!(
+            !sym_dst.exists(),
+            "refused symlink clone must leave no destination file"
+        );
+    }
+
+    let second_base = [
+        std::env::var_os("KET_TEST_SECOND_VOLUME_DIR").map(PathBuf::from),
+        Some(PathBuf::from("/dev/shm")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|cand| {
+        cand.is_dir()
+            && OsVolumeDetector.detect_volume_relationship(tmp.path(), cand)
+                == VolumeRelationship::CrossVolume
+    });
+
+    if let Some(second_dir) = second_base {
+        if let Ok(other_vol) = tempfile::tempdir_in(&second_dir) {
+            let cross_dst = other_vol.path().join("cross-vol.bin");
+            let err = backend.clone_file(&src, &cross_dst).unwrap_err();
+            assert!(
+                matches!(
+                    err.kind,
+                    CloneFailureKind::CrossVolume | CloneFailureKind::Unsupported
+                ),
+                "unexpected cross-volume native backend error: {err:?}"
+            );
+            assert!(
+                !cross_dst.exists(),
+                "failed cross-volume native clone must leave no partial file"
+            );
+        }
+    }
+}
+
+#[test]
+fn forced_copy_policy_overrides_native_backend_with_zero_native_calls() {
+    let tmp = native_test_tempdir();
+    let cache = tmp.path().join("cache");
+    let lens = tmp.path().join("lens");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&lens).unwrap();
+
+    let src = cache.join("payload.bin");
+    let payload: Vec<u8> = (0..12_345usize).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+    fs::write(&src, &payload).unwrap();
+
+    let recorder = Arc::new(RecordingCloneBackend::new(native_clone_backend()));
+    let forced = FilesystemMaterializer::with_backend(
+        MaterializerConfig {
+            policy: MaterializerPolicy::ForceCopy,
+            ..MaterializerConfig::default()
+        },
+        recorder.clone(),
+    );
+
+    let report = forced.probe(&cache, &lens, &ProbeOptions::default());
+    assert_eq!(report.clone_capability.status, CapabilityStatus::Restricted);
+    assert_eq!(
+        report.clone_capability.reason,
+        Some(FallbackReason::ForcedCopyPolicy)
+    );
+    assert_eq!(
+        report.strategies.source.strategy,
+        MaterializationStrategy::PrivateCopy
+    );
+
+    let outcome = forced
+        .materialize_from_file(&FileMaterializeRequest::editable(
+            &src,
+            &lens,
+            "out/payload.bin",
+        ))
+        .unwrap();
+    assert_eq!(outcome.strategy, MaterializationStrategy::PrivateCopy);
+    assert_eq!(outcome.backend_id, None);
+    assert!(outcome
+        .fallback_reasons
+        .contains(&FallbackReason::ForcedCopyPolicy));
+    assert_eq!(fs::read(&outcome.destination).unwrap(), payload);
+    assert!(
+        recorder.records().is_empty(),
+        "ForceCopy policy must never invoke the underlying native clone backend"
+    );
+}
+
+#[test]
+fn generated_transient_matcher_preserves_user_lookalikes_and_protects_live_and_unscoped_files() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::SystemTime;
+
+    struct BlockingReader {
+        started_tx: Option<mpsc::Sender<()>>,
+        release_rx: mpsc::Receiver<()>,
+        payload: Vec<u8>,
+        offset: usize,
+    }
+
+    impl Read for BlockingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(tx) = self.started_tx.take() {
+                let _ = tx.send(());
+                let _ = self.release_rx.recv();
+            }
+            if self.offset >= self.payload.len() {
+                return Ok(0);
+            }
+            let n = (self.payload.len() - self.offset).min(buf.len());
+            buf[..n].copy_from_slice(&self.payload[self.offset..self.offset + n]);
+            self.offset += n;
+            Ok(n)
+        }
+    }
+
+    assert!(is_generated_transient_ket_fs_file(
+        ".ket-fs-stage-12345-1-0123456789abcdef.tmp"
+    ));
+    assert!(is_generated_transient_ket_fs_file(
+        ".ket-fs-probe-access-12345-2-0123456789ab.tmp"
+    ));
+    assert!(is_generated_transient_ket_fs_file(
+        ".ket-fs-probe-sym-target-12345-3-0123456789ab.tmp"
+    ));
+    assert_eq!(
+        parse_transient_ket_fs_file(".ket-fs-stage-42-7-deadbeef01020304.tmp").map(|a| (
+            a.kind, a.pid, a.seq
+        )),
+        Some((TransientKetFsKind::Staging, 42, 7))
+    );
+    assert_eq!(
+        parse_transient_ket_fs_file(".ket-fs-probe-clone-42-9-abcdef012345.tmp").map(|a| (
+            a.kind, a.pid, a.seq
+        )),
+        Some((TransientKetFsKind::Probe, 42, 9))
+    );
+
+    for lookalike in [
+        ".ket-fs-stage-notes.tmp",
+        ".ket-fs-probe-notes.tmp",
+        ".ket-fs-stage-backup-2027.tmp",
+        ".ket-fs-probe-custom-42-1-deadbeef.tmp",
+        ".ket-fs-stage-0-1-deadbeef.tmp",
+        ".ket-fs-stage-42-1-short.tmp",
+        ".ket-fs-stage-42-1-DEADBEEF.tmp",
+        ".ket-fs-stage-42-1-deadbeef.TMP",
+        ".ket-fs-stage-42-1-deadbeef-extra.tmp",
+    ] {
+        assert!(
+            !is_generated_transient_ket_fs_file(lookalike),
+            "user lookalike '{lookalike}' must never match generated transient grammar"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("lens");
+    let tracked_sub = root.join("src");
+    let private_sub = root.join("private_untracked");
+    fs::create_dir_all(&tracked_sub).unwrap();
+    fs::create_dir_all(&private_sub).unwrap();
+
+    let backdate = |path: &Path, age: Duration| {
+        let f = OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() - age).unwrap();
+    };
+
+    let lookalike_stage = root.join(".ket-fs-stage-notes.tmp");
+    let lookalike_probe = tracked_sub.join(".ket-fs-probe-report.tmp");
+    fs::write(&lookalike_stage, b"user-stage-notes").unwrap();
+    fs::write(&lookalike_probe, b"user-probe-report").unwrap();
+    backdate(&lookalike_stage, Duration::from_hours(2));
+    backdate(&lookalike_probe, Duration::from_hours(2));
+
+    let my_pid = std::process::id();
+    let fresh_own_stage = root.join(format!(
+        "{STAGING_FILE_PREFIX}{my_pid}-1-0123456789abcdef.tmp"
+    ));
+    let twenty_min_own_probe = root.join(format!(
+        "{PROBE_FILE_PREFIX}access-{my_pid}-2-0123456789ab.tmp"
+    ));
+    fs::write(&fresh_own_stage, b"live-own-stage").unwrap();
+    fs::write(&twenty_min_own_probe, b"live-own-probe").unwrap();
+    backdate(&twenty_min_own_probe, Duration::from_mins(20));
+
+    let dead_pid = {
+        #[cfg(unix)]
+        {
+            (2_097_000u32..2_097_150u32)
+                .find(|&p| {
+                    matches!(
+                        nix::sys::signal::kill(nix::unistd::Pid::from_raw(p as i32), None),
+                        Err(nix::errno::Errno::ESRCH)
+                    )
+                })
+                .unwrap_or(2_097_143)
+        }
+        #[cfg(not(unix))]
+        {
+            2_097_143u32
+        }
+    };
+
+    let fresh_dead_stage = tracked_sub.join(format!(
+        "{STAGING_FILE_PREFIX}{dead_pid}-3-deadbeefcafebabe.tmp"
+    ));
+    fs::write(&fresh_dead_stage, b"too-recent-to-sweep").unwrap();
+
+    let stale_dead_stage = tracked_sub.join(format!(
+        "{STAGING_FILE_PREFIX}{dead_pid}-4-deadbeefcafebabe.tmp"
+    ));
+    let stale_dead_probe = root.join(format!(
+        "{PROBE_FILE_PREFIX}clone-{dead_pid}-5-cafebabe1234.tmp"
+    ));
+    let unscoped_stale_stage = private_sub.join(format!(
+        "{STAGING_FILE_PREFIX}{dead_pid}-6-deadbeefcafebabe.tmp"
+    ));
+    fs::write(&stale_dead_stage, b"genuine-stale-stage").unwrap();
+    fs::write(&stale_dead_probe, b"genuine-stale-probe").unwrap();
+    fs::write(&unscoped_stale_stage, b"unscoped-private-subtree").unwrap();
+    backdate(&stale_dead_stage, Duration::from_mins(20));
+    backdate(&stale_dead_probe, Duration::from_mins(20));
+    backdate(&unscoped_stale_stage, Duration::from_mins(20));
+
+    #[cfg(unix)]
+    let live_parent_stale = {
+        let ppid = std::os::unix::process::parent_id();
+        let p = root.join(format!(
+            "{STAGING_FILE_PREFIX}{ppid}-7-0123456789abcdef.tmp"
+        ));
+        fs::write(&p, b"live-parent-process-file").unwrap();
+        backdate(&p, Duration::from_mins(20));
+        p
+    };
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mat_thread = FilesystemMaterializer::default();
+    let root_thread = root.clone();
+    let worker = thread::spawn(move || {
+        mat_thread
+            .materialize_reader(
+                &StreamMaterializeRequest::editable(&root_thread, "src/live_out.txt"),
+                BlockingReader {
+                    started_tx: Some(started_tx),
+                    release_rx,
+                    payload: b"live-materialized-content".to_vec(),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+    });
+
+    started_rx.recv().unwrap();
+
+    let scoped = sweep_stale_interrupted_staging_in_dirs(
+        &root,
+        &[root.clone(), tracked_sub],
+        DEFAULT_TRANSIENT_STALE_AFTER,
+    )
+    .unwrap();
+    assert_eq!(
+        scoped.removed_files, 2,
+        "scoped stale sweep must remove only the 2 genuine stale dead-PID files: {scoped:?}"
+    );
+    assert!(!stale_dead_stage.exists());
+    assert!(!stale_dead_probe.exists());
+
+    assert_eq!(fs::read(&lookalike_stage).unwrap(), b"user-stage-notes");
+    assert_eq!(fs::read(&lookalike_probe).unwrap(), b"user-probe-report");
+    assert!(fresh_own_stage.exists());
+    assert!(twenty_min_own_probe.exists());
+    assert!(fresh_dead_stage.exists());
+    assert!(unscoped_stale_stage.exists());
+    #[cfg(unix)]
+    assert!(live_parent_stale.exists());
+
+    let explicit_while_live = sweep_interrupted_staging(&root).unwrap();
+    assert!(explicit_while_live.removed_files >= 1);
+    assert_eq!(fs::read(&lookalike_stage).unwrap(), b"user-stage-notes");
+    assert_eq!(fs::read(&lookalike_probe).unwrap(), b"user-probe-report");
+
+    let _ = release_tx.send(());
+    let outcome = worker.join().unwrap();
+    assert_eq!(
+        fs::read(&outcome.destination).unwrap(),
+        b"live-materialized-content"
+    );
+
+    let scanned = ket_lang::project_files(&root).unwrap();
+    assert!(
+        scanned.iter().any(|p| p.ends_with(".ket-fs-stage-notes.tmp")),
+        "project_files must keep user lookalike .ket-fs-stage-notes.tmp visible: {scanned:?}"
+    );
+    assert!(
+        scanned
+            .iter()
+            .any(|p| p.ends_with(".ket-fs-probe-report.tmp")),
+        "project_files must keep user lookalike .ket-fs-probe-report.tmp visible: {scanned:?}"
+    );
 }

@@ -286,7 +286,10 @@ fn scan_project_dir(
                 rel.display()
             ));
         };
-        if SKIP.iter().any(|skip| name_str.eq_ignore_ascii_case(skip)) || kind.is_symlink() {
+        if SKIP.iter().any(|skip| name_str.eq_ignore_ascii_case(skip))
+            || kind.is_symlink()
+            || (!is_dir && crate::filesystem::is_generated_transient_ket_fs_file(name_str))
+        {
             continue;
         }
         if let Err(reason) = ket_core::validate_path_component(name_str) {
