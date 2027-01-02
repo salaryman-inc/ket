@@ -30,6 +30,69 @@ pub struct DependencyConfig {
     timeout_seconds: u64,
 }
 
+impl DependencyConfig {
+    /// Configured per-ecosystem installer commands.
+    pub const fn commands(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.commands
+    }
+
+    /// Whether checks automatically run dependency updates when manifests drift.
+    pub const fn auto_update_on_check(&self) -> bool {
+        self.auto_update_on_check
+    }
+
+    /// Configured dependency installer timeout in seconds.
+    pub const fn timeout_seconds(&self) -> u64 {
+        self.timeout_seconds
+    }
+}
+
+/// Strictly non-mutating snapshot of persisted `.ket/deps-state.json` and installed caches.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DepsPersistedSnapshot {
+    pub(super) installations: BTreeMap<String, String>,
+    pub(super) last_synced: BTreeMap<String, String>,
+}
+
+/// Inspect `.ket/deps-state.json` strictly read-only without creating locks or directories.
+pub(super) fn read_deps_state_readonly(ket_dir: &Path) -> Result<DepsPersistedSnapshot, String> {
+    let state_path = ket_dir.join("deps-state.json");
+    let deps_dir = ket_dir.join("deps");
+    if state_path.is_symlink() || deps_dir.is_symlink() {
+        return Err("Unsafe dependency state symlink".into());
+    }
+    match fs::read(&state_path) {
+        Ok(bytes) => {
+            let parsed: State = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Invalid deps-state.json: {e}"))?;
+            Ok(DepsPersistedSnapshot {
+                installations: parsed.installations,
+                last_synced: parsed.last_synced,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DepsPersistedSnapshot::default()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Check whether `hash` has a valid non-symlink installation directory under `.ket/deps/`.
+pub(super) fn is_dep_hash_installed(
+    ket_dir: &Path,
+    snapshot: &DepsPersistedSnapshot,
+    hash: &str,
+) -> bool {
+    let Some(name) = snapshot.installations.get(hash) else {
+        return false;
+    };
+    if !name.starts_with(&format!("{hash}-"))
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    let dir = ket_dir.join("deps").join(name);
+    dir.is_dir() && !dir.is_symlink()
+}
+
 type Fingerprints = BTreeMap<String, String>;
 
 pub(super) fn ecosystem(path: &str) -> Option<&'static str> {
@@ -161,7 +224,7 @@ impl Dependencies {
         }
     }
 
-    fn host_fingerprints(&self) -> &Fingerprints {
+    pub(super) fn host_fingerprints(&self) -> &Fingerprints {
         self.host.get_or_init(|| fingerprints(&self.genesis))
     }
 

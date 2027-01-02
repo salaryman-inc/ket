@@ -706,6 +706,7 @@ fn is_safe_reconnect_mcp_request(msg: &Value) -> bool {
             | "ket_track_show"
             | "ket_metrics"
             | "ket_config"
+            | "ket_readiness"
             | "ket_check"
             | "ket_migration_status"
             | "ket_proposal_inspect"

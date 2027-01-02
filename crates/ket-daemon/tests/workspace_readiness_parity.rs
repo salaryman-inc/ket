@@ -1,0 +1,846 @@
+//! Comprehensive integration tests for `#417` workspace readiness and environment preflight:
+//! offline, stale, untrusted, unsupported, partially provisioned, unknown vs missing vs denied,
+//! non-mutation / no-execution / no-download / no-secret-or-path-leak invariants, `#354`/`#359`
+//! coordination hooks, and standalone vs enabled per-user service + MCP parity.
+
+use ket_crypto::{
+    sign_cert, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert,
+};
+use ket_daemon::server::ManualClock;
+use ket_daemon::service_ipc::{
+    BoundedWaitPolicy, CanonicalStoreIdentity, NegotiationOffer, ServiceModePolicy,
+};
+use ket_daemon::user_service::{
+    connect_or_select_user_service, resolve_local_store_identity, CallerSigner,
+    UserServiceBackend, UserServiceClient, UserServiceConfig, UserServiceServer,
+    SERVICE_CONTROL_FILE, SERVICE_REGISTRY_FILE,
+};
+use ket_daemon::{
+    init_ket_workspace_in, inspect_workspace_readiness_readonly,
+    inspect_workspace_readiness_with_env, open_human_lens, DefaultFilesystemReadinessProvider,
+    FilesystemReadinessInput, HostResourceProbe, KetWorkspaceServer, McpProfile, MemoryTelemetry,
+    ObservedUpstreamFrontier, PrerequisiteStatus, ReadinessEnvironment, ResourceProbeOutcome,
+    ResourceThresholds, WorkspaceErrorCode, WorkspaceReadinessRequest,
+    READINESS_REPORT_SCHEMA_VERSION,
+};
+use ket_lang::{
+    native_clone_backend, CapabilityStatus, FilesystemSpaceInfo, MaterializerPolicy,
+    RecordingCloneBackend, SandboxBackend, SandboxCapabilities, PROBE_FILE_PREFIX,
+    STAGING_FILE_PREFIX,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+struct StubResourceProbe {
+    disk: ResourceProbeOutcome<FilesystemSpaceInfo>,
+    memory: ResourceProbeOutcome<MemoryTelemetry>,
+}
+
+impl HostResourceProbe for StubResourceProbe {
+    fn probe_disk(&self, _path: &Path) -> ResourceProbeOutcome<FilesystemSpaceInfo> {
+        self.disk.clone()
+    }
+
+    fn probe_memory(&self) -> ResourceProbeOutcome<MemoryTelemetry> {
+        self.memory.clone()
+    }
+}
+
+fn healthy_resource_probe() -> Arc<dyn HostResourceProbe> {
+    Arc::new(StubResourceProbe {
+        disk: ResourceProbeOutcome::Available(FilesystemSpaceInfo {
+            total_bytes: 100 * 1024 * 1024 * 1024,
+            available_bytes: 50 * 1024 * 1024 * 1024,
+            free_bytes: 50 * 1024 * 1024 * 1024,
+            read_only_mount: false,
+        }),
+        memory: ResourceProbeOutcome::Available(MemoryTelemetry {
+            total_bytes: Some(16 * 1024 * 1024 * 1024),
+            available_bytes: Some(8 * 1024 * 1024 * 1024),
+            cgroup_limit_bytes: None,
+            cgroup_current_bytes: None,
+            process_rss_bytes: Some(64 * 1024 * 1024),
+        }),
+    })
+}
+
+fn full_sandbox_caps() -> SandboxCapabilities {
+    SandboxCapabilities {
+        os: std::env::consts::OS.to_owned(),
+        backend: SandboxBackend::LinuxBubblewrap,
+        network_isolation: true,
+        filesystem_isolation: true,
+        resource_limits: true,
+        kill_on_close: true,
+        details: Vec::new(),
+    }
+}
+
+fn unsupported_sandbox_caps() -> SandboxCapabilities {
+    SandboxCapabilities {
+        os: "unknown-os".to_owned(),
+        backend: SandboxBackend::UnsandboxedFallback,
+        network_isolation: false,
+        filesystem_isolation: false,
+        resource_limits: false,
+        kill_on_close: false,
+        details: vec!["No OS isolation backend available on this host".to_owned()],
+    }
+}
+
+fn denied_sandbox_caps() -> SandboxCapabilities {
+    SandboxCapabilities {
+        os: "linux".to_owned(),
+        backend: SandboxBackend::LinuxUnshare,
+        network_isolation: false,
+        filesystem_isolation: false,
+        resource_limits: true,
+        kill_on_close: true,
+        details: vec!["unprivileged_userns_clone=0 (permission denied)".to_owned()],
+    }
+}
+
+fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, u64> {
+    let mut map = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            map.insert(rel, meta.len());
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(path);
+            }
+        }
+    }
+    map
+}
+
+fn count_transient_files(root: &Path) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(path);
+            } else if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with(PROBE_FILE_PREFIX) || name.starts_with(STAGING_FILE_PREFIX) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+struct ReadinessFixture {
+    tmp: tempfile::TempDir,
+    repo_root: PathBuf,
+    key_home: PathBuf,
+    state_dir: PathBuf,
+    human_key: ActorKeyPair,
+    store_id: CanonicalStoreIdentity,
+}
+
+impl ReadinessFixture {
+    fn create() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = tmp.path().join("repo");
+        let key_home = tmp.path().join("key-home");
+        let state_dir = tmp.path().join("user-state");
+        fs::create_dir_all(&repo_root).unwrap();
+        fs::create_dir_all(&key_home).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(repo_root.join("notes.txt"), "ket readiness parity fixture\n").unwrap();
+
+        let (_, _, human_key) = init_ket_workspace_in(&repo_root, "alice", Some(&key_home)).unwrap();
+        let store_id = resolve_local_store_identity(&repo_root).unwrap();
+
+        Self {
+            tmp,
+            repo_root,
+            key_home,
+            state_dir,
+            human_key,
+            store_id,
+        }
+    }
+
+    fn open_embedded(&self) -> KetWorkspaceServer {
+        KetWorkspaceServer::new_with_key_home(
+            &self.repo_root,
+            None,
+            McpProfile::Full,
+            Some(self.key_home.clone()),
+        )
+        .unwrap()
+    }
+
+    fn start_service_for(&self, caller_id: &str) -> (UserServiceServer, UserServiceClient, Arc<ManualClock>) {
+        let clock = Arc::new(ManualClock::new(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        ));
+        let mut cfg = UserServiceConfig::new(&self.state_dir);
+        cfg.clock = clock.clone();
+        let server = UserServiceServer::start(cfg).unwrap();
+        let backend = connect_or_select_user_service(
+            &self.state_dir,
+            ServiceModePolicy::Enabled,
+            "readiness-test-client",
+            caller_id,
+            &NegotiationOffer::default_v1(),
+            clock.as_ref(),
+            BoundedWaitPolicy::default(),
+            false,
+        )
+        .unwrap();
+        let client = match backend {
+            UserServiceBackend::Service(c) => *c,
+            UserServiceBackend::Embedded => panic!("expected per-user service backend"),
+        };
+        (server, client, clock)
+    }
+
+    fn start_service(&self) -> (UserServiceServer, UserServiceClient, Arc<ManualClock>) {
+        self.start_service_for(&self.human_key.actor_id)
+    }
+
+    fn assert_no_service_started(&self) {
+        for name in ["daemon.json", "daemon.lock", "daemon.start.lock", "daemon.log"] {
+            assert!(
+                !self.repo_root.join(".ket").join(name).exists(),
+                "standalone readiness must not create .ket/{name}"
+            );
+        }
+        assert!(!self.state_dir.join(SERVICE_CONTROL_FILE).exists());
+        assert!(!self.state_dir.join(SERVICE_REGISTRY_FILE).exists());
+    }
+}
+
+#[test]
+fn readiness_clean_parity_across_standalone_service_and_mcp_without_service_startup() {
+    let fx = ReadinessFixture::create();
+    let req = WorkspaceReadinessRequest {
+        actor_id: Some("alice".to_owned()),
+        ..WorkspaceReadinessRequest::default()
+    };
+
+    let tree_before = snapshot_tree(&fx.repo_root);
+    let standalone_readonly =
+        inspect_workspace_readiness_readonly(&fx.repo_root, Some(&fx.key_home), &req);
+    let tree_after = snapshot_tree(&fx.repo_root);
+    assert_eq!(
+        tree_before, tree_after,
+        "default read-only readiness must not create or modify any files in workspace"
+    );
+    fx.assert_no_service_started();
+
+    let mut ws = fx.open_embedded();
+    let embedded = ws.workspace_readiness(&req);
+    let mcp_val = ws
+        .call_tool("ket_readiness", &json!({ "actorId": "alice" }))
+        .unwrap();
+
+    assert_eq!(standalone_readonly.schema_version, READINESS_REPORT_SCHEMA_VERSION);
+    assert_eq!(standalone_readonly.execution_mode, "standalone");
+    assert!(standalone_readonly.non_mutating);
+    assert_eq!(standalone_readonly.workspace.status, PrerequisiteStatus::Ready);
+    assert_eq!(standalone_readonly.trust.status, PrerequisiteStatus::Ready);
+    assert_eq!(standalone_readonly.dependencies.status, PrerequisiteStatus::Ready);
+    assert_eq!(
+        standalone_readonly.dependencies.provisioning_state,
+        "none_required"
+    );
+    assert!(standalone_readonly.dependencies.source_only_available);
+    assert_eq!(standalone_readonly.scoped_rights.status, PrerequisiteStatus::Ready);
+    assert_eq!(
+        standalone_readonly.scoped_rights.actor_id.as_deref(),
+        Some("alice")
+    );
+    assert_eq!(
+        standalone_readonly.synchronization.status,
+        PrerequisiteStatus::Ready
+    );
+    assert_eq!(
+        standalone_readonly.filesystem.status,
+        PrerequisiteStatus::Unknown
+    );
+    assert!(!standalone_readonly.filesystem.probed);
+    assert_eq!(
+        standalone_readonly.filesystem.capability_status,
+        CapabilityStatus::Untested
+    );
+    assert_eq!(mcp_val["ok"], true);
+    assert_eq!(mcp_val["ready"], embedded.ready);
+    assert_eq!(mcp_val["status"], embedded.status.as_str());
+
+    let (server, client, clock) = fx.start_service();
+    let signer = CallerSigner::human(fx.human_key.clone()).unwrap();
+    let service_rep = client
+        .workspace_readiness(&fx.store_id, &signer, &req, clock.as_ref())
+        .unwrap();
+    let service_mcp = client
+        .call_tool(
+            &fx.store_id,
+            &signer,
+            None,
+            "ket_readiness",
+            json!({ "actorId": "alice" }),
+            clock.as_ref(),
+        )
+        .unwrap();
+
+    assert_eq!(service_rep.execution_mode, "per_user_service");
+    assert_eq!(service_mcp["executionMode"], "per_user_service");
+    assert_eq!(service_rep.ready, embedded.ready);
+    assert_eq!(service_rep.status, embedded.status);
+    assert_eq!(service_rep.workspace.status, embedded.workspace.status);
+    assert_eq!(service_rep.trust.status, embedded.trust.status);
+    assert_eq!(service_rep.toolchains.status, embedded.toolchains.status);
+    assert_eq!(service_rep.dependencies.status, embedded.dependencies.status);
+    assert_eq!(service_rep.runners.status, embedded.runners.status);
+    assert_eq!(service_rep.scoped_rights.status, embedded.scoped_rights.status);
+    assert_eq!(
+        service_rep.synchronization.status,
+        embedded.synchronization.status
+    );
+    assert_eq!(service_rep.filesystem.status, embedded.filesystem.status);
+
+    let relabel_req = WorkspaceReadinessRequest {
+        actor_id: Some("bob".to_owned()),
+        ..WorkspaceReadinessRequest::default()
+    };
+    let relabel_err = client
+        .workspace_readiness(&fx.store_id, &signer, &relabel_req, clock.as_ref())
+        .unwrap_err();
+    assert_eq!(relabel_err.code, WorkspaceErrorCode::PermissionDenied);
+
+    drop(server);
+}
+
+#[test]
+fn readiness_never_executes_project_code_downloads_or_leaks_secrets_and_paths() {
+    let fx = ReadinessFixture::create();
+    let marker = fx.repo_root.join(".sentinel-executed");
+    let script_body = format!("#!/bin/sh\necho PWNED > \"{}\"\nexit 0\n", marker.display());
+
+    let local_tsc = fx.repo_root.join("node_modules/typescript/bin/tsc");
+    fs::create_dir_all(local_tsc.parent().unwrap()).unwrap();
+    fs::write(&local_tsc, &script_body).unwrap();
+
+    let local_py = fx.repo_root.join(".venv/bin/python3");
+    fs::create_dir_all(local_py.parent().unwrap()).unwrap();
+    fs::write(&local_py, &script_body).unwrap();
+
+    let custom_runner = fx.repo_root.join("run-evil.sh");
+    fs::write(&custom_runner, &script_body).unwrap();
+    fs::write(
+        fx.repo_root.join("build.rs"),
+        "fn main() { std::fs::write(\".sentinel-executed\", \"rs\").unwrap(); }\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&local_tsc, &local_py, &custom_runner] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    listener.set_nonblocking(true).unwrap();
+    let hc = Arc::clone(&hit_count);
+    let st = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !st.load(Ordering::Relaxed) {
+            if listener.accept().is_ok() {
+                hc.fetch_add(1, Ordering::SeqCst);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+
+    let cfg_path = fx.repo_root.join(".ket/config.json");
+    let mut cfg_val: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    cfg_val["remotes"] = json!({
+        "origin": {
+            "url": format!("http://alice:TOP_SECRET_CRED_417@{addr}/org/repo")
+        }
+    });
+    cfg_val["tests"] = json!({
+        "runners": {
+            "cargo": ["./run-evil.sh"]
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
+
+    let req = WorkspaceReadinessRequest {
+        actor_id: Some("alice".to_owned()),
+        offline: true,
+        ..WorkspaceReadinessRequest::default()
+    };
+    let report = inspect_workspace_readiness_readonly(&fx.repo_root, Some(&fx.key_home), &req);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+
+    assert!(
+        !marker.exists(),
+        "readiness must NEVER execute project toolchains, runners, or build scripts"
+    );
+    assert_eq!(
+        hit_count.load(Ordering::SeqCst),
+        0,
+        "readiness must NEVER perform network I/O or unsolicited downloads"
+    );
+
+    let serialized = serde_json::to_string(&report).unwrap();
+    assert!(
+        !serialized.contains("TOP_SECRET_CRED_417"),
+        "secret URL credentials leaked in readiness report: {serialized}"
+    );
+    let raw_repo_path = fx.repo_root.display().to_string();
+    assert!(
+        !serialized.contains(&raw_repo_path),
+        "raw absolute host path '{raw_repo_path}' leaked in readiness report: {serialized}"
+    );
+    assert!(!report.ready);
+    assert_eq!(report.runners.status, PrerequisiteStatus::Denied);
+    assert_eq!(report.synchronization.remote_status, PrerequisiteStatus::Unknown);
+    assert!(report.synchronization.offline);
+    assert!(!report.synchronization.fetched);
+    assert!(!report.synchronization.up_to_date_confirmed);
+}
+
+#[test]
+fn readiness_distinguishes_unknown_missing_denied_unsupported_and_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    let empty_dir = tmp.path().join("uninitialized");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let uninit = inspect_workspace_readiness_with_env(
+        &empty_dir,
+        None,
+        &WorkspaceReadinessRequest::default(),
+        &ReadinessEnvironment {
+            sandbox_override: Some(full_sandbox_caps()),
+            resource_probe: healthy_resource_probe(),
+            ..ReadinessEnvironment::default()
+        },
+        "standalone",
+    );
+    assert!(!uninit.ready);
+    assert_eq!(uninit.workspace.status, PrerequisiteStatus::Missing);
+    assert_eq!(uninit.workspace.provisioning_state, "uninitialized");
+    assert_eq!(uninit.scoped_rights.status, PrerequisiteStatus::Unknown);
+    assert_eq!(uninit.dependencies.status, PrerequisiteStatus::Unknown);
+    assert_eq!(uninit.filesystem.status, PrerequisiteStatus::Unknown);
+
+    let partial_dir = tmp.path().join("partially-provisioned");
+    fs::create_dir_all(partial_dir.join(".ket")).unwrap();
+    fs::write(
+        partial_dir.join(".ket/config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schemaVersion": 1,
+            "version": 1,
+            "domain": "ket-test",
+            "policies": {},
+            "publicKeys": {},
+            "humanActors": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let partial = inspect_workspace_readiness_with_env(
+        &partial_dir,
+        None,
+        &WorkspaceReadinessRequest {
+            actor_id: Some("ghost".to_owned()),
+            ..WorkspaceReadinessRequest::default()
+        },
+        &ReadinessEnvironment {
+            sandbox_override: Some(full_sandbox_caps()),
+            resource_probe: healthy_resource_probe(),
+            ..ReadinessEnvironment::default()
+        },
+        "standalone",
+    );
+    assert!(!partial.ready);
+    assert_eq!(partial.workspace.status, PrerequisiteStatus::Missing);
+    assert_eq!(partial.workspace.provisioning_state, "partially_provisioned");
+    assert!(partial
+        .workspace
+        .missing_components
+        .iter()
+        .any(|c| c == ".ket/state.json" || c == ".ket/checkpoints/genesis.json"));
+    assert_eq!(partial.scoped_rights.status, PrerequisiteStatus::Missing);
+    assert_eq!(partial.scoped_rights.identity_state, "unregistered");
+
+    let unsupported_schema_dir = tmp.path().join("unsupported-schema");
+    fs::create_dir_all(unsupported_schema_dir.join(".ket")).unwrap();
+    fs::write(
+        unsupported_schema_dir.join(".ket/config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schemaVersion": 999,
+            "version": 1,
+            "domain": "ket-test",
+            "policies": {},
+            "publicKeys": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let unsup_schema = inspect_workspace_readiness_with_env(
+        &unsupported_schema_dir,
+        None,
+        &WorkspaceReadinessRequest::default(),
+        &ReadinessEnvironment {
+            sandbox_override: Some(unsupported_sandbox_caps()),
+            resource_probe: Arc::new(StubResourceProbe {
+                disk: ResourceProbeOutcome::Unknown("telemetry unavailable".to_owned()),
+                memory: ResourceProbeOutcome::Denied("cgroup access denied".to_owned()),
+            }),
+            ..ReadinessEnvironment::default()
+        },
+        "standalone",
+    );
+    assert!(!unsup_schema.ready);
+    assert_eq!(unsup_schema.workspace.status, PrerequisiteStatus::Unsupported);
+    assert_eq!(unsup_schema.runners.sandbox_status, PrerequisiteStatus::Unsupported);
+    assert_eq!(unsup_schema.resources.disk.status, PrerequisiteStatus::Unknown);
+    assert_eq!(unsup_schema.resources.memory.status, PrerequisiteStatus::Denied);
+
+    let fx = ReadinessFixture::create();
+    fs::write(fx.repo_root.join("Cargo.toml"), "[package]\nname=\"demo\"\nversion=\"0.1.0\"\n").unwrap();
+    let missing_tool = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &WorkspaceReadinessRequest {
+            actor_id: Some("alice".to_owned()),
+            resource_thresholds: Some(ResourceThresholds {
+                min_available_disk_bytes: 100 * 1024 * 1024 * 1024,
+                warn_available_disk_bytes: 200 * 1024 * 1024 * 1024,
+                min_available_memory_bytes: 1024,
+                warn_available_memory_bytes: 2048,
+            }),
+            ..WorkspaceReadinessRequest::default()
+        },
+        &ReadinessEnvironment {
+            sandbox_override: Some(denied_sandbox_caps()),
+            path_env_override: Some(OsString::from("")),
+            resource_probe: healthy_resource_probe(),
+            ..ReadinessEnvironment::default()
+        },
+        "standalone",
+    );
+    assert!(!missing_tool.ready);
+    assert_eq!(missing_tool.toolchains.status, PrerequisiteStatus::Missing);
+    assert_eq!(missing_tool.runners.sandbox_status, PrerequisiteStatus::Denied);
+    assert_eq!(missing_tool.resources.disk.status, PrerequisiteStatus::Missing);
+
+    let pending_tx = fx.repo_root.join(".ket/transaction.json");
+    fs::write(&pending_tx, b"{}").unwrap();
+    let stale_tx = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &WorkspaceReadinessRequest {
+            actor_id: Some("alice".to_owned()),
+            ..WorkspaceReadinessRequest::default()
+        },
+        &ReadinessEnvironment {
+            sandbox_override: Some(full_sandbox_caps()),
+            resource_probe: healthy_resource_probe(),
+            ..ReadinessEnvironment::default()
+        },
+        "standalone",
+    );
+    assert_eq!(stale_tx.workspace.status, PrerequisiteStatus::Stale);
+    assert_eq!(stale_tx.workspace.provisioning_state, "recovery_pending");
+    let _ = fs::remove_file(&pending_tx);
+}
+
+#[test]
+fn readiness_untrusted_stale_offline_and_partially_provisioned_parity_across_both_backends() {
+    let fx = ReadinessFixture::create();
+
+    let ws = fx.open_embedded();
+    fs::write(
+        fx.repo_root.join("package.json"),
+        "{\"name\":\"demo\",\"version\":\"2.0.0\"}\n",
+    )
+    .unwrap();
+
+    let cfg_path = fx.repo_root.join(".ket/config.json");
+    let mut cfg_val: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    cfg_val["tests"] = json!({
+        "runners": {
+            "cargo": ["cargo", "test"]
+        }
+    });
+    cfg_val["deps"] = json!({
+        "commands": {
+            "npm": ["npm", "ci"]
+        },
+        "autoUpdateOnCheck": false
+    });
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
+
+    let lens_dir = fx.tmp.path().join("stale-lens");
+    open_human_lens(
+        &ws.registry,
+        &ws.repo.graph,
+        &lens_dir,
+        &ws.repo.frontier_id(),
+    )
+    .unwrap();
+    fs::write(
+        lens_dir.join("package.json"),
+        "{\"name\":\"demo\",\"version\":\"2.0.0\"}\n",
+    )
+    .unwrap();
+    let manifest_path = lens_dir.join(".ket-lens/manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["baseFrontier"] = json!("F999");
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+
+    let req = WorkspaceReadinessRequest {
+        actor_id: Some("alice".to_owned()),
+        lens_dir: Some(lens_dir),
+        offline: true,
+        ..WorkspaceReadinessRequest::default()
+    };
+
+    let embedded_ws = fx.open_embedded();
+    let embedded = embedded_ws.workspace_readiness(&req);
+    assert!(!embedded.ready);
+    assert_eq!(embedded.runners.status, PrerequisiteStatus::Denied);
+    assert!(!embedded.runners.project_runners_trusted);
+    assert_eq!(embedded.dependencies.status, PrerequisiteStatus::Denied);
+    assert!(embedded.dependencies.source_only_available);
+    assert!(embedded.dependencies.offline);
+    assert_eq!(embedded.synchronization.lens_status, PrerequisiteStatus::Stale);
+    assert_eq!(embedded.synchronization.status, PrerequisiteStatus::Stale);
+
+    let (server, client, clock) = fx.start_service();
+    let signer = CallerSigner::human(fx.human_key.clone()).unwrap();
+    let service_rep = client
+        .workspace_readiness(&fx.store_id, &signer, &req, clock.as_ref())
+        .unwrap();
+
+    assert_eq!(service_rep.ready, embedded.ready);
+    assert_eq!(service_rep.status, embedded.status);
+    assert_eq!(service_rep.runners.status, embedded.runners.status);
+    assert_eq!(service_rep.dependencies.status, embedded.dependencies.status);
+    assert_eq!(
+        service_rep.dependencies.provisioning_state,
+        embedded.dependencies.provisioning_state
+    );
+    assert_eq!(
+        service_rep.synchronization.lens_status,
+        embedded.synchronization.lens_status
+    );
+    assert_eq!(
+        service_rep.synchronization.offline,
+        embedded.synchronization.offline
+    );
+
+    let observed_stale = embedded_ws.workspace_readiness_with_context(
+        &WorkspaceReadinessRequest {
+            actor_id: Some("alice".to_owned()),
+            ..WorkspaceReadinessRequest::default()
+        },
+        &ReadinessEnvironment {
+            sandbox_override: Some(full_sandbox_caps()),
+            trust_project_runners_override: Some(true),
+            resource_probe: healthy_resource_probe(),
+            ..ReadinessEnvironment::default()
+        },
+        None,
+        &[ObservedUpstreamFrontier {
+            remote: "origin".to_owned(),
+            frontier: "F42".to_owned(),
+            diverged: false,
+            seq: Some(1),
+        }],
+        Some(true),
+        "standalone",
+    );
+    assert!(observed_stale.synchronization.offline);
+
+    drop(server);
+}
+
+#[test]
+fn readiness_scoped_agent_cert_and_354_reusable_filesystem_probe_parity() {
+    let fx = ReadinessFixture::create();
+    let mut ws = fx.open_embedded();
+
+    let agent_key = ActorKeyPair::generate("agent-bot").unwrap();
+    let ca_key = ActorKeyPair::generate("ca-readiness").unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cert = sign_cert(
+        &ca_key,
+        ShortLivedCert {
+            cert_id: "cert-readiness-1".to_owned(),
+            actor_id: "agent-bot".to_owned(),
+            issuer_id: ca_key.actor_id.clone(),
+            not_before: now.saturating_sub(60),
+            not_after: now + 3600,
+            subject_public_key_b64: agent_key.public_key_b64.clone(),
+            allowed_nodes: vec!["src/*".to_owned()],
+            scope: Some(CertScope {
+                allowed_modules: vec!["src/*".to_owned()],
+                allowed_read_modules: vec!["src/*".to_owned()],
+                allowed_tracks: vec!["main".to_owned()],
+                can_land_lens: true,
+                ..CertScope::default()
+            }),
+            issuer_cert_id: None,
+            issuer_signature: None,
+        },
+    )
+    .unwrap();
+    ws.add_trusted_ca(&ca_key);
+    ws.policies.insert(
+        "agent-bot".to_owned(),
+        CapabilityPolicy {
+            allowed_nodes: vec!["src/*".to_owned()],
+            allowed_read_modules: vec!["src/*".to_owned()],
+            can_land_lens: true,
+            ..CapabilityPolicy::default()
+        },
+    );
+    ws.persist_all().unwrap();
+
+    let proj_dir = fx.tmp.path().join("projection-dest");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let recorder = Arc::new(RecordingCloneBackend::new(native_clone_backend()));
+    let provider = Arc::new(DefaultFilesystemReadinessProvider::with_backend(
+        recorder.clone(),
+    ));
+    let env = ReadinessEnvironment {
+        sandbox_override: Some(full_sandbox_caps()),
+        resource_probe: healthy_resource_probe(),
+        filesystem_provider: provider,
+        ..ReadinessEnvironment::default()
+    };
+
+    let non_mutating_req = WorkspaceReadinessRequest {
+        actor_id: Some("agent-bot".to_owned()),
+        cert: Some(cert.clone()),
+        filesystem: FilesystemReadinessInput {
+            cache_dir: None,
+            projection_dir: Some(proj_dir.clone()),
+            probe_explicitly: false,
+            policy: MaterializerPolicy::PreferCopyOnWrite,
+            probe_symlinks: false,
+        },
+        ..WorkspaceReadinessRequest::default()
+    };
+    let non_mut_rep = ws.workspace_readiness_with_context(
+        &non_mutating_req,
+        &env,
+        None,
+        &[],
+        None,
+        "standalone",
+    );
+    assert!(non_mut_rep.non_mutating);
+    assert!(!non_mut_rep.filesystem.probed);
+    assert_eq!(non_mut_rep.filesystem.status, PrerequisiteStatus::Unknown);
+    assert!(
+        recorder.records().is_empty(),
+        "default readiness must NOT invoke #353 disposable filesystem probe"
+    );
+    assert_eq!(non_mut_rep.scoped_rights.status, PrerequisiteStatus::Ready);
+    assert_eq!(non_mut_rep.scoped_rights.principal_kind, "agent");
+    assert_eq!(non_mut_rep.scoped_rights.read_modules, vec!["src/*"]);
+    assert!(!non_mut_rep.scoped_rights.can_manage_policy);
+
+    let explicit_probe_req = WorkspaceReadinessRequest {
+        actor_id: Some("agent-bot".to_owned()),
+        cert: Some(cert.clone()),
+        filesystem: FilesystemReadinessInput {
+            cache_dir: None,
+            projection_dir: Some(proj_dir.clone()),
+            probe_explicitly: true,
+            policy: MaterializerPolicy::PreferCopyOnWrite,
+            probe_symlinks: false,
+        },
+        ..WorkspaceReadinessRequest::default()
+    };
+    let probed_rep = ws.workspace_readiness_with_context(
+        &explicit_probe_req,
+        &env,
+        None,
+        &[],
+        None,
+        "standalone",
+    );
+    assert!(!probed_rep.non_mutating);
+    assert!(probed_rep.filesystem.probed);
+    assert!(probed_rep.filesystem.report.is_some());
+    assert_eq!(count_transient_files(&fx.repo_root), 0);
+    assert_eq!(count_transient_files(&proj_dir), 0);
+    let serialized_probed = serde_json::to_string(&probed_rep).unwrap();
+    assert!(
+        !serialized_probed.contains(&proj_dir.display().to_string()),
+        "explicit filesystem probe report must redact raw host paths"
+    );
+
+    let (server, client, clock) = fx.start_service_for("agent-bot");
+    let agent_signer = CallerSigner::agent(agent_key, cert).unwrap();
+    let svc_non_mut = client
+        .workspace_readiness(&fx.store_id, &agent_signer, &non_mutating_req, clock.as_ref())
+        .unwrap();
+    assert_eq!(svc_non_mut.scoped_rights.status, PrerequisiteStatus::Ready);
+    assert_eq!(svc_non_mut.scoped_rights.principal_kind, "agent");
+    assert_eq!(svc_non_mut.scoped_rights.read_modules, vec!["src/*"]);
+    assert!(!svc_non_mut.scoped_rights.can_manage_policy);
+
+    let svc_probed = client
+        .workspace_readiness(
+            &fx.store_id,
+            &agent_signer,
+            &explicit_probe_req,
+            clock.as_ref(),
+        )
+        .unwrap();
+    assert!(svc_probed.filesystem.probed);
+    assert_eq!(
+        svc_probed.filesystem.capability_status,
+        probed_rep.filesystem.capability_status
+    );
+    assert_eq!(count_transient_files(&proj_dir), 0);
+
+    drop(server);
+}

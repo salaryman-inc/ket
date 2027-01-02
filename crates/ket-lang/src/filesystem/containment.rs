@@ -990,3 +990,41 @@ pub(crate) fn sync_file(file: &File, path: &Path) -> Result<(), MaterializationE
             .map_err(|e| MaterializationError::from_io("sync_file", Some(path), &e))
     }
 }
+
+/// Non-mutating filesystem capacity snapshot for a mounted volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilesystemSpaceInfo {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub free_bytes: u64,
+    pub read_only_mount: bool,
+}
+
+/// Query filesystem capacity for `path` without writing or creating files.
+///
+/// Returns `Ok(None)` when the current platform does not expose safe unprivileged capacity
+/// telemetry through the workspace's dependencies.
+pub fn probe_filesystem_space(path: &Path) -> io::Result<Option<FilesystemSpaceInfo>> {
+    #[cfg(unix)]
+    {
+        let stat = nix::sys::statvfs::statvfs(path).map_err(io::Error::from)?;
+        let unit = (stat.fragment_size() as u64).max(1);
+        let total_bytes = (stat.blocks() as u64).saturating_mul(unit);
+        let available_bytes = (stat.blocks_available() as u64).saturating_mul(unit);
+        let free_bytes = (stat.blocks_free() as u64).saturating_mul(unit);
+        let read_only_mount = stat
+            .flags()
+            .contains(nix::sys::statvfs::FsFlags::ST_RDONLY);
+        Ok(Some(FilesystemSpaceInfo {
+            total_bytes,
+            available_bytes,
+            free_bytes,
+            read_only_mount,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::metadata(path)?;
+        Ok(None)
+    }
+}

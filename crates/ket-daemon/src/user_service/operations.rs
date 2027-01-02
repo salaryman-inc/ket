@@ -136,6 +136,8 @@ pub const OP_WORKSPACE_FILESYSTEM_PROBE: &str = "workspace.filesystem.probe";
 /// Safely materialize a single authorized workspace source file into an isolated destination
 /// directory using verified native cloning with private-copy fallback (`#353`).
 pub const OP_WORKSPACE_FILESYSTEM_MATERIALIZE: &str = "workspace.filesystem.materialize";
+/// Run bounded, non-mutating workspace readiness and environment preflight checks (`#417`).
+pub const OP_WORKSPACE_READINESS: &str = "workspace.readiness";
 
 /// Client-side cryptographic identity used strictly inside the caller process to sign
 /// per-request ML-DSA-87 proof-of-possession credentials. Private keys NEVER cross IPC.
@@ -376,6 +378,7 @@ pub fn classify_service_operation(
         | OP_WORKSPACE_STATUS
         | OP_WORKSPACE_DIAGNOSTICS
         | OP_WORKSPACE_FILESYSTEM_PROBE
+        | OP_WORKSPACE_READINESS
         | OP_WORKSPACE_DRY_CHECK
         | OP_LENS_INSPECT
         | OP_RANGE_DIFF
@@ -744,6 +747,7 @@ pub(crate) fn lookup_mcp_tool_kind(tool: &str) -> Option<McpToolKind> {
         | "ket_track_show"
         | "ket_metrics"
         | "ket_config"
+        | "ket_readiness"
         | "ket_check"
         | "ket_migration_status" => Some(McpToolKind::ReadOnly),
         "ket_proposal_inspect" => Some(McpToolKind::ReadPrepareCapable),
