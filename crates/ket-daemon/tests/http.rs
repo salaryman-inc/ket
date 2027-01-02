@@ -174,6 +174,12 @@ fn descriptor_lifetime_auth_and_origin_rejections() {
     assert_eq!(descriptor["schemaVersion"], 1);
     assert_eq!(descriptor["addr"], daemon.addr);
     assert_eq!(descriptor["token"], "rpc-token");
+    let pid = std::process::id();
+    assert!(DaemonClient::discover_spawned(dir.path(), pid.wrapping_add(1)).is_none());
+    assert_eq!(
+        DaemonClient::discover_spawned(dir.path(), pid).unwrap().addr(),
+        daemon.addr
+    );
     assert!(!format!("{daemon:?}").contains("rpc-token"));
     #[cfg(unix)]
     {

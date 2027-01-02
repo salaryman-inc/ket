@@ -251,6 +251,10 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
     let child = cmd.spawn().map_err(|e| format!("Spawn daemon: {e}"))?;
     #[cfg(not(windows))]
     let mut child = child;
+    #[cfg(windows)]
+    let child_pid = child.pid().map_err(|e| format!("Read daemon PID: {e}"))?;
+    #[cfg(not(windows))]
+    let child_pid = child.id();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         #[cfg(windows)]
@@ -262,7 +266,7 @@ fn background(src: &Path, root: &Path, options: Option<&Start>) -> Result<Daemon
                 WorkspaceError::service_unavailable("Daemon startup failed. See ket daemon logs"),
             ));
         }
-        if let Ok(Some(client)) = DaemonClient::discover_typed(root) {
+        if let Some(client) = DaemonClient::discover_spawned(root, child_pid) {
             if client.ping_typed().is_ok() {
                 #[cfg(not(windows))]
                 std::thread::spawn(move || {
