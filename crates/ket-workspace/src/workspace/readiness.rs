@@ -48,7 +48,7 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, Metadata, TryLockError};
+use std::fs::{self, Metadata, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1175,7 +1175,7 @@ fn check_regular_file_exists_nofollow(path: &Path) -> Result<bool, BoundedReadEr
 
 #[cfg(target_os = "linux")]
 fn read_bounded_proc_file(path: &Path, max_bytes: u64) -> std::io::Result<String> {
-    let file = File::open(path)?;
+    let file = fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
