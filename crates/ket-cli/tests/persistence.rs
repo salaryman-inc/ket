@@ -1,4 +1,4 @@
-use ket_daemon::{
+use ket_workspace::{
     init_ket_workspace_in, open_human_lens, write_atomic, KetWorkspaceServer, McpProfile,
 };
 use serde_json::json;
@@ -132,7 +132,9 @@ fn persistence_concurrent_cli_lands_and_stale_daemon_preserve_every_edit() {
     let verified = Arc::new(AtomicBool::new(false));
     let lock_checked = verified.clone();
     daemon.set_custom_verifier(Some(Arc::new(move |graph, witnesses| {
-        assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        lock.try_lock()
+            .expect("verification must run outside exclusive .ket/lock");
+        lock.unlock().unwrap();
         lock_checked.store(true, Ordering::SeqCst);
         ket_lang::create_default_language_registry()
             .verify_polyglot_graph(graph, witnesses)
@@ -329,8 +331,8 @@ fn persistence_simultaneous_stdio_daemons_refresh_without_a_log_advance() {
     let lock = lock_handle(dir.path());
     acquire_lock_eventually(&lock);
     for ((_, input, _), slug) in children.iter_mut().zip(["one", "two"]) {
-        let nonce = ket_daemon::generate_action_nonce().unwrap();
-        let sig = ket_daemon::sign_rpc_action(
+        let nonce = ket_workspace::generate_action_nonce().unwrap();
+        let sig = ket_workspace::sign_rpc_action(
             "ket_proposal_create",
             &ws_id,
             &frontier,

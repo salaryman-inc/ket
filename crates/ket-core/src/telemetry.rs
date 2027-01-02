@@ -1171,15 +1171,31 @@ where
     }
 }
 
-static STARTUP_PROFILE_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static STARTUP_PROFILE_STDERR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static STARTUP_PROFILE_FILE: std::sync::OnceLock<Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
 static STARTUP_PROFILE_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// Returns `true` when `KET_PROFILE_STARTUP` is enabled in the process environment.
-pub fn startup_profile_enabled() -> bool {
-    *STARTUP_PROFILE_ENABLED.get_or_init(|| {
+fn startup_profile_stderr_enabled() -> bool {
+    *STARTUP_PROFILE_STDERR.get_or_init(|| {
         std::env::var_os("KET_PROFILE_STARTUP")
             .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
     })
+}
+
+fn startup_profile_file() -> Option<&'static std::path::Path> {
+    STARTUP_PROFILE_FILE
+        .get_or_init(|| {
+            std::env::var_os("KET_PROFILE_STARTUP_FILE")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .as_deref()
+}
+
+/// Returns `true` when `KET_PROFILE_STARTUP` or `KET_PROFILE_STARTUP_FILE` is active.
+pub fn startup_profile_enabled() -> bool {
+    startup_profile_stderr_enabled() || startup_profile_file().is_some()
 }
 
 /// Anchor the monotonic epoch used for `KET_PROFILE_STARTUP` phase timestamps.
@@ -1189,7 +1205,7 @@ pub fn startup_profile_mark_epoch() {
     }
 }
 
-/// Emit a structured JSON phase record to `stderr` when `KET_PROFILE_STARTUP` is active.
+/// Emit a structured JSON phase record when startup profiling is active.
 pub fn startup_profile_span(phase: &str, start: Instant, detail: &str) {
     if !startup_profile_enabled() {
         return;
@@ -1200,11 +1216,57 @@ pub fn startup_profile_span(phase: &str, start: Instant, detail: &str) {
     let end_ms = end.saturating_duration_since(epoch).as_secs_f64() * 1000.0;
     let dur_ms = end.saturating_duration_since(start).as_secs_f64() * 1000.0;
     let record = json!({
+        "pid": std::process::id(),
         "phase": phase,
         "start_ms": (start_ms * 100.0).round() / 100.0,
         "end_ms": (end_ms * 100.0).round() / 100.0,
         "dur_ms": (dur_ms * 100.0).round() / 100.0,
         "detail": detail,
     });
-    eprintln!("KET_PROFILE {record}");
+    if startup_profile_stderr_enabled() {
+        eprintln!("KET_PROFILE {record}");
+    }
+    if let Some(path) = startup_profile_file() {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let mut line = record.to_string();
+            line.push('\n');
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}
+
+/// RAII guard emitting a startup profile phase span on drop when profiling is enabled.
+#[derive(Debug)]
+pub struct StartupProfileSpan {
+    phase: &'static str,
+    start: Instant,
+    detail: String,
+}
+
+impl Drop for StartupProfileSpan {
+    fn drop(&mut self) {
+        startup_profile_span(self.phase, self.start, &self.detail);
+    }
+}
+
+/// Create a zero-overhead RAII startup profile span guard; `detail` is only evaluated when enabled.
+pub fn startup_profile_guard(
+    phase: &'static str,
+    detail: impl FnOnce() -> String,
+) -> Option<StartupProfileSpan> {
+    if !startup_profile_enabled() {
+        return None;
+    }
+    let start = Instant::now();
+    let _ = STARTUP_PROFILE_EPOCH.get_or_init(|| start);
+    Some(StartupProfileSpan {
+        phase,
+        start,
+        detail: detail(),
+    })
 }

@@ -26,6 +26,10 @@ workspace = true
 [target."cfg(unix)".dependencies]
 nix = { version = "0.32", default-features = false, features = ["signal", "fs"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+
 [target."cfg(windows)".dependencies]
 junction = "1"
+reflink-copy = "0.1.35"
 win-custody = "0.1.7"

@@ -641,7 +641,7 @@ fn outbound_runner_checks_then_publishes_signed_push_and_verifies_offline() {
 #[test]
 fn detached_proposal_proof_is_the_last_gate_on_reopen() {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use ket_daemon::{KetWorkspaceServer, McpProfile};
+    use ket_workspace::{KetWorkspaceServer, McpProfile};
     use serde_json::json;
     if !ket_lang::sandbox::probe_sandbox_capabilities().full_isolation() {
         return;

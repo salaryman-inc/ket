@@ -3,9 +3,9 @@
 
 use ket_core::GraphOp;
 use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy};
-use ket_daemon::remote::{self, RemoteAuth};
-use ket_daemon::workspace::ActorRole;
-use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
+use ket_workspace::remote::{self, RemoteAuth};
+use ket_workspace::workspace::ActorRole;
+use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 use ket_server::{KetServerConfig, KetServerHandle};
 use serde_json::{json, Value};
 use std::fs;

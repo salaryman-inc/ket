@@ -665,6 +665,13 @@ fn revision_identity_approvals_excision_and_exactly_once_integration_match_refer
             nonce: "nonce-1".into(),
             timestamp: 100,
             signature: "sig".into(),
+            approval_version: None,
+            revision: Some(2),
+            genesis_merkle_root_sha512: None,
+            selection_digest_sha512: None,
+            approver_cert_digest_sha256: None,
+            approver_public_key_sha512: None,
+            integration_context_digest_sha512: None,
         };
         mgr.record_proposal_approval("prop_b", approval.clone())
             .unwrap();

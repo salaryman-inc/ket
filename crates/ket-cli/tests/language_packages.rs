@@ -1,6 +1,6 @@
 //! Exercise native packages with a fresh test publisher. No production credentials or trust.
 use ket_crypto::ActorKeyPair;
-use ket_daemon::plugins::{Artifact, Contract, Package, Release};
+use ket_workspace::plugins::{Artifact, Contract, Package, Release};
 use ket_lang::official::LANGUAGES;
 use std::{
     env, fs,

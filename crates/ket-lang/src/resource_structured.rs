@@ -759,6 +759,157 @@ impl ResourceAdapter for StructuredDataResourceAdapter {
     fn verify(&self, graph: &SemanticGraph) -> Vec<WitnessResult> {
         verify_structured_contracts(graph)
     }
+
+    fn context_relationships(
+        &self,
+        graph: &SemanticGraph,
+        view: &ket_core::AssetNodeView<'_>,
+        max_candidates: usize,
+    ) -> Vec<ket_core::ResourceRelationCandidate> {
+        const MAX_INLINE_INSPECT_BYTES: usize = 256 * 1024;
+        let mut out = Vec::new();
+        if max_candidates == 0 {
+            return out;
+        }
+        let meta = view.meta;
+        let file_path = meta
+            .effective_file_path()
+            .unwrap_or_else(|| meta.name.clone());
+        let is_schema_file = file_path.to_ascii_lowercase().ends_with(".schema.json");
+        let is_json = StructuredFormat::detect(&file_path, "") == Some(StructuredFormat::Json);
+
+        if view.include_outgoing {
+            if view.access == ket_core::AssetAccessLevel::ContractStub {
+                for ref_id in ket_core::extract_contract_refs(&meta.contract, meta.is_span_indexed())
+                {
+                    if out.len() >= max_candidates {
+                        break;
+                    }
+                    if ref_id != meta.id {
+                        out.push(ket_core::ResourceRelationCandidate::Node {
+                            node_id: ref_id,
+                            direction: ket_core::ResourceRelationDirection::Outgoing,
+                            relation: ket_core::ResourceRelationKind::ResourceLink,
+                            edge_kind: "uses_type".to_string(),
+                            via_resource: None,
+                        });
+                    }
+                }
+            } else if view.access == ket_core::AssetAccessLevel::Full {
+                if view.depth == 0 && is_json && !is_schema_file && out.len() < max_candidates {
+                    let mut emitted_schema_ref = false;
+                    if let Some(body) = view
+                        .inline_body
+                        .filter(|b| b.len() <= MAX_INLINE_INSPECT_BYTES)
+                    {
+                        if body.contains("$schema") || body.contains("\\u0024schema") {
+                            if let Ok(probe) = serde_json::from_str::<SchemaRefProbe>(body) {
+                                if let Some(schema_ref) = probe.schema.as_deref() {
+                                    if let Some(resolved) =
+                                        resolve_relative_resource_path(&file_path, schema_ref)
+                                    {
+                                        if resolved != file_path {
+                                            out.push(ket_core::ResourceRelationCandidate::FilePath {
+                                                resolved_path: resolved,
+                                                direction:
+                                                    ket_core::ResourceRelationDirection::Outgoing,
+                                                relation:
+                                                    ket_core::ResourceRelationKind::SchemaReference,
+                                                edge_kind: "uses_resource".to_string(),
+                                                via_resource: None,
+                                            });
+                                            emitted_schema_ref = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !emitted_schema_ref && out.len() < max_candidates {
+                        if let Some(stem) = file_path.strip_suffix(".json") {
+                            out.push(ket_core::ResourceRelationCandidate::FilePath {
+                                resolved_path: format!("{stem}.schema.json"),
+                                direction: ket_core::ResourceRelationDirection::Outgoing,
+                                relation: ket_core::ResourceRelationKind::SchemaReference,
+                                edge_kind: "uses_resource".to_string(),
+                                via_resource: None,
+                            });
+                        }
+                    }
+                }
+
+                for edge in &meta.edges {
+                    if out.len() >= max_candidates {
+                        break;
+                    }
+                    if edge.kind == EdgeKind::OrderedAfter || edge.to == meta.id {
+                        continue;
+                    }
+                    let (relation, edge_kind) = match edge.kind {
+                        EdgeKind::Implements => (
+                            ket_core::ResourceRelationKind::ResourceLink,
+                            "implements",
+                        ),
+                        EdgeKind::UsesResource => (
+                            ket_core::ResourceRelationKind::ResourceLink,
+                            "uses_resource",
+                        ),
+                        EdgeKind::DerivedFrom => {
+                            (ket_core::ResourceRelationKind::DerivedFrom, "derived_from")
+                        }
+                        EdgeKind::References => (
+                            ket_core::ResourceRelationKind::SymbolReference,
+                            "references",
+                        ),
+                        _ => (ket_core::ResourceRelationKind::ResourceLink, "references"),
+                    };
+                    out.push(ket_core::ResourceRelationCandidate::Node {
+                        node_id: edge.to.to_string(),
+                        direction: ket_core::ResourceRelationDirection::Outgoing,
+                        relation,
+                        edge_kind: edge_kind.to_string(),
+                        via_resource: None,
+                    });
+                }
+
+                if meta.kind == NodeKind::ResourceEntry && out.len() < max_candidates {
+                    let doc_id = structured_doc_id(&file_path);
+                    if doc_id != meta.id {
+                        out.push(ket_core::ResourceRelationCandidate::Node {
+                            node_id: doc_id,
+                            direction: ket_core::ResourceRelationDirection::Outgoing,
+                            relation: ket_core::ResourceRelationKind::ResourceLink,
+                            edge_kind: "uses_resource".to_string(),
+                            via_resource: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        if view.include_incoming && out.len() < max_candidates {
+            let remaining = max_candidates - out.len();
+            let default_rel = if is_schema_file {
+                ket_core::ResourceRelationKind::SchemaConsumer
+            } else {
+                ket_core::ResourceRelationKind::Consumer
+            };
+            for caller_id in graph.incoming_referrers(&meta.id).into_iter().take(remaining) {
+                if caller_id == meta.id {
+                    continue;
+                }
+                out.push(ket_core::ResourceRelationCandidate::Node {
+                    node_id: caller_id,
+                    direction: ket_core::ResourceRelationDirection::Incoming,
+                    relation: default_rel,
+                    edge_kind: "references".to_string(),
+                    via_resource: None,
+                });
+            }
+        }
+
+        out
+    }
 }
 
 fn format_structured_diff_summary(
@@ -2538,6 +2689,12 @@ type WantedCandidate<'a> = (
     Option<(Option<Value>, Option<String>)>,
 );
 
+pub(crate) fn probe_schema_ref_for_streaming(text: &str) -> Option<String> {
+    serde_json::from_str::<SchemaRefProbe>(text)
+        .ok()
+        .and_then(|p| p.schema)
+}
+
 fn collect_contract_structured_documents(graph: &SemanticGraph) -> Vec<StructuredDocSnapshot> {
     let mut entry_groups: HashMap<&str, Vec<&SemanticNode>> = HashMap::new();
     let mut candidates: BTreeMap<&str, (&SemanticNode, StructuredFormat, bool)> = BTreeMap::new();
@@ -3090,7 +3247,7 @@ fn normalize_static_value_type(raw: &str) -> &'static str {
     }
 }
 
-fn locale_group_dir(file_path: &str) -> Option<String> {
+pub(crate) fn locale_group_dir(file_path: &str) -> Option<String> {
     let p = Path::new(file_path);
     let parent = p.parent()?.to_str()?;
     if parent.is_empty() {

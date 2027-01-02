@@ -515,6 +515,76 @@ pub fn open_source_nofollow(path: &Path) -> Result<File, MaterializationError> {
     Ok(file)
 }
 
+fn open_regular_file_internal(
+    path: &Path,
+    write: bool,
+) -> Result<(File, Metadata), MaterializationError> {
+    let pre_meta = fs::symlink_metadata(path)
+        .map_err(|e| MaterializationError::from_io("open_regular_file", Some(path), &e))?;
+    if is_meta_link_or_reparse(&pre_meta) {
+        return Err(MaterializationError::new(
+            MaterializationErrorKind::ContainmentViolation,
+            "open_regular_file",
+            "refusing symlink or reparse point",
+        )
+        .with_path(path));
+    }
+    if !pre_meta.is_file() {
+        return Err(MaterializationError::new(
+            MaterializationErrorKind::ContainmentViolation,
+            "open_regular_file",
+            "refusing non-regular file (FIFO, socket, device, or directory)",
+        )
+        .with_path(path));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(
+            (nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits(),
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| MaterializationError::from_io("open_regular_file", Some(path), &e))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| MaterializationError::from_io("stat_regular_file", Some(path), &e))?;
+    if is_meta_link_or_reparse(&fd_meta) || !fd_meta.file_type().is_file() {
+        return Err(MaterializationError::new(
+            MaterializationErrorKind::ContainmentViolation,
+            "open_regular_file",
+            "opened descriptor is not a regular file",
+        )
+        .with_path(path));
+    }
+    Ok((file, fd_meta))
+}
+
+/// Open an existing regular file strictly read-only without following symlinks/reparse points and
+/// without blocking on FIFOs or special device files.
+pub fn open_regular_file_nonblocking_nofollow(
+    path: &Path,
+) -> Result<(File, Metadata), MaterializationError> {
+    open_regular_file_internal(path, false)
+}
+
+/// Open an existing regular file read-write without creating it, without following
+/// symlinks/reparse points, and without blocking on FIFOs or special device files.
+pub fn open_regular_file_rw_nonblocking_nofollow(
+    path: &Path,
+) -> Result<(File, Metadata), MaterializationError> {
+    open_regular_file_internal(path, true)
+}
+
 /// Returns `true` if `a` and `b` refer to the same underlying file (same device + inode on Unix,
 /// or same canonical path on Windows).
 pub fn is_same_file(a: &Path, b: &Path) -> bool {
@@ -988,5 +1058,53 @@ pub(crate) fn sync_file(file: &File, path: &Path) -> Result<(), MaterializationE
     {
         file.sync_all()
             .map_err(|e| MaterializationError::from_io("sync_file", Some(path), &e))
+    }
+}
+
+/// Non-mutating filesystem capacity snapshot for a mounted volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilesystemSpaceInfo {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub free_bytes: u64,
+    pub read_only_mount: bool,
+}
+
+#[cfg(unix)]
+fn block_bytes(count: impl Into<u64>, unit: u64) -> u64 {
+    count.into().saturating_mul(unit)
+}
+
+#[cfg(unix)]
+fn stat_unit_bytes(raw: impl Into<u64>) -> u64 {
+    raw.into().max(1)
+}
+
+/// Query filesystem capacity for `path` without writing or creating files.
+///
+/// Returns `Ok(None)` when the current platform does not expose safe unprivileged capacity
+/// telemetry through the workspace's dependencies.
+pub fn probe_filesystem_space(path: &Path) -> io::Result<Option<FilesystemSpaceInfo>> {
+    #[cfg(unix)]
+    {
+        let stat = nix::sys::statvfs::statvfs(path).map_err(io::Error::from)?;
+        let unit = stat_unit_bytes(stat.fragment_size());
+        let total_bytes = block_bytes(stat.blocks(), unit);
+        let available_bytes = block_bytes(stat.blocks_available(), unit);
+        let free_bytes = block_bytes(stat.blocks_free(), unit);
+        let read_only_mount = stat
+            .flags()
+            .contains(nix::sys::statvfs::FsFlags::ST_RDONLY);
+        Ok(Some(FilesystemSpaceInfo {
+            total_bytes,
+            available_bytes,
+            free_bytes,
+            read_only_mount,
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::metadata(path)?;
+        Ok(None)
     }
 }

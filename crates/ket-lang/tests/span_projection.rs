@@ -9,6 +9,7 @@ use ket_lang::{
     LanguageAdapter, LanguageBindRequest, PythonLanguageAdapter, RustLanguageAdapter,
     SvelteLanguageAdapter, TypeScriptLanguageAdapter,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 fn make_patch(
@@ -2147,4 +2148,170 @@ fn ts_and_rust_incremental_legacy_fallback_and_repeated_projection_invariants() 
         offset_pos < seed_pos,
         "TDZ-dependent const must fall back to topological ordering before consumer:\n{tdz_code}"
     );
+}
+
+#[test]
+fn colliding_derived_module_names_preserve_distinct_paths_across_language_adapters() {
+    let rs_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(rs_dir.path().join("src")).unwrap();
+    fs::write(
+        rs_dir.path().join("src/foo.rs"),
+        "pub fn shared() -> i32 { 1 }\npub fn from_src() -> i32 { 10 }\n",
+    )
+    .unwrap();
+    fs::write(
+        rs_dir.path().join("foo.rs"),
+        "pub fn shared() -> i32 { 2 }\npub fn from_root() -> i32 { 20 }\n",
+    )
+    .unwrap();
+    fs::write(
+        rs_dir.path().join("src/a-b.rs"),
+        "pub fn dashed() -> i32 { 3 }\n",
+    )
+    .unwrap();
+    fs::write(
+        rs_dir.path().join("src/a_b.rs"),
+        "pub fn underscored() -> i32 { 4 }\n",
+    )
+    .unwrap();
+
+    let rs = RustLanguageAdapter;
+    let rs_graph = rs.ingest(rs_dir.path()).unwrap().graph;
+    let rs_projected = rs.project(&rs_graph).unwrap();
+    let rs_by_path: BTreeMap<String, String> = rs_projected
+        .iter()
+        .map(|m| (m.file_path.clone().unwrap(), m.code.clone()))
+        .collect();
+    assert_eq!(rs_by_path.len(), 4, "{rs_by_path:?}");
+    assert!(rs_by_path["src/foo.rs"].contains("from_src") && !rs_by_path["src/foo.rs"].contains("from_root"));
+    assert!(rs_by_path["foo.rs"].contains("from_root") && !rs_by_path["foo.rs"].contains("from_src"));
+    assert!(rs_by_path["src/a-b.rs"].contains("dashed") && !rs_by_path["src/a-b.rs"].contains("underscored"));
+    assert!(rs_by_path["src/a_b.rs"].contains("underscored") && !rs_by_path["src/a_b.rs"].contains("dashed"));
+    assert!(rs.verify(&rs_graph, &[]).unwrap().ok);
+
+    let root_shared_id = rs_graph
+        .nodes
+        .values()
+        .find(|n| n.file_path.as_deref() == Some("foo.rs") && n.name == "shared")
+        .unwrap()
+        .id
+        .clone();
+    let bound_root = rs
+        .bind_edit_for_path(
+            &rs_graph,
+            &LanguageBindRequest {
+                module: "foo".to_string(),
+                code: "pub fn shared() -> i32 { 99 }\npub fn from_root() -> i32 { 20 }\n".to_string(),
+                target_node_id: None,
+                behavior_tags: vec![],
+            },
+            Some("foo.rs"),
+        )
+        .unwrap();
+    assert!(
+        bound_root.ops.iter().any(|op| op.target_node_id() == root_shared_id),
+        "bind_edit_for_path must target foo.rs's shared node ({root_shared_id}): {:?}",
+        bound_root.ops
+    );
+
+    let ts_dir = tempfile::tempdir().unwrap();
+    fs::write(ts_dir.path().join("foo.ts"), "export function fromPlainTs(): number { return 1; }\n").unwrap();
+    fs::write(ts_dir.path().join("foo.tsx"), "export function fromTsx(): number { return 2; }\n").unwrap();
+    fs::write(ts_dir.path().join("a.b.ts"), "export function fromDot(): number { return 3; }\n").unwrap();
+    fs::write(ts_dir.path().join("a_b.ts"), "export function fromUnder(): number { return 4; }\n").unwrap();
+
+    let ts = TypeScriptLanguageAdapter;
+    let ts_graph = ts.ingest(ts_dir.path()).unwrap().graph;
+    let ts_by_path: BTreeMap<String, String> = ts
+        .project(&ts_graph)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.file_path.unwrap(), m.code))
+        .collect();
+    assert_eq!(ts_by_path.len(), 4, "{ts_by_path:?}");
+    assert!(ts_by_path["foo.ts"].contains("fromPlainTs") && !ts_by_path["foo.ts"].contains("fromTsx"));
+    assert!(ts_by_path["foo.tsx"].contains("fromTsx") && !ts_by_path["foo.tsx"].contains("fromPlainTs"));
+    assert!(ts_by_path["a.b.ts"].contains("fromDot") && !ts_by_path["a.b.ts"].contains("fromUnder"));
+    assert!(ts_by_path["a_b.ts"].contains("fromUnder") && !ts_by_path["a_b.ts"].contains("fromDot"));
+    let ts_stubs = ket_lang::project_contract_stub_modules(&ts_graph, "a_b", "ts").unwrap();
+    let ts_stub_paths: BTreeSet<String> = ts_stubs.into_iter().filter_map(|m| m.file_path).collect();
+    assert_eq!(
+        ts_stub_paths,
+        BTreeSet::from(["a.b.d.ts".to_string(), "a_b.d.ts".to_string()])
+    );
+
+    let py_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(py_dir.path().join("a")).unwrap();
+    fs::write(py_dir.path().join("a/b.py"), "def from_nested():\n    return 1\n").unwrap();
+    fs::write(py_dir.path().join("a__b.py"), "def from_flat():\n    return 2\n").unwrap();
+
+    let py = PythonLanguageAdapter;
+    let py_graph = py.ingest(py_dir.path()).unwrap().graph;
+    let py_by_path: BTreeMap<String, String> = py
+        .project(&py_graph)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.file_path.unwrap(), m.code))
+        .collect();
+    assert_eq!(py_by_path.len(), 2, "{py_by_path:?}");
+    assert!(py_by_path["a/b.py"].contains("from_nested") && !py_by_path["a/b.py"].contains("from_flat"));
+    assert!(py_by_path["a__b.py"].contains("from_flat") && !py_by_path["a__b.py"].contains("from_nested"));
+
+    let sv_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(sv_dir.path().join("a")).unwrap();
+    fs::write(
+        sv_dir.path().join("a/b.svelte"),
+        "<script lang=\"ts\">\nexport function nestedFn() { return 1; }\n</script>\n<p>nested</p>\n",
+    )
+    .unwrap();
+    fs::write(
+        sv_dir.path().join("a__b.svelte"),
+        "<script lang=\"ts\">\nexport function flatFn() { return 2; }\n</script>\n<p>flat</p>\n",
+    )
+    .unwrap();
+
+    let sv = SvelteLanguageAdapter;
+    let sv_graph = sv.ingest(sv_dir.path()).unwrap().graph;
+    let sv_by_path: BTreeMap<String, String> = sv
+        .project(&sv_graph)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.file_path.unwrap(), m.code))
+        .collect();
+    assert_eq!(sv_by_path.len(), 2, "{sv_by_path:?}");
+    assert!(sv_by_path["a/b.svelte"].contains("nestedFn") && !sv_by_path["a/b.svelte"].contains("flatFn"));
+    assert!(sv_by_path["a__b.svelte"].contains("flatFn") && !sv_by_path["a__b.svelte"].contains("nestedFn"));
+
+    let blood = ket_lang::BloodLanguageAdapter;
+    let blood_dir_a = tempfile::tempdir().unwrap();
+    fs::create_dir_all(blood_dir_a.path().join("src")).unwrap();
+    fs::write(
+        blood_dir_a.path().join("src/demo.blood"),
+        "namespace demo_a\nfn first() -> u64 { 1 }\n",
+    )
+    .unwrap();
+    let blood_dir_b = tempfile::tempdir().unwrap();
+    fs::write(
+        blood_dir_b.path().join("demo.blood"),
+        "namespace demo_b\nfn second() -> u64 { 2 }\n",
+    )
+    .unwrap();
+    let mut blood_graph = blood.ingest(blood_dir_a.path()).unwrap().graph;
+    for node in blood.ingest(blood_dir_b.path()).unwrap().graph.nodes.values() {
+        let mut node = node.clone();
+        node.id = format!("{}_b", node.id);
+        if let Some(ref dir_id) = node.directive {
+            node.directive = Some(ket_core::SharedStr::from(format!("{dir_id}_b")));
+        }
+        blood_graph.upsert_node(node);
+    }
+    let blood_by_path: BTreeMap<String, String> = blood
+        .project(&blood_graph)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.file_path.unwrap(), m.code))
+        .collect();
+    assert_eq!(blood_by_path.len(), 2, "{blood_by_path:?}");
+    assert!(blood_by_path["src/demo.blood"].contains("first") && !blood_by_path["src/demo.blood"].contains("second"));
+    assert!(blood_by_path["demo.blood"].contains("second") && !blood_by_path["demo.blood"].contains("first"));
 }

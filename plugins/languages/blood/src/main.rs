@@ -125,8 +125,9 @@ impl Adapter for Blood {
         &self,
         g: &SemanticGraph,
         input: &LanguageBindRequest,
+        file_path: Option<&str>,
     ) -> Result<LanguageBindResult, String> {
-        bind::edit(g, input)
+        bind::edit(g, input, file_path)
     }
     fn project_modules(
         &self,
@@ -135,34 +136,33 @@ impl Adapter for Blood {
     ) -> Result<Vec<ProjectedModule>, String> {
         let mut out = vec![];
         for module in modules {
-            let mut nodes = g
+            let nodes = g
                 .get_nodes_by_module(module)
                 .into_iter()
                 .filter(|n| n.language == "blood")
                 .collect::<Vec<_>>();
-            nodes.sort_by_key(|n| (moved(n), n.order_rank, &n.id));
-            let Some(first) = nodes.first() else { continue };
-            let path = first
-                .file_path
-                .as_deref()
-                .map_or_else(|| format!("{}.blood", module.replace("__", "/")), str::to_owned);
-            let mut code = String::new();
-            for n in nodes {
-                if n.file_path.as_deref().is_some_and(|p| p != path) {
-                    return Err(format!("Conflicting Blood paths for {module}"));
-                }
-                if moved(n) && !code.ends_with('\n') {
-                    code.push('\n');
-                }
-                code.push_str(&render(g, n)?);
+            if nodes.is_empty() {
+                continue;
             }
-            out.push(ProjectedModule {
-                module_name: module.clone(),
-                file_name: path.clone(),
-                file_path: Some(path),
-                generated_imports: vec![],
-                code,
-            });
+            for (path, mut file_nodes) in ket_lang::group_module_nodes_by_path(&nodes, || {
+                format!("{}.blood", module.replace("__", "/"))
+            }) {
+                file_nodes.sort_by_key(|n| (moved(n), n.order_rank, &n.id));
+                let mut code = String::new();
+                for n in file_nodes {
+                    if moved(n) && !code.ends_with('\n') {
+                        code.push('\n');
+                    }
+                    code.push_str(&render(g, n)?);
+                }
+                out.push(ProjectedModule {
+                    module_name: module.clone(),
+                    file_name: path.clone(),
+                    file_path: Some(path),
+                    generated_imports: vec![],
+                    code,
+                });
+            }
         }
         Ok(out)
     }

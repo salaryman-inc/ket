@@ -677,7 +677,14 @@ pub(crate) fn run_ts_witnesses_for_files(
         let rel_path = format!("./{rel}");
         let mut names = Vec::new();
         for node in graph.get_nodes_by_module(module_name) {
+            let path_matches = node.file_path.as_deref().is_none_or(|fp| {
+                fp == rel.as_str()
+                    || (lang == "svelte" && format!("{fp}.ts") == *rel)
+                    || (node.is_body_only()
+                        && crate::contract_stub_file_path(lang, fp) == *rel)
+            });
             if node.language == lang
+                && path_matches
                 && node.exported
                 && !node.is_default_export
                 && matches!(

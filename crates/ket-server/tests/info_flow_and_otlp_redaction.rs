@@ -12,8 +12,8 @@ use ket_crypto::{
     sign_cert, ActorEncryptionKeyPair, CapabilityPolicy, CertScope, OrgCapabilityPolicy,
     ShortLivedCert,
 };
-use ket_daemon::remote::{self, RemoteAuth};
-use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
+use ket_workspace::remote::{self, RemoteAuth};
+use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 use ket_server::{export_otlp_traces_http, KetServerConfig, KetServerHandle};
 use serde_json::json;
 use std::collections::BTreeMap;

@@ -88,6 +88,122 @@ private def parseExcisePatch (row : String) : Option SignedPatch :=
     some (mkPatch pid actor parS supS readS writeS edgeS assumeS)
   | _ => none
 
+private def parseLandingMode (s : String) : LandingMode :=
+  if s == "atomic_all" then .atomicAll else .other s
+
+private def parseOrderSemantics (s : String) : OrderSemanticsMode :=
+  if s == "serialization_only_non_causal" then .serializationOnlyNonCausal else .other s
+
+private def parsePersistentGrouping (s : String) : PersistentGroupingMode :=
+  if s == "none" then .none else .other s
+
+private def parseSubsetApplication (s : String) : SubsetApplicationMode :=
+  if s == "requires_explicit_authorization" then .requiresExplicitAuthorization else .other s
+
+private def parseCosignatures (spec : String) : List ChangeSetCosignature :=
+  (splitSemi spec).filterMap (fun row =>
+    match row.splitOn "," with
+    | [cid, cpk, protoS, csId, mRoot, mcS, repo, bf, sigOk] =>
+      some {
+        cosignerId := cid
+        cosignerPublicKey := cpk
+        protocolVersion := protoS.toNat?.getD 0
+        changeSetId := csId
+        membersRoot := mRoot
+        memberCount := mcS.toNat?.getD 0
+        repositoryWorkspaceId := repo
+        baseFrontier := bf
+        signatureValid := sigOk == "true"
+      }
+    | _ => none)
+
+private def parseCsMember (row : String) : Option SignedPatch :=
+  match row.splitOn ":" with
+  | [pid, actor, parsS, coSignedS] =>
+    some {
+      id := pid
+      principal := { actorId := actor, actorType := .agent, delegatedBy := "op" }
+      parents := splitCsv parsS
+      supersedes := []
+      readDeps := []
+      mutates := []
+      removedWitnesses := []
+      coSigned := coSignedS == "true"
+    }
+  | _ => none
+
+private def parseRetainedMember (row : String) : Option RetainedMemberEntry :=
+  match row.splitOn ":" with
+  | [idxS, pid, actor, proofOk] =>
+    some {
+      index := idxS.toNat?.getD 0
+      patch := {
+        id := pid
+        principal := { actorId := actor, actorType := .agent, delegatedBy := "op" }
+        parents := []
+        supersedes := []
+        readDeps := []
+        mutates := []
+        removedWitnesses := []
+        coSigned := false
+      }
+      proofValid := proofOk == "true"
+    }
+  | _ => none
+
+private def parseFormatActivationOpt (s : String) : Option FormatActivationRecord :=
+  if s == "" || s == "_" then none
+  else
+    match s.splitOn "," with
+    | [minVerS, actIdxS] =>
+      some {
+        protocolVersion := 1
+        repositoryWorkspaceId := "ket-ws-v1:repo"
+        activationLogIndex := actIdxS.toNat?.getD 0
+        minWriteProtocolVersion := minVerS.toNat?.getD 0
+        prevTipHash := "genesis"
+        authorizedBy := "op"
+        signerCanManagePolicy := true
+        signatureValid := true
+      }
+    | _ => none
+
+private def parseMixedAuditEntries (spec : String) : List MixedAuditEntry :=
+  if spec == "" then []
+  else
+    (spec.splitOn "##").filterMap (fun row =>
+      match row.splitOn "#" with
+      | ["v1", idxS, patchRow] =>
+        (parseExcisePatch patchRow).map (fun p => .v1 (idxS.toNat?.getD 0) p)
+      | ["v2", idxS, csId, author, membersRow] =>
+        let ms := (splitSemi membersRow).filterMap parseExcisePatch
+        let env : ChangeSetEnvelope := {
+          protocolVersion := 1
+          changeSetId := csId
+          header := {
+            protocolVersion := 1
+            repositoryWorkspaceId := "ket-ws-v1:repo"
+            author := author
+            baseFrontier := "F0"
+            memberCount := ms.length
+            membersRoot := s!"root_{csId}"
+            applicationConstraints := ApplicationConstraints.atomicDefault false
+          }
+          authorPublicKey := s!"pk_{author}"
+          authorSignatureValid := true
+          cosignatures := []
+        }
+        some (.v2 (idxS.toNat?.getD 0) env ms)
+      | _ => none)
+
+private def formatExceptUnit : Except ChangeSetErrorCode Unit → String
+  | .ok () => "ok"
+  | .error e => s!"error:{e.asCode}"
+
+private def formatExceptPatches : Except ChangeSetErrorCode (List SignedPatch) → String
+  | .ok ps => s!"ok:{String.intercalate "," (ps.map (·.id))}"
+  | .error e => s!"error:{e.asCode}"
+
 private def handleBatchLine (line : String) : String :=
   let parts := line.splitOn "|"
   match parts with
@@ -276,6 +392,36 @@ private def handleBatchLine (line : String) : String :=
     let next := exciseActorFromFinality st badActor
     let joinIds (ps : List SignedPatch) := String.intercalate "," (ps.map (·.id))
     s!"{joinIds next.settled}|{joinIds next.tentative}"
+  | ["finality-local-land", settledCsv, tentativeCsv, newPatchId, outcomeTag, candidateMatch, authValid] =>
+    let mkSimple (pid actor : String) : SignedPatch := {
+      id := pid,
+      principal := { actorId := actor, actorType := .agent, delegatedBy := "op" },
+      parents := [],
+      supersedes := [],
+      readDeps := [],
+      mutates := [],
+      removedWitnesses := [],
+      coSigned := false
+    }
+    let st : FinalityState := {
+      settled := (splitCsv settledCsv).map (fun pid => mkSimple pid "op"),
+      tentative := (splitCsv tentativeCsv).map (fun pid => mkSimple pid "legacy"),
+      crystallizedWitnesses := []
+    }
+    let outcome : LocalVerificationOutcome :=
+      match outcomeTag with
+      | "passed" => .passed
+      | "timed_out" => .timedOut
+      | "cancelled" => .cancelled
+      | "missing_runner" => .missingRunner
+      | other => .failed other
+    let reval : CommitRevalidation := {
+      candidateMatches := candidateMatch == "true",
+      authorityValid := authValid == "true"
+    }
+    let next := publishVerifiedLocalLanding st (mkSimple newPatchId "alice") outcome reval
+    let joinIds (ps : List SignedPatch) := String.intercalate "," (ps.map (·.id))
+    s!"{joinIds next.settled}|{joinIds next.tentative}"
   | ["migration", eventKind, statusTag, srcHash, tgtHash, srcCHash, tgtCHash, liveSrcExists, liveTgtExists, liveSrcHash, liveTgtHash, liveSrcCHash, liveTgtCHash, reqWitsCsv, execWitsCsv, arg1] =>
     let reqWits : List DataWitness := (splitCsv reqWitsCsv).map (fun wid => {
       id := wid,
@@ -374,6 +520,134 @@ private def handleBatchLine (line : String) : String :=
     | .deniedRevoked c => s!"denied_revoked:{c}"
     | .deniedNotYetValid _ _ => "denied_not_yet_valid"
     | .deniedExpired _ _ => "denied_expired"
+  | ["cs-merkle-sides", idxS, countS] =>
+    match expectedProofSides (idxS.toNat?.getD 0) (countS.toNat?.getD 0) with
+    | none => "invalid"
+    | some sides =>
+      String.intercalate "," (sides.map (fun s => match s with | .left => "left" | .right => "right"))
+  | ["cs-admit-atomic", expectedRepo, expectedCsId, requirePrePubS,
+      envProtoS, hdrProtoS, repo, author, baseFrontier, memberCountS, membersRoot,
+      landingModeS, orderSemS, persistGrpS, subsetAppS, prePubS, reqCosignS,
+      csId, authorPk, sigValidS, cosigsSpec, membersSpec, computedRoot] =>
+    let env : ChangeSetEnvelope := {
+      protocolVersion := envProtoS.toNat?.getD 0
+      changeSetId := csId
+      header := {
+        protocolVersion := hdrProtoS.toNat?.getD 0
+        repositoryWorkspaceId := repo
+        author := author
+        baseFrontier := baseFrontier
+        memberCount := memberCountS.toNat?.getD 0
+        membersRoot := membersRoot
+        applicationConstraints := {
+          landingMode := parseLandingMode landingModeS
+          orderSemantics := parseOrderSemantics orderSemS
+          persistentGrouping := parsePersistentGrouping persistGrpS
+          prePublicationVerified := prePubS == "true"
+          requiresIndependentCosign := reqCosignS == "true"
+          subsetApplication := parseSubsetApplication subsetAppS
+        }
+      }
+      authorPublicKey := authorPk
+      authorSignatureValid := sigValidS == "true"
+      cosignatures := parseCosignatures cosigsSpec
+    }
+    let members := (splitSemi membersSpec).filterMap parseCsMember
+    formatExceptPatches (admitAtomicLanding expectedRepo expectedCsId (requirePrePubS == "true") env members computedRoot)
+  | ["cs-admit-subset", expectedRepo, expectedCsId,
+      envProtoS, hdrProtoS, repo, author, baseFrontier, memberCountS, membersRoot,
+      landingModeS, orderSemS, persistGrpS, subsetAppS, prePubS, reqCosignS,
+      csId, authorPk, sigValidS, cosigsSpec, retainedSpec, authKind, authSpec] =>
+    let env : ChangeSetEnvelope := {
+      protocolVersion := envProtoS.toNat?.getD 0
+      changeSetId := csId
+      header := {
+        protocolVersion := hdrProtoS.toNat?.getD 0
+        repositoryWorkspaceId := repo
+        author := author
+        baseFrontier := baseFrontier
+        memberCount := memberCountS.toNat?.getD 0
+        membersRoot := membersRoot
+        applicationConstraints := {
+          landingMode := parseLandingMode landingModeS
+          orderSemantics := parseOrderSemantics orderSemS
+          persistentGrouping := parsePersistentGrouping persistGrpS
+          prePublicationVerified := prePubS == "true"
+          requiresIndependentCosign := reqCosignS == "true"
+          subsetApplication := parseSubsetApplication subsetAppS
+        }
+      }
+      authorPublicKey := authorPk
+      authorSignatureValid := sigValidS == "true"
+      cosignatures := parseCosignatures cosigsSpec
+    }
+    let retained := (splitSemi retainedSpec).filterMap parseRetainedMember
+    let auth : SubsetAuthorization :=
+      match authKind with
+      | "proposal" =>
+        match authSpec.splitOn ";" with
+        | [expSlug, expTrack, expBase, expRevS, protoS, aRepo, slug, revS, track, bf, appId, appPk, sigOk, selCsv] =>
+          let sels : List ProposalSelectionMember := (splitCsv selCsv).filterMap (fun item =>
+            match item.splitOn ":" with
+            | [sCsId, sIdxS, sPid] =>
+              some { changeSetId := sCsId, memberIndex := sIdxS.toNat?.getD 0, patchId := sPid }
+            | _ => none)
+          .proposalApproval expSlug expTrack expBase (expRevS.toNat?.getD 0) {
+            protocolVersion := protoS.toNat?.getD 0
+            repositoryWorkspaceId := aRepo
+            slug := slug
+            revision := revS.toNat?.getD 0
+            targetTrack := track
+            baseFrontier := bf
+            approverId := appId
+            approverPublicKey := appPk
+            signatureValid := sigOk == "true"
+            selectedMembers := sels
+          }
+        | _ => .none
+      | "excision" =>
+        match authSpec.splitOn ";" with
+        | [exActor, exPk, authBy, authPk, canEx, sigOk, tombCsv, reconRoot] =>
+          let tombs := (splitCsv tombCsv).filterMap String.toNat?
+          .excisionRetention {
+            excisedActor := exActor
+            excisedActorPublicKey := exPk
+            authorizedBy := authBy
+            authorizerPublicKey := authPk
+            canExciseActors := canEx == "true"
+            signatureValid := sigOk == "true"
+            tombstoneIndices := tombs
+            reconstructedRoot := reconRoot
+          }
+        | _ => .none
+      | _ => .none
+    formatExceptPatches (admitSubsetApplication expectedRepo expectedCsId env retained auth)
+  | ["cs-excise-mixed", mode, targetCsv, entriesSpec] =>
+    let entries := parseMixedAuditEntries entriesSpec
+    let origEnvs := extractV2Envelopes entries
+    let res :=
+      if mode == "selected" then
+        exciseSelectedFromMixedLog entries (splitCsv targetCsv)
+      else
+        exciseActorFromMixedLog entries targetCsv
+    let joinIds (ps : List SignedPatch) := String.intercalate "," (ps.map (·.id))
+    let envsUnchanged :=
+      res.preservedAuditEntries == entries &&
+      res.survivingViews.map (·.envelope) == origEnvs
+    let viewSummaries := res.survivingViews.map (fun v =>
+      let surv := String.intercalate "," (v.survivingMembers.map (fun p => s!"{p.1}={p.2.id}"))
+      let tomb := String.intercalate "," (v.excisedTombstones.map (fun t => s!"{t.1}={t.2}"))
+      s!"{v.envelope.changeSetId}:{surv}:{tomb}")
+    s!"{joinIds res.partition.malicious}|{joinIds res.partition.tainted}|{joinIds res.partition.clean}|{envsUnchanged}|{String.intercalate ";" viewSummaries}"
+  | ["cs-downgrade", actIdxS, minVerS, entryIdxS, entryVerS] =>
+    formatExceptUnit (verifyDowngradeGuard
+      (actIdxS.toNat?.getD 0) (minVerS.toNat?.getD 0)
+      (entryIdxS.toNat?.getD 0) (entryVerS.toNat?.getD 0))
+  | ["cs-ratchet", prevVerS, prevActS, newVerS, newActS] =>
+    let prevVer := if prevVerS == "" || prevVerS == "_" then none else prevVerS.toNat?
+    let prevAct := parseFormatActivationOpt prevActS
+    let newAct := parseFormatActivationOpt newActS
+    formatExceptUnit (verifyFormatActivationRatchet prevVer prevAct (newVerS.toNat?.getD 0) newAct)
   | _ => "ERROR:unknown_command"
 
 def main (args : List String) : IO UInt32 := do

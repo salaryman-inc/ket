@@ -790,7 +790,7 @@ fn apply_operations(
         }
 
         for module in &namespace_modules {
-            let mut by_lang_name: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+            let mut by_lang_name = BTreeMap::<(&str, &str), Vec<(&str, Option<&str>)>>::new();
             for node in graph.get_nodes_by_module(module) {
                 if matches!(
                     node.kind,
@@ -801,10 +801,39 @@ fn apply_operations(
                 by_lang_name
                     .entry((node.language.as_str(), node.name.as_str()))
                     .or_default()
-                    .push(node.id.as_str());
+                    .push((node.id.as_str(), node.file_path.as_deref()));
             }
-            for ((_, name), ids) in by_lang_name {
-                if ids.len() > 1 {
+            for ((_, name), entries) in by_lang_name {
+                if entries.len() <= 1 {
+                    continue;
+                }
+                let mut explicit: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+                let mut pathless: Vec<&str> = Vec::new();
+                for (id, fp) in entries {
+                    if let Some(path) = fp {
+                        explicit.entry(path).or_default().push(id);
+                    } else {
+                        pathless.push(id);
+                    }
+                }
+                let mut conflict_groups: Vec<Vec<&str>> = Vec::new();
+                if explicit.len() == 1 && !pathless.is_empty() {
+                    let mut combined = explicit.into_values().next().unwrap_or_default();
+                    combined.extend(pathless);
+                    if combined.len() > 1 {
+                        conflict_groups.push(combined);
+                    }
+                } else {
+                    for ids in explicit.into_values() {
+                        if ids.len() > 1 {
+                            conflict_groups.push(ids);
+                        }
+                    }
+                    if pathless.len() > 1 {
+                        conflict_groups.push(pathless);
+                    }
+                }
+                for ids in conflict_groups {
                     structural_conflicts.push(StructuralConflict {
                         kind: StructuralConflictKind::DuplicateName,
                         node_id: ids[0].to_string(),

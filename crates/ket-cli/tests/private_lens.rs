@@ -1,6 +1,6 @@
 //! Exercise the actual command parser, external keys, checkout and split release.
 use ket_crypto::{CapabilityPolicy, OrgCapabilityPolicy};
-use ket_daemon::init_ket_workspace_in;
+use ket_workspace::init_ket_workspace_in;
 use ket_server::{KetServerConfig, KetServerHandle};
 use serde_json::{json, Value};
 use std::{fs, process::Command};
