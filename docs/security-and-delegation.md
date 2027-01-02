@@ -30,6 +30,14 @@ Remote and agent edits follow a two-step zero-trust signing protocol:
 
 Altering `targetTrack`, `solveMode`, `parents`, `workspaceId`, `intent`, or code after signing fails signature verification immediately.
 
+### Concurrent signed edits
+
+For `ket_land` and `ket_edit`, use a unique `operationId` per logical edit and keep it across retries. The Rust SDK and agent proxy generate one automatically. The server and signer derive the same opaque `p_op_` patch ID from the actor and operation ID. Publication order comes from the log. Never infer it from the patch ID.
+
+Submit the prepared `baseFrontier` unchanged. A compatible publication by another writer can then advance the current frontier without changing the signed edit. The server still checks current permissions, dependencies and conflicts. For a single-patch submission, a mismatched `expectedPatchId` or `expectedPatchDigest` returns `stale_preparation`. Review and sign the newly prepared candidate before retrying. A matching digest with an invalid signature is a security rejection.
+
+Upgrade numeric-only signers before upgrading the server. The current signer also accepts legacy numeric IDs from older servers. Raw clients omitting an operation ID retain counter-based IDs and can still need fresh preparation after a competing write.
+
 ## 2. Capability-Based Authorization & Separation of Duties
 
 Rather than checking whether a signer is a human vs. an agent, Ket enforces an explicit **`CapabilityPolicy`** (and optional **`CertScope`** on short-lived certificates) on every principal:

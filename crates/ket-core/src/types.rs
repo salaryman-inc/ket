@@ -67,6 +67,20 @@ pub struct PatchCorrelation {
 }
 
 impl PatchCorrelation {
+    /// Actor-scoped idempotency key for signed MCP edits. Publication order
+    /// belongs to the log and must never change the bytes a client signs.
+    pub fn operation_patch_id(&self, actor: &str) -> Option<PatchId> {
+        use sha2::{Digest, Sha256};
+
+        let operation = self.metadata.get(OPERATION_ID_METADATA_KEY)?;
+        let mut hash = Sha256::new();
+        hash.update(b"ket-mcp-patch-id-v1:");
+        hash.update((actor.len() as u64).to_be_bytes());
+        hash.update(actor.as_bytes());
+        hash.update(operation.as_bytes());
+        Some(format!("p_op_{:x}", hash.finalize()))
+    }
+
     pub fn from_args(args: &serde_json::Value) -> Result<Self, String> {
         let mut corr =
             Self::deserialize(args).map_err(|e| format!("Invalid patch correlation: {e}"))?;

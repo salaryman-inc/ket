@@ -1024,7 +1024,7 @@ fn verification_failure_cancellation_private_recovery_and_checkpoint_sealing() {
 }
 
 #[test]
-fn stale_preparation_and_idempotent_lost_response_reconciliation() {
+fn overlapping_preparations_and_idempotent_lost_response_reconciliation() {
     let (fixture, mut ws) = TestFixture::new(true);
     let (alice_key, alice_cert) = fixture.issue_agent(
         &mut ws,
@@ -1051,14 +1051,14 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
                 "cert": alice_cert,
                 "symbol": "mod_a::alpha",
                 "code": "def alpha():\n    return 12\n",
-                "intent": "alice stale prep",
-                "operationId": "op-alice-stale",
+                "intent": "alice earlier prep",
+                "operationId": "op-alice-earlier",
                 "prepareOnly": true
             }),
         )
         .unwrap();
     assert_eq!(prep_alice["ok"], true, "{prep_alice}");
-    let cand_stale: PreparedChangeSetCandidate =
+    let cand_earlier: PreparedChangeSetCandidate =
         serde_json::from_value(prep_alice["unsignedChangeSet"].clone()).unwrap();
 
     let signer_alice = AgentSigner::new(alice_key.clone(), alice_cert.clone()).unwrap();
@@ -1071,7 +1071,7 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
             &json!({
                 "symbol": "mod_b::beta",
                 "code": "def beta():\n    return 24\n",
-                "intent": "alice takes p_1_alice first",
+                "intent": "alice publishes beta first",
                 "operationId": "op-alice-first"
             }),
         ),
@@ -1082,21 +1082,21 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
 
     let cs_signer_alice =
         ClientChangeSetSigner::from_key_and_cert(alice_key, alice_cert.clone()).unwrap();
-    let intended_stale: Vec<IntendedMemberOperation> = cand_stale
+    let intended_earlier: Vec<IntendedMemberOperation> = cand_earlier
         .members
         .iter()
         .map(|m| IntendedMemberOperation::from_causal_patch(&m.to_causal_patch()))
         .collect();
-    let (signed_stale, binding_stale) = cs_signer_alice
+    let (signed_earlier, binding_earlier) = cs_signer_alice
         .review_and_sign_candidate(
-            &cand_stale.repository,
-            &cand_stale.authorization_context.target_track,
-            &intended_stale,
-            &cand_stale,
+            &cand_earlier.repository,
+            &cand_earlier.authorization_context.target_track,
+            &intended_earlier,
+            &cand_earlier,
             now_unix(),
         )
         .unwrap();
-    let stale_resp = ws
+    let earlier_resp = ws
         .call_tool(
             "ket_land",
             &json!({
@@ -1104,17 +1104,18 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
                 "cert": alice_cert,
                 "symbol": "mod_a::alpha",
                 "code": "def alpha():\n    return 12\n",
-                "intent": "alice stale prep",
-                "operationId": "op-alice-stale",
-                "signedChangeSet": signed_stale,
-                "expectedChangeSetId": signed_stale.envelope.change_set_id,
-                "expectedCandidateBinding": binding_stale,
+                "intent": "alice earlier prep",
+                "operationId": "op-alice-earlier",
+                "signedChangeSet": signed_earlier,
+                "expectedChangeSetId": signed_earlier.envelope.change_set_id,
+                "expectedCandidateBinding": binding_earlier,
                 "prepareOnly": false
             }),
         )
         .unwrap();
-    assert_eq!(stale_resp["ok"], false, "{stale_resp}");
-    assert_eq!(stale_resp["retryPreparation"], true);
+    assert_eq!(earlier_resp["ok"], true, "{earlier_resp}");
+    assert_eq!(earlier_resp["patchId"], cand_earlier.members[0].patch_id);
+    assert_ne!(earlier_resp["patchId"], first_member_ids[0]);
 
     let reconciled_mcp = ws
         .call_tool(
@@ -1133,7 +1134,7 @@ fn stale_preparation_and_idempotent_lost_response_reconciliation() {
     assert_eq!(reconciled_mcp["changeSetId"], first_cs_id);
     assert_eq!(reconciled_mcp["memberPatchIds"], first_member_ids);
     assert_eq!(reconciled_mcp["finality"]["state"], "settled");
-    assert_eq!(ws.audit_entry_count(), 1);
+    assert_eq!(ws.audit_entry_count(), 2);
 
     let conflict_resp = ws
         .call_tool(

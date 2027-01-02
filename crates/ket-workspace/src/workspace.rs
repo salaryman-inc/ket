@@ -13249,6 +13249,18 @@ impl KetWorkspaceServer {
                     rejection["retryPreparation"] = json!(true);
                     return Ok(rejection);
                 }
+                // These hints can reject a stale submit, never authorize one.
+                if expected_patch_id.is_some_and(|id| id != patch_id)
+                    || expected_patch_digest.is_some_and(|d| d != auth.patch_digest_sha512)
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "status": "stale_preparation",
+                        "errorCode": "STALE_PREPARATION",
+                        "reason": "Prepared patch differs from the current candidate",
+                        "retryPreparation": true,
+                    }));
+                }
                 let sig_verify_start = Instant::now();
                 let sig_ok = verify_patch_signature(&patch, &key);
                 self.last_phase_timings.access_check_us +=
@@ -13258,8 +13270,17 @@ impl KetWorkspaceServer {
                         &actor_id,
                         "Missing or invalid ML-DSA-87 clientSignature. Retry with prepareOnly: true and sign the complete unsignedPatch using ket_crypto::sign_patch.",
                     );
-                    rejection["retryPreparation"] = json!(true);
+                    rejection["retryPreparation"] = json!(expected_patch_digest.is_none());
                     return Ok(rejection);
+                }
+                // Receipt reconciliation ran above. Never overwrite a queued or
+                // historical patch after the bounded receipt cache evicts it.
+                if patch_id.starts_with("p_op_")
+                    && (self.tracks.patch_catalog.contains_key(&patch_id)
+                        || self.has_committed_patch(&patch_id)
+                        || self.repo.pending_patches.iter().any(|p| p.id == patch_id))
+                {
+                    return Ok(self.reject(&actor_id, "operation_id_conflict"));
                 }
                 let unresolved_legacy = self.unresolved_legacy_tentative_ids();
                 if !unresolved_legacy.is_empty() {
