@@ -582,3 +582,322 @@ sys.exit(1 if failures else 0)
         "tampered disk cache must force real recomputation: {tamper_json}"
     );
 }
+
+fn count_verify_run_spans(trace_path: &Path) -> usize {
+    fs::read_to_string(trace_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|v| v["phase"].as_str().map(|p| p == "verify.run"))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+fn extract_witness_results(report: &Value) -> Vec<&Value> {
+    if let Some(arr) = report["verification"]["witnessResults"].as_array() {
+        return arr.iter().collect();
+    }
+    report["verificationFailures"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|vf| vf["witnessResults"].as_array().into_iter().flatten())
+        .collect()
+}
+
+#[test]
+fn structural_gate_precedes_env_contracts_deterministically_across_check_local_and_land() {
+    let ws = CliWorkspace::new(&[
+        (
+            "env_reader.py",
+            "import os\n\ndef read_mode():\n    return os.getenv(\"UNDECLARED_GATE_KEY\")\n",
+        ),
+        (
+            "helper.py",
+            "def shared_helper():\n    return 41\n\ndef keep_me():\n    return 1\n",
+        ),
+        (
+            "caller.py",
+            "from helper import shared_helper\n\ndef use_helper():\n    return shared_helper() + 1\n",
+        ),
+    ]);
+
+    fs::write(ws.root.join("helper.py"), "def keep_me():\n    return 1\n").unwrap();
+
+    for (label, args) in [
+        (
+            "check_frontier",
+            vec!["check", "--unsafe-unsandboxed-witnesses", "--json"],
+        ),
+        (
+            "check_local",
+            vec![
+                "check",
+                "--local",
+                "--unsafe-unsandboxed-witnesses",
+                "--json",
+            ],
+        ),
+        (
+            "land",
+            vec![
+                "land",
+                "-m",
+                "delete helper",
+                "--unsafe-unsandboxed-witnesses",
+                "--json",
+            ],
+        ),
+    ] {
+        let trace = ws.tmp.path().join(format!("trace-struct-{label}.jsonl"));
+        let trace_str = trace.to_string_lossy().into_owned();
+        let out = ws.run_with_env(
+            &ws.root,
+            &args,
+            &[("KET_PROFILE_STARTUP_FILE", trace_str.as_str())],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "{label} must hit structural gate (exit 4) before ket:env-contracts: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["errorCode"], "E_CONFLICT", "{label}: {report}");
+        assert!(
+            !report["structuralConflicts"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{label} must report structuralConflicts: {report}"
+        );
+        assert!(
+            extract_witness_results(&report)
+                .into_iter()
+                .all(|w| w["witnessId"] != "ket:env-contracts"),
+            "{label} must stop before ket:env-contracts: {report}"
+        );
+        assert_eq!(
+            count_verify_run_spans(&trace),
+            0,
+            "{label} must not emit verify.run when blocked by structural conflict"
+        );
+    }
+
+    fs::write(
+        ws.root.join("helper.py"),
+        "def shared_helper():\n    return 41\n\ndef keep_me():\n    return 1\n\ndef extra_probe():\n    return 99\n",
+    )
+    .unwrap();
+
+    for (label, args) in [
+        (
+            "check_frontier",
+            vec!["check", "--unsafe-unsandboxed-witnesses", "--json"],
+        ),
+        (
+            "check_local",
+            vec![
+                "check",
+                "--local",
+                "--unsafe-unsandboxed-witnesses",
+                "--json",
+            ],
+        ),
+        (
+            "land",
+            vec![
+                "land",
+                "-m",
+                "add extra probe",
+                "--unsafe-unsandboxed-witnesses",
+                "--json",
+            ],
+        ),
+    ] {
+        let trace = ws.tmp.path().join(format!("trace-env-{label}.jsonl"));
+        let trace_str = trace.to_string_lossy().into_owned();
+        let out = ws.run_with_env(
+            &ws.root,
+            &args,
+            &[("KET_PROFILE_STARTUP_FILE", trace_str.as_str())],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{label} must reach verification and fail ket:env-contracts (exit 3): stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            report["errorCode"], "E_VERIFICATION_FAILED",
+            "{label}: {report}"
+        );
+        assert!(
+            report["structuralConflicts"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{label} must have no structuralConflicts: {report}"
+        );
+        assert!(
+            extract_witness_results(&report)
+                .into_iter()
+                .any(|w| w["witnessId"] == "ket:env-contracts" && w["passed"] == false),
+            "{label} must preserve fail-closed ket:env-contracts witness: {report}"
+        );
+        assert_eq!(
+            count_verify_run_spans(&trace),
+            1,
+            "{label} must emit verify.run before failing ket:env-contracts"
+        );
+    }
+
+    fs::write(ws.root.join(".env"), "UNDECLARED_GATE_KEY=ok\n").unwrap();
+
+    for (label, args) in [
+        (
+            "check_clean",
+            vec!["check", "--unsafe-unsandboxed-witnesses", "--json"],
+        ),
+        (
+            "land_clean",
+            vec![
+                "land",
+                "-m",
+                "declare env key",
+                "--unsafe-unsandboxed-witnesses",
+                "--json",
+            ],
+        ),
+    ] {
+        let trace = ws.tmp.path().join(format!("trace-pass-{label}.jsonl"));
+        let trace_str = trace.to_string_lossy().into_owned();
+        let out = ws.run_with_env(
+            &ws.root,
+            &args,
+            &[("KET_PROFILE_STARTUP_FILE", trace_str.as_str())],
+        );
+        assert!(
+            out.status.success(),
+            "{label} must pass once self-consistent: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            count_verify_run_spans(&trace) >= 1,
+            "{label} must measure verify.run"
+        );
+    }
+}
+
+#[test]
+fn preexisting_duplicate_name_in_touched_module_still_blocks_check_local_and_land() {
+    let ws = CliWorkspace::new(&[
+        (
+            "env_reader.rs",
+            "pub fn read_mode() -> Option<String> {\n    std::env::var(\"UNDECLARED_DUP_KEY\").ok()\n}\n",
+        ),
+        (
+            "dup.rs",
+            "pub fn dup_sym() -> i64 {\n    1\n}\n",
+        ),
+    ]);
+
+    let mut server = KetWorkspaceServer::new_with_key_home(
+        &ws.root,
+        None,
+        McpProfile::Full,
+        Some(ws.home.clone()),
+    )
+    .unwrap();
+    let existing = server
+        .repo
+        .graph
+        .nodes
+        .values()
+        .find(|n| n.module.as_str() == "dup" && n.name == "dup_sym")
+        .cloned()
+        .expect("dup_sym node must exist in base graph");
+    let mut duplicate = existing;
+    duplicate.id = "rs_fn_dup_dup_sym_preexisting_shadow".to_owned();
+    server
+        .repo
+        .graph
+        .apply_op(&ket_core::GraphOp::AddNode { node: duplicate })
+        .unwrap();
+    let f0 = server.repo.frontier_id();
+    let updated_graph = server.repo.graph.clone();
+    server
+        .object_store
+        .write_named_checkpoint("genesis", &f0, 0, 0, &updated_graph)
+        .unwrap();
+    server.genesis_graph = updated_graph.clone();
+    server.repo.frontier_snapshots.insert(f0, updated_graph);
+    server.persist_all().unwrap();
+    drop(server);
+
+    fs::write(
+        ws.root.join("dup.rs"),
+        "pub fn dup_sym() -> i64 {\n    1\n}\n\npub fn unrelated_probe() -> i64 {\n    3\n}\n",
+    )
+    .unwrap();
+
+    for (label, args) in [
+        (
+            "check_frontier",
+            vec!["check", "--unsafe-unsandboxed-witnesses", "--json"],
+        ),
+        (
+            "check_local",
+            vec![
+                "check",
+                "--local",
+                "--unsafe-unsandboxed-witnesses",
+                "--json",
+            ],
+        ),
+        (
+            "land",
+            vec![
+                "land",
+                "-m",
+                "unrelated probe on duplicate module",
+                "--unsafe-unsandboxed-witnesses",
+                "--json",
+            ],
+        ),
+    ] {
+        let trace = ws.tmp.path().join(format!("trace-dup-{label}.jsonl"));
+        let trace_str = trace.to_string_lossy().into_owned();
+        let out = ws.run_with_env(
+            &ws.root,
+            &args,
+            &[("KET_PROFILE_STARTUP_FILE", trace_str.as_str())],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(4),
+            "{label} must preserve DuplicateName gate before verification: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["errorCode"], "E_CONFLICT", "{label}: {report}");
+        assert!(
+            report["structuralConflicts"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c["kind"] == "duplicate_name")),
+            "{label} must report DuplicateName conflict: {report}"
+        );
+        assert_eq!(
+            count_verify_run_spans(&trace),
+            0,
+            "{label} must not emit verify.run when blocked by DuplicateName"
+        );
+    }
+}

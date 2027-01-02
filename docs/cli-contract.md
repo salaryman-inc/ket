@@ -100,6 +100,8 @@ Every non-zero exit maps deterministically to a stable exit category (`0..=10`, 
 | `10` | `resource_limit` | `E_RESOURCE_LIMIT` | Asset/text byte budget exceeded (`max_bytes`), storage quota exceeded, workspace lock contention, LMS leaf exhaustion, disk/file descriptor limits. |
 | `130` | `cancelled` | `E_CANCELLED` | Command interrupted or cancelled by `SIGINT`/`SIGTERM`; in-flight sandboxed workers are terminated and reaped with zero partial publication. |
 
+For `ket check` (default and `--local`) and `ket land`, gate evaluation precedence is deterministic: authority/policy preflight (`E_PERMISSION_DENIED`, exit `6`) runs first, followed by structural/algebraic dry-run (`E_CONFLICT`, exit `4`, stopping before `verify.run` and `ket:env-contracts`), followed by candidate verification (`verify.run`, test suites, and Loop-1 static witnesses including `ket:env-contracts`; `E_VERIFICATION_FAILED`, exit `3`, or `E_MISSING_DEPENDENCY`, exit `8`). See [Verification & Finality](verification-and-finality.md) for the preexisting-conflict policy.
+
 ### Structured Error Envelope (`--json` on `stderr`)
 
 ```json

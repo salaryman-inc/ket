@@ -39,7 +39,8 @@ Each run also records the exit code and the first `ket error` line of any comman
 - With no daemon running, every measured command on `main` finishes with no surviving daemon or worker. On `c57dd8f`, `land`, `sync`, `lens spawn` and `watch --once` spawned a daemon and left it running. On the small fixture, absent-state `land` peak tree memory fell from 90 MiB to 44 MiB.
 - Full Kibana `watch --once` is faster: 59–73 s on `main` vs 88–150 s pre-change. CLI peak memory rose from 872 MiB to 1,056 MiB. The absent-state process tree peaked at 1,055 MiB vs 1,468 MiB, only because no daemon is spawned. In daemon-backed states the tree peak rose from about 1,470 MiB to about 1,655 MiB.
 - On the small fixture, verification costs about 54 ms per `check`/`land` vs about 33 ms pre-change, and `land` persistence about 25 ms vs about 1 ms.
-- Regressions and gaps: rs0 `sync` (#486), the structural gate before verification on the 400-file slices (#487), CLI/daemon lock contention (#453) and full-Kibana `status` (#454).
+- Regressions and gaps: rs0 `sync` (#486), verification coverage on self-consistent Rust/TS fixtures (#487), CLI/daemon lock contention (#453) and full-Kibana `status` (#454).
+- `#487` preserved Ket's fail-closed correctness gates (deterministic gate order: authority/policy → structural dry-run → `verify.run` + `ket:env-contracts`), fixed an ext4 `clone_workspace_isolated` fallback bug in `run.py`, confirmed clean `rs0`/`ts0` now reach `verify.run` (exiting `3` due to missing external dependencies and undeclared env keys in partial slices), and added pinned self-consistent `rust_verify` and `ts_verify` fixtures so `verify.run` is measured cleanly (`exit 0`) in both `check` and `land`.
 
 The reports are observational baselines only. They do not propose new limits. Limits need a reviewed v1 contract change (see `../resources/README.md`).
 
@@ -67,6 +68,10 @@ KET_BUNDLED_LANGUAGE_DIGESTS="$(
 
 # Built-in 8-file fixture, all 24 command/state pairs
 python3 -B benchmarks/startup-baseline/run.py small out/small.json --runs 5 --tmp-dir /var/tmp/ket-397
+
+# Built-in pinned self-consistent 32-file Rust (Cargo) and TypeScript (strict tsc) verification fixtures
+python3 -B benchmarks/startup-baseline/run.py rust_verify out/rust_verify.json --commands check,land --runs 1 --tmp-dir /var/tmp/ket-397
+python3 -B benchmarks/startup-baseline/run.py ts_verify out/ts_verify.json --commands check,land --runs 1 --tmp-dir /var/tmp/ket-397
 
 # Pinned 400-file slices of the locked #377 sources (rs0..rs2 from rust-lang/rust, ts0..ts2 from elastic/kibana)
 python3 -B benchmarks/startup-baseline/run.py rs0 out/rs0.json --source-dir <rust-lang/rust checkout> --runs 1
