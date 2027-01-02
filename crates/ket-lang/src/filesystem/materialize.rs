@@ -627,6 +627,12 @@ impl FilesystemMaterializer {
                     push_unique_reason(&mut fallback_reasons, failure.reason);
                 }
                 Err(failure) => {
+                    if failure.raw_os_error.is_some_and(|code| {
+                        std::io::Error::from_raw_os_error(code).kind()
+                            == std::io::ErrorKind::AlreadyExists
+                    }) {
+                        staged.disarm();
+                    }
                     drop(staged);
                     let err_kind = match failure.kind {
                         CloneFailureKind::PermissionDenied => {

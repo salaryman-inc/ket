@@ -295,7 +295,7 @@ fn is_test_attribute_inner(inner: &str) -> bool {
 }
 
 /// Return `true` when `trivia` contains a real outer `#[test]` attribute outside comments and literals.
-pub(crate) fn has_test_attribute(trivia: &str) -> bool {
+pub fn has_test_attribute(trivia: &str) -> bool {
     if !trivia.contains("test") {
         return false;
     }

@@ -15,15 +15,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type LinkChunkOutput = (Vec<(NodeId, Edge)>, Vec<(NodeId, Assumption)>);
 
-struct PreparedSqlTable<'a> {
-    node: &'a SemanticNode,
+struct OwnedSqlTable {
+    id: NodeId,
     lower_table: String,
     prisma_pat: String,
     tx_pat: String,
     db_pat: String,
     hash: String,
     summary: String,
-    cols: Vec<(&'a str, &'a SemanticNode, String, String)>,
+    cols: Vec<(String, NodeId, String, String)>,
 }
 
 const HTTP_METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options"];
@@ -561,107 +561,224 @@ pub fn extract_http_route_handlers(node: &SemanticNode) -> Vec<(String, String)>
     extract_http_route_handlers_from_parts(node.leading_trivia.as_deref(), &node.body)
 }
 
+/// Precompiled `OpenAPI` / REST route index for single-pass streaming consumer linking.
+pub(crate) struct OpenApiContractIndex {
+    routes_by_key: HashMap<(String, String), (NodeId, String, String)>,
+    routes_by_op: HashMap<String, (NodeId, String, String)>,
+}
+
+impl OpenApiContractIndex {
+    pub(crate) fn build(graph: &SemanticGraph) -> (Self, PolyglotResourceLinkResult) {
+        let mut added_nodes = Vec::new();
+        let mut added_edges = Vec::new();
+        let mut routes_by_key: BTreeMap<(String, String), SemanticNode> = BTreeMap::new();
+        let mut routes_by_op: BTreeMap<String, SemanticNode> = BTreeMap::new();
+
+        for node in graph.nodes.values() {
+            if !is_openapi_asset(node) {
+                continue;
+            }
+            let parsed = if std::path::Path::new(asset_path(node))
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                parse_openapi_json(node)
+            } else {
+                parse_openapi_yaml(node)
+            };
+            for route in parsed {
+                let route_id: NodeId = format!(
+                    "http_route_{}_{}",
+                    route.method.to_ascii_lowercase(),
+                    sanitize_id_part(&route.norm_path)
+                );
+                let mut tags = vec![
+                    "openapi_route".to_string(),
+                    format!("schema_asset:{}", route.source_asset_id),
+                ];
+                if let Some(ref op_id) = route.operation_id {
+                    tags.push(format!("operation_id:{op_id}"));
+                }
+                let route_node = SemanticNode {
+                    id: route_id.clone(),
+                    module: "__openapi__".into(),
+                    kind: NodeKind::HttpRoute,
+                    name: format!("{} {}", route.method, route.path),
+                    language: "openapi".into(),
+                    file_path: None,
+                    directive: None,
+                    order_rank: None,
+                    leading_trivia: None,
+                    previous_names: vec![],
+                    exported: true,
+                    is_default_export: false,
+                    contract: Contract {
+                        signature: route.signature.clone(),
+                        behavior_tags: tags,
+                        signature_spans: vec![],
+                    },
+                    body: format!(
+                        "OpenAPI Route Contract ({})\n{}",
+                        route.source_path, route.signature
+                    ),
+                    edges: vec![],
+                    external_imports: ket_core::SharedExternalImports::empty(),
+                    symbol_spans: vec![],
+                    span_indexed: true,
+                    assumptions: vec![],
+                    blob_ref: None,
+                    secret_metadata: None,
+                    confidentiality: None,
+                    source_layout: None,
+                };
+                added_nodes.push(route_node.clone());
+                added_edges.push((
+                    route.source_asset_id.clone(),
+                    Edge {
+                        to: route_id.into(),
+                        kind: EdgeKind::Implements,
+                    },
+                ));
+                if let Some(op_id) = route.operation_id {
+                    routes_by_op.insert(op_id, route_node.clone());
+                }
+                routes_by_key.insert((route.method, route.norm_path), route_node);
+            }
+        }
+
+        if routes_by_key.is_empty() {
+            return (
+                Self {
+                    routes_by_key: HashMap::new(),
+                    routes_by_op: HashMap::new(),
+                },
+                PolyglotResourceLinkResult::default(),
+            );
+        }
+
+        let routes_by_key: HashMap<(String, String), (NodeId, String, String)> = routes_by_key
+            .into_iter()
+            .map(|(k, n)| {
+                let h = hash_contract(&n.contract);
+                let s = format_contract_summary(&n.contract);
+                (k, (n.id, h, s))
+            })
+            .collect();
+        let routes_by_op: HashMap<String, (NodeId, String, String)> = routes_by_op
+            .into_iter()
+            .map(|(k, n)| {
+                let h = hash_contract(&n.contract);
+                let s = format_contract_summary(&n.contract);
+                (k, (n.id, h, s))
+            })
+            .collect();
+
+        (
+            Self {
+                routes_by_key,
+                routes_by_op,
+            },
+            PolyglotResourceLinkResult {
+                added_nodes,
+                added_edges,
+                added_assumptions: Vec::new(),
+            },
+        )
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.routes_by_key.is_empty()
+    }
+
+    pub(crate) fn link_consumer_node(
+        &self,
+        node: &SemanticNode,
+        local_edges: &mut Vec<(NodeId, Edge)>,
+        local_assumptions: &mut Vec<(NodeId, Assumption)>,
+    ) {
+        if node.kind == NodeKind::Asset
+            || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
+        {
+            return;
+        }
+        let mut linked_targets = BTreeSet::new();
+        for (method, norm_path) in extract_http_route_handlers(node) {
+            if let Some((target_id, expected_contract_hash, expected_summary)) =
+                self.routes_by_key.get(&(method, norm_path))
+            {
+                local_edges.push((
+                    node.id.clone(),
+                    Edge {
+                        to: target_id.as_str().into(),
+                        kind: EdgeKind::Implements,
+                    },
+                ));
+                if linked_targets.insert(target_id.as_str()) {
+                    local_assumptions.push((
+                        node.id.clone(),
+                        Assumption::Contract {
+                            node_id: target_id.clone(),
+                            expected_contract_hash: expected_contract_hash.clone(),
+                            expected_summary: expected_summary.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        if let Some((target_id, expected_contract_hash, expected_summary)) =
+            self.routes_by_op.get(&node.name)
+        {
+            if linked_targets.insert(target_id.as_str()) {
+                local_edges.push((
+                    node.id.clone(),
+                    Edge {
+                        to: target_id.as_str().into(),
+                        kind: EdgeKind::Implements,
+                    },
+                ));
+                local_assumptions.push((
+                    node.id.clone(),
+                    Assumption::Contract {
+                        node_id: target_id.clone(),
+                        expected_contract_hash: expected_contract_hash.clone(),
+                        expected_summary: expected_summary.clone(),
+                    },
+                ));
+            }
+        }
+        for (method, norm_path) in extract_http_client_calls(&node.body) {
+            if let Some((target_id, expected_contract_hash, expected_summary)) =
+                self.routes_by_key.get(&(method, norm_path))
+            {
+                local_edges.push((
+                    node.id.clone(),
+                    Edge {
+                        to: target_id.as_str().into(),
+                        kind: EdgeKind::UsesResource,
+                    },
+                ));
+                if linked_targets.insert(target_id.as_str()) {
+                    local_assumptions.push((
+                        node.id.clone(),
+                        Assumption::Contract {
+                            node_id: target_id.clone(),
+                            expected_contract_hash: expected_contract_hash.clone(),
+                            expected_summary: expected_summary.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+}
+
 /// Cross-language `OpenAPI` / REST contract linker.
 pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
-    let mut added_nodes = Vec::new();
-    let mut added_edges = Vec::new();
-    let mut added_assumptions = Vec::new();
-    let mut routes_by_key: BTreeMap<(String, String), SemanticNode> = BTreeMap::new();
-    let mut routes_by_op: BTreeMap<String, SemanticNode> = BTreeMap::new();
-
-    for node in graph.nodes.values() {
-        if !is_openapi_asset(node) {
-            continue;
-        }
-        let parsed = if std::path::Path::new(asset_path(node))
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        {
-            parse_openapi_json(node)
-        } else {
-            parse_openapi_yaml(node)
-        };
-        for route in parsed {
-            let route_id: NodeId = format!(
-                "http_route_{}_{}",
-                route.method.to_ascii_lowercase(),
-                sanitize_id_part(&route.norm_path)
-            );
-            let mut tags = vec![
-                "openapi_route".to_string(),
-                format!("schema_asset:{}", route.source_asset_id),
-            ];
-            if let Some(ref op_id) = route.operation_id {
-                tags.push(format!("operation_id:{op_id}"));
-            }
-            let route_node = SemanticNode {
-                id: route_id.clone(),
-                module: "__openapi__".into(),
-                kind: NodeKind::HttpRoute,
-                name: format!("{} {}", route.method, route.path),
-                language: "openapi".into(),
-                file_path: None,
-                directive: None,
-                order_rank: None,
-                leading_trivia: None,
-                previous_names: vec![],
-                exported: true,
-                is_default_export: false,
-                contract: Contract {
-                    signature: route.signature.clone(),
-                    behavior_tags: tags,
-                    signature_spans: vec![],
-                },
-                body: format!(
-                    "OpenAPI Route Contract ({})\n{}",
-                    route.source_path, route.signature
-                ),
-                edges: vec![],
-                external_imports: ket_core::SharedExternalImports::empty(),
-                symbol_spans: vec![],
-                span_indexed: true,
-                assumptions: vec![],
-                blob_ref: None,
-                secret_metadata: None,
-                confidentiality: None,
-                source_layout: None,
-            };
-            added_nodes.push(route_node.clone());
-            added_edges.push((
-                route.source_asset_id.clone(),
-                Edge {
-                    to: route_id.into(),
-                    kind: EdgeKind::Implements,
-                },
-            ));
-            if let Some(op_id) = route.operation_id {
-                routes_by_op.insert(op_id, route_node.clone());
-            }
-            routes_by_key.insert((route.method, route.norm_path), route_node);
-        }
+    let (index, mut res) = OpenApiContractIndex::build(graph);
+    if index.is_empty() {
+        return res;
     }
-
-    if routes_by_key.is_empty() {
-        return PolyglotResourceLinkResult::default();
-    }
-
-    let routes_by_key: HashMap<(String, String), (NodeId, String, String)> = routes_by_key
-        .into_iter()
-        .map(|(k, n)| {
-            let h = hash_contract(&n.contract);
-            let s = format_contract_summary(&n.contract);
-            (k, (n.id, h, s))
-        })
-        .collect();
-    let routes_by_op: HashMap<String, (NodeId, String, String)> = routes_by_op
-        .into_iter()
-        .map(|(k, n)| {
-            let h = hash_contract(&n.contract);
-            let s = format_contract_summary(&n.contract);
-            (k, (n.id, h, s))
-        })
-        .collect();
-
     let code_nodes: Vec<&SemanticNode> = graph
         .nodes
         .values()
@@ -676,74 +793,7 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
         let mut local_edges = Vec::new();
         let mut local_assumptions = Vec::new();
         for &node in chunk {
-            let mut linked_targets = BTreeSet::new();
-            for (method, norm_path) in extract_http_route_handlers(node) {
-                if let Some((target_id, expected_contract_hash, expected_summary)) =
-                    routes_by_key.get(&(method, norm_path))
-                {
-                    local_edges.push((
-                        node.id.clone(),
-                        Edge {
-                            to: target_id.as_str().into(),
-                            kind: EdgeKind::Implements,
-                        },
-                    ));
-                    if linked_targets.insert(target_id.as_str()) {
-                        local_assumptions.push((
-                            node.id.clone(),
-                            Assumption::Contract {
-                                node_id: target_id.clone(),
-                                expected_contract_hash: expected_contract_hash.clone(),
-                                expected_summary: expected_summary.clone(),
-                            },
-                        ));
-                    }
-                }
-            }
-            if let Some((target_id, expected_contract_hash, expected_summary)) =
-                routes_by_op.get(&node.name)
-            {
-                if linked_targets.insert(target_id.as_str()) {
-                    local_edges.push((
-                        node.id.clone(),
-                        Edge {
-                            to: target_id.as_str().into(),
-                            kind: EdgeKind::Implements,
-                        },
-                    ));
-                    local_assumptions.push((
-                        node.id.clone(),
-                        Assumption::Contract {
-                            node_id: target_id.clone(),
-                            expected_contract_hash: expected_contract_hash.clone(),
-                            expected_summary: expected_summary.clone(),
-                        },
-                    ));
-                }
-            }
-            for (method, norm_path) in extract_http_client_calls(&node.body) {
-                if let Some((target_id, expected_contract_hash, expected_summary)) =
-                    routes_by_key.get(&(method, norm_path))
-                {
-                    local_edges.push((
-                        node.id.clone(),
-                        Edge {
-                            to: target_id.as_str().into(),
-                            kind: EdgeKind::UsesResource,
-                        },
-                    ));
-                    if linked_targets.insert(target_id.as_str()) {
-                        local_assumptions.push((
-                            node.id.clone(),
-                            Assumption::Contract {
-                                node_id: target_id.clone(),
-                                expected_contract_hash: expected_contract_hash.clone(),
-                                expected_summary: expected_summary.clone(),
-                            },
-                        ));
-                    }
-                }
-            }
+            index.link_consumer_node(node, &mut local_edges, &mut local_assumptions);
         }
         (local_edges, local_assumptions)
     };
@@ -765,20 +815,16 @@ pub fn link_openapi_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                 .collect()
         });
         for (le, la) in parts {
-            added_edges.extend(le);
-            added_assumptions.extend(la);
+            res.added_edges.extend(le);
+            res.added_assumptions.extend(la);
         }
     } else {
         let (le, la) = process_chunk(&code_nodes);
-        added_edges.extend(le);
-        added_assumptions.extend(la);
+        res.added_edges.extend(le);
+        res.added_assumptions.extend(la);
     }
 
-    PolyglotResourceLinkResult {
-        added_nodes,
-        added_edges,
-        added_assumptions,
-    }
+    res
 }
 
 #[derive(Debug, Clone)]
@@ -981,96 +1027,52 @@ fn code_references_table(code: &str, table_name: &str) -> bool {
     false
 }
 
-/// Cross-language SQL & Prisma schema contract linker.
-pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
-    let mut added_nodes = Vec::new();
-    let mut added_edges = Vec::new();
-    let mut added_assumptions = Vec::new();
-    let mut tables: Vec<(SemanticNode, Vec<(String, SemanticNode)>)> = Vec::new();
+/// Precompiled SQL/Prisma schema index for single-pass streaming consumer linking.
+pub(crate) struct SqlPrismaContractIndex {
+    tables: Vec<OwnedSqlTable>,
+}
 
-    for node in graph.nodes.values() {
-        if node.kind != NodeKind::Asset {
-            continue;
-        }
-        let ext = std::path::Path::new(asset_path(node))
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        let parsed = if ext.eq_ignore_ascii_case("prisma") {
-            parse_prisma_schema(node)
-        } else if ext.eq_ignore_ascii_case("sql") {
-            parse_sql_schema(node)
-        } else {
-            continue;
-        };
+impl SqlPrismaContractIndex {
+    pub(crate) fn build(graph: &SemanticGraph) -> (Self, PolyglotResourceLinkResult) {
+        let mut added_nodes = Vec::new();
+        let mut added_edges = Vec::new();
+        let mut tables: Vec<(SemanticNode, Vec<(String, SemanticNode)>)> = Vec::new();
 
-        for tbl in parsed {
-            let tbl_slug = sanitize_id_part(&tbl.table_name);
-            let tbl_id = format!("db_table_{tbl_slug}");
-            let col_sigs: Vec<String> = tbl
-                .columns
-                .iter()
-                .map(|(c, t)| format!("{c}:{t}"))
-                .collect();
-            let tbl_sig = format!(
-                "{}::table {} ({})",
-                tbl.dialect,
-                tbl.table_name,
-                col_sigs.join(", ")
-            );
-            let table_node = SemanticNode {
-                id: tbl_id.clone(),
-                module: "__schema__".into(),
-                kind: NodeKind::DbTable,
-                name: tbl.table_name.clone(),
-                language: tbl.dialect.into(),
-                file_path: None,
-                directive: None,
-                order_rank: None,
-                leading_trivia: None,
-                previous_names: vec![],
-                exported: true,
-                is_default_export: false,
-                contract: Contract {
-                    signature: tbl_sig.clone(),
-                    behavior_tags: vec![
-                        format!("{}_table", tbl.dialect),
-                        format!("schema_asset:{}", tbl.source_asset_id),
-                    ],
-                    signature_spans: vec![],
-                },
-                body: format!("DB Table Contract ({})\n{tbl_sig}", tbl.source_path),
-                edges: vec![],
-                external_imports: ket_core::SharedExternalImports::empty(),
-                symbol_spans: vec![],
-                span_indexed: true,
-                assumptions: vec![],
-                blob_ref: None,
-                secret_metadata: None,
-                confidentiality: None,
-                source_layout: None,
+        for node in graph.nodes.values() {
+            if node.kind != NodeKind::Asset {
+                continue;
+            }
+            let ext = std::path::Path::new(asset_path(node))
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            let parsed = if ext.eq_ignore_ascii_case("prisma") {
+                parse_prisma_schema(node)
+            } else if ext.eq_ignore_ascii_case("sql") {
+                parse_sql_schema(node)
+            } else {
+                continue;
             };
-            added_nodes.push(table_node.clone());
-            added_edges.push((
-                tbl.source_asset_id.clone(),
-                Edge {
-                    to: tbl_id.as_str().into(),
-                    kind: EdgeKind::Implements,
-                },
-            ));
 
-            let mut col_nodes = Vec::new();
-            for (col_name, col_type) in &tbl.columns {
-                let col_id = format!("db_col_{tbl_slug}_{}", sanitize_id_part(col_name));
-                let col_sig = format!(
-                    "{}::column {}.{col_name}: {col_type}",
-                    tbl.dialect, tbl.table_name
+            for tbl in parsed {
+                let tbl_slug = sanitize_id_part(&tbl.table_name);
+                let tbl_id = format!("db_table_{tbl_slug}");
+                let col_sigs: Vec<String> = tbl
+                    .columns
+                    .iter()
+                    .map(|(c, t)| format!("{c}:{t}"))
+                    .collect();
+                let tbl_sig = format!(
+                    "{}::table {} ({})",
+                    tbl.dialect,
+                    tbl.table_name,
+                    col_sigs.join(", ")
                 );
-                let col_node = SemanticNode {
-                    id: col_id.clone(),
+                let table_node = SemanticNode {
+                    id: tbl_id.clone(),
                     module: "__schema__".into(),
-                    kind: NodeKind::DbColumn,
-                    name: format!("{}.{col_name}", tbl.table_name),
+                    kind: NodeKind::DbTable,
+                    name: tbl.table_name.clone(),
                     language: tbl.dialect.into(),
                     file_path: None,
                     directive: None,
@@ -1080,85 +1082,154 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
                     exported: true,
                     is_default_export: false,
                     contract: Contract {
-                        signature: col_sig.clone(),
+                        signature: tbl_sig.clone(),
                         behavior_tags: vec![
-                            format!("{}_column", tbl.dialect),
-                            format!("table:{tbl_id}"),
+                            format!("{}_table", tbl.dialect),
                             format!("schema_asset:{}", tbl.source_asset_id),
                         ],
                         signature_spans: vec![],
                     },
-                    body: format!("DB Column Contract ({})\n{col_sig}", tbl.source_path),
-                    edges: vec![Edge {
-                        to: tbl_id.as_str().into(),
-                        kind: EdgeKind::Reads,
-                    }],
+                    body: format!("DB Table Contract ({})\n{tbl_sig}", tbl.source_path),
+                    edges: vec![],
                     external_imports: ket_core::SharedExternalImports::empty(),
                     symbol_spans: vec![],
                     span_indexed: true,
                     assumptions: vec![],
                     blob_ref: None,
                     secret_metadata: None,
-                confidentiality: None,
-                source_layout: None,
+                    confidentiality: None,
+                    source_layout: None,
                 };
-                added_nodes.push(col_node.clone());
+                added_nodes.push(table_node.clone());
                 added_edges.push((
                     tbl.source_asset_id.clone(),
                     Edge {
-                        to: col_id.into(),
+                        to: tbl_id.as_str().into(),
                         kind: EdgeKind::Implements,
                     },
                 ));
-                col_nodes.push((col_name.clone(), col_node));
+
+                let mut col_nodes = Vec::new();
+                for (col_name, col_type) in &tbl.columns {
+                    let col_id = format!("db_col_{tbl_slug}_{}", sanitize_id_part(col_name));
+                    let col_sig = format!(
+                        "{}::column {}.{col_name}: {col_type}",
+                        tbl.dialect, tbl.table_name
+                    );
+                    let col_node = SemanticNode {
+                        id: col_id.clone(),
+                        module: "__schema__".into(),
+                        kind: NodeKind::DbColumn,
+                        name: format!("{}.{col_name}", tbl.table_name),
+                        language: tbl.dialect.into(),
+                        file_path: None,
+                        directive: None,
+                        order_rank: None,
+                        leading_trivia: None,
+                        previous_names: vec![],
+                        exported: true,
+                        is_default_export: false,
+                        contract: Contract {
+                            signature: col_sig.clone(),
+                            behavior_tags: vec![
+                                format!("{}_column", tbl.dialect),
+                                format!("table:{tbl_id}"),
+                                format!("schema_asset:{}", tbl.source_asset_id),
+                            ],
+                            signature_spans: vec![],
+                        },
+                        body: format!("DB Column Contract ({})\n{col_sig}", tbl.source_path),
+                        edges: vec![Edge {
+                            to: tbl_id.as_str().into(),
+                            kind: EdgeKind::Reads,
+                        }],
+                        external_imports: ket_core::SharedExternalImports::empty(),
+                        symbol_spans: vec![],
+                        span_indexed: true,
+                        assumptions: vec![],
+                        blob_ref: None,
+                        secret_metadata: None,
+                        confidentiality: None,
+                        source_layout: None,
+                    };
+                    added_nodes.push(col_node.clone());
+                    added_edges.push((
+                        tbl.source_asset_id.clone(),
+                        Edge {
+                            to: col_id.into(),
+                            kind: EdgeKind::Implements,
+                        },
+                    ));
+                    col_nodes.push((col_name.clone(), col_node));
+                }
+                tables.push((table_node, col_nodes));
             }
-            tables.push((table_node, col_nodes));
         }
+
+        if tables.is_empty() {
+            return (
+                Self { tables: Vec::new() },
+                PolyglotResourceLinkResult::default(),
+            );
+        }
+
+        let prepared_tables: Vec<OwnedSqlTable> = tables
+            .into_iter()
+            .map(|(tbl_node, col_nodes)| {
+                let lower_table = tbl_node.name.to_ascii_lowercase();
+                let prisma_pat = format!("prisma.{lower_table}.");
+                let tx_pat = format!("tx.{lower_table}.");
+                let db_pat = format!("db.{lower_table}.");
+                let hash = hash_contract(&tbl_node.contract);
+                let summary = format_contract_summary(&tbl_node.contract);
+                let cols = col_nodes
+                    .into_iter()
+                    .map(|(cname, cnode)| {
+                        let ch = hash_contract(&cnode.contract);
+                        let cs = format_contract_summary(&cnode.contract);
+                        (cname, cnode.id, ch, cs)
+                    })
+                    .collect();
+                OwnedSqlTable {
+                    id: tbl_node.id,
+                    lower_table,
+                    prisma_pat,
+                    tx_pat,
+                    db_pat,
+                    hash,
+                    summary,
+                    cols,
+                }
+            })
+            .collect();
+
+        (
+            Self {
+                tables: prepared_tables,
+            },
+            PolyglotResourceLinkResult {
+                added_nodes,
+                added_edges,
+                added_assumptions: Vec::new(),
+            },
+        )
     }
 
-    if tables.is_empty() {
-        return PolyglotResourceLinkResult::default();
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.tables.is_empty()
     }
 
-    let prepared_tables: Vec<PreparedSqlTable<'_>> = tables
-        .iter()
-        .map(|(tbl_node, col_nodes)| {
-            let lower_table = tbl_node.name.to_ascii_lowercase();
-            let prisma_pat = format!("prisma.{lower_table}.");
-            let tx_pat = format!("tx.{lower_table}.");
-            let db_pat = format!("db.{lower_table}.");
-            let hash = hash_contract(&tbl_node.contract);
-            let summary = format_contract_summary(&tbl_node.contract);
-            let cols = col_nodes
-                .iter()
-                .map(|(cname, cnode)| {
-                    (
-                        cname.as_str(),
-                        cnode,
-                        hash_contract(&cnode.contract),
-                        format_contract_summary(&cnode.contract),
-                    )
-                })
-                .collect();
-            PreparedSqlTable {
-                node: tbl_node,
-                lower_table,
-                prisma_pat,
-                tx_pat,
-                db_pat,
-                hash,
-                summary,
-                cols,
-            }
-        })
-        .collect();
-
-    for node in graph.nodes.values() {
+    pub(crate) fn link_consumer_node(
+        &self,
+        node: &SemanticNode,
+        added_edges: &mut Vec<(NodeId, Edge)>,
+        added_assumptions: &mut Vec<(NodeId, Assumption)>,
+    ) {
         if node.kind == NodeKind::Asset
             || node.kind.is_polyglot_resource()
             || node.kind.is_secret()
         {
-            continue;
+            return;
         }
         let lower_code = node.body.to_ascii_lowercase();
         let has_sql_kw = lower_code.contains("from ")
@@ -1169,7 +1240,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
             || lower_code.contains("tx.")
             || lower_code.contains("db.");
         if !has_sql_kw && !has_orm {
-            continue;
+            return;
         }
         let sql_targets: BTreeSet<String> = if has_sql_kw {
             let mut set = BTreeSet::new();
@@ -1192,7 +1263,7 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
             BTreeSet::new()
         };
 
-        for tbl in &prepared_tables {
+        for tbl in &self.tables {
             let matched = (has_orm
                 && (lower_code.contains(tbl.prisma_pat.as_str())
                     || lower_code.contains(tbl.tx_pat.as_str())
@@ -1204,31 +1275,31 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
             added_edges.push((
                 node.id.clone(),
                 Edge {
-                    to: tbl.node.id.as_str().into(),
+                    to: tbl.id.as_str().into(),
                     kind: EdgeKind::UsesResource,
                 },
             ));
             added_assumptions.push((
                 node.id.clone(),
                 Assumption::Contract {
-                    node_id: tbl.node.id.clone(),
+                    node_id: tbl.id.clone(),
                     expected_contract_hash: tbl.hash.clone(),
                     expected_summary: tbl.summary.clone(),
                 },
             ));
-            for (col_name, col_node, col_hash, col_summary) in &tbl.cols {
+            for (col_name, col_id, col_hash, col_summary) in &tbl.cols {
                 if contains_ident_token(&node.body, col_name) {
                     added_edges.push((
                         node.id.clone(),
                         Edge {
-                            to: col_node.id.as_str().into(),
+                            to: col_id.as_str().into(),
                             kind: EdgeKind::UsesResource,
                         },
                     ));
                     added_assumptions.push((
                         node.id.clone(),
                         Assumption::Contract {
-                            node_id: col_node.id.clone(),
+                            node_id: col_id.clone(),
                             expected_contract_hash: col_hash.clone(),
                             expected_summary: col_summary.clone(),
                         },
@@ -1237,12 +1308,18 @@ pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkR
             }
         }
     }
+}
 
-    PolyglotResourceLinkResult {
-        added_nodes,
-        added_edges,
-        added_assumptions,
+/// Cross-language SQL & Prisma schema contract linker.
+pub fn link_sql_prisma_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
+    let (index, mut res) = SqlPrismaContractIndex::build(graph);
+    if index.is_empty() {
+        return res;
     }
+    for node in graph.nodes.values() {
+        index.link_consumer_node(node, &mut res.added_edges, &mut res.added_assumptions);
+    }
+    res
 }
 
 #[derive(Debug, Clone)]
@@ -1332,144 +1409,314 @@ fn code_has_graphql_usage(code: &str) -> bool {
         || code.contains("subscription ")
 }
 
-/// Cross-language GraphQL schema contract linker.
-pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
-    let mut added_nodes = Vec::new();
-    let mut added_edges = Vec::new();
-    let mut added_assumptions = Vec::new();
-    let mut operations: BTreeMap<String, SemanticNode> = BTreeMap::new();
-    let mut gql_types: BTreeMap<String, SemanticNode> = BTreeMap::new();
+/// Precompiled GraphQL schema index for single-pass streaming consumer linking.
+pub(crate) struct GraphQlContractIndex {
+    op_entries: Vec<(String, NodeId, String, String)>,
+    type_entries: Vec<(String, NodeId, String, String)>,
+    op_by_name: HashMap<String, usize>,
+    op_by_ident: HashMap<String, usize>,
+    op_fallback: Vec<usize>,
+    type_by_ident: HashMap<String, usize>,
+    type_fallback: Vec<usize>,
+}
 
-    for node in graph.nodes.values() {
-        if node.kind != NodeKind::Asset {
-            continue;
+impl GraphQlContractIndex {
+    pub(crate) fn build(graph: &SemanticGraph) -> (Self, PolyglotResourceLinkResult) {
+        let mut added_nodes = Vec::new();
+        let mut added_edges = Vec::new();
+        let mut operations: BTreeMap<String, SemanticNode> = BTreeMap::new();
+        let mut gql_types: BTreeMap<String, SemanticNode> = BTreeMap::new();
+
+        for node in graph.nodes.values() {
+            if node.kind != NodeKind::Asset {
+                continue;
+            }
+            let is_gql = std::path::Path::new(asset_path(node))
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("graphql") || e.eq_ignore_ascii_case("gql"));
+            if !is_gql {
+                continue;
+            }
+            for item in parse_graphql_schema(node) {
+                let (id, kind, display_name, tag) = if item.is_operation {
+                    (
+                        format!(
+                            "gql_op_{}_{}",
+                            sanitize_id_part(&item.root_or_kind),
+                            sanitize_id_part(&item.name)
+                        ),
+                        NodeKind::GraphQlOperation,
+                        format!("{}.{}", item.root_or_kind, item.name),
+                        "graphql_operation",
+                    )
+                } else {
+                    (
+                        format!("gql_type_{}", sanitize_id_part(&item.name)),
+                        NodeKind::GraphQlType,
+                        item.name.clone(),
+                        "graphql_type",
+                    )
+                };
+                let res_node = SemanticNode {
+                    id: id.clone(),
+                    module: "__graphql__".into(),
+                    kind,
+                    name: display_name,
+                    language: "graphql".into(),
+                    file_path: None,
+                    directive: None,
+                    order_rank: None,
+                    leading_trivia: None,
+                    previous_names: vec![],
+                    exported: true,
+                    is_default_export: false,
+                    contract: Contract {
+                        signature: item.signature.clone(),
+                        behavior_tags: vec![
+                            tag.to_string(),
+                            format!("schema_asset:{}", item.source_asset_id),
+                        ],
+                        signature_spans: vec![],
+                    },
+                    body: format!("GraphQL Contract ({})\n{}", item.source_path, item.signature),
+                    edges: vec![],
+                    external_imports: ket_core::SharedExternalImports::empty(),
+                    symbol_spans: vec![],
+                    span_indexed: true,
+                    assumptions: vec![],
+                    blob_ref: None,
+                    secret_metadata: None,
+                    confidentiality: None,
+                    source_layout: None,
+                };
+                added_nodes.push(res_node.clone());
+                added_edges.push((
+                    item.source_asset_id.clone(),
+                    Edge {
+                        to: id.into(),
+                        kind: EdgeKind::Implements,
+                    },
+                ));
+                if item.is_operation {
+                    operations.insert(item.name, res_node);
+                } else {
+                    gql_types.insert(item.name, res_node);
+                }
+            }
         }
-        let is_gql = std::path::Path::new(asset_path(node))
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("graphql") || e.eq_ignore_ascii_case("gql"));
-        if !is_gql {
-            continue;
+
+        if operations.is_empty() && gql_types.is_empty() {
+            return (
+                Self {
+                    op_entries: Vec::new(),
+                    type_entries: Vec::new(),
+                    op_by_name: HashMap::new(),
+                    op_by_ident: HashMap::new(),
+                    op_fallback: Vec::new(),
+                    type_by_ident: HashMap::new(),
+                    type_fallback: Vec::new(),
+                },
+                PolyglotResourceLinkResult::default(),
+            );
         }
-        for item in parse_graphql_schema(node) {
-            let (id, kind, display_name, tag) = if item.is_operation {
-                (
-                    format!(
-                        "gql_op_{}_{}",
-                        sanitize_id_part(&item.root_or_kind),
-                        sanitize_id_part(&item.name)
-                    ),
-                    NodeKind::GraphQlOperation,
-                    format!("{}.{}", item.root_or_kind, item.name),
-                    "graphql_operation",
-                )
+
+        let is_ascii_ident = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+
+        let op_entries: Vec<(String, NodeId, String, String)> = operations
+            .into_iter()
+            .map(|(name, node)| {
+                let h = hash_contract(&node.contract);
+                let s = format_contract_summary(&node.contract);
+                (name, node.id, h, s)
+            })
+            .collect();
+        let type_entries: Vec<(String, NodeId, String, String)> = gql_types
+            .into_iter()
+            .map(|(name, node)| {
+                let h = hash_contract(&node.contract);
+                let s = format_contract_summary(&node.contract);
+                (name, node.id, h, s)
+            })
+            .collect();
+
+        let mut op_by_name: HashMap<String, usize> = HashMap::with_capacity(op_entries.len());
+        let mut op_by_ident: HashMap<String, usize> = HashMap::with_capacity(op_entries.len());
+        let mut op_fallback: Vec<usize> = Vec::new();
+        for (idx, (name, _, _, _)) in op_entries.iter().enumerate() {
+            op_by_name.insert(name.clone(), idx);
+            if is_ascii_ident(name) {
+                op_by_ident.insert(name.clone(), idx);
             } else {
-                (
-                    format!("gql_type_{}", sanitize_id_part(&item.name)),
-                    NodeKind::GraphQlType,
-                    item.name.clone(),
-                    "graphql_type",
-                )
-            };
-            let res_node = SemanticNode {
-                id: id.clone(),
-                module: "__graphql__".into(),
-                kind,
-                name: display_name,
-                language: "graphql".into(),
-                file_path: None,
-                directive: None,
-                order_rank: None,
-                leading_trivia: None,
-                previous_names: vec![],
-                exported: true,
-                is_default_export: false,
-                contract: Contract {
-                    signature: item.signature.clone(),
-                    behavior_tags: vec![
-                        tag.to_string(),
-                        format!("schema_asset:{}", item.source_asset_id),
-                    ],
-                    signature_spans: vec![],
-                },
-                body: format!("GraphQL Contract ({})\n{}", item.source_path, item.signature),
-                edges: vec![],
-                external_imports: ket_core::SharedExternalImports::empty(),
-                symbol_spans: vec![],
-                span_indexed: true,
-                assumptions: vec![],
-                blob_ref: None,
-                secret_metadata: None,
-                confidentiality: None,
-                source_layout: None,
-            };
-            added_nodes.push(res_node.clone());
-            added_edges.push((
-                item.source_asset_id.clone(),
-                Edge {
-                    to: id.into(),
-                    kind: EdgeKind::Implements,
-                },
-            ));
-            if item.is_operation {
-                operations.insert(item.name, res_node);
+                op_fallback.push(idx);
+            }
+        }
+
+        let mut type_by_ident: HashMap<String, usize> = HashMap::with_capacity(type_entries.len());
+        let mut type_fallback: Vec<usize> = Vec::new();
+        for (idx, (name, _, _, _)) in type_entries.iter().enumerate() {
+            if is_ascii_ident(name) {
+                type_by_ident.insert(name.clone(), idx);
             } else {
-                gql_types.insert(item.name, res_node);
+                type_fallback.push(idx);
+            }
+        }
+
+        (
+            Self {
+                op_entries,
+                type_entries,
+                op_by_name,
+                op_by_ident,
+                op_fallback,
+                type_by_ident,
+                type_fallback,
+            },
+            PolyglotResourceLinkResult {
+                added_nodes,
+                added_edges,
+                added_assumptions: Vec::new(),
+            },
+        )
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.op_entries.is_empty() && self.type_entries.is_empty()
+    }
+
+    pub(crate) fn link_consumer_node(
+        &self,
+        node: &SemanticNode,
+        matched_ops: &mut Vec<usize>,
+        matched_types: &mut Vec<usize>,
+        local_edges: &mut Vec<(NodeId, Edge)>,
+        local_assumptions: &mut Vec<(NodeId, Assumption)>,
+    ) {
+        if node.kind == NodeKind::Asset
+            || node.kind.is_polyglot_resource()
+            || node.kind.is_secret()
+        {
+            return;
+        }
+        let mut linked: BTreeSet<&str> = BTreeSet::new();
+        if let Some(&idx) = self.op_by_name.get(&node.name) {
+            let (_, ref op_id, ref expected_contract_hash, ref expected_summary) =
+                self.op_entries[idx];
+            if linked.insert(op_id.as_str()) {
+                local_edges.push((
+                    node.id.clone(),
+                    Edge {
+                        to: op_id.as_str().into(),
+                        kind: EdgeKind::Implements,
+                    },
+                ));
+                local_assumptions.push((
+                    node.id.clone(),
+                    Assumption::Contract {
+                        node_id: op_id.clone(),
+                        expected_contract_hash: expected_contract_hash.clone(),
+                        expected_summary: expected_summary.clone(),
+                    },
+                ));
+            }
+        }
+        if code_has_graphql_usage(&node.body) {
+            matched_ops.clear();
+            matched_types.clear();
+            let bytes = node.body.as_bytes();
+            let len = bytes.len();
+            let mut i = 0usize;
+            while i < len {
+                if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
+                    let start = i;
+                    i += 1;
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    let tok = &node.body[start..i];
+                    if let Some(&idx) = self.op_by_ident.get(tok) {
+                        matched_ops.push(idx);
+                    }
+                    if let Some(&idx) = self.type_by_ident.get(tok) {
+                        matched_types.push(idx);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            for &idx in &self.op_fallback {
+                if contains_ident_token(&node.body, &self.op_entries[idx].0) {
+                    matched_ops.push(idx);
+                }
+            }
+            for &idx in &self.type_fallback {
+                if contains_ident_token(&node.body, &self.type_entries[idx].0) {
+                    matched_types.push(idx);
+                }
+            }
+            if matched_ops.len() > 1 {
+                matched_ops.sort_unstable();
+                matched_ops.dedup();
+            }
+            if matched_types.len() > 1 {
+                matched_types.sort_unstable();
+                matched_types.dedup();
+            }
+            for &idx in matched_ops.iter() {
+                let (_, ref op_id, ref expected_contract_hash, ref expected_summary) =
+                    self.op_entries[idx];
+                if linked.insert(op_id.as_str()) {
+                    local_edges.push((
+                        node.id.clone(),
+                        Edge {
+                            to: op_id.as_str().into(),
+                            kind: EdgeKind::UsesResource,
+                        },
+                    ));
+                    local_assumptions.push((
+                        node.id.clone(),
+                        Assumption::Contract {
+                            node_id: op_id.clone(),
+                            expected_contract_hash: expected_contract_hash.clone(),
+                            expected_summary: expected_summary.clone(),
+                        },
+                    ));
+                }
+            }
+            for &idx in matched_types.iter() {
+                let (_, ref type_id, ref expected_contract_hash, ref expected_summary) =
+                    self.type_entries[idx];
+                if linked.insert(type_id.as_str()) {
+                    local_edges.push((
+                        node.id.clone(),
+                        Edge {
+                            to: type_id.as_str().into(),
+                            kind: EdgeKind::UsesResource,
+                        },
+                    ));
+                    local_assumptions.push((
+                        node.id.clone(),
+                        Assumption::Contract {
+                            node_id: type_id.clone(),
+                            expected_contract_hash: expected_contract_hash.clone(),
+                            expected_summary: expected_summary.clone(),
+                        },
+                    ));
+                }
             }
         }
     }
+}
 
-    if operations.is_empty() && gql_types.is_empty() {
-        return PolyglotResourceLinkResult::default();
-    }
-
-    let is_ascii_ident = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    };
-
-    let op_entries: Vec<(&str, &SemanticNode, String, String)> = operations
-        .iter()
-        .map(|(name, node)| {
-            (
-                name.as_str(),
-                node,
-                hash_contract(&node.contract),
-                format_contract_summary(&node.contract),
-            )
-        })
-        .collect();
-    let type_entries: Vec<(&str, &SemanticNode, String, String)> = gql_types
-        .iter()
-        .map(|(name, node)| {
-            (
-                name.as_str(),
-                node,
-                hash_contract(&node.contract),
-                format_contract_summary(&node.contract),
-            )
-        })
-        .collect();
-
-    let mut op_by_ident: HashMap<&str, usize> = HashMap::with_capacity(op_entries.len());
-    let mut op_fallback: Vec<usize> = Vec::new();
-    for (idx, (name, _, _, _)) in op_entries.iter().enumerate() {
-        if is_ascii_ident(name) {
-            op_by_ident.insert(*name, idx);
-        } else {
-            op_fallback.push(idx);
-        }
-    }
-
-    let mut type_by_ident: HashMap<&str, usize> = HashMap::with_capacity(type_entries.len());
-    let mut type_fallback: Vec<usize> = Vec::new();
-    for (idx, (name, _, _, _)) in type_entries.iter().enumerate() {
-        if is_ascii_ident(name) {
-            type_by_ident.insert(*name, idx);
-        } else {
-            type_fallback.push(idx);
-        }
+/// Cross-language GraphQL schema contract linker.
+pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
+    let (index, mut res) = GraphQlContractIndex::build(graph);
+    if index.is_empty() {
+        return res;
     }
 
     let code_nodes: Vec<&SemanticNode> = graph
@@ -1488,116 +1735,13 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
         let mut matched_ops: Vec<usize> = Vec::new();
         let mut matched_types: Vec<usize> = Vec::new();
         for &node in chunk {
-            let mut linked: BTreeSet<&str> = BTreeSet::new();
-            if let Some(op_node) = operations.get(&node.name) {
-                if let Some(idx) = op_by_ident.get(node.name.as_str()).copied().or_else(|| {
-                    op_entries.iter().position(|(n, _, _, _)| *n == node.name.as_str())
-                }) {
-                    let (_, _, ref expected_contract_hash, ref expected_summary) = op_entries[idx];
-                    if linked.insert(op_node.id.as_str()) {
-                        local_edges.push((
-                            node.id.clone(),
-                            Edge {
-                                to: op_node.id.as_str().into(),
-                                kind: EdgeKind::Implements,
-                            },
-                        ));
-                        local_assumptions.push((
-                            node.id.clone(),
-                            Assumption::Contract {
-                                node_id: op_node.id.clone(),
-                                expected_contract_hash: expected_contract_hash.clone(),
-                                expected_summary: expected_summary.clone(),
-                            },
-                        ));
-                    }
-                }
-            }
-            if code_has_graphql_usage(&node.body) {
-                matched_ops.clear();
-                matched_types.clear();
-                let bytes = node.body.as_bytes();
-                let len = bytes.len();
-                let mut i = 0usize;
-                while i < len {
-                    if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' {
-                        let start = i;
-                        i += 1;
-                        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                            i += 1;
-                        }
-                        let tok = &node.body[start..i];
-                        if let Some(&idx) = op_by_ident.get(tok) {
-                            matched_ops.push(idx);
-                        }
-                        if let Some(&idx) = type_by_ident.get(tok) {
-                            matched_types.push(idx);
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                for &idx in &op_fallback {
-                    if contains_ident_token(&node.body, op_entries[idx].0) {
-                        matched_ops.push(idx);
-                    }
-                }
-                for &idx in &type_fallback {
-                    if contains_ident_token(&node.body, type_entries[idx].0) {
-                        matched_types.push(idx);
-                    }
-                }
-                if matched_ops.len() > 1 {
-                    matched_ops.sort_unstable();
-                    matched_ops.dedup();
-                }
-                if matched_types.len() > 1 {
-                    matched_types.sort_unstable();
-                    matched_types.dedup();
-                }
-                for &idx in &matched_ops {
-                    let (_, op_node, ref expected_contract_hash, ref expected_summary) =
-                        op_entries[idx];
-                    if linked.insert(op_node.id.as_str()) {
-                        local_edges.push((
-                            node.id.clone(),
-                            Edge {
-                                to: op_node.id.as_str().into(),
-                                kind: EdgeKind::UsesResource,
-                            },
-                        ));
-                        local_assumptions.push((
-                            node.id.clone(),
-                            Assumption::Contract {
-                                node_id: op_node.id.clone(),
-                                expected_contract_hash: expected_contract_hash.clone(),
-                                expected_summary: expected_summary.clone(),
-                            },
-                        ));
-                    }
-                }
-                for &idx in &matched_types {
-                    let (_, type_node, ref expected_contract_hash, ref expected_summary) =
-                        type_entries[idx];
-                    if linked.insert(type_node.id.as_str()) {
-                        local_edges.push((
-                            node.id.clone(),
-                            Edge {
-                                to: type_node.id.as_str().into(),
-                                kind: EdgeKind::UsesResource,
-                            },
-                        ));
-                        local_assumptions.push((
-                            node.id.clone(),
-                            Assumption::Contract {
-                                node_id: type_node.id.clone(),
-                                expected_contract_hash: expected_contract_hash.clone(),
-                                expected_summary: expected_summary.clone(),
-                            },
-                        ));
-                    }
-                }
-            }
+            index.link_consumer_node(
+                node,
+                &mut matched_ops,
+                &mut matched_types,
+                &mut local_edges,
+                &mut local_assumptions,
+            );
         }
         (local_edges, local_assumptions)
     };
@@ -1619,20 +1763,16 @@ pub fn link_graphql_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResu
                 .collect()
         });
         for (le, la) in parts {
-            added_edges.extend(le);
-            added_assumptions.extend(la);
+            res.added_edges.extend(le);
+            res.added_assumptions.extend(la);
         }
     } else {
         let (le, la) = process_chunk(&code_nodes);
-        added_edges.extend(le);
-        added_assumptions.extend(la);
+        res.added_edges.extend(le);
+        res.added_assumptions.extend(la);
     }
 
-    PolyglotResourceLinkResult {
-        added_nodes,
-        added_edges,
-        added_assumptions,
-    }
+    res
 }
 
 /// Bind outgoing polyglot contract edges and [`Assumption::Contract`] pins for an edited code

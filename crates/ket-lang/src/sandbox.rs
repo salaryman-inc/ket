@@ -45,6 +45,18 @@ pub const DEFAULT_CARGO_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default per-request timeout for sandboxed warm compiler workers.
 pub const DEFAULT_WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+static PROCESS_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Signal all in-flight sandboxed witnesses and workers to terminate promptly.
+pub fn request_cancel() {
+    PROCESS_CANCELLED.store(true, Ordering::SeqCst);
+}
+
+/// Returns `true` after [`request_cancel`] has been invoked in this process.
+pub fn is_cancelled() -> bool {
+    PROCESS_CANCELLED.load(Ordering::SeqCst)
+}
+
 /// Default maximum committed memory per witness process/job (1 GiB).
 pub const DEFAULT_MAX_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -56,6 +68,165 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum bytes read for a single line from an interactive sandboxed worker.
 const MAX_INTERACTIVE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+static STAGED_EXEC_FORK_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(target_os = "linux")]
+pub(crate) const LINUX_ETXTBSY_BACKOFFS_MS: &[u64] = &[5, 10, 20, 40, 50];
+
+/// Write a staged executable and close its writable descriptor while coordinating
+/// with Linux process creation so sibling `fork`/`clone` calls cannot inherit an
+/// open writable file descriptor to the staged binary.
+pub(crate) fn write_staged_executable(
+    path: &Path,
+    bytes: &[u8],
+    #[cfg_attr(not(unix), allow(unused_variables))] unix_mode: u32,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let _stage_guard = STAGED_EXEC_FORK_LOCK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(unix_mode))?;
+    }
+    drop(file);
+    Ok(())
+}
+
+/// Spawn a child process while holding the Linux staging/fork coordination gate
+/// so the child cannot inherit an open writable staged-executable descriptor.
+/// Retries only direct kernel `ETXTBSY` (`ExecutableFileBusy`) failures within
+/// the caller deadline because the target binary never executed.
+#[cfg(not(windows))]
+pub(crate) fn spawn_guarded_command_with_deadline(
+    cmd: &mut Command,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] deadline: Option<Instant>,
+) -> std::io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut retry_idx = 0usize;
+        loop {
+            let result = {
+                let _fork_guard = STAGED_EXEC_FORK_LOCK
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cmd.spawn()
+            };
+            match result {
+                Ok(child) => return Ok(child),
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    let Some(&delay_ms) = LINUX_ETXTBSY_BACKOFFS_MS.get(retry_idx) else {
+                        return Err(err);
+                    };
+                    retry_idx += 1;
+                    let delay = Duration::from_millis(delay_ms);
+                    if let Some(limit) = deadline {
+                        let remaining = limit.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(err);
+                        }
+                        thread::sleep(delay.min(remaining));
+                    } else {
+                        thread::sleep(delay);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cmd.spawn()
+    }
+}
+
+/// Spawn a child process while holding the Linux staging/fork coordination gate.
+#[cfg(not(windows))]
+pub(crate) fn spawn_guarded_command(cmd: &mut Command) -> std::io::Result<Child> {
+    spawn_guarded_command_with_deadline(cmd, None)
+}
+
+/// Run a child command and collect its output while guarding only the fork/exec window.
+pub(crate) fn output_guarded_command(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(target_os = "linux")]
+    {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn_guarded_command(cmd)?;
+        child.wait_with_output()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cmd.output()
+    }
+}
+
+/// Detect an exact single-line Linux sandbox wrapper `ETXTBSY` launch failure
+/// before the freshly staged executable ran any code.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_linux_launcher_etxtbsy(
+    staged_entry: &Path,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> bool {
+    if !stdout.is_empty() {
+        return false;
+    }
+    let Some(code) = exit_code else {
+        return false;
+    };
+    let mut lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(line) = lines.next() else {
+        return false;
+    };
+    if lines.next().is_some() {
+        return false;
+    }
+    let path = staged_entry.to_string_lossy();
+    let busy_desc = nix::errno::Errno::ETXTBSY.desc();
+    let has_busy_suffix = |reason: &str| reason == "Text file busy" || reason == busy_desc;
+
+    if code == 126 {
+        for prefix in ["prlimit: failed to execute ", "unshare: failed to execute "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                if let Some(reason) = rest
+                    .strip_prefix(path.as_ref())
+                    .and_then(|s| s.strip_prefix(": "))
+                {
+                    return has_busy_suffix(reason);
+                }
+            }
+        }
+        if let Some((_, rest)) = line.split_once(": exec: ") {
+            if let Some(reason) = rest
+                .strip_prefix(path.as_ref())
+                .and_then(|s| s.strip_prefix(": "))
+            {
+                return has_busy_suffix(reason);
+            }
+        }
+    }
+    if matches!(code, 1 | 126) {
+        if let Some(rest) = line.strip_prefix("bwrap: execvp ") {
+            if let Some(reason) = rest
+                .strip_prefix(path.as_ref())
+                .and_then(|s| s.strip_prefix(": "))
+            {
+                return has_busy_suffix(reason);
+            }
+        }
+    }
+    false
+}
 
 /// Bounded wait for child stdout/stderr pipes to reach EOF after a normal exit.
 const PIPE_DRAIN_AFTER_EXIT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -168,6 +339,48 @@ impl SandboxCapabilities {
     }
 }
 
+/// Cooperative cancellation flag shared across parallel verification and probe processes.
+#[derive(Clone, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    /// Create a new non-cancelled cooperative cancellation flag.
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Wrap an existing shared cancellation flag.
+    pub const fn from_atomic(flag: Arc<AtomicBool>) -> Self {
+        Self(flag)
+    }
+
+    /// Signal cancellation to any verification or probe process observing this flag.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when cancellation has been signaled.
+    pub fn is_cancelled(&self) -> bool {
+        is_cancelled() || self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl fmt::Debug for CancelFlag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelFlag")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl PartialEq for CancelFlag {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CancelFlag {}
+
 /// Execution policy governing OS-level containment for a witness or project test invocation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SandboxPolicy {
@@ -191,6 +404,8 @@ pub struct SandboxPolicy {
     pub secret_redaction_values: Vec<Vec<u8>>,
     /// Known `OpaqueScope` / private-lens identifiers to scrub from compiler/witness diagnostics.
     pub opaque_redaction_identifiers: Vec<String>,
+    /// Optional cooperative cancellation flag checked before spawn and while waiting on child processes.
+    pub cancel: Option<CancelFlag>,
 }
 
 impl fmt::Debug for SandboxPolicy {
@@ -218,6 +433,7 @@ impl fmt::Debug for SandboxPolicy {
                 "opaque_redaction_identifiers_count",
                 &self.opaque_redaction_identifiers.len(),
             )
+            .field("cancel", &self.cancel)
             .finish()
     }
 }
@@ -249,6 +465,7 @@ impl SandboxPolicy {
             bypass_verification_cache: false,
             secret_redaction_values: Vec::new(),
             opaque_redaction_identifiers: Vec::new(),
+            cancel: None,
         };
         match std::env::var("KET_SYNTHETIC_CANARY") {
             Ok(token) if token.len() >= 16 => policy.with_secret_env("KET_WITNESS_CANARY", token),
@@ -322,6 +539,17 @@ impl SandboxPolicy {
     pub const fn with_bypass_verification_cache(mut self, bypass: bool) -> Self {
         self.bypass_verification_cache = bypass;
         self
+    }
+
+    /// Return a copy of this policy with an attached cooperative cancellation flag.
+    pub fn with_cancel(mut self, cancel: CancelFlag) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Returns `true` when cooperative cancellation has been requested on this policy.
+    pub fn is_cancelled(&self) -> bool {
+        is_cancelled() || self.cancel.as_ref().is_some_and(CancelFlag::is_cancelled)
     }
 
     /// Return a copy of this policy with additional secret byte sequences to scrub from diagnostics.
@@ -433,6 +661,7 @@ pub struct WitnessExecOutput {
     pub success: bool,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub cancelled: bool,
     pub status_desc: String,
     pub stdout: String,
     pub stderr: String,
@@ -517,6 +746,33 @@ fn run_sandboxed_inner(
     stdin_bytes: Option<&[u8]>,
     policy: &SandboxPolicy,
 ) -> std::io::Result<WitnessExecOutput> {
+    if policy.is_cancelled() {
+        let msg = format!("Verification cancelled before running {program}");
+        return Ok(WitnessExecOutput {
+            success: false,
+            exit_code: None,
+            timed_out: false,
+            cancelled: true,
+            status_desc: msg.clone(),
+            stdout: String::new(),
+            stderr: msg.clone(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 0,
+            telemetry: SandboxTelemetry {
+                backend: "cancelled".to_string(),
+                enforced: false,
+                network_isolated: false,
+                filesystem_isolated: false,
+                resource_limited: false,
+                allow_network: policy.allow_network,
+                unsafe_unsandboxed: policy.unsafe_allow_unsandboxed,
+                violations: Vec::new(),
+                detail: Some(msg),
+            },
+        });
+    }
     let caps = if policy.force_unavailable_for_test {
         SandboxCapabilities::unavailable("OS sandbox forced unavailable by test policy")
     } else {
@@ -543,6 +799,7 @@ fn run_sandboxed_inner(
             success: false,
             exit_code: None,
             timed_out: false,
+            cancelled: false,
             status_desc: msg.clone(),
             stdout: String::new(),
             stderr: msg.clone(),
@@ -667,6 +924,10 @@ pub struct SandboxedChild {
     stderr_reader: Option<BoundedPipeReader>,
     _reader_thread: Option<thread::JoinHandle<()>>,
     telemetry: SandboxTelemetry,
+    #[cfg(target_os = "linux")]
+    received_stdout: bool,
+    #[cfg(target_os = "linux")]
+    last_exit: Option<(Option<i32>, String)>,
 }
 
 struct WorkerWriter {
@@ -737,8 +998,22 @@ impl SandboxedChild {
         self.read_line_timeout(timeout.saturating_sub(start.elapsed()))
     }
 
+    /// Report whether this interactive child exited before emitting any stdout
+    /// due to a Linux launcher `ETXTBSY` failure on `staged_entry`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn exited_with_linux_etxtbsy(&self, staged_entry: &Path) -> bool {
+        if self.received_stdout {
+            return false;
+        }
+        self.last_exit.as_ref().is_some_and(|(code, stderr)| {
+            is_linux_launcher_etxtbsy(staged_entry, *code, "", stderr)
+        })
+    }
+
     fn unexpected_exit_error(&mut self, base: &str) -> String {
         let mut parts = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut exit_code = None;
         #[cfg(not(windows))]
         {
             let SandboxedChildInner::Unix { child, .. } = &mut self.inner;
@@ -752,6 +1027,10 @@ impl SandboxedChild {
                             if let Some(sig) = status.signal() {
                                 parts.push(format!("signal {sig}"));
                             } else if let Some(code) = status.code() {
+                                #[cfg(target_os = "linux")]
+                                {
+                                    exit_code = Some(code);
+                                }
                                 parts.push(format!("exit code {code}"));
                             }
                         }
@@ -768,6 +1047,8 @@ impl SandboxedChild {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let mut raw_stderr = String::new();
         if let Some(reader) = self.stderr_reader.take() {
             let captured = reader.finish(Duration::from_millis(50));
             let snippet: String = captured
@@ -777,10 +1058,18 @@ impl SandboxedChild {
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .take(256)
                 .collect();
+            #[cfg(target_os = "linux")]
+            {
+                raw_stderr = captured.text;
+            }
             let snippet = snippet.trim();
             if !snippet.is_empty() {
                 parts.push(snippet.to_string());
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.last_exit = Some((exit_code, raw_stderr));
         }
         if parts.is_empty() {
             base.to_string()
@@ -794,25 +1083,69 @@ impl SandboxedChild {
     /// On timeout, terminates the sandboxed worker process tree immediately so no wedged
     /// child can leak or hold workspace locks.
     pub fn read_line_timeout(&mut self, timeout: Duration) -> Result<String, String> {
-        match self.stdout_rx.recv_timeout(timeout) {
-            Ok(Ok(line)) => {
-                if line.is_empty() {
-                    Err(self.unexpected_exit_error("sandboxed worker exited unexpectedly"))
-                } else {
-                    Ok(line)
-                }
-            }
-            Ok(Err(e)) => Err(format!("sandboxed worker read failed: {e}")),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        let start = std::time::Instant::now();
+        loop {
+            if is_cancelled() {
                 self.kill();
-                Err(format!(
+                return Err("Command cancelled by signal".into());
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                self.kill();
+                return Err(format!(
                     "sandboxed worker timed out after {}ms",
                     timeout.as_millis()
-                ))
+                ));
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(self.unexpected_exit_error("sandboxed worker closed stdout unexpectedly"))
+            let slice = remaining.min(Duration::from_millis(50));
+            match self.stdout_rx.recv_timeout(slice) {
+                Ok(Ok(line)) => {
+                    return if line.is_empty() {
+                        Err(self.unexpected_exit_error("sandboxed worker exited unexpectedly"))
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        {
+                            self.received_stdout = true;
+                        }
+                        Ok(line)
+                    };
+                }
+                Ok(Err(e)) => return Err(format!("sandboxed worker read failed: {e}")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        self.unexpected_exit_error("sandboxed worker closed stdout unexpectedly")
+                    );
+                }
             }
+        }
+    }
+
+    /// Return the OS process ID of the sandboxed child when available.
+    pub fn pid(&self) -> Option<u32> {
+        match &self.inner {
+            #[cfg(not(windows))]
+            SandboxedChildInner::Unix { child, killed } => (!*killed).then(|| child.id()),
+            #[cfg(windows)]
+            SandboxedChildInner::Windows { proc, .. } => proc.pid().ok(),
+        }
+    }
+
+    /// Return `true` if the sandboxed child process has not exited or been killed.
+    pub fn is_alive(&mut self) -> bool {
+        match &mut self.inner {
+            #[cfg(not(windows))]
+            SandboxedChildInner::Unix { child, killed } => {
+                if *killed {
+                    return false;
+                }
+                matches!(child.try_wait(), Ok(None))
+            }
+            #[cfg(windows)]
+            SandboxedChildInner::Windows { proc, .. } => matches!(
+                proc.wait(Some(Duration::ZERO)),
+                Ok(win_custody::WaitOutcome::TimedOut)
+            ),
         }
     }
 
@@ -1253,6 +1586,11 @@ fn is_filesystem_blocked_error(lower: &str) -> bool {
         || lower.contains("operation not permitted")
 }
 
+/// Default glibc arena cap for Linux sandboxed processes so high-core hosts do not exhaust
+/// `RLIMIT_AS` / `RLIMIT_DATA` with per-thread 64 MiB virtual arena reservations.
+#[cfg(target_os = "linux")]
+const DEFAULT_LINUX_MALLOC_ARENA_MAX: &str = "2";
+
 #[cfg(not(windows))]
 fn apply_scrubbed_env(
     cmd: &mut Command,
@@ -1270,6 +1608,8 @@ fn apply_scrubbed_env(
         .env("TEMP", cwd)
         .env("TMPDIR", cwd)
         .env("PYTHONDONTWRITEBYTECODE", "1");
+    #[cfg(target_os = "linux")]
+    cmd.env("MALLOC_ARENA_MAX", DEFAULT_LINUX_MALLOC_ARENA_MAX);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1469,6 +1809,7 @@ fn macos_pgid_rss_bytes(pgid: u32) -> u64 {
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 fn run_command_with_limits(
     cmd: &mut Command,
     stdin_bytes: Option<&[u8]>,
@@ -1476,9 +1817,26 @@ fn run_command_with_limits(
     max_output_bytes: usize,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     max_memory_bytes: Option<u64>,
+    cancel: Option<&CancelFlag>,
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     mut telemetry: SandboxTelemetry,
 ) -> std::io::Result<WitnessExecOutput> {
+    if is_cancelled() || cancel.is_some_and(CancelFlag::is_cancelled) {
+        return Ok(WitnessExecOutput {
+            success: false,
+            exit_code: None,
+            timed_out: false,
+            cancelled: true,
+            status_desc: "Verification cancelled".to_string(),
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_total_bytes: 0,
+            stderr_total_bytes: 0,
+            telemetry,
+        });
+    }
     if stdin_bytes.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -1488,7 +1846,8 @@ fn run_command_with_limits(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd.spawn()?;
+    let start = Instant::now();
+    let mut child = spawn_guarded_command_with_deadline(cmd, Some(start + timeout))?;
     let child_pid = child.id();
     let in_writer = stdin_bytes
         .zip(child.stdin.take())
@@ -1502,8 +1861,8 @@ fn run_command_with_limits(
         .take()
         .map(|p| BoundedPipeReader::spawn(p, max_output_bytes));
 
-    let start = Instant::now();
     let mut timed_out = false;
+    let mut cancelled = false;
     #[cfg(target_os = "macos")]
     let mut oom_killed: Option<u64> = None;
     #[cfg(target_os = "macos")]
@@ -1514,6 +1873,14 @@ fn run_command_with_limits(
     let status = loop {
         if let Some(st) = child.try_wait()? {
             break Some(st);
+        }
+        if is_cancelled() || cancel.is_some_and(CancelFlag::is_cancelled) {
+            cancelled = true;
+            #[cfg(unix)]
+            unix_kill_process_group(child_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
         }
         let now = Instant::now();
         #[cfg(target_os = "macos")]
@@ -1550,7 +1917,7 @@ fn run_command_with_limits(
         writer.finish(STDIN_JOIN_TIMEOUT);
     }
 
-    let was_killed = timed_out || {
+    let was_killed = timed_out || cancelled || {
         #[cfg(target_os = "macos")]
         {
             oom_killed.is_some()
@@ -1598,7 +1965,25 @@ fn run_command_with_limits(
             success: false,
             exit_code: Some(137),
             timed_out: false,
+            cancelled: false,
             status_desc: format!("Witness exceeded memory limit ({limit} bytes)"),
+            stdout: out_cap.text,
+            stderr: err_cap.text,
+            stdout_truncated: out_cap.truncated,
+            stderr_truncated: err_cap.truncated,
+            stdout_total_bytes: out_cap.total_bytes,
+            stderr_total_bytes: err_cap.total_bytes,
+            telemetry,
+        });
+    }
+
+    if cancelled {
+        return Ok(WitnessExecOutput {
+            success: false,
+            exit_code: None,
+            timed_out: false,
+            cancelled: true,
+            status_desc: "Verification cancelled".to_string(),
             stdout: out_cap.text,
             stderr: err_cap.text,
             stdout_truncated: out_cap.truncated,
@@ -1614,6 +1999,7 @@ fn run_command_with_limits(
             success: false,
             exit_code: None,
             timed_out: true,
+            cancelled: false,
             status_desc: format!("Witness timed out after {}ms", timeout.as_millis()),
             stdout: out_cap.text,
             stderr: err_cap.text,
@@ -1637,6 +2023,7 @@ fn run_command_with_limits(
         success: st.success(),
         exit_code: st.code(),
         timed_out: false,
+        cancelled: false,
         status_desc: format!("Witness exited with status {st}"),
         stdout: out_cap.text,
         stderr: err_cap.text,
@@ -1690,6 +2077,7 @@ fn execute_unsandboxed_command(
         policy.timeout,
         policy.max_output_bytes,
         None,
+        policy.cancel.as_ref(),
         telemetry,
     )
 }
@@ -1901,19 +2289,17 @@ fn linux_true_bin() -> &'static str {
 #[cfg(target_os = "linux")]
 fn probe_linux_resource_limiter() -> LinuxResourceLimiter {
     let true_bin = linux_true_bin();
-    let has_prlimit = Command::new("prlimit")
-        .args(["--nofile=1024", "--", true_bin])
-        .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let has_prlimit = output_guarded_command(
+        Command::new("prlimit").args(["--nofile=1024", "--", true_bin]),
+    )
+    .is_ok_and(|o| o.status.success());
     if has_prlimit {
         return LinuxResourceLimiter::Prlimit;
     }
-    let has_ulimit = Command::new("/bin/sh")
-        .args(["-c", "ulimit -t 5 && ulimit -v 262144 && true"])
-        .stdin(Stdio::null())
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let has_ulimit = output_guarded_command(
+        Command::new("/bin/sh").args(["-c", "ulimit -t 5 && ulimit -v 262144 && true"]),
+    )
+    .is_ok_and(|o| o.status.success());
     if has_ulimit {
         LinuxResourceLimiter::Ulimit
     } else {
@@ -1946,22 +2332,18 @@ fn probe_linux() -> SandboxCapabilities {
         }
     }
 
-    match Command::new("bwrap")
-        .args([
-            "--unshare-net",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--",
-            true_bin,
-        ])
-        .stdin(Stdio::null())
-        .output()
-    {
+    match output_guarded_command(Command::new("bwrap").args([
+        "--unshare-net",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--",
+        true_bin,
+    ])) {
         Ok(out) if out.status.success() => {
             details.push("bubblewrap (bwrap) network + mount + pid namespaces active".to_string());
             return SandboxCapabilities {
@@ -1983,11 +2365,7 @@ fn probe_linux() -> SandboxCapabilities {
         }
     }
 
-    match Command::new("unshare")
-        .args(["-r", "-n", "--", true_bin])
-        .stdin(Stdio::null())
-        .output()
-    {
+    match output_guarded_command(Command::new("unshare").args(["-r", "-n", "--", true_bin])) {
         Ok(out) if out.status.success() => {
             details.push("unshare -r -n network namespace available (no FS mount isolation)".to_string());
             return SandboxCapabilities {
@@ -2380,6 +2758,7 @@ fn execute_linux(
         policy.timeout,
         policy.max_output_bytes,
         Some(policy.max_memory_bytes),
+        policy.cancel.as_ref(),
         telemetry,
     )
 }
@@ -2400,7 +2779,8 @@ fn spawn_linux_interactive(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = cmd.spawn().map_err(SandboxSpawnError::Io)?;
+    let mut child = spawn_guarded_command_with_deadline(&mut cmd, Some(Instant::now() + policy.timeout))
+        .map_err(SandboxSpawnError::Io)?;
     let stdin = child.stdin.take().ok_or_else(|| {
         SandboxSpawnError::Io(std::io::Error::other("missing child stdin pipe"))
     })?;
@@ -2423,6 +2803,8 @@ fn spawn_linux_interactive(
         stderr_reader,
         _reader_thread: Some(reader_thread),
         telemetry,
+        received_stdout: false,
+        last_exit: None,
     })
 }
 
@@ -2770,6 +3152,7 @@ fn execute_macos(
         policy.timeout,
         policy.max_output_bytes,
         mem_cap,
+        policy.cancel.as_ref(),
         telemetry,
     )
 }
@@ -2790,7 +3173,8 @@ fn spawn_macos_interactive(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = cmd.spawn().map_err(SandboxSpawnError::Io)?;
+    let mut child = spawn_guarded_command_with_deadline(&mut cmd, Some(Instant::now() + policy.timeout))
+        .map_err(SandboxSpawnError::Io)?;
     let stdin = child.stdin.take().ok_or_else(|| {
         SandboxSpawnError::Io(std::io::Error::other("missing child stdin pipe"))
     })?;
@@ -3965,6 +4349,7 @@ mod win_impl {
                     success: false,
                     exit_code: None,
                     timed_out: false,
+                    cancelled: false,
                     status_desc: reason.clone(),
                     stdout: String::new(),
                     stderr: reason.clone(),
@@ -4062,10 +4447,35 @@ mod win_impl {
 
         let start = Instant::now();
         let setup_elapsed = setup_start.elapsed();
-        let outcome = proc.wait(Some(policy.timeout))?;
+        let mut timed_out = false;
+        let mut cancelled = false;
+        let mut wait_error = None;
+        loop {
+            if policy.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let remaining = policy.timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                timed_out = true;
+                break;
+            }
+            let slice = remaining.min(Duration::from_millis(25));
+            match proc.wait(Some(slice)) {
+                Ok(WaitOutcome::Signaled) => break,
+                Ok(WaitOutcome::TimedOut) => {}
+                Ok(WaitOutcome::Abandoned) => {
+                    wait_error = Some("Wait for sandboxed child was abandoned".to_owned());
+                    break;
+                }
+                Err(error) => {
+                    wait_error = Some(format!("Wait for sandboxed child: {error}"));
+                    break;
+                }
+            }
+        }
         let wait_elapsed = start.elapsed();
-        let timed_out = outcome == WaitOutcome::TimedOut;
-        let exit_code = if timed_out {
+        let exit_code = if timed_out || cancelled || wait_error.is_some() {
             if let Some(ref j) = job {
                 let _ = j.terminate(1);
             } else {
@@ -4087,13 +4497,17 @@ mod win_impl {
         if let Some(writer) = in_writer {
             writer.finish(STDIN_JOIN_TIMEOUT);
         }
-        let drain_timeout = if timed_out {
+        let drain_timeout = if timed_out || cancelled || wait_error.is_some() {
             PIPE_DRAIN_AFTER_KILL_TIMEOUT
         } else {
             PIPE_DRAIN_AFTER_EXIT_TIMEOUT
         };
         let out_cap = out_reader.finish(drain_timeout);
         let err_cap = err_reader.finish(drain_timeout);
+
+        if let Some(error) = wait_error {
+            return Err(io::Error::other(error));
+        }
 
         let backend = if use_app_container {
             SandboxBackend::WindowsAppContainerJob
@@ -4123,6 +4537,23 @@ mod win_impl {
             },
         };
 
+        if cancelled {
+            return Ok(WitnessExecOutput {
+                success: false,
+                exit_code: None,
+                timed_out: false,
+                cancelled: true,
+                status_desc: "Verification cancelled".to_string(),
+                stdout: out_cap.text,
+                stderr: err_cap.text,
+                stdout_truncated: out_cap.truncated,
+                stderr_truncated: err_cap.truncated,
+                stdout_total_bytes: out_cap.total_bytes,
+                stderr_total_bytes: err_cap.total_bytes,
+                telemetry,
+            });
+        }
+
         if timed_out {
             if std::env::var_os("KET_CI_DIAGNOSTICS").is_some_and(|value| value == "1") {
                 eprintln!(
@@ -4137,6 +4568,7 @@ mod win_impl {
                 success: false,
                 exit_code: None,
                 timed_out: true,
+                cancelled: false,
                 status_desc: format!(
                     "Witness timed out after {}ms (elapsed {}ms)",
                     policy.timeout.as_millis(),
@@ -4161,6 +4593,7 @@ mod win_impl {
             success,
             exit_code,
             timed_out: false,
+            cancelled: false,
             status_desc,
             stdout: out_cap.text,
             stderr: err_cap.text,
@@ -4175,6 +4608,237 @@ mod win_impl {
 
 #[cfg(windows)]
 use win_impl::{execute_windows, probe_windows};
+
+/// Output captured from a short-lived managed child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedChildOutput {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stderr: String,
+    pub stderr_truncated: bool,
+}
+
+enum ManagedChildInner {
+    #[cfg(not(windows))]
+    Unix {
+        child: Child,
+        stdin: Option<std::process::ChildStdin>,
+    },
+    #[cfg(windows)]
+    Windows {
+        proc: win_custody::Process,
+        job: Option<win_custody::Job>,
+        stdin: Option<std::fs::File>,
+    },
+}
+
+/// Cross-platform custody guard for a short-lived helper process tree.
+///
+/// Spawns with a scrubbed environment, null stdout, a parent-held stdin lifeline pipe
+/// (closing on parent exit/crash), bounded stderr capture, and process-group (Unix) or
+/// kill-on-close Job Object (Windows) containment so cancellation or drop reaps all descendants.
+pub struct ManagedChild {
+    inner: ManagedChildInner,
+    stderr_reader: Option<BoundedPipeReader>,
+    reaped: bool,
+}
+
+impl fmt::Debug for ManagedChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedChild")
+            .field("reaped", &self.reaped)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Spawn a short-lived child process under cross-platform process-tree custody.
+pub fn spawn_managed_child(
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    env_pairs: &[(std::ffi::OsString, std::ffi::OsString)],
+    max_stderr_bytes: usize,
+) -> std::io::Result<ManagedChild> {
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(exe);
+        cmd.env_clear();
+        for (k, v) in env_pairs {
+            cmd.env(k, v);
+        }
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd.spawn()?;
+        let stdin = child.stdin.take();
+        let stderr_reader = child
+            .stderr
+            .take()
+            .map(|r| BoundedPipeReader::spawn(r, max_stderr_bytes));
+        Ok(ManagedChild {
+            inner: ManagedChildInner::Unix { child, stdin },
+            stderr_reader,
+            reaped: false,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let limits = win_custody::JobLimits::new()
+            .kill_on_close(true)
+            .die_on_unhandled_exception(true);
+        let job = win_custody::Job::create(&limits)?;
+        let (stdin_read, stdin_write) = win_custody::anonymous_pipe()?;
+        let (stderr_read, stderr_write) = win_custody::anonymous_pipe()?;
+        let null_out = win_custody::null_device()?;
+        let mut launch = win_custody::Launch::new(exe);
+        launch.env_clear();
+        for (k, v) in env_pairs {
+            launch.env(k, v);
+        }
+        launch
+            .args(args)
+            .stdin(&stdin_read)
+            .stdout(&null_out)
+            .stderr(&stderr_write);
+        let proc = launch.spawn_in_job(&job)?;
+        drop(stdin_read);
+        drop(stderr_write);
+        let stderr_reader = Some(BoundedPipeReader::spawn(
+            std::fs::File::from(stderr_read),
+            max_stderr_bytes,
+        ));
+        Ok(ManagedChild {
+            inner: ManagedChildInner::Windows {
+                proc,
+                job: Some(job),
+                stdin: Some(stdin_write.into()),
+            },
+            stderr_reader,
+            reaped: false,
+        })
+    }
+}
+
+impl ManagedChild {
+    /// Return the OS process identifier of the managed child.
+    #[cfg(not(windows))]
+    pub fn pid(&self) -> u32 {
+        match &self.inner {
+            ManagedChildInner::Unix { child, .. } => child.id(),
+        }
+    }
+
+    /// Wait for the child to exit while honouring an optional cooperative cancellation flag.
+    pub fn wait_with_cancel(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ManagedChildOutput, String> {
+        loop {
+            if is_cancelled() || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                self.terminate_and_reap();
+                return Err("Genesis worker cancelled".into());
+            }
+            match &mut self.inner {
+                #[cfg(not(windows))]
+                ManagedChildInner::Unix { child, stdin } => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        self.reaped = true;
+                        *stdin = None;
+                        let captured = self
+                            .stderr_reader
+                            .take()
+                            .map(|r| r.finish(PIPE_DRAIN_AFTER_EXIT_TIMEOUT));
+                        return Ok(ManagedChildOutput {
+                            success: status.success(),
+                            exit_code: status.code(),
+                            stderr: captured.as_ref().map_or_else(String::new, |c| c.text.clone()),
+                            stderr_truncated: captured.is_some_and(|c| c.truncated),
+                        });
+                    }
+                    Ok(None) => thread::sleep(Duration::from_millis(20)),
+                    Err(e) => {
+                        self.terminate_and_reap();
+                        return Err(format!("Wait for managed child: {e}"));
+                    }
+                },
+                #[cfg(windows)]
+                ManagedChildInner::Windows { proc, job, stdin } => {
+                    match proc.wait(Some(Duration::from_millis(20))) {
+                        Ok(win_custody::WaitOutcome::Signaled) => {
+                            let code = proc.exit_code().ok().flatten().map(|c| c as i32);
+                            self.reaped = true;
+                            *stdin = None;
+                            *job = None;
+                            let captured = self
+                                .stderr_reader
+                                .take()
+                                .map(|r| r.finish(PIPE_DRAIN_AFTER_EXIT_TIMEOUT));
+                            return Ok(ManagedChildOutput {
+                                success: code == Some(0),
+                                exit_code: code,
+                                stderr: captured
+                                    .as_ref()
+                                    .map_or_else(String::new, |c| c.text.clone()),
+                                stderr_truncated: captured.is_some_and(|c| c.truncated),
+                            });
+                        }
+                        Ok(win_custody::WaitOutcome::TimedOut) => {}
+                        Ok(win_custody::WaitOutcome::Abandoned) => {
+                            self.terminate_and_reap();
+                            return Err("Wait for managed child was abandoned".into());
+                        }
+                        Err(e) => {
+                            self.terminate_and_reap();
+                            return Err(format!("Wait for managed child: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Force-terminate the child and its entire process group / job tree and reap it.
+    pub fn terminate_and_reap(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.reaped = true;
+        match &mut self.inner {
+            #[cfg(not(windows))]
+            ManagedChildInner::Unix { child, stdin } => {
+                *stdin = None;
+                #[cfg(unix)]
+                unix_kill_process_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(windows)]
+            ManagedChildInner::Windows { proc, job, stdin } => {
+                *stdin = None;
+                if let Some(j) = job.as_ref() {
+                    let _ = j.terminate(1);
+                }
+                let _ = proc.terminate(1);
+                let _ = proc.wait(Some(Duration::from_secs(2)));
+                *job = None;
+            }
+        }
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.finish(PIPE_DRAIN_AFTER_KILL_TIMEOUT);
+        }
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.terminate_and_reap();
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod recipe;
 
 #[cfg(test)]
 mod tests {
@@ -4274,6 +4938,34 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_scrubbed_env_bounds_glibc_malloc_arenas_and_allows_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut default_cmd = Command::new("/bin/true");
+        apply_scrubbed_env(&mut default_cmd, "/bin/true", dir.path(), &[]);
+        let default_arena = default_cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("MALLOC_ARENA_MAX"))
+            .and_then(|(_, v)| v)
+            .and_then(OsStr::to_str);
+        assert_eq!(default_arena, Some(DEFAULT_LINUX_MALLOC_ARENA_MAX));
+
+        let mut override_cmd = Command::new("/bin/true");
+        apply_scrubbed_env(
+            &mut override_cmd,
+            "/bin/true",
+            dir.path(),
+            &[("MALLOC_ARENA_MAX".to_string(), "4".to_string())],
+        );
+        let override_arena = override_cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("MALLOC_ARENA_MAX"))
+            .and_then(|(_, v)| v)
+            .and_then(OsStr::to_str);
+        assert_eq!(override_arena, Some("4"));
+    }
+
     #[test]
     fn linux_inner_command_applies_prlimit_ulimit_or_passthrough_accurately() {
         let policy = SandboxPolicy::for_timeout(Duration::from_secs(7))
@@ -4362,7 +5054,171 @@ mod tests {
         assert_eq!(small_out.text, "hello world");
         assert_eq!(small_out.total_bytes, 11);
     }
-}
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(crate) mod recipe;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_staging_lock_serializes_spawn_until_writable_fd_closes() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let stage_handle = thread::spawn(move || {
+            let guard = STAGED_EXEC_FORK_LOCK
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entered_tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(60));
+            let released_at = Instant::now();
+            drop(guard);
+            released_at
+        });
+
+        entered_rx.recv().unwrap();
+        let mut cmd = Command::new(linux_true_bin());
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = spawn_guarded_command(&mut cmd).unwrap();
+        let spawned_at = Instant::now();
+        let released_at = stage_handle.join().unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(
+            spawned_at >= released_at,
+            "guarded spawn must wait until active executable staging releases its writable FD"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged-bin");
+        let (write_entered_tx, write_entered_rx) = mpsc::channel();
+        let staged_clone = staged.clone();
+        let fork_guard = STAGED_EXEC_FORK_LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let writer = thread::spawn(move || {
+            write_entered_tx.send(()).unwrap();
+            write_staged_executable(&staged_clone, b"#!/bin/sh\nexit 0\n", 0o700).unwrap();
+        });
+        write_entered_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert!(
+            !staged.exists(),
+            "staging must not open a writable executable FD while a guarded fork is in flight"
+        );
+        drop(fork_guard);
+        writer.join().unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"#!/bin/sh\nexit 0\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_launcher_etxtbsy_matcher_is_exact_and_rejects_other_failures() {
+        let staged = Path::new("/var/tmp/.tmp123456/ket-lang-python");
+
+        assert!(is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "prlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "unshare: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "--: 1: exec: /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(is_linux_launcher_etxtbsy(
+            staged,
+            Some(1),
+            "",
+            "bwrap: execvp /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "{\"jsonrpc\":\"2.0\"}\n",
+            "prlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "prlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Permission denied\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "prlimit: failed to execute /var/tmp/.tmp123456/other-bin: Text file busy\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "Text file busy\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(126),
+            "",
+            "plugin started\nprlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            Some(127),
+            "",
+            "prlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+        assert!(!is_linux_launcher_etxtbsy(
+            staged,
+            None,
+            "",
+            "prlimit: failed to execute /var/tmp/.tmp123456/ket-lang-python: Text file busy\n"
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_spawn_guarded_retries_direct_etxtbsy_and_respects_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged-true");
+        write_staged_executable(&staged, b"#!/bin/sh\nexit 0\n", 0o700).unwrap();
+
+        let writer = std::fs::OpenOptions::new().write(true).open(&staged).unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(25));
+            drop(writer);
+        });
+        let mut cmd = Command::new(&staged);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child =
+            spawn_guarded_command_with_deadline(&mut cmd, Some(Instant::now() + Duration::from_secs(2)))
+                .expect("transient kernel ETXTBSY should recover once writer closes");
+        assert!(child.wait().unwrap().success());
+        releaser.join().unwrap();
+
+        let held_writer = std::fs::OpenOptions::new().write(true).open(&staged).unwrap();
+        let started = Instant::now();
+        let mut blocked_cmd = Command::new(&staged);
+        blocked_cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let err = spawn_guarded_command_with_deadline(
+            &mut blocked_cmd,
+            Some(started + Duration::from_millis(30)),
+        )
+        .expect_err("persistent writable FD must fail with ETXTBSY at deadline");
+        assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "deadline-bounded ETXTBSY retry must not hang"
+        );
+        drop(held_writer);
+    }
+}

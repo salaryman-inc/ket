@@ -26,7 +26,7 @@ impl SessionWatermark {
         Self {
             frontier: ws.repo.frontier_id(),
             frontier_index: ws.repo.frontier_index,
-            log_entry_count: ws.log.entries.len(),
+            log_entry_count: ws.audit_entry_count(),
             superposition_ids: ws
                 .repo
                 .active_superpositions

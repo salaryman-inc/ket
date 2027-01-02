@@ -90,18 +90,22 @@ pub use files::{
     write_output_file, ProjectIgnores,
 };
 pub use filesystem::{
-    classify_io_error, default_clone_backend, force_copy_env_enabled,
-    probe_filesystem_capabilities, probe_filesystem_capabilities_with, redact_path_for_logs,
-    sweep_interrupted_staging, CapabilityAssessment, CapabilityCache, CapabilityCacheConfig,
-    CapabilityStatus, CloneBackend, CloneBackendChain, CloneFailure, CloneFailureKind,
-    CloneOutcome, DataClass, EffectiveStrategies, FallbackReason, FileConfidentiality,
-    FileMaterializeRequest, FilesystemCapabilityReport, FilesystemMaterializer,
-    ForcedFallbackCloneBackend, ImmutabilityMechanism, MaterializationError,
-    MaterializationErrorKind, MaterializationOutcome, MaterializationStrategy, MaterializerConfig,
-    MaterializerPolicy, OsVolumeDetector, PathAccessStatus, PermissionPolicy, ProbeOptions,
+    classify_apfs_errno, classify_io_error, classify_linux_ficlone_errno,
+    classify_windows_refs_error, default_clone_backend, force_copy_env_enabled,
+    native_clone_backend, probe_filesystem_capabilities, probe_filesystem_capabilities_with,
+    probe_filesystem_space, redact_path_for_logs, sweep_interrupted_staging, ApfsCloneBackend,
+    CapabilityAssessment, CapabilityCache, CapabilityCacheConfig, CapabilityStatus,
+    CloneAttemptRecord, CloneAttemptResult, CloneBackend, CloneBackendChain, CloneFailure,
+    CloneFailureKind, CloneOutcome, DataClass, EffectiveStrategies, FallbackReason,
+    FileConfidentiality, FileMaterializeRequest, FilesystemCapabilityReport,
+    FilesystemMaterializer, FilesystemSpaceInfo, ForcedFallbackCloneBackend,
+    ImmutabilityMechanism, LinuxFicloneBackend, MaterializationError, MaterializationErrorKind,
+    MaterializationOutcome, MaterializationStrategy, MaterializerConfig, MaterializerPolicy,
+    OsVolumeDetector, PathAccessStatus, PermissionPolicy, ProbeOptions, RecordingCloneBackend,
     SharedCapabilityCache, SourceImmutabilityProof, StrategyDecision, StreamMaterializeRequest,
     SweepReport, ToolLinkSemantics, UnsupportedCloneBackend, VolumeDetector, VolumeRelationship,
-    FILESYSTEM_REPORT_SCHEMA_VERSION, FORCE_COPY_ENV, PROBE_FILE_PREFIX, STAGING_FILE_PREFIX,
+    WindowsRefsCloneBackend, APFS_BACKEND_ID, FILESYSTEM_REPORT_SCHEMA_VERSION, FORCE_COPY_ENV,
+    LINUX_FICLONE_BACKEND_ID, PROBE_FILE_PREFIX, STAGING_FILE_PREFIX, WINDOWS_REFS_BACKEND_ID,
 };
 pub mod migration_witness;
 pub mod official;
@@ -116,8 +120,10 @@ pub mod resource_structured;
 pub mod rust_lang;
 pub use formatters::ProjectionFormatters;
 pub mod sandbox;
+pub mod semantic_key;
 pub mod derived;
 pub mod secrets;
+pub mod streaming_ingest;
 pub mod stubs;
 pub mod surgical;
 pub mod svelte;
@@ -125,12 +131,14 @@ pub mod tauri_bridge;
 pub mod ts;
 mod verification;
 pub mod warm;
+pub mod worker_pool;
 pub mod suites;
 
 pub use cache::{
-    inspect_cache_dir, prune_cache_dir_to_recent, CacheInspection, CachedVerificationPayload,
-    DeterminismTier,
-    VerificationCache, VerificationCacheConfig, VerificationCacheKey, VerificationCacheStats,
+    inspect_cache_dir, prune_cache_dir_to_recent, sandbox_policy_bypass_reason,
+    sandbox_policy_fingerprint, sandbox_policy_is_cacheable, CacheInspection, CacheLookupResult,
+    CachedVerificationPayload, DeterminismTier, NonDeterminismPolicy, VerificationCache,
+    VerificationCacheConfig, VerificationCacheKey, VerificationCacheStats,
 };
 pub use contracts::{
     extract_http_client_calls, extract_http_route_handlers, link_graphql_contracts,
@@ -149,8 +157,8 @@ pub use python::PythonLanguageAdapter;
 pub use registry::{
     verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, IncrementalRelinkReport,
     LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestArcs,
-    LanguageIngestNodes, LanguageIngestOutput, LanguageRegistry, PolyglotIngestSummary,
-    PolyglotResourceLinkResult,
+    LanguageIngestNodes, LanguageIngestOutput, LanguageIngestStreamStats, LanguageRegistry,
+    PolyglotIngestSummary, PolyglotResourceLinkResult, StreamingPolyglotSummary,
 };
 pub use replay::{
     collect_touched_node_ids, relink_advanced_frontier_on_repo, replay_frontier_batch_on_graph,
@@ -161,8 +169,8 @@ pub use resource::{
     evaluate_resource_witnesses, link_resource_contracts, normalize_media_type,
     resource_language_for_adapter, OpaqueBlobResourceAdapter, ProjectedResource, ResourceAdapter,
     ResourceBindResult, ResourceDiffSummary, ResourceIngestInput, ResourceIngestOutput,
-    ResourceRegistry, RESOURCE_ADAPTER_MARKDOWN, RESOURCE_ADAPTER_OPAQUE,
-    RESOURCE_ADAPTER_STRUCTURED, RESOURCE_LANGUAGE_PREFIX,
+    ResourceRegistry, ResourceRegistryRelationshipProvider, RESOURCE_ADAPTER_MARKDOWN,
+    RESOURCE_ADAPTER_OPAQUE, RESOURCE_ADAPTER_STRUCTURED, RESOURCE_LANGUAGE_PREFIX,
 };
 pub use resource_markdown::{
     bind_markdown_links_in_graph, extract_markdown_code_symbol_mentions, extract_markdown_link_edges,
@@ -178,14 +186,14 @@ pub use resource_structured::{
 };
 pub use rust_lang::RustLanguageAdapter;
 pub use sandbox::{
-    aggregate_sandbox_telemetry, merge_sandbox_telemetry, probe_sandbox_capabilities,
-    probe_sandbox_capabilities_uncached, run_sandboxed_stdio_with_policy, run_sandboxed_witness,
-    run_sandboxed_witness_with_policy, safe_cargo_mount_paths, spawn_sandboxed_interactive,
-    unsafe_unsandboxed_env_enabled, SandboxBackend, SandboxCapabilities, SandboxPolicy,
-    SandboxSpawnError, SandboxedChild, WitnessExecOutput, DEFAULT_CARGO_TIMEOUT,
-    DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT, DEFAULT_MAX_MEMORY_BYTES,
-    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PROCESSES, DEFAULT_WITNESS_TIMEOUT,
-    DEFAULT_WORKER_REQUEST_TIMEOUT, UNSAFE_UNSANDBOXED_ENV,
+    aggregate_sandbox_telemetry, is_cancelled, merge_sandbox_telemetry, probe_sandbox_capabilities,
+    probe_sandbox_capabilities_uncached, request_cancel, run_sandboxed_stdio_with_policy,
+    run_sandboxed_witness, run_sandboxed_witness_with_policy, safe_cargo_mount_paths,
+    spawn_sandboxed_interactive, unsafe_unsandboxed_env_enabled, CancelFlag, SandboxBackend,
+    SandboxCapabilities, SandboxPolicy, SandboxSpawnError, SandboxedChild, WitnessExecOutput,
+    DEFAULT_CARGO_TIMEOUT, DEFAULT_COMPILER_MEMORY_BYTES, DEFAULT_COMPILER_TIMEOUT,
+    DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PROCESSES,
+    DEFAULT_WITNESS_TIMEOUT, DEFAULT_WORKER_REQUEST_TIMEOUT, UNSAFE_UNSANDBOXED_ENV,
 };
 pub use secrets::{
     evaluate_secret_and_env_witnesses, evaluate_secret_and_env_witnesses_with_context,
@@ -196,6 +204,17 @@ pub use secrets::{
     validate_env_contracts_with_context, EnvContractViolation, EnvContractViolationKind,
     EnvVarReference, SecretLeakFinding, TrackSecretCheckContext, ENV_CONTRACT_WITNESS_ID,
     SCRUBBED_SECRET_PLACEHOLDER, SECRET_SCANNER_WITNESS_ID,
+};
+pub use semantic_key::{
+    derive_inputs_semantic_keys, derive_node_semantic_key, derive_nodes_semantic_keys,
+    filter_witnesses_for_semantic_diff, node_matches_op_semantically, node_semantic_key,
+    nodes_semantically_equal, nodes_signatures_semantically_equal,
+    select_semantic_witnesses_for_patches, semantic_diff_node_ids, SemanticDiffPartition,
+    SemanticKeyCache, SemanticKeyCacheStats, SEMANTIC_KEY_CACHE_SCHEMA_VERSION,
+};
+pub use streaming_ingest::{
+    resolve_builtin_links_streaming, StagedCrossFileLinks, StagedNodeDelta, StagedNodeRecord,
+    StagedNodeSpool, StagedRepoIngest, StreamingRepoSummary,
 };
 pub use stubs::{
     contract_stub_file_path, project_contract_stub_module, render_node_contract_stub,
@@ -212,6 +231,17 @@ pub use ts::{
     verify_ts_syntax_and_witnesses_with_sandbox, TypeScriptLanguageAdapter,
 };
 pub use warm::{is_graph_typecheck_cached_clean, WarmVerificationPool, WarmVerifier};
+pub use worker_pool::{
+    compute_trust_boundary_digest, current_worker_scope, current_worker_scope_checked,
+    enter_service_worker_thread, enter_worker_scope, is_service_worker_thread,
+    live_worker_snapshots, mark_service_worker_thread, next_idle_worker_deadline,
+    register_worker_lifecycle_notifier, retire_actor_workers, retire_all_idle_workers,
+    retire_expired_idle_workers, retire_pressure_idle_workers, retire_store_workers,
+    retire_trust_boundary_workers, scoped_worker_diagnostics, set_worker_pool_policy,
+    worker_pool_policy, worker_pool_telemetry, LiveWorkerSnapshot, ScopedWorkerDiagnostics,
+    ServiceWorkerThreadGuard, WorkerIsolationScope, WorkerLifecycleNotifier, WorkerPoolPolicy,
+    WorkerPoolTelemetry, WorkerRetireReason, WorkerScopeGuard,
+};
 
 use std::sync::Arc;
 
@@ -231,11 +261,11 @@ pub fn create_default_language_registry() -> LanguageRegistry {
         Arc::new(BloodLanguageAdapter)
     });
     registry.register_lazy("rs", &[".rs"], || Arc::new(RustLanguageAdapter));
-    registry.register_resource_linker(link_tauri_commands);
-    registry.register_resource_linker(link_openapi_contracts);
-    registry.register_resource_linker(link_sql_prisma_contracts);
-    registry.register_resource_linker(link_graphql_contracts);
-    registry.register_resource_linker(link_env_contracts);
+    registry.register_builtin_resource_linker(link_tauri_commands);
+    registry.register_builtin_resource_linker(link_openapi_contracts);
+    registry.register_builtin_resource_linker(link_sql_prisma_contracts);
+    registry.register_builtin_resource_linker(link_graphql_contracts);
+    registry.register_builtin_resource_linker(link_env_contracts);
     registry
 }
 

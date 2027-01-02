@@ -1,0 +1,40 @@
+{
+  "all_correctness_gates_passed": true,
+  "ceiling_breaches": [],
+  "ceiling_exceeded": false,
+  "sweep_verdicts": [
+    {
+      "patches_per_landing": 1,
+      "successor_envelope_status": "within budget",
+      "successor_small_patch_status": "within budget",
+      "v1_per_patch_status": "within budget"
+    },
+    {
+      "patches_per_landing": 5,
+      "successor_envelope_status": "within budget",
+      "successor_small_patch_status": "within budget",
+      "v1_per_patch_status": "within budget"
+    },
+    {
+      "patches_per_landing": 10,
+      "successor_envelope_status": "within budget",
+      "successor_small_patch_status": "within budget",
+      "v1_per_patch_status": "within budget"
+    },
+    {
+      "patches_per_landing": 20,
+      "successor_envelope_status": "within budget",
+      "successor_small_patch_status": "within budget",
+      "v1_per_patch_status": "within budget"
+    },
+    {
+      "patches_per_landing": 100,
+      "successor_envelope_status": "within budget",
+      "successor_small_patch_status": "within budget",
+      "v1_per_patch_status": "within budget"
+    }
+  ],
+  "target_misses": [],
+  "v1_contract_sha256": "26147f8cb07c66d544d0f457d1b17eeb7ceab4c13b910feec3d487dfe3e6cde0",
+  "v1_contract_unchanged": true
+}

@@ -1,15 +1,17 @@
 //! First-class `ket server` administrative CLI for managing hosted `ket-server`
 //! organizations, repositories, enrolled actors, policies, tenant tokens, and release trust roots.
 
+use crate::cli_contract::{self, CliError};
 use clap::{Args, Subcommand};
 use ket_crypto::{
     ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
 };
-use ket_daemon::remote::{
+use ket_workspace::remote::{
     allow_insecure_http_from_env, build_remote_http_agent, validate_remote_http_url,
     DEFAULT_REMOTE_CONNECT_TIMEOUT, DEFAULT_REMOTE_REQUEST_TIMEOUT,
 };
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
@@ -61,7 +63,7 @@ enum ServerAction {
     Gc {
         org: String,
         repo: String,
-        /// Report reclaimable objects and bytes by category without deleting or updating marks
+        /// Report reclaimable objects and bytes by category and emit a server-bound plan ID without mutating state
         #[arg(long)]
         dry_run: bool,
         /// Override two-phase grace window in seconds (0 sweeps immediately)
@@ -73,6 +75,12 @@ enum ServerAction {
         /// Optional audit reason recorded on crypto-shredded scope tombstones
         #[arg(long)]
         reason: Option<String>,
+        /// Authorize destructive hosted GC (required for `--shred-scope`) bound to the exact plan ID from `--dry-run`
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
+        /// Prompt for interactive plan confirmation in a TTY for `--shred-scope`
+        #[arg(long, conflicts_with_all = ["dry_run", "plan"])]
+        interactive: bool,
     },
 }
 
@@ -177,6 +185,12 @@ enum ActorAction {
         org: String,
         repo: String,
         actor_id: String,
+        /// Preview actor revocation impact and emit a server-bound plan ID without mutating state
+        #[arg(long)]
+        dry_run: bool,
+        /// Authorize revocation only if live server state matches the reviewed plan ID
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
     },
 }
 
@@ -206,6 +220,12 @@ enum TokenAction {
         token_id: Option<String>,
         #[arg(long, conflicts_with = "token_id")]
         token_value: Option<String>,
+        /// Preview token revocation impact and emit a server-bound plan ID without mutating state
+        #[arg(long)]
+        dry_run: bool,
+        /// Authorize revocation only if live server state matches the reviewed plan ID
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
     },
 }
 
@@ -223,6 +243,12 @@ enum ReleaseRootAction {
         org: String,
         repo: String,
         key_id: String,
+        /// Preview release trust root revocation impact and emit a server-bound plan ID without mutating state
+        #[arg(long)]
+        dry_run: bool,
+        /// Authorize revocation only if live server state matches the reviewed plan ID
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
     },
 }
 
@@ -265,6 +291,10 @@ impl AdminClient {
                 .filter(|v| !v.trim().is_empty())
         };
 
+        if let Some(ref secret) = resolved_token {
+            cli_contract::register_runtime_secret(secret);
+        }
+
         Ok(Self {
             base_url,
             token: resolved_token,
@@ -283,13 +313,28 @@ impl AdminClient {
     }
 
     fn read_response(mut resp: ureq::http::Response<ureq::Body>, ctx: &str) -> Result<Value, String> {
+        Self::read_response_with_hints(&mut resp, ctx, None, None)
+    }
+
+    fn read_response_with_hints(
+        resp: &mut ureq::http::Response<ureq::Body>,
+        ctx: &str,
+        refresh_hint: Option<&str>,
+        apply_hint_prefix: Option<&str>,
+    ) -> Result<Value, String> {
         let status = resp.status().as_u16();
         let text = resp
             .body_mut()
             .read_to_string()
             .map_err(|e| format!("{ctx}: failed to read response body: {e}"))?;
         if !(200..300).contains(&status) {
-            return Err(format!("{ctx} failed with HTTP {status}: {text}"));
+            return Err(decode_server_http_error(
+                status,
+                &text,
+                ctx,
+                refresh_hint,
+                apply_hint_prefix,
+            ));
         }
         serde_json::from_str(&text)
             .map_err(|e| format!("{ctx}: invalid JSON response ({e}): {text}"))
@@ -306,15 +351,25 @@ impl AdminClient {
     }
 
     fn post_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+        self.post_json_with_hints(path, body, None, None)
+    }
+
+    fn post_json_with_hints(
+        &self,
+        path: &str,
+        body: &Value,
+        refresh_hint: Option<&str>,
+        apply_hint_prefix: Option<&str>,
+    ) -> Result<Value, String> {
         let url = format!("{}{path}", self.base_url);
         let req = self
             .agent
             .post(&url)
             .header("Authorization", &format!("Bearer {}", self.require_token()?));
-        let resp = req
+        let mut resp = req
             .send_json(body)
             .map_err(|e| format!("POST {path}: {e}"))?;
-        Self::read_response(resp, &format!("POST {path}"))
+        Self::read_response_with_hints(&mut resp, &format!("POST {path}"), refresh_hint, apply_hint_prefix)
     }
 
     fn put_json(&self, path: &str, body: &Value) -> Result<Value, String> {
@@ -329,15 +384,135 @@ impl AdminClient {
         Self::read_response(resp, &format!("PUT {path}"))
     }
 
-    fn delete(&self, path: &str) -> Result<Value, String> {
+    fn delete_with_hints(
+        &self,
+        path: &str,
+        refresh_hint: Option<&str>,
+        apply_hint_prefix: Option<&str>,
+    ) -> Result<Value, String> {
         let url = format!("{}{path}", self.base_url);
         let req = self
             .agent
             .delete(&url)
             .header("Authorization", &format!("Bearer {}", self.require_token()?));
-        let resp = req.call().map_err(|e| format!("DELETE {path}: {e}"))?;
-        Self::read_response(resp, &format!("DELETE {path}"))
+        let mut resp = req.call().map_err(|e| format!("DELETE {path}: {e}"))?;
+        Self::read_response_with_hints(&mut resp, &format!("DELETE {path}"), refresh_hint, apply_hint_prefix)
     }
+}
+
+fn decode_server_http_error(
+    status: u16,
+    body_text: &str,
+    ctx: &str,
+    refresh_hint: Option<&str>,
+    apply_hint_prefix: Option<&str>,
+) -> String {
+    if let Ok(parsed) = serde_json::from_str::<Value>(body_text) {
+        let server_msg = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("{ctx} failed with HTTP {status}"), str::to_owned);
+        let code = parsed.get("code").and_then(Value::as_str);
+        let details = parsed.get("details").cloned();
+        if code == Some("E_STALE_PLAN") {
+            let mut err = CliError::stale_plan(server_msg);
+            if let Some(hint) = refresh_hint {
+                err = err.with_next_step(format!(
+                    "Re-run `{hint}` to review the updated impact and obtain the current --plan digest."
+                ));
+            }
+            if let Some(d) = details {
+                err = err.with_details(d);
+            }
+            return err.into_tagged_string();
+        }
+        if code == Some("E_CONFIRMATION_REQUIRED") {
+            let mut err = CliError::confirmation_required(server_msg);
+            if let Some(hint) = refresh_hint {
+                err = err.with_next_step(format!("Preview impact: `{hint}`"));
+            }
+            if let (Some(prefix), Some(plan_id)) = (
+                apply_hint_prefix,
+                details
+                    .as_ref()
+                    .and_then(|d| d.get("planId"))
+                    .and_then(Value::as_str),
+            ) {
+                err = err.with_next_step(format!(
+                    "Authorize reviewed plan: `{prefix} --plan {plan_id}`"
+                ));
+            }
+            if let Some(d) = details {
+                err = err.with_details(d);
+            }
+            return err.into_tagged_string();
+        }
+        if code == Some("QuotaExceeded") {
+            return CliError::resource_limit(server_msg).into_tagged_string();
+        }
+        let mapped = match status {
+            400 => CliError::invalid_invocation(server_msg),
+            401 | 403 => CliError::permission_denied(server_msg),
+            404 => CliError::missing_dependency(server_msg),
+            409 => CliError::conflict(server_msg),
+            500..=599 => CliError::service_unavailable(server_msg),
+            _ => CliError::from_message(format!("{ctx} failed with HTTP {status}: {server_msg}")),
+        };
+        return mapped.into_tagged_string();
+    }
+    format!("{ctx} failed with HTTP {status}: {body_text}")
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn append_plan_query(base_path: &str, dry_run: bool, plan: Option<&str>) -> String {
+    if dry_run {
+        format!("{base_path}?dryRun=true")
+    } else if let Some(plan_id) = plan {
+        format!("{base_path}?planId={}", percent_encode_query_value(plan_id))
+    } else {
+        base_path.to_owned()
+    }
+}
+
+fn attach_preview_next_step(out: &mut Value, apply_cmd: &str) {
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("nextSteps".into(), json!([apply_cmd]));
+    }
+}
+
+fn server_gc_command_prefix(
+    org: &str,
+    repo: &str,
+    grace_secs: Option<u64>,
+    shred_scopes: &[String],
+) -> String {
+    let mut parts = vec![
+        "ket".to_owned(),
+        "server".to_owned(),
+        "gc".to_owned(),
+        org.to_owned(),
+        repo.to_owned(),
+    ];
+    if let Some(grace) = grace_secs {
+        parts.push("--grace-secs".to_owned());
+        parts.push(grace.to_string());
+    }
+    for scope in shred_scopes {
+        parts.push("--shred-scope".to_owned());
+        parts.push(scope.clone());
+    }
+    parts.join(" ")
 }
 
 fn read_json_file<T: serde::de::DeserializeOwned>(path: &PathBuf, label: &str) -> Result<T, String> {
@@ -516,7 +691,28 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 org,
                 repo,
                 actor_id,
-            } => client.delete(&format!("/v1/repos/{org}/{repo}/actors/{actor_id}"))?,
+                dry_run,
+                plan,
+            } => {
+                let refresh_cmd = format!("ket server actor revoke {org} {repo} {actor_id} --dry-run");
+                let apply_prefix = format!("ket server actor revoke {org} {repo} {actor_id}");
+                let path = append_plan_query(
+                    &format!("/v1/repos/{org}/{repo}/actors/{actor_id}"),
+                    dry_run,
+                    plan.as_deref(),
+                );
+                let mut res = client.delete_with_hints(
+                    &path,
+                    Some(&refresh_cmd),
+                    Some(&apply_prefix),
+                )?;
+                if dry_run {
+                    if let Some(plan_id) = res.get("planId").and_then(Value::as_str).map(str::to_owned) {
+                        attach_preview_next_step(&mut res, &format!("{apply_prefix} --plan {plan_id}"));
+                    }
+                }
+                res
+            }
         },
         ServerAction::Token { action } => match action {
             TokenAction::Issue {
@@ -540,14 +736,67 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 repo,
                 token_id,
                 token_value,
+                dry_run,
+                plan,
             } => {
                 if let Some(tid) = token_id {
-                    client.delete(&format!("/v1/repos/{org}/{repo}/tokens/{tid}"))?
+                    let refresh_cmd =
+                        format!("ket server token revoke {org} {repo} --token-id {tid} --dry-run");
+                    let apply_prefix =
+                        format!("ket server token revoke {org} {repo} --token-id {tid}");
+                    let path = append_plan_query(
+                        &format!("/v1/repos/{org}/{repo}/tokens/{tid}"),
+                        dry_run,
+                        plan.as_deref(),
+                    );
+                    let mut res = client.delete_with_hints(
+                        &path,
+                        Some(&refresh_cmd),
+                        Some(&apply_prefix),
+                    )?;
+                    if dry_run {
+                        if let Some(plan_id) =
+                            res.get("planId").and_then(Value::as_str).map(str::to_owned)
+                        {
+                            attach_preview_next_step(
+                                &mut res,
+                                &format!("{apply_prefix} --plan {plan_id}"),
+                            );
+                        }
+                    }
+                    res
                 } else if let Some(tok) = token_value {
-                    client.post_json(
+                    cli_contract::register_runtime_secret(&tok);
+                    let refresh_cmd = format!(
+                        "ket server token revoke {org} {repo} --token-value <REDACTED:secret> --dry-run"
+                    );
+                    let mut res = client.post_json_with_hints(
                         &format!("/v1/repos/{org}/{repo}/tokens/revoke"),
-                        &json!({ "token": tok }),
-                    )?
+                        &json!({
+                            "token": tok,
+                            "dryRun": dry_run,
+                            "planId": plan,
+                        }),
+                        Some(&refresh_cmd),
+                        None,
+                    )?;
+                    if dry_run {
+                        if let (Some(plan_id), Some(tid)) = (
+                            res.get("planId").and_then(Value::as_str).map(str::to_owned),
+                            res.get("tokenId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned),
+                        ) {
+                            attach_preview_next_step(
+                                &mut res,
+                                &format!(
+                                    "ket server token revoke {org} {repo} --token-id {tid} --plan {plan_id}"
+                                ),
+                            );
+                        }
+                    }
+                    res
                 } else {
                     return Err("Provide either --token-id or --token-value".into());
                 }
@@ -563,10 +812,32 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 let body = serde_json::to_value(root).map_err(|e| e.to_string())?;
                 client.post_json(&format!("/v1/repos/{org}/{repo}/release-roots"), &body)?
             }
-            ReleaseRootAction::Revoke { org, repo, key_id } => client.post_json(
-                &format!("/v1/repos/{org}/{repo}/release-roots/{key_id}/revoke"),
-                &json!({}),
-            )?,
+            ReleaseRootAction::Revoke {
+                org,
+                repo,
+                key_id,
+                dry_run,
+                plan,
+            } => {
+                let refresh_cmd =
+                    format!("ket server release-root revoke {org} {repo} {key_id} --dry-run");
+                let apply_prefix = format!("ket server release-root revoke {org} {repo} {key_id}");
+                let mut res = client.post_json_with_hints(
+                    &format!("/v1/repos/{org}/{repo}/release-roots/{key_id}/revoke"),
+                    &json!({
+                        "dryRun": dry_run,
+                        "planId": plan,
+                    }),
+                    Some(&refresh_cmd),
+                    Some(&apply_prefix),
+                )?;
+                if dry_run {
+                    if let Some(plan_id) = res.get("planId").and_then(Value::as_str).map(str::to_owned) {
+                        attach_preview_next_step(&mut res, &format!("{apply_prefix} --plan {plan_id}"));
+                    }
+                }
+                res
+            }
         },
         ServerAction::Gc {
             org,
@@ -575,14 +846,70 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
             grace_secs,
             shred_scopes,
             reason,
+            plan,
+            interactive,
         } => {
+            let apply_prefix = server_gc_command_prefix(&org, &repo, grace_secs, &shred_scopes);
+            let refresh_cmd = format!("{apply_prefix} --dry-run");
+            let path = format!("/v1/repos/{org}/{repo}/gc");
+
+            let resolved_plan = if interactive {
+                let flow = if shred_scopes.is_empty() {
+                    "server gc"
+                } else {
+                    "server gc --shred-scope"
+                };
+                cli_contract::require_interactive_tty(flow, &refresh_cmd)?;
+                let preview = client.post_json_with_hints(
+                    &path,
+                    &json!({
+                        "dryRun": true,
+                        "graceSecs": grace_secs,
+                        "shredScopes": shred_scopes,
+                        "shredReason": reason,
+                    }),
+                    Some(&refresh_cmd),
+                    Some(&apply_prefix),
+                )?;
+                let plan_id = preview
+                    .get("planId")
+                    .and_then(Value::as_str)
+                    .ok_or("Server GC dry-run response did not include planId")?
+                    .to_owned();
+                let apply_cmd = format!("{apply_prefix} --plan {plan_id}");
+                eprintln!(
+                    "Hosted GC impact on {org}/{repo}: scopes=[{}], liveObjects={}",
+                    shred_scopes.join(", "),
+                    preview
+                        .get("liveObjects")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                );
+                cli_contract::confirm_destructive_plan_tty(flow, &plan_id, &apply_cmd)?;
+                Some(plan_id)
+            } else {
+                plan
+            };
+
             let body = json!({
                 "dryRun": dry_run,
                 "graceSecs": grace_secs,
                 "shredScopes": shred_scopes,
                 "shredReason": reason,
+                "planId": resolved_plan,
             });
-            client.post_json(&format!("/v1/repos/{org}/{repo}/gc"), &body)?
+            let mut res = client.post_json_with_hints(
+                &path,
+                &body,
+                Some(&refresh_cmd),
+                Some(&apply_prefix),
+            )?;
+            if dry_run {
+                if let Some(plan_id) = res.get("planId").and_then(Value::as_str).map(str::to_owned) {
+                    attach_preview_next_step(&mut res, &format!("{apply_prefix} --plan {plan_id}"));
+                }
+            }
+            res
         }
     };
     println!(

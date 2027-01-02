@@ -23,6 +23,11 @@ enum Action {
 impl Options {
     pub(super) fn run(self) -> Result<(), String> {
         let (src, store, _, _) = daily::resolve_workspace_context(None, None)?;
+        crate::service::fail_closed_if_service_enabled(
+            "lease",
+            Some(store.as_deref().unwrap_or(&src)),
+            None,
+        )?;
         let ws = KetWorkspaceServer::new(src, store, McpProfile::Full)?;
         let url = &ws.remotes.get(&self.remote).ok_or("Unknown remote")?.url;
         let (path, seconds) = match self.action {
@@ -30,11 +35,11 @@ impl Options {
             Action::Acquire { path, seconds } => (Some(path), seconds),
             Action::Release { path } => (Some(path), 0),
         };
-        let leases = ket_daemon::remote::refresh_leases(
+        let leases = ket_workspace::remote::refresh_leases(
             &ws,
             url,
             self.auth.resolve_for(url)?.as_ref(),
-            &ket_daemon::advisory::Request { path, seconds },
+            &ket_workspace::advisory::Request { path, seconds },
         )?;
         println!(
             "{}",
