@@ -180,6 +180,18 @@ fn workflows_satisfy_security_audit_and_required_ruleset_checks() {
     assert!(ci.contains("runs-on: macos-latest"));
     assert!(ci.contains("runs-on: windows-latest"));
     assert!(ci.contains("KET_REQUIRE_LEAN_ORACLE: \"1\""));
+    let workflow_security = ci
+        .split("linux-ci:")
+        .next()
+        .expect("workflow-security section before linux-ci");
+    assert!(
+        workflow_security.contains("python3 -B -m unittest discover -s docs/change-sets/vectors/v1"),
+        "workflow-security must validate docs/change-sets/vectors/v1 even on docs-only PRs"
+    );
+    assert!(
+        ci.contains("working-directory: sdk/typescript") && ci.contains("npm test"),
+        "ci.yml must run sdk/typescript vector and CLI parity tests"
+    );
     assert!(
         ci.matches("--test native_service_adapters").count() >= 2,
         "ci.yml must run --test native_service_adapters on both macOS and Windows CI"

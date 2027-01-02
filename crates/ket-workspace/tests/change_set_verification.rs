@@ -297,3 +297,142 @@ fn workspace_generates_and_verifies_authorized_partial_reads_per_reader_policy()
     assert_eq!(verified.authorization_kind, PartialAuthorizationKind::AuthorizedRead);
     assert_eq!(verified.verified_members.len(), 1);
 }
+
+#[test]
+fn matches_lean4_oracle_on_format_activation_ratchet() {
+    use ket_crypto::change_set::{
+        sign_format_activation, FormatActivationPayload, FormatActivationRecord,
+    };
+    use ket_workspace::remote::verify_format_activation_ratchet;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    type RatchetCase<'a> = (
+        Option<u32>,
+        Option<&'a FormatActivationRecord>,
+        u32,
+        Option<&'a FormatActivationRecord>,
+    );
+
+    let oracle = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../spec/.lake/build/bin/spec-oracle{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    if !oracle.exists() {
+        if std::env::var_os("KET_REQUIRE_LEAN_ORACLE")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        {
+            panic!(
+                "Compiled Lean 4 oracle missing at {} (KET_REQUIRE_LEAN_ORACLE is set; run `cd spec && lake build`)",
+                oracle.display()
+            );
+        }
+        return;
+    }
+
+    let op = ActorKeyPair::generate("operator").unwrap();
+    let mk_act = |min_ver: u32, act_idx: u64| -> FormatActivationRecord {
+        sign_format_activation(
+            &op,
+            FormatActivationPayload {
+                activation_log_index: act_idx,
+                authorized_by: "operator".to_owned(),
+                min_write_protocol_version: min_ver,
+                prev_tip_hash_sha512: "a".repeat(128),
+                protocol_version: PROTOCOL_VERSION,
+                repository_workspace_id: format!("ket-ws-v1:{}", "b".repeat(128)),
+                timestamp: 1_767_225_600,
+            },
+        )
+        .unwrap()
+    };
+
+    let act_v2_10 = mk_act(2, 10);
+    let act_v2_10_same = mk_act(2, 10);
+    let act_v2_8_earlier = mk_act(2, 8);
+    let act_v2_12_later = mk_act(2, 12);
+    let act_v3_10_stronger = mk_act(3, 10);
+    let mut act_v1_10_weaker = mk_act(2, 10);
+    act_v1_10_weaker.payload.min_write_protocol_version = 1;
+
+    let cases: [RatchetCase<'_>; 17] = [
+        (None, None, 1, None),
+        (None, None, 2, None),
+        (None, None, 2, Some(&act_v2_10)),
+        (None, None, 1, Some(&act_v2_10)),
+        (Some(1), None, 1, None),
+        (Some(1), None, 2, Some(&act_v2_10)),
+        (Some(2), Some(&act_v2_10), 1, None),
+        (Some(2), Some(&act_v2_10), 1, Some(&act_v2_10)),
+        (Some(2), Some(&act_v2_10), 2, None),
+        (Some(2), Some(&act_v2_10), 2, Some(&act_v2_10_same)),
+        (Some(2), Some(&act_v2_10), 2, Some(&act_v2_8_earlier)),
+        (Some(2), Some(&act_v2_10), 2, Some(&act_v2_12_later)),
+        (Some(2), Some(&act_v2_10), 2, Some(&act_v3_10_stronger)),
+        (Some(2), Some(&act_v3_10_stronger), 2, Some(&act_v2_10)),
+        (Some(2), Some(&act_v2_10), 2, Some(&act_v1_10_weaker)),
+        (Some(2), Some(&act_v2_10), 0, None),
+        (Some(2), Some(&act_v2_10), 3, Some(&act_v2_10)),
+    ];
+
+    let fmt_act = |a: Option<&FormatActivationRecord>| match a {
+        None => "_".to_owned(),
+        Some(r) => format!(
+            "{},{}",
+            r.payload.min_write_protocol_version, r.payload.activation_log_index
+        ),
+    };
+
+    let mut lines = Vec::new();
+    let mut rust_ans = Vec::new();
+    for (prev_v, prev_a, new_v, new_a) in cases {
+        lines.push(format!(
+            "cs-ratchet|{}|{}|{}|{}",
+            prev_v.map_or_else(|| "_".to_owned(), |v| v.to_string()),
+            fmt_act(prev_a),
+            new_v,
+            fmt_act(new_a),
+        ));
+        let res = verify_format_activation_ratchet(prev_v, prev_a, new_v, new_a);
+        let ans = match res {
+            Ok(()) => "ok".to_owned(),
+            Err(e) if e.starts_with("UNSUPPORTED_PROTOCOL_VERSION:") => {
+                "error:UNSUPPORTED_PROTOCOL_VERSION".to_owned()
+            }
+            Err(e) if e.starts_with("PROTOCOL_DOWNGRADE_FORBIDDEN:") => {
+                "error:PROTOCOL_DOWNGRADE_FORBIDDEN".to_owned()
+            }
+            Err(other) => format!("error:{other}"),
+        };
+        rust_ans.push(ans);
+    }
+
+    let mut child = Command::new(&oracle)
+        .arg("batch-oracle")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn spec-oracle");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(lines.join("\n").as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let lean_ans: Vec<String> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(rust_ans.len(), lean_ans.len());
+    for (i, (rust, lean)) in rust_ans.iter().zip(lean_ans.iter()).enumerate() {
+        assert_eq!(
+            rust, lean,
+            "Ratchet differential mismatch at {i} (`{}`): rust={rust:?} vs lean={lean:?}",
+            lines[i]
+        );
+    }
+}

@@ -24,9 +24,11 @@ Ket requires post-quantum cryptographic authentication (`ML-DSA-87`, NIST FIPS 2
 | [threat-model.md](threat-model.md) | Adversary model, trust boundaries, 20 concrete threat scenarios (`T-CS-01`..`T-CS-20`), unavoidable partial-sync disclosure analysis, and cryptographic assumptions. |
 | [rollout-checklist.md](rollout-checklist.md) | Security/spec review checklist, Go/No-Go rollout gates, dependency graph across #387–#395, #377, #401, and #403. |
 | [vectors/v1/schema.json](vectors/v1/schema.json) | Machine-readable JSON Schema (Draft 2020-12) for the `ket-change-set-v1` vector bundle and wire structures. |
-| [vectors/v1/vectors.json](vectors/v1/vectors.json) | Interoperable machine-readable test vectors with deterministic FIPS 204 ML-DSA-87 keys/signatures, 6 positive lifecycle scenarios, 19 negative fail-closed rejection cases, and a non-causality excision invariance fixture. |
-| [vectors/v1/test_vectors.py](vectors/v1/test_vectors.py) | Independent zero-dependency Python 3 reference validator verifying canonical JCS encoding, SHA-512 digests, RFC 9162 Merkle trees/proofs, non-circular IDs, downgrade checks, and structural ML-DSA-87 constraints. |
+| [vectors/v1/vectors.json](vectors/v1/vectors.json) | Interoperable machine-readable test vectors with deterministic FIPS 204 ML-DSA-87 keys/signatures, 6 positive lifecycle scenarios, 21 negative fail-closed rejection cases, and a non-causality excision invariance fixture. |
+| [vectors/v1/test_vectors.py](vectors/v1/test_vectors.py) | Independent zero-dependency Python 3 reference validator verifying canonical JCS encoding, SHA-512 digests, RFC 9162 Merkle trees/proofs, non-circular IDs, downgrade checks, and structural ML-DSA-87 constraints (run in CI `workflow-security`, including docs-only PRs). |
 | [`crates/ket-crypto/tests/change_set_v1_vectors.rs`](../../crates/ket-crypto/tests/change_set_v1_vectors.rs) | Deterministic Rust integration test validating `vectors.json` against the real `fips204` ML-DSA-87 library (`ActorKeyPair::verify_bytes` + deterministic seed reproduction), domain-tag disjointness, and `ket_crypto::partition_for_excision` non-causality. |
+| [`sdk/typescript/change-set.ts`](../../sdk/typescript/change-set.ts) & [`sdk/typescript/change-set.vectors.test.mjs`](../../sdk/typescript/change-set.vectors.test.mjs) | TypeScript SDK (`@ket/agent`) client verifier and three-way wire-parity test suite validating `vectors.json` (positive, `FormatActivationRecord`, all negative error codes, and excision non-causality) with Node.js native FIPS 204 `ML-DSA-87` and `SHA-512`. |
+| [`spec/KetSpec/ChangeSet.lean`](../../spec/KetSpec/ChangeSet.lean) & [`crates/ket-crypto/tests/change_set_lean_oracle.rs`](../../crates/ket-crypto/tests/change_set_lean_oracle.rs) | Machine-checked Lean 4 formal specification (zero `sorry` placeholders) proving membership/serialization-order non-causality, atomic landing vs. explicit subset authorization, surgical excision (`M / T / C`) envelope preservation, and monotonic format activation/downgrade rejection, differentially checked against Rust via `spec-oracle` (`#503`). |
 | [`AGENTS-MCP.md`](../../AGENTS-MCP.md), [`README.md`](../../README.md), [`sdk/typescript/index.ts`](../../sdk/typescript/index.ts) | CLI, MCP, and TypeScript SDK documentation and types for unified signed change-set landing (`#391`), keeping default writes gated on `ket-patch-v1:` until all rollout gates pass. |
 
 ## Running the Independent Validation Suites
@@ -36,6 +38,15 @@ Ket requires post-quantum cryptographic authentication (`ML-DSA-87`, NIST FIPS 2
 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 TMPDIR=/var/tmp \
   cargo test --locked -p ket-crypto --test change_set_v1_vectors
 
-# 2. Independent pure-Python validator (zero external dependencies)
+# 2. Independent pure-Python validator (zero external dependencies; runs in workflow-security even on docs-only PRs)
 python3 -B -m unittest discover -s docs/change-sets/vectors/v1 -v
+
+# 3. TypeScript SDK client validator (Node.js native FIPS 204 ML-DSA-87 + SHA-512)
+(cd sdk/typescript && npm ci --ignore-scripts && npm test)
+
+# 4. Lean 4 formal proofs & Rust differential oracle (#503)
+(cd spec && lake build)
+KET_REQUIRE_LEAN_ORACLE=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 TMPDIR=/var/tmp \
+  cargo test --locked -p ket-crypto --test change_set_lean_oracle && \
+  cargo test --locked -p ket-workspace --test change_set_verification matches_lean4_oracle_on_format_activation_ratchet
 ```
