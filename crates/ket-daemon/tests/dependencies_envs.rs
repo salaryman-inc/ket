@@ -24,7 +24,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct DepsFixture {
     tmp: tempfile::TempDir,
@@ -93,11 +93,12 @@ fn now_unix() -> u64 {
 fn concurrent_identical_requests_coalesce_to_single_staged_install() {
     let fx = DepsFixture::new();
     fx.configure_deps(json!({
+        "timeoutSeconds": 20,
         "commands": {
             "npm": [
                 "/bin/sh",
                 "-c",
-                "sleep 0.2 && mkdir -p node_modules && cp package.json node_modules/marker"
+                "touch waiting && while [ -e waiting ]; do sleep 0.02; done; mkdir -p node_modules && cp package.json node_modules/marker"
             ]
         }
     }));
@@ -127,6 +128,19 @@ fn concurrent_identical_requests_coalesce_to_single_staged_install() {
             b.wait();
             snap.execute(&dir, true, false).unwrap()
         }));
+    }
+
+    let staging = fx.root.join(".ket/deps-runtime/staging");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if dependency_coalescing_stats().coalesced_waiters > before_stats.coalesced_waiters {
+            if let Ok(entries) = fs::read_dir(&staging) {
+                if entries.flatten().any(|entry| fs::remove_file(entry.path().join("waiting")).is_ok()) {
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
     }
 
     let results: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();

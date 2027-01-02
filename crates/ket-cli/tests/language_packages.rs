@@ -142,7 +142,6 @@ fn signed_language_bundle_round_trip() {
         "namespace demo\nfn answer() -> u64 { 42 }\n",
     )
     .unwrap();
-    // The bundle job runs this test on another runner without a Cargo build tree.
     let cli = env::var_os("KET_LANGUAGE_ARTIFACTS").map_or_else(
         || PathBuf::from(env!("CARGO_BIN_EXE_ket")),
         |dir| {

@@ -145,7 +145,6 @@ fn workflows_satisfy_security_audit_and_required_ruleset_checks() {
                 .strip_prefix("uses:")
                 .or_else(|| trimmed.strip_prefix("- uses:"))
             {
-                // Release verification uses the exhaustive matrix from the same commit.
                 if rel == "release.yml" && rest.trim() == "./.github/workflows/nightly.yml" {
                     continue;
                 }
