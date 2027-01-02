@@ -371,6 +371,39 @@ pub enum LensPatchOutcome {
     },
 }
 
+/// Solver outcome plus optional verification evidence returned by lens patch submission endpoints.
+///
+/// Uses `#[serde(flatten)]` over [`LensPatchOutcome`] so wire payloads stay backward-compatible
+/// with older clients and omit `"evidence"` whenever no verification evidence was produced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LensPatchSubmission {
+    #[serde(flatten)]
+    pub outcome: LensPatchOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ket_core::VerificationEvidenceSummary>,
+}
+
+impl LensPatchSubmission {
+    /// Construct a submission result, normalizing empty evidence summaries to `None`.
+    pub fn new(
+        outcome: LensPatchOutcome,
+        evidence: Option<ket_core::VerificationEvidenceSummary>,
+    ) -> Self {
+        Self {
+            outcome,
+            evidence: evidence.filter(|ev| !ev.is_empty()),
+        }
+    }
+
+    /// Construct a submission result without verification evidence.
+    pub const fn without_evidence(outcome: LensPatchOutcome) -> Self {
+        Self {
+            outcome,
+            evidence: None,
+        }
+    }
+}
+
 impl LensPatchOutcome {
     /// Classify a [`SolveReport`] for `patch_id` into a typed [`LensPatchOutcome`].
     pub fn from_solve_report(
@@ -5644,8 +5677,8 @@ fn land_human_lens_with_transport_inner(
                 ket_crypto::sign_patch(&mut patch, signing_key)?;
                 drop(lock);
                 let res = client
-                    .land_signed_patch_with_options(&patch, cert.as_ref(), options.fresh)
-                    .map(|outcome| (outcome, None));
+                    .land_signed_patch_with_evidence(&patch, cert.as_ref(), options.fresh)
+                    .map(|sub| (sub.outcome, sub.evidence.filter(|ev| !ev.is_empty())));
                 lock = server.lock_current()?;
                 res
             } else {

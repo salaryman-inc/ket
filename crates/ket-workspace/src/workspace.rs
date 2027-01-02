@@ -7515,9 +7515,21 @@ impl KetWorkspaceServer {
         cert: Option<&ShortLivedCert>,
         fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
+        self.land_signed_lens_with_evidence(patch, cert, fresh)
+            .map(|sub| sub.outcome)
+    }
+
+    /// Rebuild all server-controlled fields before verifying a locally signed lens edit,
+    /// returning both the solver outcome and any actual verification evidence summary.
+    pub fn land_signed_lens_with_evidence(
+        &mut self,
+        patch: CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> Result<LensPatchSubmission, String> {
         self.ensure_legacy_tentative_resolved_before_land()?;
         let lock = self.lock_current()?;
-        self.land_signed_lens_with_lock(lock, patch, cert, fresh)
+        self.land_signed_lens_with_lock_and_evidence(lock, patch, cert, fresh)
     }
 
     /// Commit a locally signed lens edit under an already-held, refreshed
@@ -7530,13 +7542,26 @@ impl KetWorkspaceServer {
         cert: Option<&ShortLivedCert>,
         fresh: bool,
     ) -> Result<LensPatchOutcome, String> {
+        self.land_signed_lens_with_lock_and_evidence(lock, patch, cert, fresh)
+            .map(|sub| sub.outcome)
+    }
+
+    /// Commit a locally signed lens edit under an already-held, refreshed
+    /// [`WorkspaceLock`] and return any actual verification evidence summary.
+    pub fn land_signed_lens_with_lock_and_evidence(
+        &mut self,
+        lock: WorkspaceLock,
+        patch: CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> Result<LensPatchSubmission, String> {
         let (value, job) = self.commit_with_decisions_locked_when(
             &lock,
             true,
             |ws| ws.land_signed_lens_inner(patch, cert, fresh),
-            |outcome| {
+            |sub| {
                 !matches!(
-                    outcome,
+                    sub.outcome,
                     LensPatchOutcome::NoOp { .. }
                         | LensPatchOutcome::VerificationFailed { .. }
                         | LensPatchOutcome::CausalConflict { .. }
@@ -7544,7 +7569,7 @@ impl KetWorkspaceServer {
                 )
             },
         )?;
-        if matches!(value, LensPatchOutcome::VerificationFailed { .. }) {
+        if matches!(value.outcome, LensPatchOutcome::VerificationFailed { .. }) {
             self.persist_metadata()?;
         }
         drop(lock);
@@ -7562,6 +7587,19 @@ impl KetWorkspaceServer {
         cert: Option<&ShortLivedCert>,
         fresh: bool,
     ) -> Result<Option<LensPatchOutcome>, String> {
+        self.commit_preverified_lens_with_evidence(preverified, patch, cert, fresh)
+            .map(|opt| opt.map(|sub| sub.outcome))
+    }
+
+    /// Revalidate `preverified` under `.ket/lock`, commit a locally signed lens edit atomically,
+    /// and return any actual verification evidence summary alongside the solver outcome.
+    pub fn commit_preverified_lens_with_evidence(
+        &mut self,
+        preverified: PreverifiedSolve,
+        patch: CausalPatch,
+        cert: Option<&ShortLivedCert>,
+        fresh: bool,
+    ) -> Result<Option<LensPatchSubmission>, String> {
         self.ensure_legacy_tentative_resolved_before_land()?;
         let lock = self.lock_current()?;
         if !self.matches_preverified(&preverified) {
@@ -7572,9 +7610,9 @@ impl KetWorkspaceServer {
                 &lock,
                 true,
                 |ws| ws.land_signed_lens_inner(patch, cert, fresh),
-                |outcome| {
+                |sub| {
                     !matches!(
-                        outcome,
+                        sub.outcome,
                         LensPatchOutcome::NoOp { .. }
                             | LensPatchOutcome::VerificationFailed { .. }
                             | LensPatchOutcome::CausalConflict { .. }
@@ -7583,7 +7621,7 @@ impl KetWorkspaceServer {
                 },
             )
         })?;
-        if matches!(value, LensPatchOutcome::VerificationFailed { .. }) {
+        if matches!(value.outcome, LensPatchOutcome::VerificationFailed { .. }) {
             self.persist_metadata()?;
         }
         drop(lock);
@@ -7596,7 +7634,7 @@ impl KetWorkspaceServer {
         patch: CausalPatch,
         cert: Option<&ShortLivedCert>,
         fresh: bool,
-    ) -> Result<LensPatchOutcome, String> {
+    ) -> Result<LensPatchSubmission, String> {
         if patch.mutates.is_empty() {
             return Err("Expected a signed lens edit from an authorized principal".into());
         }
@@ -7656,7 +7694,9 @@ impl KetWorkspaceServer {
                 SubmissionState::Committed {
                     patch_id, frontier, ..
                 } => {
-                    return Ok(LensPatchOutcome::Landed { patch_id, frontier });
+                    return Ok(LensPatchSubmission::without_evidence(
+                        LensPatchOutcome::Landed { patch_id, frontier },
+                    ));
                 }
                 SubmissionState::Superposition {
                     patch_id,
@@ -7670,11 +7710,13 @@ impl KetWorkspaceServer {
                         .filter(|s| s.node_id == node_id)
                         .map(SuperpositionDetail::from_node)
                         .collect();
-                    return Ok(LensPatchOutcome::Superposition {
-                        patch_id,
-                        frontier,
-                        superpositions,
-                    });
+                    return Ok(LensPatchSubmission::without_evidence(
+                        LensPatchOutcome::Superposition {
+                            patch_id,
+                            frontier,
+                            superpositions,
+                        },
+                    ));
                 }
                 SubmissionState::Conflict { reason, .. } => {
                     return Err(format!("operation_id_conflict: {reason}"));
@@ -7684,7 +7726,8 @@ impl KetWorkspaceServer {
                 | SubmissionState::NotFound { .. } => {}
             }
         }
-        self.submit_lens_patch_with_options(patch, cert, fresh)
+        let (outcome, evidence) = self.submit_lens_patch_with_evidence(patch, cert, fresh)?;
+        Ok(LensPatchSubmission::new(outcome, evidence))
     }
 
     fn submit_lens_patch(
@@ -16717,7 +16760,8 @@ pub use lens::{
     LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensDriftReport, LensDriftState,
     LensFileConflicts, LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode,
     LensMaterializationSummary, LensMaterializeOptions, LensProjectionMode,
-    LensPatchOutcome, LensProjectionSnapshot, LensReadEntry, LensReadsLog, LensRecordReadReport,
+    LensPatchOutcome, LensPatchSubmission, LensProjectionSnapshot, LensReadEntry, LensReadsLog,
+    LensRecordReadReport,
     LensRegistry, LensRegistryEntry, LocalLensManifest, NodeChangeProvenance,
     ObservedUpstreamFrontier, PreparedLandBatch, PreparedLensDryCheck, PreservedBase,
     RemoteEndpointFreshness, RemoteFreshnessReport, RemoteFreshnessState,

@@ -1677,7 +1677,7 @@ impl UserServiceHandler {
                                 .authorization
                                 .as_ref()
                                 .map(|a| a.target_track.clone());
-                            let Some(outcome) = ws.commit_preverified_lens_with_options(
+                            let Some(submission) = ws.commit_preverified_lens_with_evidence(
                                 preverified,
                                 req.patch.clone(),
                                 req.cert.as_ref(),
@@ -1687,22 +1687,25 @@ impl UserServiceHandler {
                                 return Ok(None);
                             };
                             let advanced = matches!(
-                                outcome,
+                                submission.outcome,
                                 LensPatchOutcome::Landed { .. }
                                     | LensPatchOutcome::Superposition { .. }
                             );
                             if advanced {
                                 let _ = self.sync_store_events_from_workspace(&ctx.store, ws);
                             }
-                            let receipt_status = receipt_status_from_lens_outcome(&outcome, ws);
-                            let val = serde_json::to_value(&outcome)
+                            let receipt_status =
+                                receipt_status_from_lens_outcome(&submission.outcome, ws);
+                            let val = serde_json::to_value(&submission)
                                 .map_err(|e| format!("Encode land outcome: {e}"))?;
-                            let event_kind =
-                                if matches!(outcome, LensPatchOutcome::Superposition { .. }) {
-                                    "superposition.opened"
-                                } else {
-                                    "frontier.advanced"
-                                };
+                            let event_kind = if matches!(
+                                submission.outcome,
+                                LensPatchOutcome::Superposition { .. }
+                            ) {
+                                "superposition.opened"
+                            } else {
+                                "frontier.advanced"
+                            };
                             let event = json!({
                                 "operation": OP_LENS_LAND_SUBMIT,
                                 "eventKind": event_kind,
@@ -2677,13 +2680,13 @@ impl UserServiceHandler {
             .authorization
             .as_ref()
             .map(|a| a.target_track.clone());
-        let outcome = ws
-            .land_signed_lens_with_options(req.patch, req.cert.as_ref(), req.fresh)
+        let submission = ws
+            .land_signed_lens_with_evidence(req.patch, req.cert.as_ref(), req.fresh)
             .map_err(WorkspaceError::from_legacy_message)?;
-        let receipt_status = receipt_status_from_lens_outcome(&outcome, ws);
-        let val = serde_json::to_value(&outcome)
+        let receipt_status = receipt_status_from_lens_outcome(&submission.outcome, ws);
+        let val = serde_json::to_value(&submission)
             .map_err(|e| WorkspaceError::general(format!("Encode land outcome: {e}")))?;
-        let event_kind = if matches!(outcome, LensPatchOutcome::Superposition { .. }) {
+        let event_kind = if matches!(submission.outcome, LensPatchOutcome::Superposition { .. }) {
             "superposition.opened"
         } else {
             "frontier.advanced"

@@ -61,6 +61,7 @@ use ket_workspace::{
     LensLandStatus,
     LensLock,
     LensPatchOutcome,
+    LensPatchSubmission,
     LensRegistryEntry,
     LocalLensManifest,
     McpProfile,
@@ -1271,6 +1272,7 @@ fn land_via_user_service(
     let mut unresolved_status: Option<LensLandStatus> = None;
     let mut reconciled_any = false;
     let mut frontier = prepared.live_frontier;
+    let mut combined_evidence = ket_core::VerificationEvidenceSummary::default();
 
     for (idx, batch) in prepared.batches.into_iter().enumerate() {
         let mut expected_correlation = prepared.correlation.clone();
@@ -1279,9 +1281,9 @@ fn land_via_user_service(
                 .metadata
                 .insert(OPERATION_ID_METADATA_KEY.to_owned(), op_id.clone());
         }
-        let outcome_result = if let Some(pre_outcome) = batch.pre_reconciled {
+        let submission_result = if let Some(pre_outcome) = batch.pre_reconciled {
             reconciled_any = true;
-            Ok(pre_outcome)
+            Ok(LensPatchSubmission::without_evidence(pre_outcome))
         } else {
             let mut patch = match (idx, batch.unsigned_patch) {
                 (0, Some(p)) => p,
@@ -1323,7 +1325,7 @@ fn land_via_user_service(
                 .unwrap_or_else(|| {
                     ket_workspace::generate_operation_id("land").unwrap_or_else(|_| "land-op".into())
                 });
-            match service::submit_land_with_recovery(
+            match service::submit_land_with_evidence_recovery(
                 client,
                 store,
                 caller_signer,
@@ -1332,16 +1334,20 @@ fn land_via_user_service(
                 cert.as_ref(),
                 fresh,
             ) {
-                Ok((outcome, was_reconciled)) => {
+                Ok((submission, was_reconciled)) => {
                     reconciled_any |= was_reconciled;
-                    Ok(outcome)
+                    Ok(submission)
                 }
                 Err(err) => Err(err),
             }
         };
 
-        match outcome_result {
-            Ok(mut outcome) => {
+        match submission_result {
+            Ok(submission) => {
+                if let Some(ev) = submission.evidence {
+                    combined_evidence.merge(ev);
+                }
+                let mut outcome = submission.outcome;
                 if matches!(outcome, LensPatchOutcome::Superposition { .. }) {
                     let clean_resp = client
                         .prepare_clean_resolution(
@@ -1548,7 +1554,7 @@ fn land_via_user_service(
         structural_conflicts,
         verification_failures,
         candidate: prepared.candidate,
-        evidence: None,
+        evidence: (!combined_evidence.is_empty()).then_some(combined_evidence),
         explanation: None,
         diagnostics: None,
     };
@@ -1869,6 +1875,7 @@ fn land_via_active_daemon(
     let mut unresolved_status: Option<LensLandStatus> = None;
     let mut reconciled_any = false;
     let mut frontier = prepared.live_frontier;
+    let mut combined_evidence = ket_core::VerificationEvidenceSummary::default();
 
     for (idx, batch) in prepared.batches.into_iter().enumerate() {
         let mut expected_correlation = prepared.correlation.clone();
@@ -1877,9 +1884,9 @@ fn land_via_active_daemon(
                 .metadata
                 .insert(OPERATION_ID_METADATA_KEY.to_owned(), op_id.clone());
         }
-        let outcome_result = if let Some(pre_outcome) = batch.pre_reconciled {
+        let submission_result = if let Some(pre_outcome) = batch.pre_reconciled {
             reconciled_any = true;
-            Ok(pre_outcome)
+            Ok(LensPatchSubmission::without_evidence(pre_outcome))
         } else {
             let mut patch = match (idx, batch.unsigned_patch) {
                 (0, Some(p)) => p,
@@ -1907,11 +1914,15 @@ fn land_via_active_daemon(
                 return Err("Prepared lens patch failed local verification before signing".into());
             }
             ket_crypto::sign_patch(&mut patch, &signer_key)?;
-            client.land_with_options(&patch, cert.as_ref(), fresh)
+            client.land_with_evidence(&patch, cert.as_ref(), fresh)
         };
 
-        match outcome_result {
-            Ok(mut outcome) => {
+        match submission_result {
+            Ok(submission) => {
+                if let Some(ev) = submission.evidence {
+                    combined_evidence.merge(ev);
+                }
+                let mut outcome = submission.outcome;
                 if matches!(outcome, LensPatchOutcome::Superposition { .. }) {
                     let clean_resp =
                         client.prepare_clean_resolution_typed(&DaemonCleanResolutionRequest {
@@ -2084,7 +2095,7 @@ fn land_via_active_daemon(
         structural_conflicts,
         verification_failures,
         candidate: prepared.candidate,
-        evidence: None,
+        evidence: (!combined_evidence.is_empty()).then_some(combined_evidence),
         explanation: None,
         diagnostics: None,
     };
