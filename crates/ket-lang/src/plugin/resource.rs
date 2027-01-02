@@ -951,6 +951,21 @@ impl ResourceAdapter for Handler {
         }
         vec![witness(&self.id, self.check(graph))]
     }
+    fn context_relationships(
+        &self,
+        graph: &SemanticGraph,
+        view: &ket_core::AssetNodeView<'_>,
+        max_candidates: usize,
+    ) -> Vec<ket_core::ResourceRelationCandidate> {
+        if let Some(adapter) = decoder(&self.id) {
+            return adapter.context_relationships(graph, view, max_candidates);
+        }
+        ket_core::FallbackAssetRelationshipProvider::collect_indexed_candidates(
+            graph,
+            view,
+            max_candidates,
+        )
+    }
     fn diff_summary(
         &self,
         before: &SemanticGraph,

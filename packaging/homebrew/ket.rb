@@ -32,10 +32,18 @@ class Ket < Formula
 
   def install
     bin.install "ket"
+    bin.install "ket-daemon"
+    bin.install "ket-lang-hcl"
+    bin.install "ket-lang-container"
+    bin.install "ket-lang-kubernetes"
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/ket --version")
+    assert_match version.to_s, shell_output("#{bin}/ket-daemon --version")
+    assert_path_exists bin/"ket-lang-hcl"
+    assert_path_exists bin/"ket-lang-container"
+    assert_path_exists bin/"ket-lang-kubernetes"
     system bin/"ket", "init", testpath, "--actor", "brew-test"
     assert_path_exists testpath/".ket/config.json"
   end

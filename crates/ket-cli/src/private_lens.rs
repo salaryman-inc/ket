@@ -73,6 +73,7 @@ pub(super) fn run(args: Args) -> Result<(), String> {
         .auth
         .resolve_for(url)?
         .ok_or("Authentication required")?;
+    crate::service::fail_closed_if_service_enabled("private-lens", Some(&args.store), None)?;
     let mut ws = KetWorkspaceServer::new(args.store, None, McpProfile::Full)?;
     let signer = ws.local_signer()?;
     let pull = || remote::sync_private_lenses(url, &auth, None);
