@@ -1,12 +1,27 @@
 use ket_crypto::{issue_signed_cert, ActorKeyPair};
-use ket_daemon::gc::{list_upload_leases, run_local_gc, GcOptions};
-use ket_daemon::workspace::maintenance::fsck;
-use ket_daemon::{
-    compute_lens_submission_fingerprint, init_ket_workspace_in, land_human_lens_detailed,
-    land_human_lens_with_options, open_human_lens, reconcile_lens_submission, register_lens,
-    save_pending_lens_submission, sync_human_lens, write_atomic, CommitRetryPolicy, KetHttpDaemon,
-    KetWorkspaceServer, LensLandOptions, LensLandStatus, LensRegistryEntry, LocalLensManifest,
-    McpProfile, PendingLensBatch, PendingLensSubmission, SubmissionState,
+use ket_workspace::gc::{list_upload_leases, run_local_gc, GcOptions};
+use ket_workspace::workspace::maintenance::fsck;
+use ket_daemon::{land_human_lens_with_options, KetHttpDaemon};
+use ket_workspace::{
+    compute_lens_submission_fingerprint,
+    init_ket_workspace_in,
+    land_human_lens_detailed,
+    open_human_lens,
+    reconcile_lens_submission,
+    register_lens,
+    save_pending_lens_submission,
+    sync_human_lens,
+    write_atomic,
+    CommitRetryPolicy,
+    KetWorkspaceServer,
+    LensLandOptions,
+    LensLandStatus,
+    LensRegistryEntry,
+    LocalLensManifest,
+    McpProfile,
+    PendingLensBatch,
+    PendingLensSubmission,
+    SubmissionState,
 };
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
@@ -766,13 +781,13 @@ fn gc_and_sync_prevent_lost_updates_during_concurrent_standalone_lands() {
         fs::write(lens.path().join("s1.py"), "def s1():\n    return 10\n").unwrap();
         assert!(land_human_lens_detailed(lens.path(), &mut ws_land, "human-local", "s1").unwrap().ok);
 
-        let transfer = ket_daemon::remote::sync(&mut ws_sync, remote_dir.path()).unwrap();
+        let transfer = ket_workspace::remote::sync(&mut ws_sync, remote_dir.path()).unwrap();
         assert_eq!(transfer.frontier, "F1");
         assert_eq!(transfer.pushed_entries, 1);
 
         fs::write(lens.path().join("s2.py"), "def s2():\n    return 20\n").unwrap();
         assert!(land_human_lens_detailed(lens.path(), &mut ws_land, "human-local", "s2").unwrap().ok);
-        let transfer2 = ket_daemon::remote::sync(&mut ws_sync, remote_dir.path()).unwrap();
+        let transfer2 = ket_workspace::remote::sync(&mut ws_sync, remote_dir.path()).unwrap();
         assert_eq!(transfer2.frontier, "F2");
         assert_eq!(transfer2.pushed_entries, 1);
     }

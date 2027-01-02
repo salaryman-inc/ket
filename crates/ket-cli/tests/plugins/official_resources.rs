@@ -1,6 +1,6 @@
 use super::{ket, migrate};
 use ket_crypto::ActorKeyPair;
-use ket_daemon::plugins::{Artifact, Package, Release};
+use ket_workspace::plugins::{Artifact, Package, Release};
 use std::{env, fs, path::Path};
 
 fn catalog(root: &Path, key: &ActorKeyPair, upgrade: bool) {

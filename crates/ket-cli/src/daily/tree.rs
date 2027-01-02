@@ -1,7 +1,7 @@
 use super::{history, resolve};
 use ket_core::{GraphOp, SemanticGraph};
 use ket_daemon::server::DaemonClient;
-use ket_daemon::{
+use ket_workspace::{
     compute_lens_drift, compute_remote_freshness, open_raw_lens, CausalConflictDetail,
     KetWorkspaceServer, LocalLensManifest, RemoteFreshnessState, SuperpositionDetail,
 };
@@ -27,7 +27,7 @@ fn remember(dir: &Path, bytes: &[u8]) -> Result<String, String> {
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
     let path = cache.join(&digest);
     if !path.exists() {
-        ket_daemon::write_atomic(&path, bytes)?;
+        ket_workspace::write_atomic(&path, bytes)?;
     }
     Ok(digest)
 }
@@ -386,7 +386,7 @@ pub(super) fn inspect(
                 Ok(file_ops) => ops.extend(file_ops),
                 Err(reason)
                     if diff
-                        && ket_daemon::plugins::Contract::read(&base)?.is_some_and(|c| {
+                        && ket_workspace::plugins::Contract::read(&base)?.is_some_and(|c| {
                             c.lock.packages.keys().any(|id| {
                                 base.nodes.values().any(|n| {
                                     (n.language == *id
@@ -578,7 +578,7 @@ pub(super) fn inspect(
             "clean": clean,
             "drift": drift,
             "remoteFreshness": remote_freshness,
-            "advisoryLeases": ket_daemon::advisory::cached(&ws.store_root),
+            "advisoryLeases": ket_workspace::advisory::cached(&ws.store_root),
             "excisionWarning": excision_warning,
             "files": json_files,
             "semanticOps": semantic_ops,
@@ -611,7 +611,7 @@ pub(super) fn inspect(
         return Ok(());
     }
     if !diff && !quiet {
-        for lease in ket_daemon::advisory::cached(&ws.store_root) {
+        for lease in ket_workspace::advisory::cached(&ws.store_root) {
             println!(
                 "Advisory lease {} by {} until {} UTC (Unix)",
                 lease.path, lease.holder, lease.expires_at

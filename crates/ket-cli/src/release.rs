@@ -9,7 +9,7 @@ use ket_crypto::{
     ReleaseRootRecoveryAuthorization, ReleaseRotationPayload, ReleaseTrustRoot,
     ReleaseTrustRootStatus, DEFAULT_LOW_LEAF_PERCENT, DEFAULT_LOW_LEAF_THRESHOLD,
 };
-use ket_daemon::{
+use ket_workspace::{
     load_pinned_release_trust_roots, write_atomic, KetWorkspaceServer, McpProfile,
 };
 use serde_json::json;
@@ -556,7 +556,7 @@ pub(crate) fn run(action: ReleaseAction) -> Result<(), String> {
                 .map(|t| format!("track:{t}"))
                 .or(frontier)
                 .unwrap_or_else(|| ws.repo.frontier_id());
-            let details = ket_daemon::releases::Details {
+            let details = ket_workspace::releases::Details {
                 title,
                 notes,
                 metadata: metadata

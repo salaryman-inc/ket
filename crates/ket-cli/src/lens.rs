@@ -6,7 +6,7 @@ use ket_crypto::{
     sign_cert, ActorKeyPair, CertDecision, CertScope, ShortLivedCert,
 };
 use ket_daemon::server::{DaemonClient, DaemonLensSpawnRequest};
-use ket_daemon::{
+use ket_workspace::{
     capture_lens_projection_snapshot_for_actor_id, check_lens_edit_offline, load_lens_registry,
     record_lens_file_read, register_lens, unregister_lens, update_lens_conflicts_sidecar,
     validate_external_key_path, write_atomic, KetWorkspaceServer, LensBinding, LensCheckEditReport,

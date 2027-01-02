@@ -35,11 +35,11 @@ impl Options {
             Action::Acquire { path, seconds } => (Some(path), seconds),
             Action::Release { path } => (Some(path), 0),
         };
-        let leases = ket_daemon::remote::refresh_leases(
+        let leases = ket_workspace::remote::refresh_leases(
             &ws,
             url,
             self.auth.resolve_for(url)?.as_ref(),
-            &ket_daemon::advisory::Request { path, seconds },
+            &ket_workspace::advisory::Request { path, seconds },
         )?;
         println!(
             "{}",

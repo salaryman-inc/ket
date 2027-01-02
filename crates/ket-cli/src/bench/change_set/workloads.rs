@@ -13,10 +13,10 @@ use super::spec::{
 };
 use ket_core::{CausalPatch, Contract, GraphOp, NodeKind, SemanticGraph, SemanticNode};
 use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy, KeyRegistry, PatchLogStore};
-use ket_daemon::gc::{run_local_gc, GcOptions};
-use ket_daemon::log_pack::read_combined_log_entries_readonly;
-use ket_daemon::workspace::maintenance::fsck;
-use ket_daemon::{
+use ket_workspace::gc::{run_local_gc, GcOptions};
+use ket_workspace::log_pack::read_combined_log_entries_readonly;
+use ket_workspace::workspace::maintenance::fsck;
+use ket_workspace::{
     init_ket_workspace_in, land_human_lens_detailed, open_human_lens, KetWorkspaceServer,
     McpProfile,
 };
@@ -1274,7 +1274,7 @@ fn run_mixed_agent_handoff(
 
         drop(ws);
         ws = KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home.clone()))?;
-        ket_daemon::sync_human_lens(
+        ket_workspace::sync_human_lens(
             &ws.registry,
             &ws.repo.graph,
             &root,

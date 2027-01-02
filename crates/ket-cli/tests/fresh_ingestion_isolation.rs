@@ -1,5 +1,5 @@
 use ket_crypto::{persistence::WorkspaceLock, sign_patch, ActorKeyPair, CapabilityPolicy};
-use ket_daemon::workspace::{
+use ket_workspace::workspace::{
     ensure_genesis_in_child_if_needed, genesis_already_published, KetWorkspaceServer, McpProfile,
     GENESIS_IN_PROCESS_ENV,
 };
@@ -330,7 +330,7 @@ fn fresh_child_isolation_matches_in_process_parity_for_search_auth_fidelity_witn
         .contains("return subtotal + tax + 1"));
     reopened.close_and_wait();
 
-    let fsck = ket_daemon::workspace::maintenance::fsck(&isolated.root, false, None).unwrap();
+    let fsck = ket_workspace::workspace::maintenance::fsck(&isolated.root, false, None).unwrap();
     assert!(fsck.starts_with("OK."), "fsck after durable edit failed: {fsck}");
 }
 

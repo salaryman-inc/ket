@@ -11,7 +11,8 @@ use ket_core::{ConfidentialityEnvelope, ConfidentialityMode, EncryptedEnvValue};
 use ket_crypto::{
     cert_digest_sha256, sign_cert, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert,
 };
-use ket_daemon::{KetHttpDaemon, KetWorkspaceServer, McpProfile};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

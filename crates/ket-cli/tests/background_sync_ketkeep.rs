@@ -9,7 +9,7 @@
 //!   unsolicited network requests and keeping production v2 writes default gated
 
 use ket_crypto::{CapabilityPolicy, OrgCapabilityPolicy, RepoCapabilityOverride};
-use ket_daemon::remote::{self, remote_config, RemoteAuth};
+use ket_workspace::remote::{self, remote_config, RemoteAuth};
 use ket_daemon::server::SystemClock;
 use ket_daemon::service_ipc::{
     BoundedWaitPolicy, CanonicalStoreIdentity, NegotiationOffer, SemanticEventCategory,
@@ -23,7 +23,7 @@ use ket_daemon::user_service::{
     ServiceEventConsumer, SubmissionDeliveryStatus, UserServiceBackend, UserServiceClient,
     UserServiceConfig, UserServiceServer,
 };
-use ket_daemon::{
+use ket_workspace::{
     init_ket_workspace_in, land_human_lens, open_human_lens, register_lens, KetWorkspaceServer,
     LensRegistryEntry, McpProfile, RemoteFreshnessState,
 };

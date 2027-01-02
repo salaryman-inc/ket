@@ -1,4 +1,4 @@
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs;
@@ -819,7 +819,8 @@ fn proposal_combine_auto_rebase_and_verified_promotion_gate() {
 
 #[test]
 fn watch_sync_subscribes_to_daemon_sse_preserves_dirty_bases_and_falls_back_to_polling() {
-    use ket_daemon::{open_human_lens, KetHttpDaemon, LocalLensManifest};
+    use ket_daemon::KetHttpDaemon;
+    use ket_workspace::{open_human_lens, LocalLensManifest};
     use std::process::Stdio;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -1043,7 +1044,8 @@ fn snapshot_ket_dir(ket_dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u
 
 #[test]
 fn cli_full_conflict_loop_check_land_diff_and_resolve_from_lens_direct_and_daemon() {
-    use ket_daemon::{open_human_lens, KetHttpDaemon, LocalLensManifest};
+    use ket_daemon::KetHttpDaemon;
+    use ket_workspace::{open_human_lens, LocalLensManifest};
     use std::sync::{Arc, Mutex};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1282,7 +1284,7 @@ fn cli_full_conflict_loop_check_land_diff_and_resolve_from_lens_direct_and_daemo
 
 #[test]
 fn cli_check_and_land_report_causal_conflicts_without_mutating_store() {
-    use ket_daemon::open_human_lens;
+    use ket_workspace::open_human_lens;
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("project");
@@ -1463,7 +1465,7 @@ fn unsupported_asset_diff_and_numbered_hunk_choices() {
     ket(root, &["land"]);
     let lens = tempfile::tempdir().unwrap();
     let ws = server(root);
-    ket_daemon::open_human_lens(
+    ket_workspace::open_human_lens(
         &ws.registry,
         &ws.repo.graph,
         lens.path(),
@@ -1531,7 +1533,7 @@ fn disjoint_text_lands_on_two_tracks() {
     ket(root, &["track", "create", "topic", "--from", "dev"]);
     let lens = tempfile::tempdir().unwrap();
     let ws = server(root);
-    ket_daemon::open_human_lens(
+    ket_workspace::open_human_lens(
         &ws.registry,
         &ws.repo.graph,
         lens.path(),

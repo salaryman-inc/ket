@@ -186,6 +186,9 @@ impl KetWorkspaceServer {
 
     /// Load and cryptographically verify a local `ML-KEM-1024` private keypair from `path`.
     pub fn encryption_key_at(&self, path: &Path) -> Result<ActorEncryptionKeyPair, String> {
+        if self.hosted_mode {
+            return Err("Caller encryption keys are not available in hosted workspace mode".into());
+        }
         let raw = fs::read(path).map_err(|e| {
             format!(
                 "Cannot read ML-KEM-1024 encryption key at {}: {e}",
@@ -212,6 +215,9 @@ impl KetWorkspaceServer {
 
     /// Load this checkout's local private `ML-KEM-1024` encryption keypair.
     pub fn local_encryption_key(&self) -> Result<ActorEncryptionKeyPair, String> {
+        if self.hosted_mode {
+            return Err("Caller encryption keys are not available in hosted workspace mode".into());
+        }
         let path = self.default_encryption_key_path(false)?;
         self.encryption_key_at(&path)
     }
@@ -222,6 +228,9 @@ impl KetWorkspaceServer {
         &self,
         signer: &ActorKeyPair,
     ) -> Result<(PathBuf, ActorEncryptionKeyPair), String> {
+        if self.hosted_mode {
+            return Err("Caller encryption keys are not available in hosted workspace mode".into());
+        }
         let path = self.default_encryption_key_path(true)?;
         if path.try_exists().map_err(|e| e.to_string())? {
             let existing = self.encryption_key_at(&path)?;

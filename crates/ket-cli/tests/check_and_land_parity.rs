@@ -3,7 +3,7 @@
 //! preflight, stale dependencies, direct land without prior check, and no land dry-run alias.
 
 use ket_crypto::{sign_cert, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;

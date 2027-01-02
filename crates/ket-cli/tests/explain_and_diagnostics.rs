@@ -22,7 +22,8 @@ use ket_daemon::user_service::{
     connect_or_select_user_service, resolve_local_store_identity, CallerSigner, UserServiceBackend,
     UserServiceClient, UserServiceConfig, UserServiceServer,
 };
-use ket_daemon::{KetWorkspaceServer, McpProfile, SystemClock};
+use ket_daemon::SystemClock;
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;

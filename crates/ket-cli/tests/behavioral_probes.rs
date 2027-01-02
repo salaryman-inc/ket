@@ -1,6 +1,6 @@
 use ket_core::{FinalityState, LandingAuthorization};
 use ket_crypto::{sign_landing_approval, sign_patch, ActorKeyPair, CapabilityPolicy};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -414,13 +414,13 @@ if res < 0:
 
     let ws_for_sig = open(root);
     let alice_key = ws_for_sig.local_signer().unwrap();
-    let integrate_nonce = ket_daemon::generate_action_nonce().unwrap();
+    let integrate_nonce = ket_workspace::generate_action_nonce().unwrap();
     let integrate_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let dev_track = &ws_for_sig.tracks.tracks["dev"];
-    let integrate_sig = ket_daemon::sign_rpc_action(
+    let integrate_sig = ket_workspace::sign_rpc_action(
         "ket_integrate",
         &ws_for_sig.workspace_id(),
         &ws_for_sig.repo.frontier_id(),

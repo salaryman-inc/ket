@@ -2,7 +2,7 @@
 
 use ket_daemon::service_ipc::BoundedWaitPolicy;
 use ket_daemon::user_service::{LocalOpenOptions, UserServiceConfig, UserServiceServer};
-use ket_daemon::{init_ket_workspace_in, open_human_lens, KetWorkspaceServer, McpProfile};
+use ket_workspace::{init_ket_workspace_in, open_human_lens, KetWorkspaceServer, McpProfile};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

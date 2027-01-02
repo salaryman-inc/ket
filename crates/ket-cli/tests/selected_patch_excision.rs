@@ -10,8 +10,8 @@ use ket_crypto::change_set::{
     MIN_WRITE_PROTOCOL_VERSION_V2, PROTOCOL_VERSION,
 };
 use ket_crypto::{ActorKeyPair, CapabilityPolicy};
-use ket_daemon::workspace::WorkspaceChangeSetPublishOptions;
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::workspace::WorkspaceChangeSetPublishOptions;
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;

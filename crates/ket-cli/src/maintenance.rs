@@ -1,15 +1,15 @@
 use crate::cli_contract::{self, CliError};
 use crate::daily;
 use clap::{Args, Subcommand};
-use ket_daemon::gc::{
+use ket_workspace::gc::{
     run_local_gc, GcOptions, GcReport, DEFAULT_GC_GRACE_SECS,
     DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS,
 };
-use ket_daemon::workspace::maintenance::{
+use ket_workspace::workspace::maintenance::{
     self, ExternalPluginTrustEntry, TrustInspectionReport, TrustReapprovalPlan,
     TrustReapprovalReport, TrustReapprovalSelection, TrustSelectionPreflight,
 };
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -1444,7 +1444,7 @@ fn format_inventory_report(report: &maintenance::StorageInventoryReport) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ket_daemon::workspace::maintenance::{RemoteTrustEntry, TrustAnchorStatus};
+    use ket_workspace::workspace::maintenance::{RemoteTrustEntry, TrustAnchorStatus};
     use std::io::Cursor;
 
     fn sample_preflight() -> TrustSelectionPreflight {

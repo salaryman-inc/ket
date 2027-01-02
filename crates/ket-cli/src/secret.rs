@@ -4,7 +4,7 @@ use clap::Subcommand;
 use ket_core::{infer_track_from_scope, SecretValueKind};
 use ket_crypto::persistence::write_private;
 use ket_crypto::{schema, ActorEncryptionKeyPair, ActorKeyPair};
-use ket_daemon::{KetWorkspaceServer, McpProfile, SetSecretRequest};
+use ket_workspace::{KetWorkspaceServer, McpProfile, SetSecretRequest};
 use serde_json::json;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};

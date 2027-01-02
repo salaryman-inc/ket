@@ -1,6 +1,6 @@
 use clap::{Args, Subcommand, ValueEnum};
 use ket_crypto::{persistence::write_private, ActorKeyPair, CertScope, ShortLivedCert};
-use ket_daemon::{workspace::ActorRole, write_atomic, KetWorkspaceServer, McpProfile};
+use ket_workspace::{workspace::ActorRole, write_atomic, KetWorkspaceServer, McpProfile};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::json;
 use std::{
@@ -535,7 +535,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                     return Err("Run ket init first".into());
                 }
                 let inspection =
-                    ket_daemon::workspace::maintenance::inspect_workspace_trust(&root, None)?;
+                    ket_workspace::workspace::maintenance::inspect_workspace_trust(&root, None)?;
                 if inspection.requires_reapproval || trust.has_any_trust_flag() {
                     crate::maintenance::run_trust_reanchor_flow(
                         &root,

@@ -6,10 +6,17 @@ use ket_daemon::service_ipc::{
     CanonicalStoreIdentity, ResumeSubscriptionResponse, DEFAULT_RESUME_WAIT_TIMEOUT_MS,
 };
 use ket_daemon::user_service::{CallerSigner, SubscriberCancelSignal, UserServiceClient};
-use ket_daemon::{
-    compute_lens_drift, compute_remote_freshness, human_lens_status,
-    refresh_lens_conflicts_sidecar, sync_human_lens, DaemonSyncWorktreeRequest, KetWorkspaceServer,
-    LocalLensManifest, McpProfile, RemoteFreshnessReport, SystemClock,
+use ket_daemon::{DaemonSyncWorktreeRequest, SystemClock};
+use ket_workspace::{
+    compute_lens_drift,
+    compute_remote_freshness,
+    human_lens_status,
+    refresh_lens_conflicts_sidecar,
+    sync_human_lens,
+    KetWorkspaceServer,
+    LocalLensManifest,
+    McpProfile,
+    RemoteFreshnessReport,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -364,7 +371,7 @@ fn spawn_service_subscription_listener(
                         }
                     }
                     Err(err)
-                        if err.code == ket_daemon::WorkspaceErrorCode::PermissionDenied =>
+                        if err.code == ket_workspace::WorkspaceErrorCode::PermissionDenied =>
                     {
                         return;
                     }
@@ -699,8 +706,8 @@ impl Watch {
                     Err(err)
                         if matches!(
                             err.code,
-                            ket_daemon::WorkspaceErrorCode::ServiceUnavailable
-                                | ket_daemon::WorkspaceErrorCode::StaleState
+                            ket_workspace::WorkspaceErrorCode::ServiceUnavailable
+                                | ket_workspace::WorkspaceErrorCode::StaleState
                         ) =>
                     {
                         *client = connect_service_for_signer(signer, None)?;
@@ -728,8 +735,8 @@ impl Watch {
                     Err(err)
                         if matches!(
                             err.code,
-                            ket_daemon::WorkspaceErrorCode::ServiceUnavailable
-                                | ket_daemon::WorkspaceErrorCode::StaleState
+                            ket_workspace::WorkspaceErrorCode::ServiceUnavailable
+                                | ket_workspace::WorkspaceErrorCode::StaleState
                         ) =>
                     {
                         *client = connect_service_for_signer(signer, None)?;

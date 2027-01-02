@@ -1,6 +1,6 @@
 use ket_core::CausalPatch;
 use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy, LogEntry, PatchLogStore};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
 
@@ -605,7 +605,7 @@ fn legacy_request_signed_history_inspection_backup_and_explicit_resigning() {
     let mut legacy_patch: CausalPatch =
         serde_json::from_value(prep2["unsignedPatch"].clone()).unwrap();
     let legacy_payload =
-        ket_daemon::canonical_client_edit_payload("legacy-agent", "test", legacy_code);
+        ket_workspace::canonical_client_edit_payload("legacy-agent", "test", legacy_code);
     legacy_patch.signature = Some(agent_key.sign_bytes(&legacy_payload).unwrap());
     let legacy_id = legacy_patch.id.clone();
     ws.log.append(legacy_patch.clone()).unwrap();

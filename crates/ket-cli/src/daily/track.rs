@@ -2,7 +2,7 @@ use super::{call_signed_tool, signer};
 use crate::cli_contract::{self, CliError};
 use clap::{Args, Subcommand};
 use ket_core::{SecretScopeConfig, VerificationTier};
-use ket_daemon::KetWorkspaceServer;
+use ket_workspace::KetWorkspaceServer;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -478,7 +478,7 @@ fn proposal(ws: &mut KetWorkspaceServer, action: Proposal) -> Result<Option<Valu
                 .ok_or("Authentication required")?;
             let (data, _) = ws.signed_proposal(&args.slug)?;
             let bundle = std::str::from_utf8(&data).map_err(|e| e.to_string())?;
-            ket_daemon::remote::submit_proposal(url, &auth, &args.target, bundle).map(Some)
+            ket_workspace::remote::submit_proposal(url, &auth, &args.target, bundle).map(Some)
         }
         Proposal::Export(args) => Ok(Some(ws.export_proposal(&args.slug, &args.out)?)),
         Proposal::Import(args) => Ok(Some(ws.import_proposal(&args.file, &args.target)?)),
@@ -984,7 +984,7 @@ pub(super) fn excise(ws: &mut KetWorkspaceServer, args: &super::ExciseArgs) -> R
         cert.as_ref(),
     )?;
     if preview["ok"] != true {
-        if let Some(ws_err) = ket_daemon::WorkspaceError::from_tool_payload(&preview) {
+        if let Some(ws_err) = ket_workspace::WorkspaceError::from_tool_payload(&preview) {
             return Err(cli_contract::map_workspace_err(ws_err));
         }
         return Err(preview["reason"]
@@ -1104,7 +1104,7 @@ pub(super) fn excise(ws: &mut KetWorkspaceServer, args: &super::ExciseArgs) -> R
             .with_details(result)
             .into_tagged_string());
         }
-        if let Some(ws_err) = ket_daemon::WorkspaceError::from_tool_payload(&result) {
+        if let Some(ws_err) = ket_workspace::WorkspaceError::from_tool_payload(&result) {
             return Err(cli_contract::map_workspace_err(ws_err));
         }
         return Err(result["reason"]

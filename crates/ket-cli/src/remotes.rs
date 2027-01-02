@@ -1,5 +1,5 @@
 use crate::{daily, KetWorkspaceServer, McpProfile};
-use ket_daemon::remote::{remote_config, valid_remote_name};
+use ket_workspace::remote::{remote_config, valid_remote_name};
 
 #[derive(clap::Args)]
 pub(super) struct Options {
