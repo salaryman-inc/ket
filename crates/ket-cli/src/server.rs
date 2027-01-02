@@ -59,6 +59,11 @@ enum ServerAction {
         #[command(subcommand)]
         action: ReleaseRootAction,
     },
+    /// Manage hosted OIDC/SSO ML-DSA-87 CA certificate revocations
+    Ca {
+        #[command(subcommand)]
+        action: CaAction,
+    },
     /// Run reachability-based two-phase GC and optional scope crypto-shredding on a hosted repository
     Gc {
         org: String,
@@ -105,6 +110,12 @@ enum OrgAction {
         org_id: String,
         #[arg(long)]
         policy_file: PathBuf,
+        /// Preview organization policy update impact and emit a server-bound plan ID without mutating state
+        #[arg(long)]
+        dry_run: bool,
+        /// Authorize policy update only if live server state matches the reviewed plan ID
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
     },
     /// Inspect or update an organization's retention and storage quota policy
     Retention {
@@ -119,6 +130,12 @@ enum OrgAction {
         retired_proposal_retention_secs: Option<u64>,
         #[arg(long)]
         retained_audit_entries: Option<usize>,
+        /// Preview organization retention update impact and emit a server-bound plan ID without mutating state
+        #[arg(long)]
+        dry_run: bool,
+        /// Authorize retention update only if live server state matches the reviewed plan ID
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
     },
 }
 
@@ -140,6 +157,12 @@ enum RepoAction {
         repo: String,
         #[arg(long)]
         override_file: PathBuf,
+        /// Preview repository policy update impact and emit a server-bound plan ID without mutating state
+        #[arg(long)]
+        dry_run: bool,
+        /// Authorize policy update only if live server state matches the reviewed plan ID
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
     },
     /// Inspect or update a repository's retention and storage quota override
     Retention {
@@ -155,6 +178,12 @@ enum RepoAction {
         retired_proposal_retention_secs: Option<u64>,
         #[arg(long)]
         retained_audit_entries: Option<usize>,
+        /// Preview repository retention update impact and emit a server-bound plan ID without mutating state
+        #[arg(long)]
+        dry_run: bool,
+        /// Authorize retention update only if live server state matches the reviewed plan ID
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
     },
 }
 
@@ -244,6 +273,36 @@ enum ReleaseRootAction {
         repo: String,
         key_id: String,
         /// Preview release trust root revocation impact and emit a server-bound plan ID without mutating state
+        #[arg(long)]
+        dry_run: bool,
+        /// Authorize revocation only if live server state matches the reviewed plan ID
+        #[arg(long, conflicts_with = "dry_run")]
+        plan: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CaAction {
+    /// Revoke an OIDC/SSO short-lived CA certificate and publish a freshly signed CRL
+    Revoke {
+        /// Certificate ID to revoke
+        cert_id: String,
+        /// Optional actor ID to revoke or excise alongside the certificate
+        #[arg(long)]
+        actor_id: Option<String>,
+        /// Optional organization ID for org-scoped CRL excision fanout
+        #[arg(long)]
+        org: Option<String>,
+        /// Audit reason recorded in the signed CRL entry
+        #[arg(long, default_value = "revoked_by_ca")]
+        reason: String,
+        /// Optional Unix timestamp when a cert-only revocation entry may be pruned
+        #[arg(long)]
+        expires_at: Option<u64>,
+        /// Flag the revocation for retroactive actor history excision
+        #[arg(long)]
+        excise_history: bool,
+        /// Preview CA certificate revocation impact and emit a server-bound plan ID without mutating state
         #[arg(long)]
         dry_run: bool,
         /// Authorize revocation only if live server state matches the reviewed plan ID
@@ -372,16 +431,22 @@ impl AdminClient {
         Self::read_response_with_hints(&mut resp, &format!("POST {path}"), refresh_hint, apply_hint_prefix)
     }
 
-    fn put_json(&self, path: &str, body: &Value) -> Result<Value, String> {
+    fn put_json_with_hints(
+        &self,
+        path: &str,
+        body: &Value,
+        refresh_hint: Option<&str>,
+        apply_hint_prefix: Option<&str>,
+    ) -> Result<Value, String> {
         let url = format!("{}{path}", self.base_url);
         let req = self
             .agent
             .put(&url)
             .header("Authorization", &format!("Bearer {}", self.require_token()?));
-        let resp = req
+        let mut resp = req
             .send_json(body)
             .map_err(|e| format!("PUT {path}: {e}"))?;
-        Self::read_response(resp, &format!("PUT {path}"))
+        Self::read_response_with_hints(&mut resp, &format!("PUT {path}"), refresh_hint, apply_hint_prefix)
     }
 
     fn delete_with_hints(
@@ -491,6 +556,70 @@ fn attach_preview_next_step(out: &mut Value, apply_cmd: &str) {
     }
 }
 
+fn server_retention_command_prefix(
+    scope_prefix: &str,
+    max_storage_bytes: Option<u64>,
+    abandoned_upload_ttl_secs: Option<u64>,
+    gc_grace_secs: Option<u64>,
+    retired_proposal_retention_secs: Option<u64>,
+    retained_audit_entries: Option<usize>,
+) -> String {
+    let mut parts = vec![scope_prefix.to_owned()];
+    if let Some(v) = max_storage_bytes {
+        parts.push(format!("--max-storage-bytes {v}"));
+    }
+    if let Some(v) = abandoned_upload_ttl_secs {
+        parts.push(format!("--abandoned-upload-ttl-secs {v}"));
+    }
+    if let Some(v) = gc_grace_secs {
+        parts.push(format!("--gc-grace-secs {v}"));
+    }
+    if let Some(v) = retired_proposal_retention_secs {
+        parts.push(format!("--retired-proposal-retention-secs {v}"));
+    }
+    if let Some(v) = retained_audit_entries {
+        parts.push(format!("--retained-audit-entries {v}"));
+    }
+    parts.join(" ")
+}
+
+fn server_ca_revoke_command_prefix(
+    cert_id: &str,
+    actor_id: Option<&str>,
+    org: Option<&str>,
+    reason: &str,
+    expires_at: Option<u64>,
+    excise_history: bool,
+) -> String {
+    let mut parts = vec![
+        "ket".to_owned(),
+        "server".to_owned(),
+        "ca".to_owned(),
+        "revoke".to_owned(),
+        cert_id.to_owned(),
+    ];
+    if let Some(actor) = actor_id {
+        parts.push("--actor-id".to_owned());
+        parts.push(actor.to_owned());
+    }
+    if let Some(org_id) = org {
+        parts.push("--org".to_owned());
+        parts.push(org_id.to_owned());
+    }
+    if reason != "revoked_by_ca" {
+        parts.push("--reason".to_owned());
+        parts.push(reason.to_owned());
+    }
+    if let Some(exp) = expires_at {
+        parts.push("--expires-at".to_owned());
+        parts.push(exp.to_string());
+    }
+    if excise_history {
+        parts.push("--excise-history".to_owned());
+    }
+    parts.join(" ")
+}
+
 fn server_gc_command_prefix(
     org: &str,
     repo: &str,
@@ -551,10 +680,38 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
             OrgAction::Policy {
                 org_id,
                 policy_file,
+                dry_run,
+                plan,
             } => {
                 let policy = read_json_file::<OrgCapabilityPolicy>(&policy_file, "org policy")?;
                 let body = serde_json::to_value(policy).map_err(|e| e.to_string())?;
-                client.put_json(&format!("/v1/orgs/{org_id}/policy"), &body)?
+                let apply_prefix = format!(
+                    "ket server org policy {org_id} --policy-file {}",
+                    policy_file.display()
+                );
+                let refresh_cmd = format!("{apply_prefix} --dry-run");
+                let path = append_plan_query(
+                    &format!("/v1/orgs/{org_id}/policy"),
+                    dry_run,
+                    plan.as_deref(),
+                );
+                let mut res = client.put_json_with_hints(
+                    &path,
+                    &body,
+                    Some(&refresh_cmd),
+                    Some(&apply_prefix),
+                )?;
+                if dry_run {
+                    if let Some(plan_id) =
+                        res.get("planId").and_then(Value::as_str).map(str::to_owned)
+                    {
+                        attach_preview_next_step(
+                            &mut res,
+                            &format!("{apply_prefix} --plan {plan_id}"),
+                        );
+                    }
+                }
+                res
             }
             OrgAction::Retention {
                 org_id,
@@ -563,6 +720,8 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 gc_grace_secs,
                 retired_proposal_retention_secs,
                 retained_audit_entries,
+                dry_run,
+                plan,
             } => {
                 let has_updates = max_storage_bytes.is_some()
                     || abandoned_upload_ttl_secs.is_some()
@@ -586,7 +745,42 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                     if let Some(v) = retained_audit_entries {
                         current["retainedAuditEntries"] = json!(v);
                     }
-                    client.put_json(&format!("/v1/orgs/{org_id}/retention"), &current)?
+                    let apply_prefix = server_retention_command_prefix(
+                        &format!("ket server org retention {org_id}"),
+                        max_storage_bytes,
+                        abandoned_upload_ttl_secs,
+                        gc_grace_secs,
+                        retired_proposal_retention_secs,
+                        retained_audit_entries,
+                    );
+                    let refresh_cmd = format!("{apply_prefix} --dry-run");
+                    let path = append_plan_query(
+                        &format!("/v1/orgs/{org_id}/retention"),
+                        dry_run,
+                        plan.as_deref(),
+                    );
+                    let mut res = client.put_json_with_hints(
+                        &path,
+                        &current,
+                        Some(&refresh_cmd),
+                        Some(&apply_prefix),
+                    )?;
+                    if dry_run {
+                        if let Some(plan_id) =
+                            res.get("planId").and_then(Value::as_str).map(str::to_owned)
+                        {
+                            attach_preview_next_step(
+                                &mut res,
+                                &format!("{apply_prefix} --plan {plan_id}"),
+                            );
+                        }
+                    }
+                    res
+                } else if dry_run || plan.is_some() {
+                    return Err(CliError::invalid_invocation(
+                        "Specify at least one retention option when using --dry-run or --plan",
+                    )
+                    .into_tagged_string());
                 } else {
                     client.get(&format!("/v1/orgs/{org_id}/retention"), true)?
                 }
@@ -613,11 +807,39 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 org,
                 repo,
                 override_file,
+                dry_run,
+                plan,
             } => {
                 let repo_override =
                     read_json_file::<RepoCapabilityOverride>(&override_file, "repo override")?;
                 let body = serde_json::to_value(repo_override).map_err(|e| e.to_string())?;
-                client.put_json(&format!("/v1/repos/{org}/{repo}/policy"), &body)?
+                let apply_prefix = format!(
+                    "ket server repo policy {org} {repo} --override-file {}",
+                    override_file.display()
+                );
+                let refresh_cmd = format!("{apply_prefix} --dry-run");
+                let path = append_plan_query(
+                    &format!("/v1/repos/{org}/{repo}/policy"),
+                    dry_run,
+                    plan.as_deref(),
+                );
+                let mut res = client.put_json_with_hints(
+                    &path,
+                    &body,
+                    Some(&refresh_cmd),
+                    Some(&apply_prefix),
+                )?;
+                if dry_run {
+                    if let Some(plan_id) =
+                        res.get("planId").and_then(Value::as_str).map(str::to_owned)
+                    {
+                        attach_preview_next_step(
+                            &mut res,
+                            &format!("{apply_prefix} --plan {plan_id}"),
+                        );
+                    }
+                }
+                res
             }
             RepoAction::Retention {
                 org,
@@ -627,6 +849,8 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 gc_grace_secs,
                 retired_proposal_retention_secs,
                 retained_audit_entries,
+                dry_run,
+                plan,
             } => {
                 let has_updates = max_storage_bytes.is_some()
                     || abandoned_upload_ttl_secs.is_some()
@@ -641,7 +865,42 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                         "retiredProposalRetentionSecs": retired_proposal_retention_secs,
                         "retainedAuditEntries": retained_audit_entries,
                     });
-                    client.put_json(&format!("/v1/repos/{org}/{repo}/retention"), &body)?
+                    let apply_prefix = server_retention_command_prefix(
+                        &format!("ket server repo retention {org} {repo}"),
+                        max_storage_bytes,
+                        abandoned_upload_ttl_secs,
+                        gc_grace_secs,
+                        retired_proposal_retention_secs,
+                        retained_audit_entries,
+                    );
+                    let refresh_cmd = format!("{apply_prefix} --dry-run");
+                    let path = append_plan_query(
+                        &format!("/v1/repos/{org}/{repo}/retention"),
+                        dry_run,
+                        plan.as_deref(),
+                    );
+                    let mut res = client.put_json_with_hints(
+                        &path,
+                        &body,
+                        Some(&refresh_cmd),
+                        Some(&apply_prefix),
+                    )?;
+                    if dry_run {
+                        if let Some(plan_id) =
+                            res.get("planId").and_then(Value::as_str).map(str::to_owned)
+                        {
+                            attach_preview_next_step(
+                                &mut res,
+                                &format!("{apply_prefix} --plan {plan_id}"),
+                            );
+                        }
+                    }
+                    res
+                } else if dry_run || plan.is_some() {
+                    return Err(CliError::invalid_invocation(
+                        "Specify at least one retention option when using --dry-run or --plan",
+                    )
+                    .into_tagged_string());
                 } else {
                     client.get(&format!("/v1/repos/{org}/{repo}/retention"), true)?
                 }
@@ -834,6 +1093,54 @@ pub(super) fn run(cmd: ServerCommand) -> Result<(), String> {
                 if dry_run {
                     if let Some(plan_id) = res.get("planId").and_then(Value::as_str).map(str::to_owned) {
                         attach_preview_next_step(&mut res, &format!("{apply_prefix} --plan {plan_id}"));
+                    }
+                }
+                res
+            }
+        },
+        ServerAction::Ca { action } => match action {
+            CaAction::Revoke {
+                cert_id,
+                actor_id,
+                org,
+                reason,
+                expires_at,
+                excise_history,
+                dry_run,
+                plan,
+            } => {
+                let apply_prefix = server_ca_revoke_command_prefix(
+                    &cert_id,
+                    actor_id.as_deref(),
+                    org.as_deref(),
+                    &reason,
+                    expires_at,
+                    excise_history,
+                );
+                let refresh_cmd = format!("{apply_prefix} --dry-run");
+                let mut res = client.post_json_with_hints(
+                    "/v1/ca/revoke",
+                    &json!({
+                        "certId": cert_id,
+                        "actorId": actor_id,
+                        "org": org,
+                        "reason": reason,
+                        "expiresAt": expires_at,
+                        "exciseHistory": excise_history,
+                        "dryRun": dry_run,
+                        "planId": plan,
+                    }),
+                    Some(&refresh_cmd),
+                    Some(&apply_prefix),
+                )?;
+                if dry_run {
+                    if let Some(plan_id) =
+                        res.get("planId").and_then(Value::as_str).map(str::to_owned)
+                    {
+                        attach_preview_next_step(
+                            &mut res,
+                            &format!("{apply_prefix} --plan {plan_id}"),
+                        );
                     }
                 }
                 res

@@ -24,7 +24,9 @@ pub use gc::{
 pub use plan::{
     compute_server_plan_digest, redact_server_error_text, sha256_canonical_json,
     verify_server_plan, ConfirmationRequiredError, ServerActorRevokePreview,
-    ServerReleaseRootRevokePreview, ServerTokenRevokePreview, ServerTokenRevokeResult,
+    ServerCaRevokePreview, ServerOrgPolicyUpdatePreview, ServerOrgRetentionUpdatePreview,
+    ServerReleaseRootRevokePreview, ServerRepoPolicyUpdatePreview,
+    ServerRepoRetentionUpdatePreview, ServerTokenRevokePreview, ServerTokenRevokeResult,
     StalePlanError, SERVER_PLAN_DOMAIN,
 };
 pub use host::{

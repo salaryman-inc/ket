@@ -616,3 +616,391 @@ fn ket_server_admin_destructive_commands_enforce_plan_digests_and_redact_secrets
 
     server.stop();
 }
+
+#[test]
+fn ket_server_cli_supports_plan_bound_org_repo_policy_retention_and_ca_revoke() {
+    let dir = tempdir().unwrap();
+    let admin_token = "ket_admin_cli_488_secret_777";
+    let db_url = format!("sqlite://{}", dir.path().join("meta-488.sqlite").display());
+    let ca_key = ActorKeyPair::generate("ket-cli-488-ca").unwrap();
+    let cfg = KetServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        ca_id: ca_key.actor_id.clone(),
+        admin_token: admin_token.to_string(),
+        object_store: Arc::new(LocalFsObjectStore::open(dir.path().join("objects")).unwrap()),
+        metadata_store: open_metadata_store_from_url(&db_url).unwrap(),
+        ca_keys: ca_key,
+        oidc_providers: vec![],
+        telemetry: ket_core::TelemetryCollector::new("ket-server-cli-488-test"),
+        tls: None,
+        worker_threads: Some(2),
+        max_blocking_tasks: Some(16),
+        mcp_session_ttl_secs: 3600,
+        max_mcp_sessions: 64,
+    };
+    let mut server = KetServerHandle::start(cfg).unwrap();
+    let env = [
+        ("KET_SERVER_URL", server.addr.as_str()),
+        ("KET_SERVER_ADMIN_TOKEN", admin_token),
+    ];
+
+    let created_org = run_ket(
+        &[
+            "server",
+            "org",
+            "create",
+            "acme",
+            "--display-name",
+            "Acme Corp",
+            "--allow-sync-remote",
+        ],
+        &env,
+    );
+    assert_eq!(created_org["version"], 0);
+    let _ = run_ket(&["server", "repo", "create", "acme", "payments"], &env);
+
+    let mut next_org_policy = OrgCapabilityPolicy::new(
+        "acme",
+        CapabilityPolicy {
+            can_sync_remote: true,
+            ..CapabilityPolicy::default()
+        },
+    );
+    next_org_policy.max_cert_ttl_secs = 900;
+    let org_pol_path = dir.path().join("org-policy-v1.json");
+    fs::write(
+        &org_pol_path,
+        serde_json::to_vec_pretty(&next_org_policy).unwrap(),
+    )
+    .unwrap();
+    let org_pol_preview = run_ket(
+        &[
+            "server",
+            "org",
+            "policy",
+            "acme",
+            "--policy-file",
+            org_pol_path.to_str().unwrap(),
+            "--dry-run",
+        ],
+        &env,
+    );
+    let org_pol_plan = org_pol_preview["planId"].as_str().unwrap().to_string();
+    assert!(org_pol_plan.starts_with("plan:"));
+    assert_eq!(org_pol_preview["dryRun"], true);
+    assert!(org_pol_preview["nextSteps"][0]
+        .as_str()
+        .unwrap()
+        .contains(&format!("--plan {org_pol_plan}")));
+
+    let org_pol_applied = run_ket(
+        &[
+            "server",
+            "org",
+            "policy",
+            "acme",
+            "--policy-file",
+            org_pol_path.to_str().unwrap(),
+            "--plan",
+            &org_pol_plan,
+        ],
+        &env,
+    );
+    assert_eq!(org_pol_applied["version"], 1);
+    assert_eq!(org_pol_applied["planId"], org_pol_plan);
+
+    let org_pol_replay = run_ket_raw(
+        &[
+            "--json",
+            "server",
+            "org",
+            "policy",
+            "acme",
+            "--policy-file",
+            org_pol_path.to_str().unwrap(),
+            "--plan",
+            &org_pol_plan,
+        ],
+        &env,
+    );
+    assert_eq!(org_pol_replay.status.code(), Some(5));
+    let org_pol_replay_err: Value = serde_json::from_slice(&org_pol_replay.stderr).unwrap();
+    assert_eq!(org_pol_replay_err["error"]["code"], "E_STALE_PLAN");
+
+    let empty_org_ret_dry = run_ket_raw(
+        &["--json", "server", "org", "retention", "acme", "--dry-run"],
+        &env,
+    );
+    assert_eq!(empty_org_ret_dry.status.code(), Some(2));
+
+    let org_ret_preview = run_ket(
+        &[
+            "server",
+            "org",
+            "retention",
+            "acme",
+            "--max-storage-bytes",
+            "100000",
+            "--gc-grace-secs",
+            "600",
+            "--dry-run",
+        ],
+        &env,
+    );
+    let org_ret_plan = org_ret_preview["planId"].as_str().unwrap().to_string();
+    assert!(org_ret_preview["nextSteps"][0]
+        .as_str()
+        .unwrap()
+        .contains("--max-storage-bytes 100000"));
+    let org_ret_applied = run_ket(
+        &[
+            "server",
+            "org",
+            "retention",
+            "acme",
+            "--max-storage-bytes",
+            "100000",
+            "--gc-grace-secs",
+            "600",
+            "--plan",
+            &org_ret_plan,
+        ],
+        &env,
+    );
+    assert_eq!(org_ret_applied["version"], 2);
+    assert_eq!(org_ret_applied["planId"], org_ret_plan);
+    let org_ret_replay = run_ket_raw(
+        &[
+            "--json",
+            "server",
+            "org",
+            "retention",
+            "acme",
+            "--max-storage-bytes",
+            "100000",
+            "--gc-grace-secs",
+            "600",
+            "--plan",
+            &org_ret_plan,
+        ],
+        &env,
+    );
+    assert_eq!(org_ret_replay.status.code(), Some(5));
+    let org_ret_replay_err: Value = serde_json::from_slice(&org_ret_replay.stderr).unwrap();
+    assert_eq!(org_ret_replay_err["error"]["code"], "E_STALE_PLAN");
+
+    let repo_override = RepoCapabilityOverride {
+        require_approval: Some(true),
+        ..RepoCapabilityOverride::default()
+    };
+    let repo_ov_path = dir.path().join("repo-override.json");
+    fs::write(
+        &repo_ov_path,
+        serde_json::to_vec_pretty(&repo_override).unwrap(),
+    )
+    .unwrap();
+    let repo_pol_preview = run_ket(
+        &[
+            "server",
+            "repo",
+            "policy",
+            "acme",
+            "payments",
+            "--override-file",
+            repo_ov_path.to_str().unwrap(),
+            "--dry-run",
+        ],
+        &env,
+    );
+    let repo_pol_plan = repo_pol_preview["planId"].as_str().unwrap().to_string();
+    let repo_pol_applied = run_ket(
+        &[
+            "server",
+            "repo",
+            "policy",
+            "acme",
+            "payments",
+            "--override-file",
+            repo_ov_path.to_str().unwrap(),
+            "--plan",
+            &repo_pol_plan,
+        ],
+        &env,
+    );
+    assert_eq!(repo_pol_applied["planId"], repo_pol_plan);
+    let repo_pol_replay = run_ket_raw(
+        &[
+            "--json",
+            "server",
+            "repo",
+            "policy",
+            "acme",
+            "payments",
+            "--override-file",
+            repo_ov_path.to_str().unwrap(),
+            "--plan",
+            &repo_pol_plan,
+        ],
+        &env,
+    );
+    assert_eq!(repo_pol_replay.status.code(), Some(5));
+
+    let empty_repo_ret_plan = run_ket_raw(
+        &[
+            "--json",
+            "server",
+            "repo",
+            "retention",
+            "acme",
+            "payments",
+            "--plan",
+            "plan:000000000000000000000000",
+        ],
+        &env,
+    );
+    assert_eq!(empty_repo_ret_plan.status.code(), Some(2));
+
+    let repo_ret_preview = run_ket(
+        &[
+            "server",
+            "repo",
+            "retention",
+            "acme",
+            "payments",
+            "--max-storage-bytes",
+            "50000",
+            "--gc-grace-secs",
+            "180",
+            "--dry-run",
+        ],
+        &env,
+    );
+    let repo_ret_plan = repo_ret_preview["planId"].as_str().unwrap().to_string();
+    let repo_ret_applied = run_ket(
+        &[
+            "server",
+            "repo",
+            "retention",
+            "acme",
+            "payments",
+            "--max-storage-bytes",
+            "50000",
+            "--gc-grace-secs",
+            "180",
+            "--plan",
+            &repo_ret_plan,
+        ],
+        &env,
+    );
+    assert_eq!(repo_ret_applied["planId"], repo_ret_plan);
+    let repo_ret_replay = run_ket_raw(
+        &[
+            "--json",
+            "server",
+            "repo",
+            "retention",
+            "acme",
+            "payments",
+            "--max-storage-bytes",
+            "50000",
+            "--gc-grace-secs",
+            "180",
+            "--plan",
+            &repo_ret_plan,
+        ],
+        &env,
+    );
+    assert_eq!(repo_ret_replay.status.code(), Some(5));
+
+    let ca_preview = run_ket(
+        &[
+            "server",
+            "ca",
+            "revoke",
+            "cert-cli-488",
+            "--actor-id",
+            "ci-bot",
+            "--org",
+            "acme",
+            "--reason",
+            "key_compromise",
+            "--dry-run",
+        ],
+        &env,
+    );
+    let ca_plan = ca_preview["planId"].as_str().unwrap().to_string();
+    assert!(ca_plan.starts_with("plan:"));
+    assert_eq!(ca_preview["dryRun"], true);
+    assert_eq!(ca_preview["certId"], "cert-cli-488");
+    assert!(ca_preview["nextSteps"][0]
+        .as_str()
+        .unwrap()
+        .contains(&format!("--plan {ca_plan}")));
+
+    let ca_widened = run_ket_raw(
+        &[
+            "--json",
+            "server",
+            "ca",
+            "revoke",
+            "cert-cli-488",
+            "--actor-id",
+            "ci-bot",
+            "--org",
+            "acme",
+            "--reason",
+            "key_compromise",
+            "--excise-history",
+            "--plan",
+            &ca_plan,
+        ],
+        &env,
+    );
+    assert_eq!(ca_widened.status.code(), Some(5));
+    let ca_widened_err: Value = serde_json::from_slice(&ca_widened.stderr).unwrap();
+    assert_eq!(ca_widened_err["error"]["code"], "E_STALE_PLAN");
+
+    let ca_applied = run_ket(
+        &[
+            "server",
+            "ca",
+            "revoke",
+            "cert-cli-488",
+            "--actor-id",
+            "ci-bot",
+            "--org",
+            "acme",
+            "--reason",
+            "key_compromise",
+            "--plan",
+            &ca_plan,
+        ],
+        &env,
+    );
+    assert_eq!(ca_applied["planId"], ca_plan);
+    assert!(ca_applied["sequence"].as_u64().unwrap() >= 2);
+
+    let ca_replay = run_ket_raw(
+        &[
+            "--json",
+            "server",
+            "ca",
+            "revoke",
+            "cert-cli-488",
+            "--actor-id",
+            "ci-bot",
+            "--org",
+            "acme",
+            "--reason",
+            "key_compromise",
+            "--plan",
+            &ca_plan,
+        ],
+        &env,
+    );
+    assert_eq!(ca_replay.status.code(), Some(5));
+    let ca_replay_err: Value = serde_json::from_slice(&ca_replay.stderr).unwrap();
+    assert_eq!(ca_replay_err["error"]["code"], "E_STALE_PLAN");
+
+    server.stop();
+}

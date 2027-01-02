@@ -1136,30 +1136,28 @@ impl CaService {
     }
 
     fn refresh_certificates(&self) -> Result<(), CaError> {
-        if self.metadata.coordination().is_some() {
-            let certs = self
-                .metadata
-                .load_delegated_certs()
-                .map_err(|e| CaError::Internal(e.to_string()))?;
-            let mut delegated = self
-                .delegated_certs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut issued = self
-                .issued_cert_meta
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for cert in certs {
-                issued
-                    .entry(cert.cert_id.clone())
-                    .or_insert_with(|| IssuedCertMeta {
-                        certificate: cert.clone(),
-                        org: infer_org_from_cert(&cert),
-                        actor_id: cert.actor_id.clone(),
-                        not_after: cert.not_after,
-                    });
-                delegated.insert(cert.cert_id.clone(), cert);
-            }
+        let certs = self
+            .metadata
+            .load_delegated_certs()
+            .map_err(|e| CaError::Internal(e.to_string()))?;
+        let mut delegated = self
+            .delegated_certs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut issued = self
+            .issued_cert_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for cert in certs {
+            issued
+                .entry(cert.cert_id.clone())
+                .or_insert_with(|| IssuedCertMeta {
+                    certificate: cert.clone(),
+                    org: infer_org_from_cert(&cert),
+                    actor_id: cert.actor_id.clone(),
+                    not_after: cert.not_after,
+                });
+            delegated.insert(cert.cert_id.clone(), cert);
         }
         Ok(())
     }
@@ -1175,11 +1173,29 @@ impl CaService {
 
     /// Resolve the organization associated with a previously issued or delegated certificate ID.
     pub fn cert_org(&self, cert_id: &str) -> Option<String> {
+        let _ = self.refresh_certificates();
         self.issued_cert_meta
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(cert_id)
             .and_then(|m| m.org.clone())
+    }
+
+    pub(crate) fn inspect_crl_and_cert(
+        &self,
+        cert_id: &str,
+    ) -> Result<(SignedCrl, Option<ShortLivedCert>, Option<String>), CaError> {
+        self.refresh_certificates()?;
+        let crl = self.checked_crl()?;
+        let (cert, org) = self
+            .issued_cert_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cert_id)
+            .map_or((None, None), |meta| {
+                (Some(meta.certificate.clone()), meta.org.clone())
+            });
+        Ok((crl, cert, org))
     }
 
     /// Return `true` when this CA has issued or registered any certificate for `actor_id`.
@@ -1722,9 +1738,13 @@ impl CaService {
             .crl
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(crl) = self.shared_crl(Some(&*guard))? {
-            *guard = crl;
-        }
+        let (expected_sequence, expected_signature) =
+            if let Some(crl) = self.shared_crl(Some(&*guard))? {
+                *guard = crl;
+                (guard.sequence, guard.issuer_signature.clone())
+            } else {
+                (0, None)
+            };
         let now = unix_now();
         let mut entries = guard.entries.clone();
         prune_expired_crl_entries(&mut entries, now);
@@ -1760,10 +1780,149 @@ impl CaService {
         let staged_events = build_events(&signed);
         let committed_events = self
             .metadata
-            .save_crl_with_events(signed.clone(), staged_events, retention)
+            .compare_and_swap_crl_with_events(
+                expected_sequence,
+                expected_signature.as_deref(),
+                signed.clone(),
+                staged_events,
+                retention,
+            )
             .map_err(|e| CaError::Internal(e.to_string()))?;
         *guard = signed.clone();
         Ok((signed, committed_events))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn revoke_cert_atomic_with_events<P, FPlan, FEvents, FConflict>(
+        &self,
+        cert_id: &str,
+        actor_id: Option<String>,
+        reason: String,
+        expires_at: Option<u64>,
+        excise_history: bool,
+        plan_and_validate: FPlan,
+        build_events: FEvents,
+        on_conflict: FConflict,
+        retention: OutboxRetention,
+    ) -> Result<(SignedCrl, Vec<RepoSseEvent>, P), crate::tenant::TenantError>
+    where
+        FPlan: FnOnce(
+            &SignedCrl,
+            Option<&ShortLivedCert>,
+            Option<&str>,
+        ) -> Result<P, crate::tenant::TenantError>,
+        FEvents: FnOnce(&SignedCrl, &P) -> Vec<PendingRepoEvent>,
+        FConflict: FnOnce(
+            &SignedCrl,
+            Option<&ShortLivedCert>,
+            Option<&str>,
+        ) -> crate::tenant::TenantError,
+    {
+        if cert_id.trim().is_empty() {
+            return Err(crate::tenant::TenantError::BadRequest(
+                "certId must not be empty".into(),
+            ));
+        }
+        let _lock = self
+            .metadata
+            .coordination()
+            .map(|c| c.lock("/crl"))
+            .transpose()
+            .map_err(crate::tenant::TenantError::Storage)?;
+        self.refresh_certificates()
+            .map_err(crate::tenant::TenantError::Ca)?;
+        let mut guard = self
+            .crl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (expected_sequence, expected_signature) =
+            if let Some(crl) = self
+                .shared_crl(Some(&*guard))
+                .map_err(crate::tenant::TenantError::Ca)?
+            {
+                *guard = crl;
+                (guard.sequence, guard.issuer_signature.clone())
+            } else {
+                (0, None)
+            };
+        let (cert, cert_org) = self
+            .issued_cert_meta
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cert_id)
+            .map_or((None, None), |meta| {
+                (Some(meta.certificate.clone()), meta.org.clone())
+            });
+        let plan_meta = plan_and_validate(&guard, cert.as_ref(), cert_org.as_deref())?;
+        let resolved_expires = expires_at.or_else(|| {
+            if actor_id.is_none() && !excise_history {
+                cert.as_ref().map(|c| c.not_after)
+            } else {
+                None
+            }
+        });
+        let now = unix_now();
+        let mut entries = guard.entries.clone();
+        prune_expired_crl_entries(&mut entries, now);
+        if let Some(existing) = entries.iter_mut().find(|e| e.cert_id == cert_id) {
+            if actor_id.is_some() {
+                existing.actor_id = actor_id;
+            }
+            existing.excise_history |= excise_history;
+            existing.reason = reason;
+            if resolved_expires.is_some() {
+                existing.expires_at = resolved_expires;
+            }
+        } else {
+            entries.push(CrlEntry {
+                cert_id: cert_id.to_owned(),
+                actor_id,
+                revoked_at: now,
+                reason,
+                expires_at: resolved_expires,
+                excise_history,
+            });
+        }
+        let next = SignedCrl {
+            version: 1,
+            issuer_id: self.ca_keys.actor_id.clone(),
+            sequence: guard.sequence.saturating_add(1),
+            issued_at: now,
+            next_update: now + DEFAULT_CRL_TTL_SECS,
+            entries,
+            issuer_signature: None,
+        };
+        let signed = sign_crl(&self.ca_keys, next)
+            .map_err(|e| crate::tenant::TenantError::Ca(CaError::Internal(e)))?;
+        let staged_events = build_events(&signed, &plan_meta);
+        match self.metadata.compare_and_swap_crl_with_events(
+            expected_sequence,
+            expected_signature.as_deref(),
+            signed.clone(),
+            staged_events,
+            retention,
+        ) {
+            Ok(committed_events) => {
+                *guard = signed.clone();
+                Ok((signed, committed_events, plan_meta))
+            }
+            Err(crate::storage::StorageError::Conflict(_)) => {
+                if let Ok(Some(fresh)) = self.shared_crl(None) {
+                    *guard = fresh;
+                }
+                let _ = self.refresh_certificates();
+                let (fresh_cert, fresh_org) = self
+                    .issued_cert_meta
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(cert_id)
+                    .map_or((None, None), |meta| {
+                        (Some(meta.certificate.clone()), meta.org.clone())
+                    });
+                Err(on_conflict(&guard, fresh_cert.as_ref(), fresh_org.as_deref()))
+            }
+            Err(err) => Err(crate::tenant::TenantError::Storage(err)),
+        }
     }
 
     /// Verify a [`ShortLivedCert`] against this CA's public key, TTL, signed CRL, persisted delegation

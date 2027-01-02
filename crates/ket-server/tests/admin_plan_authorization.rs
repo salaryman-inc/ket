@@ -2,19 +2,23 @@
 //! destructive `ket-server` administrative operations (#434).
 
 use ket_crypto::{
-    ActorEncryptionKeyPair, ActorKeyPair, CapabilityPolicy, KeyRegistry, KeyringManifest,
-    LmsReleaseKeyPair, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
+    ActorEncryptionKeyPair, ActorKeyPair, CapabilityPolicy, CertScope, KeyRegistry,
+    KeyringManifest, LmsReleaseKeyPair, OrgCapabilityPolicy, ReleaseTrustRoot,
+    RepoCapabilityOverride, SignedCrl,
 };
 use ket_lang::sha512_hex;
 use ket_server::{
-    open_metadata_store_from_url, KetServerConfig, KetServerHandle, LocalFsObjectStore,
-    ServerGcRequest,
+    open_metadata_store_from_url, Ed25519OidcSigner, KetServerConfig, KetServerHandle,
+    LocalFsObjectStore, LocalJsonMetadataStore, MetadataStore, OidcIssueRequest, OidcIssueResponse,
+    OidcProviderConfig, OidcProviderKind, RepoRetentionQuotaOverride, RetentionQuotaPolicy,
+    RevokeCertRequest, ServerGcRequest, StaticJwksProvider, StorageError,
 };
 use ket_workspace::remote::build_remote_http_agent;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 
 fn start_server(use_sqlite: bool, admin_token: &str) -> (tempfile::TempDir, KetServerHandle) {
@@ -782,4 +786,948 @@ fn two_uncoordinated_sqlite_replicas_reject_stale_plans_atomically() {
 
     srv_a.stop();
     srv_b.stop();
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn make_okta_idp_and_provider() -> (Ed25519OidcSigner, OidcProviderConfig) {
+    let idp = Ed25519OidcSigner::generate("plan-oidc-k1").unwrap();
+    let provider = OidcProviderConfig {
+        allowed_subjects: None,
+        provider_id: "acme-okta".to_string(),
+        kind: OidcProviderKind::OktaSso,
+        issuer: "https://acme.okta.com/oauth2/default".to_string(),
+        audience: "ket-server".to_string(),
+        default_org: "acme".to_string(),
+        default_policy_ceiling: CapabilityPolicy::operator_full(),
+        default_require_approval: false,
+        allowed_repos: vec!["acme/app".to_string()],
+        allowed_repository_owner_ids: vec![],
+        repo_id_bindings: BTreeMap::new(),
+        claim_rules: vec![],
+        clock_skew_secs: 30,
+        jwks_provider: Arc::new(StaticJwksProvider::new(idp.jwks())),
+    };
+    (idp, provider)
+}
+
+#[test]
+fn org_and_repo_policy_and_retention_plan_preview_revalidation_and_stale_rejection() {
+    let admin_token = "ket_admin_policy_plan_secret_488";
+    let (_dir, mut handle) = start_server(true, admin_token);
+    let _ = setup_repo_fixture(&handle);
+    let agent = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+    let auth = format!("Bearer {admin_token}");
+
+    let initial_org = handle.manager.metadata.get_org("acme").unwrap().unwrap();
+    assert_eq!(initial_org.version, 0);
+
+    let mut proposed_org_policy =
+        OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
+    proposed_org_policy.max_cert_ttl_secs = 900;
+    let org_policy_url = format!("{}/v1/orgs/acme/policy", handle.addr);
+
+    let mut org_pol_dry1 = agent
+        .put(&format!("{org_policy_url}?dryRun=true"))
+        .header("Authorization", &auth)
+        .send_json(&proposed_org_policy)
+        .unwrap();
+    assert_eq!(org_pol_dry1.status().as_u16(), 200);
+    let org_pol_dry1_json: Value = org_pol_dry1.body_mut().read_json().unwrap();
+    let org_pol_plan = org_pol_dry1_json["planId"].as_str().unwrap().to_string();
+    assert!(org_pol_plan.starts_with("plan:"));
+    assert_eq!(org_pol_dry1_json["dryRun"], true);
+    assert_eq!(org_pol_dry1_json["orgVersion"], 0);
+    assert_eq!(org_pol_dry1_json["affectedRepoCount"], 1);
+    assert_eq!(
+        handle.manager.metadata.get_org("acme").unwrap().unwrap().version,
+        0
+    );
+
+    let mut org_pol_dry2 = agent
+        .put(&format!("{org_policy_url}?dryRun=true"))
+        .header("Authorization", &auth)
+        .send_json(&proposed_org_policy)
+        .unwrap();
+    assert_eq!(org_pol_dry2.status().as_u16(), 200);
+    assert_eq!(
+        org_pol_dry2.body_mut().read_json::<Value>().unwrap()["planId"],
+        org_pol_plan
+    );
+
+    let both_flags = agent
+        .put(&format!("{org_policy_url}?dryRun=true&planId={org_pol_plan}"))
+        .header("Authorization", &auth)
+        .send_json(&proposed_org_policy)
+        .unwrap();
+    assert_eq!(both_flags.status().as_u16(), 400);
+
+    let mut altered_org_policy = proposed_org_policy.clone();
+    altered_org_policy.max_cert_ttl_secs = 600;
+    let mut wrong_payload = agent
+        .put(&format!("{org_policy_url}?planId={org_pol_plan}"))
+        .header("Authorization", &auth)
+        .send_json(&altered_org_policy)
+        .unwrap();
+    assert_eq!(wrong_payload.status().as_u16(), 409);
+    let wrong_payload_json: Value = wrong_payload.body_mut().read_json().unwrap();
+    assert_eq!(wrong_payload_json["code"], "E_STALE_PLAN");
+    assert_eq!(wrong_payload_json["details"]["suppliedPlanId"], org_pol_plan);
+
+    let mut org_pol_applied = agent
+        .put(&format!("{org_policy_url}?planId={org_pol_plan}"))
+        .header("Authorization", &auth)
+        .send_json(&proposed_org_policy)
+        .unwrap();
+    assert_eq!(org_pol_applied.status().as_u16(), 200);
+    let org_pol_applied_json: Value = org_pol_applied.body_mut().read_json().unwrap();
+    assert_eq!(org_pol_applied_json["version"], 1);
+    assert_eq!(org_pol_applied_json["planId"], org_pol_plan);
+
+    let mut org_pol_replay = agent
+        .put(&format!("{org_policy_url}?planId={org_pol_plan}"))
+        .header("Authorization", &auth)
+        .send_json(&proposed_org_policy)
+        .unwrap();
+    assert_eq!(org_pol_replay.status().as_u16(), 409);
+    assert_eq!(
+        org_pol_replay.body_mut().read_json::<Value>().unwrap()["code"],
+        "E_STALE_PLAN"
+    );
+
+    let repo_policy_url = format!("{}/v1/repos/acme/app/policy", handle.addr);
+    let repo_override = RepoCapabilityOverride {
+        can_sync_remote: Some(true),
+        require_approval: Some(true),
+        ..RepoCapabilityOverride::default()
+    };
+    let mut repo_pol_dry = agent
+        .put(&format!("{repo_policy_url}?dryRun=true"))
+        .header("Authorization", &auth)
+        .send_json(&repo_override)
+        .unwrap();
+    assert_eq!(repo_pol_dry.status().as_u16(), 200);
+    let repo_pol_dry_json: Value = repo_pol_dry.body_mut().read_json().unwrap();
+    let repo_pol_plan = repo_pol_dry_json["planId"].as_str().unwrap().to_string();
+    assert_eq!(repo_pol_dry_json["orgVersion"], 1);
+
+    let mut tightened_baseline = CapabilityPolicy::operator_full();
+    tightened_baseline.can_sync_remote = false;
+    let tightened_org_policy = OrgCapabilityPolicy::new("acme", tightened_baseline);
+    let tighten_resp = agent
+        .put(&org_policy_url)
+        .header("Authorization", &auth)
+        .send_json(&tightened_org_policy)
+        .unwrap();
+    assert_eq!(tighten_resp.status().as_u16(), 200);
+
+    let mut repo_pol_revalidated = agent
+        .put(&format!("{repo_policy_url}?planId={repo_pol_plan}"))
+        .header("Authorization", &auth)
+        .send_json(&repo_override)
+        .unwrap();
+    assert_eq!(repo_pol_revalidated.status().as_u16(), 403);
+    let reval_json: Value = repo_pol_revalidated.body_mut().read_json().unwrap();
+    assert_ne!(reval_json["code"], "E_STALE_PLAN");
+    assert_eq!(
+        handle
+            .manager
+            .metadata
+            .get_repo("acme", "app")
+            .unwrap()
+            .unwrap()
+            .repo_override
+            .can_sync_remote,
+        None
+    );
+
+    let compatible_repo_override = RepoCapabilityOverride {
+        require_approval: Some(true),
+        ..RepoCapabilityOverride::default()
+    };
+    let mut repo_pol_dry_ok = agent
+        .put(&format!("{repo_policy_url}?dryRun=true"))
+        .header("Authorization", &auth)
+        .send_json(&compatible_repo_override)
+        .unwrap();
+    assert_eq!(repo_pol_dry_ok.status().as_u16(), 200);
+    let repo_pol_plan_ok = repo_pol_dry_ok.body_mut().read_json::<Value>().unwrap()["planId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let org_ret_policy = RetentionQuotaPolicy {
+        max_storage_bytes: Some(10_000),
+        gc_grace_secs: 600,
+        ..RetentionQuotaPolicy::default()
+    };
+    let org_ret_url = format!("{}/v1/orgs/acme/retention", handle.addr);
+    let mut org_ret_dry = agent
+        .put(&format!("{org_ret_url}?dryRun=true"))
+        .header("Authorization", &auth)
+        .send_json(&org_ret_policy)
+        .unwrap();
+    assert_eq!(org_ret_dry.status().as_u16(), 200);
+    let org_ret_dry_json: Value = org_ret_dry.body_mut().read_json().unwrap();
+    let org_ret_plan = org_ret_dry_json["planId"].as_str().unwrap().to_string();
+    assert_eq!(org_ret_dry_json["orgVersion"], 2);
+
+    let mut org_ret_apply = agent
+        .put(&format!("{org_ret_url}?planId={org_ret_plan}"))
+        .header("Authorization", &auth)
+        .send_json(&org_ret_policy)
+        .unwrap();
+    assert_eq!(org_ret_apply.status().as_u16(), 200);
+    let org_ret_apply_json: Value = org_ret_apply.body_mut().read_json().unwrap();
+    assert_eq!(org_ret_apply_json["version"], 3);
+    assert_eq!(org_ret_apply_json["planId"], org_ret_plan);
+
+    let mut repo_pol_stale_after_org = agent
+        .put(&format!("{repo_policy_url}?planId={repo_pol_plan_ok}"))
+        .header("Authorization", &auth)
+        .send_json(&compatible_repo_override)
+        .unwrap();
+    assert_eq!(repo_pol_stale_after_org.status().as_u16(), 409);
+    assert_eq!(
+        repo_pol_stale_after_org
+            .body_mut()
+            .read_json::<Value>()
+            .unwrap()["code"],
+        "E_STALE_PLAN"
+    );
+
+    let repo_ret_url = format!("{}/v1/repos/acme/app/retention", handle.addr);
+    let repo_ret_override = RepoRetentionQuotaOverride {
+        max_storage_bytes: Some(8_000),
+        gc_grace_secs: Some(300),
+        ..RepoRetentionQuotaOverride::default()
+    };
+    let mut repo_ret_dry = agent
+        .put(&format!("{repo_ret_url}?dryRun=true"))
+        .header("Authorization", &auth)
+        .send_json(&repo_ret_override)
+        .unwrap();
+    assert_eq!(repo_ret_dry.status().as_u16(), 200);
+    let repo_ret_plan = repo_ret_dry.body_mut().read_json::<Value>().unwrap()["planId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut tighter_org_ret = org_ret_policy;
+    tighter_org_ret.max_storage_bytes = Some(4_000);
+    assert_eq!(
+        agent
+            .put(&org_ret_url)
+            .header("Authorization", &auth)
+            .send_json(&tighter_org_ret)
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let repo_ret_escalated = agent
+        .put(&format!("{repo_ret_url}?planId={repo_ret_plan}"))
+        .header("Authorization", &auth)
+        .send_json(&repo_ret_override)
+        .unwrap();
+    assert_eq!(repo_ret_escalated.status().as_u16(), 403);
+
+    let valid_repo_ret = RepoRetentionQuotaOverride {
+        max_storage_bytes: Some(3_000),
+        gc_grace_secs: Some(120),
+        ..RepoRetentionQuotaOverride::default()
+    };
+    let mut valid_repo_ret_dry = agent
+        .put(&format!("{repo_ret_url}?dryRun=true"))
+        .header("Authorization", &auth)
+        .send_json(&valid_repo_ret)
+        .unwrap();
+    assert_eq!(valid_repo_ret_dry.status().as_u16(), 200);
+    let valid_repo_ret_plan = valid_repo_ret_dry
+        .body_mut()
+        .read_json::<Value>()
+        .unwrap()["planId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut valid_repo_ret_apply = agent
+        .put(&format!("{repo_ret_url}?planId={valid_repo_ret_plan}"))
+        .header("Authorization", &auth)
+        .send_json(&valid_repo_ret)
+        .unwrap();
+    assert_eq!(valid_repo_ret_apply.status().as_u16(), 200);
+    let valid_repo_ret_apply_json: Value = valid_repo_ret_apply.body_mut().read_json().unwrap();
+    assert_eq!(valid_repo_ret_apply_json["planId"], valid_repo_ret_plan);
+    assert_eq!(
+        valid_repo_ret_apply_json["effectivePolicy"]["maxStorageBytes"],
+        3_000
+    );
+
+    let mut repo_ret_replay = agent
+        .put(&format!("{repo_ret_url}?planId={valid_repo_ret_plan}"))
+        .header("Authorization", &auth)
+        .send_json(&valid_repo_ret)
+        .unwrap();
+    assert_eq!(repo_ret_replay.status().as_u16(), 409);
+    assert_eq!(
+        repo_ret_replay.body_mut().read_json::<Value>().unwrap()["code"],
+        "E_STALE_PLAN"
+    );
+
+    handle.stop();
+}
+
+#[test]
+fn ca_revoke_plan_preview_stale_rejection_and_payload_binding() {
+    let dir = tempdir().unwrap();
+    let admin_token = "ket_admin_ca_plan_secret_488";
+    let (idp, provider) = make_okta_idp_and_provider();
+    let ca_key = ActorKeyPair::generate("ket-ca-plan-root").unwrap();
+    let db_url = format!("sqlite://{}", dir.path().join("ca-plan.sqlite").display());
+    let mut handle = KetServerHandle::start(KetServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        ca_id: ca_key.actor_id.clone(),
+        admin_token: admin_token.to_string(),
+        object_store: Arc::new(LocalFsObjectStore::open(dir.path().join("objects")).unwrap()),
+        metadata_store: open_metadata_store_from_url(&db_url).unwrap(),
+        ca_keys: ca_key,
+        oidc_providers: vec![provider],
+        telemetry: ket_core::TelemetryCollector::new("ket-ca-plan-test"),
+        tls: None,
+        worker_threads: Some(4),
+        max_blocking_tasks: Some(32),
+        mcp_session_ttl_secs: 3600,
+        max_mcp_sessions: 64,
+    })
+    .unwrap();
+    let _ = setup_repo_fixture(&handle);
+
+    let agent = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+    let auth = format!("Bearer {admin_token}");
+    let subject = ActorKeyPair::generate("okta:alice@acme.dev").unwrap();
+    let now = unix_now_secs();
+    let jwt = idp
+        .sign_jwt(&json!({
+            "iss": "https://acme.okta.com/oauth2/default",
+            "aud": "ket-server",
+            "sub": "00u-plan-1",
+            "preferred_username": "alice@acme.dev",
+            "exp": now + 600,
+        }))
+        .unwrap();
+    let mut issue_resp = agent
+        .post(&format!("{}/v1/ca/issue", handle.addr))
+        .send_json(OidcIssueRequest {
+            id_token: jwt,
+            subject_public_key_b64: subject.public_key_b64,
+            org: "acme".to_string(),
+            repo: "app".to_string(),
+            ttl_secs: 600,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                can_sync_remote: true,
+                require_approval: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(issue_resp.status().as_u16(), 200);
+    let issued: OidcIssueResponse = issue_resp.body_mut().read_json().unwrap();
+    let revoke_url = format!("{}/v1/ca/revoke", handle.addr);
+
+    let mut dry1 = agent
+        .post(&revoke_url)
+        .header("Authorization", &auth)
+        .send_json(json!({
+            "certId": issued.cert.cert_id,
+            "actorId": issued.cert.actor_id,
+            "org": "acme",
+            "reason": "compromised_runner",
+            "exciseHistory": false,
+            "dryRun": true,
+        }))
+        .unwrap();
+    assert_eq!(dry1.status().as_u16(), 200);
+    let dry1_json: Value = dry1.body_mut().read_json().unwrap();
+    let plan1 = dry1_json["planId"].as_str().unwrap().to_string();
+    assert!(plan1.starts_with("plan:"));
+    assert_eq!(dry1_json["knownCertificate"], true);
+    assert_eq!(dry1_json["alreadyRevoked"], false);
+    assert_eq!(dry1_json["crlSequence"], issued.crl.sequence);
+    assert_eq!(dry1_json["affectedRepos"], json!(["acme/app"]));
+    assert_eq!(
+        handle.manager.ca.current_crl().sequence,
+        issued.crl.sequence
+    );
+
+    let mut dry2 = agent
+        .post(&format!("{revoke_url}?dryRun=true"))
+        .header("Authorization", &auth)
+        .send_json(RevokeCertRequest {
+            cert_id: issued.cert.cert_id.clone(),
+            actor_id: Some(issued.cert.actor_id.clone()),
+            reason: "compromised_runner".to_string(),
+            org: Some("acme".to_string()),
+            expires_at: None,
+            excise_history: false,
+        })
+        .unwrap();
+    assert_eq!(dry2.status().as_u16(), 200);
+    assert_eq!(
+        dry2.body_mut().read_json::<Value>().unwrap()["planId"],
+        plan1
+    );
+
+    let both = agent
+        .post(&revoke_url)
+        .header("Authorization", &auth)
+        .send_json(json!({
+            "certId": issued.cert.cert_id,
+            "dryRun": true,
+            "planId": plan1,
+        }))
+        .unwrap();
+    assert_eq!(both.status().as_u16(), 400);
+
+    let wrong_org = agent
+        .post(&revoke_url)
+        .header("Authorization", &auth)
+        .send_json(json!({
+            "certId": issued.cert.cert_id,
+            "org": "otherorg",
+            "dryRun": true,
+        }))
+        .unwrap();
+    assert_eq!(wrong_org.status().as_u16(), 400);
+
+    let mut widened = agent
+        .post(&revoke_url)
+        .header("Authorization", &auth)
+        .send_json(json!({
+            "certId": issued.cert.cert_id,
+            "actorId": issued.cert.actor_id,
+            "org": "acme",
+            "reason": "compromised_runner",
+            "exciseHistory": true,
+            "planId": plan1,
+        }))
+        .unwrap();
+    assert_eq!(widened.status().as_u16(), 409);
+    let widened_json: Value = widened.body_mut().read_json().unwrap();
+    assert_eq!(widened_json["code"], "E_STALE_PLAN");
+    assert_eq!(widened_json["details"]["suppliedPlanId"], plan1);
+    assert_eq!(
+        handle.manager.ca.current_crl().sequence,
+        issued.crl.sequence
+    );
+
+    let mut applied = agent
+        .post(&revoke_url)
+        .header("Authorization", &auth)
+        .send_json(json!({
+            "certId": issued.cert.cert_id,
+            "actorId": issued.cert.actor_id,
+            "org": "acme",
+            "reason": "compromised_runner",
+            "exciseHistory": false,
+            "planId": plan1,
+        }))
+        .unwrap();
+    assert_eq!(applied.status().as_u16(), 200);
+    let applied_json: Value = applied.body_mut().read_json().unwrap();
+    assert_eq!(applied_json["planId"], plan1);
+    let applied_crl: SignedCrl = serde_json::from_value(applied_json).unwrap();
+    assert_eq!(applied_crl.sequence, issued.crl.sequence + 1);
+    assert!(applied_crl
+        .entries
+        .iter()
+        .any(|e| e.cert_id == issued.cert.cert_id));
+
+    let mut replay = agent
+        .post(&revoke_url)
+        .header("Authorization", &auth)
+        .send_json(json!({
+            "certId": issued.cert.cert_id,
+            "actorId": issued.cert.actor_id,
+            "org": "acme",
+            "reason": "compromised_runner",
+            "exciseHistory": false,
+            "planId": plan1,
+        }))
+        .unwrap();
+    assert_eq!(replay.status().as_u16(), 409);
+    let replay_json: Value = replay.body_mut().read_json().unwrap();
+    assert_eq!(replay_json["code"], "E_STALE_PLAN");
+    assert_ne!(replay_json["details"]["currentPlanId"], plan1);
+
+    handle.stop();
+}
+
+fn run_two_replica_org_policy_retention_and_ca_concurrency(
+    meta_a: Arc<dyn MetadataStore>,
+    meta_b: Arc<dyn MetadataStore>,
+    objects: Arc<dyn ket_server::ObjectStore>,
+) {
+    let admin_token = "ket_admin_488_replica_secret";
+    let ca_key = ActorKeyPair::generate("ket-488-replica-ca").unwrap();
+    let (idp, provider_a) = make_okta_idp_and_provider();
+    let provider_b = provider_a.clone();
+
+    let mut srv_a = KetServerHandle::start(KetServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        ca_id: ca_key.actor_id.clone(),
+        admin_token: admin_token.to_string(),
+        object_store: objects.clone(),
+        metadata_store: meta_a,
+        ca_keys: ca_key.clone(),
+        oidc_providers: vec![provider_a],
+        telemetry: ket_core::TelemetryCollector::new("replica-a-488"),
+        tls: None,
+        worker_threads: Some(2),
+        max_blocking_tasks: Some(16),
+        mcp_session_ttl_secs: 3600,
+        max_mcp_sessions: 64,
+    })
+    .unwrap();
+    let mut srv_b = KetServerHandle::start(KetServerConfig {
+        bind_addr: "127.0.0.1:0".to_string(),
+        ca_id: ca_key.actor_id.clone(),
+        admin_token: admin_token.to_string(),
+        object_store: objects,
+        metadata_store: meta_b,
+        ca_keys: ca_key,
+        oidc_providers: vec![provider_b],
+        telemetry: ket_core::TelemetryCollector::new("replica-b-488"),
+        tls: None,
+        worker_threads: Some(2),
+        max_blocking_tasks: Some(16),
+        mcp_session_ttl_secs: 3600,
+        max_mcp_sessions: 64,
+    })
+    .unwrap();
+
+    let _ = setup_repo_fixture(&srv_a);
+    let auth = format!("Bearer {admin_token}");
+    let agent = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+
+    let mut org_pol = OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
+    org_pol.max_cert_ttl_secs = 1200;
+    let org_pol_plan = srv_a
+        .manager
+        .preview_update_org_policy("acme", &org_pol)
+        .unwrap()
+        .plan_id;
+    assert_eq!(
+        srv_b
+            .manager
+            .preview_update_org_policy("acme", &org_pol)
+            .unwrap()
+            .plan_id,
+        org_pol_plan
+    );
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut org_pol_joins = Vec::new();
+    for addr in [srv_a.addr.clone(), srv_b.addr.clone()] {
+        let b = barrier.clone();
+        let auth_hdr = auth.clone();
+        let pol = org_pol.clone();
+        let pid = org_pol_plan.clone();
+        org_pol_joins.push(thread::spawn(move || {
+            let client = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+            b.wait();
+            let mut resp = client
+                .put(&format!("{addr}/v1/orgs/acme/policy?planId={pid}"))
+                .header("Authorization", &auth_hdr)
+                .send_json(&pol)
+                .unwrap();
+            let status = resp.status().as_u16();
+            let body: Value = resp.body_mut().read_json().unwrap();
+            (status, body)
+        }));
+    }
+    let org_pol_results: Vec<(u16, Value)> =
+        org_pol_joins.into_iter().map(|j| j.join().unwrap()).collect();
+    assert_eq!(org_pol_results.iter().filter(|(s, _)| *s == 200).count(), 1);
+    assert_eq!(
+        org_pol_results
+            .iter()
+            .filter(|(s, b)| *s == 409 && b["code"] == "E_STALE_PLAN")
+            .count(),
+        1
+    );
+    assert_eq!(
+        srv_b.manager.metadata.get_org("acme").unwrap().unwrap().version,
+        1
+    );
+
+    let org_ret = RetentionQuotaPolicy {
+        max_storage_bytes: Some(50_000),
+        gc_grace_secs: 900,
+        ..RetentionQuotaPolicy::default()
+    };
+    let org_ret_plan = srv_b
+        .manager
+        .preview_update_org_retention_policy("acme", &org_ret)
+        .unwrap()
+        .plan_id;
+    let barrier = Arc::new(Barrier::new(2));
+    let mut org_ret_joins = Vec::new();
+    for addr in [srv_a.addr.clone(), srv_b.addr.clone()] {
+        let b = barrier.clone();
+        let auth_hdr = auth.clone();
+        let ret = org_ret.clone();
+        let pid = org_ret_plan.clone();
+        org_ret_joins.push(thread::spawn(move || {
+            let client = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+            b.wait();
+            let mut resp = client
+                .put(&format!("{addr}/v1/orgs/acme/retention?planId={pid}"))
+                .header("Authorization", &auth_hdr)
+                .send_json(&ret)
+                .unwrap();
+            let status = resp.status().as_u16();
+            let body: Value = resp.body_mut().read_json().unwrap();
+            (status, body)
+        }));
+    }
+    let org_ret_results: Vec<(u16, Value)> =
+        org_ret_joins.into_iter().map(|j| j.join().unwrap()).collect();
+    assert_eq!(org_ret_results.iter().filter(|(s, _)| *s == 200).count(), 1);
+    assert_eq!(
+        org_ret_results
+            .iter()
+            .filter(|(s, b)| *s == 409 && b["code"] == "E_STALE_PLAN")
+            .count(),
+        1
+    );
+    assert_eq!(
+        srv_a.manager.metadata.get_org("acme").unwrap().unwrap().version,
+        2
+    );
+
+    let repo_pol = RepoCapabilityOverride {
+        require_approval: Some(true),
+        ..RepoCapabilityOverride::default()
+    };
+    let repo_pol_plan = srv_a
+        .manager
+        .preview_update_repo_policy("acme", "app", &repo_pol)
+        .unwrap()
+        .plan_id;
+    let barrier = Arc::new(Barrier::new(2));
+    let mut repo_pol_joins = Vec::new();
+    for addr in [srv_a.addr.clone(), srv_b.addr.clone()] {
+        let b = barrier.clone();
+        let auth_hdr = auth.clone();
+        let ov = repo_pol.clone();
+        let pid = repo_pol_plan.clone();
+        repo_pol_joins.push(thread::spawn(move || {
+            let client = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+            b.wait();
+            let mut resp = client
+                .put(&format!("{addr}/v1/repos/acme/app/policy?planId={pid}"))
+                .header("Authorization", &auth_hdr)
+                .send_json(&ov)
+                .unwrap();
+            let status = resp.status().as_u16();
+            let body: Value = resp.body_mut().read_json().unwrap();
+            (status, body)
+        }));
+    }
+    let repo_pol_results: Vec<(u16, Value)> = repo_pol_joins
+        .into_iter()
+        .map(|j| j.join().unwrap())
+        .collect();
+    assert_eq!(
+        repo_pol_results.iter().filter(|(s, _)| *s == 200).count(),
+        1
+    );
+    assert_eq!(
+        repo_pol_results
+            .iter()
+            .filter(|(s, b)| *s == 409 && b["code"] == "E_STALE_PLAN")
+            .count(),
+        1
+    );
+
+    let repo_ret = RepoRetentionQuotaOverride {
+        max_storage_bytes: Some(25_000),
+        gc_grace_secs: Some(300),
+        ..RepoRetentionQuotaOverride::default()
+    };
+    let repo_ret_plan = srv_b
+        .manager
+        .preview_update_repo_retention_override("acme", "app", &repo_ret)
+        .unwrap()
+        .plan_id;
+    let barrier = Arc::new(Barrier::new(2));
+    let mut repo_ret_joins = Vec::new();
+    for addr in [srv_a.addr.clone(), srv_b.addr.clone()] {
+        let b = barrier.clone();
+        let auth_hdr = auth.clone();
+        let ov = repo_ret.clone();
+        let pid = repo_ret_plan.clone();
+        repo_ret_joins.push(thread::spawn(move || {
+            let client = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+            b.wait();
+            let mut resp = client
+                .put(&format!("{addr}/v1/repos/acme/app/retention?planId={pid}"))
+                .header("Authorization", &auth_hdr)
+                .send_json(&ov)
+                .unwrap();
+            let status = resp.status().as_u16();
+            let body: Value = resp.body_mut().read_json().unwrap();
+            (status, body)
+        }));
+    }
+    let repo_ret_results: Vec<(u16, Value)> = repo_ret_joins
+        .into_iter()
+        .map(|j| j.join().unwrap())
+        .collect();
+    assert_eq!(
+        repo_ret_results.iter().filter(|(s, _)| *s == 200).count(),
+        1
+    );
+    assert_eq!(
+        repo_ret_results
+            .iter()
+            .filter(|(s, b)| *s == 409 && b["code"] == "E_STALE_PLAN")
+            .count(),
+        1
+    );
+
+    let subject = ActorKeyPair::generate("okta:racer@acme.dev").unwrap();
+    let now = unix_now_secs();
+    let jwt = idp
+        .sign_jwt(&json!({
+            "iss": "https://acme.okta.com/oauth2/default",
+            "aud": "ket-server",
+            "sub": "00u-racer-1",
+            "preferred_username": "racer@acme.dev",
+            "exp": now + 600,
+        }))
+        .unwrap();
+    let mut issue_resp = agent
+        .post(&format!("{}/v1/ca/issue", srv_a.addr))
+        .send_json(OidcIssueRequest {
+            id_token: jwt,
+            subject_public_key_b64: subject.public_key_b64,
+            org: "acme".to_string(),
+            repo: "app".to_string(),
+            ttl_secs: 600,
+            allowed_nodes: vec!["*".to_string()],
+            requested_scope: CertScope {
+                can_sync_remote: true,
+                require_approval: true,
+                ..CertScope::default()
+            },
+            actor_id_hint: None,
+        })
+        .unwrap();
+    assert_eq!(issue_resp.status().as_u16(), 200);
+    let issued: OidcIssueResponse = issue_resp.body_mut().read_json().unwrap();
+    let crl_seq_before = issued.crl.sequence;
+
+    let ca_req = RevokeCertRequest {
+        cert_id: issued.cert.cert_id.clone(),
+        actor_id: Some(issued.cert.actor_id.clone()),
+        reason: "replica_race_revoke".to_string(),
+        org: Some("acme".to_string()),
+        expires_at: None,
+        excise_history: false,
+    };
+    let ca_plan_a = srv_a.manager.preview_revoke_cert(&ca_req).unwrap().plan_id;
+    let ca_plan_b = srv_b.manager.preview_revoke_cert(&ca_req).unwrap().plan_id;
+    assert_eq!(ca_plan_a, ca_plan_b);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let mut ca_joins = Vec::new();
+    for addr in [srv_a.addr.clone(), srv_b.addr.clone()] {
+        let b = barrier.clone();
+        let auth_hdr = auth.clone();
+        let cert_id = issued.cert.cert_id.clone();
+        let actor_id = issued.cert.actor_id.clone();
+        let pid = ca_plan_a.clone();
+        ca_joins.push(thread::spawn(move || {
+            let client = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+            b.wait();
+            let mut resp = client
+                .post(&format!("{addr}/v1/ca/revoke"))
+                .header("Authorization", &auth_hdr)
+                .send_json(json!({
+                    "certId": cert_id,
+                    "actorId": actor_id,
+                    "org": "acme",
+                    "reason": "replica_race_revoke",
+                    "exciseHistory": false,
+                    "planId": pid,
+                }))
+                .unwrap();
+            let status = resp.status().as_u16();
+            let body: Value = resp.body_mut().read_json().unwrap();
+            (status, body)
+        }));
+    }
+    let ca_results: Vec<(u16, Value)> = ca_joins.into_iter().map(|j| j.join().unwrap()).collect();
+    assert_eq!(ca_results.iter().filter(|(s, _)| *s == 200).count(), 1);
+    assert_eq!(
+        ca_results
+            .iter()
+            .filter(|(s, b)| *s == 409 && b["code"] == "E_STALE_PLAN")
+            .count(),
+        1
+    );
+    assert_eq!(srv_a.manager.ca.current_crl().sequence, crl_seq_before + 1);
+    assert_eq!(srv_b.manager.ca.current_crl().sequence, crl_seq_before + 1);
+
+    let mut tightened_org_baseline = CapabilityPolicy::operator_full();
+    tightened_org_baseline.can_sync_remote = false;
+    let tightened_org = OrgCapabilityPolicy::new("acme", tightened_org_baseline);
+    let escalating_repo = RepoCapabilityOverride {
+        can_sync_remote: Some(true),
+        ..RepoCapabilityOverride::default()
+    };
+    let org_tighten_plan = srv_a
+        .manager
+        .preview_update_org_policy("acme", &tightened_org)
+        .unwrap()
+        .plan_id;
+    let repo_sync_plan = srv_b
+        .manager
+        .preview_update_repo_policy("acme", "app", &escalating_repo)
+        .unwrap()
+        .plan_id;
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = barrier.clone();
+    let b2 = barrier;
+    let addr_a = srv_a.addr.clone();
+    let addr_b = srv_b.addr.clone();
+    let auth_a = auth.clone();
+    let auth_b = auth;
+    let t_org = thread::spawn(move || {
+        let client = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+        b1.wait();
+        let mut resp = client
+            .put(&format!(
+                "{addr_a}/v1/orgs/acme/policy?planId={org_tighten_plan}"
+            ))
+            .header("Authorization", &auth_a)
+            .send_json(&tightened_org)
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body: Value = resp.body_mut().read_json().unwrap();
+        (status, body)
+    });
+    let t_repo = thread::spawn(move || {
+        let client = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+        b2.wait();
+        let mut resp = client
+            .put(&format!(
+                "{addr_b}/v1/repos/acme/app/policy?planId={repo_sync_plan}"
+            ))
+            .header("Authorization", &auth_b)
+            .send_json(&escalating_repo)
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body: Value = resp.body_mut().read_json().unwrap();
+        (status, body)
+    });
+    let (org_status, _) = t_org.join().unwrap();
+    let (repo_status, _) = t_repo.join().unwrap();
+    assert_ne!(
+        (org_status, repo_status),
+        (200, 200),
+        "incompatible cross-replica org tightening and repo override must never both commit"
+    );
+    let final_org = srv_a.manager.metadata.get_org("acme").unwrap().unwrap();
+    let final_repo = srv_a
+        .manager
+        .metadata
+        .get_repo("acme", "app")
+        .unwrap()
+        .unwrap();
+    assert!(
+        final_org
+            .policy
+            .merge_repo_override("app", &final_repo.repo_override)
+            .is_ok(),
+        "persisted org/repo policy pair must remain invariant-consistent after cross-replica race"
+    );
+
+    srv_a.stop();
+    srv_b.stop();
+}
+
+#[test]
+fn two_uncoordinated_json_replicas_enforce_org_policy_retention_and_ca_revoke_cas() {
+    let dir = tempdir().unwrap();
+    let meta_a: Arc<dyn MetadataStore> =
+        Arc::new(LocalJsonMetadataStore::open(dir.path().join("meta")).unwrap());
+    let meta_b: Arc<dyn MetadataStore> =
+        Arc::new(LocalJsonMetadataStore::open(dir.path().join("meta")).unwrap());
+    let objects: Arc<dyn ket_server::ObjectStore> =
+        Arc::new(LocalFsObjectStore::open(dir.path().join("objects")).unwrap());
+    run_two_replica_org_policy_retention_and_ca_concurrency(meta_a, meta_b, objects);
+}
+
+#[test]
+fn two_uncoordinated_sqlite_replicas_enforce_org_policy_retention_and_ca_revoke_cas() {
+    let dir = tempdir().unwrap();
+    let db_url = format!("sqlite://{}", dir.path().join("shared-488.sqlite").display());
+    let meta_a = open_metadata_store_from_url(&db_url).unwrap();
+    let meta_b = open_metadata_store_from_url(&db_url).unwrap();
+    let objects: Arc<dyn ket_server::ObjectStore> =
+        Arc::new(LocalFsObjectStore::open(dir.path().join("objects")).unwrap());
+    run_two_replica_org_policy_retention_and_ca_concurrency(meta_a, meta_b, objects);
+}
+
+#[test]
+fn two_uncoordinated_postgres_replicas_enforce_org_policy_retention_and_ca_revoke_cas() {
+    let Ok(pg_url) = std::env::var("KET_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let meta_a = open_metadata_store_from_url(&pg_url).unwrap();
+    let meta_b = open_metadata_store_from_url(&pg_url).unwrap();
+    let objects: Arc<dyn ket_server::ObjectStore> =
+        Arc::new(LocalFsObjectStore::open(dir.path().join("objects")).unwrap());
+    run_two_replica_org_policy_retention_and_ca_concurrency(meta_a.clone(), meta_b, objects);
+
+    let live_org = meta_a.get_org("acme").unwrap().unwrap();
+    let mut stale = live_org.clone();
+    stale.display_name = "Stale Postgres Org".to_string();
+    assert!(matches!(
+        meta_a.compare_and_swap_org(live_org.version.saturating_sub(1), stale),
+        Err(StorageError::Conflict(_))
+    ));
+
+    let pg_backend = ket_server::PostgresSqlBackend::connect(&pg_url).unwrap();
+    let legacy_pg_json = json!({
+        "orgId": "legacy_pg",
+        "displayName": "Legacy Postgres Org",
+        "policy": OrgCapabilityPolicy::new("legacy_pg", CapabilityPolicy::operator_full()),
+        "createdAt": 88
+    })
+    .to_string();
+    ket_server::SqlTableBackend::upsert_row(&pg_backend, "orgs", "legacy_pg", &legacy_pg_json)
+        .unwrap();
+    let pg_store = ket_server::StructuredSqlMetadataStore::new(pg_backend);
+    let legacy_loaded = pg_store.get_org("legacy_pg").unwrap().unwrap();
+    assert_eq!(legacy_loaded.version, 0);
+    let mut legacy_next = legacy_loaded.clone();
+    legacy_next.display_name = "Legacy Postgres Org v1".to_string();
+    let legacy_swapped = pg_store.compare_and_swap_org(0, legacy_next).unwrap();
+    assert_eq!(legacy_swapped.version, 1);
+    assert!(matches!(
+        pg_store.compare_and_swap_org(0, legacy_loaded),
+        Err(StorageError::Conflict(_))
+    ));
 }
