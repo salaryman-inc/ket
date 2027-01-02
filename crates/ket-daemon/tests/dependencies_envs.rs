@@ -837,6 +837,12 @@ fn coalescing_and_recovery_replace_tampered_generation_while_protecting_leased_g
         assert_eq!(res["ecosystems"]["npm"]["activeGeneration"], gen_2);
     }
 
+    let late_lens = fx.open_lens("lens-coal-tamper-late");
+    fs::write(late_lens.join("package.json"), pkg).unwrap();
+    let late = ws.dependencies_detached(&late_lens, true, false).unwrap();
+    assert_eq!(late["ecosystems"]["npm"]["activeGeneration"], gen_2);
+    assert_eq!(late["ecosystems"]["python"]["certified"], false);
+
     let prune_leased = ws.prune_unused_dependency_environments().unwrap();
     assert!(prune_leased.retained_by_lease.contains(&gen_1));
     assert!(dir_1.is_dir(), "prune must keep leased generation intact");

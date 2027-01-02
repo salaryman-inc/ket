@@ -990,7 +990,7 @@ impl Dependencies {
                 .into_iter()
                 .filter(|key| cfg.commands.contains_key(key))
                 .collect();
-            if configured.is_empty() && !wanted.is_empty() {
+            if !wanted.keys().any(|key| cfg.commands.contains_key(key)) {
                 return Err(format!(
                     "{CHANGED} (configure deps.commands for this workspace)"
                 ));
