@@ -38,7 +38,8 @@ use super::operations::{
     OP_REVERT_PREVIEW, OP_REVERT_SUBMIT,
     classify_verification_priority,
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
-    OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
+    OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_FILESYSTEM_MATERIALIZE,
+    OP_WORKSPACE_FILESYSTEM_PROBE, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
     OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
     OP_WORKSPACE_STATUS, OP_WARMUP_DISABLE, OP_WARMUP_ENABLE, OP_WARMUP_NOTIFY_CHANGE,
     OP_WARMUP_STATUS, OP_WARMUP_TRIGGER, WarmupDisableRequest, WarmupEnableRequest,
@@ -82,12 +83,14 @@ use crate::workspace::{
     DaemonLandReconcileRequest, KetWorkspaceServer, LensCheckEditRequest, LensLock,
     LensPatchOutcome, LensProjectionSnapshot, LensRegistryEntry, ObservedUpstreamFrontier,
     PreparedCheck, PreparedLensDryCheck, OPERATION_ID_METADATA_KEY,
-    enter_verification_subscriber_context, PreparedChangeSetLanding, SharedVerificationConfig,
+    enter_verification_subscriber_context, materialize_workspace_file_paths,
+    probe_workspace_filesystem_paths, PreparedChangeSetLanding, SharedVerificationConfig,
     SharedVerificationCoordinator, SharedVerificationError, VerificationSubscriberContext,
+    WorkspaceFilesystemMaterializeRequest, WorkspaceFilesystemProbeRequest,
 };
 use crate::{WorkspaceError, WorkspaceErrorCode, WorkspaceResult};
 use ket_core::DEFAULT_EVENT_REPLAY_CAPACITY;
-use ket_lang::{
+use ket_lang::{MaterializationError, MaterializationErrorKind,
     enter_service_worker_thread, enter_worker_scope, scoped_worker_diagnostics,
     WorkerIsolationScope,
 };
@@ -1324,6 +1327,42 @@ impl UserServiceHandler {
                     None,
                     None,
                 ))
+            }
+            OP_WORKSPACE_FILESYSTEM_PROBE => {
+                let req: WorkspaceFilesystemProbeRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.filesystem.probe request: {e}"
+                        ))
+                    })?;
+                let (source_dir, store_root) = leased
+                    .runtime()
+                    .with_workspace(|ws| Ok((ws.source_dir.clone(), ws.store_root.clone())))
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let report = probe_workspace_filesystem_paths(&source_dir, &store_root, &req)
+                    .map_err(|e| map_materialization_err(&e))?;
+                let val = serde_json::to_value(report).map_err(|e| {
+                    WorkspaceError::general(format!("Encode filesystem capability report: {e}"))
+                })?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_FILESYSTEM_MATERIALIZE => {
+                let req: WorkspaceFilesystemMaterializeRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.filesystem.materialize request: {e}"
+                        ))
+                    })?;
+                let (source_dir, store_root) = leased
+                    .runtime()
+                    .with_workspace(|ws| Ok((ws.source_dir.clone(), ws.store_root.clone())))
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let outcome = materialize_workspace_file_paths(&source_dir, &store_root, &req)
+                    .map_err(|e| map_materialization_err(&e))?;
+                let val = serde_json::to_value(outcome).map_err(|e| {
+                    WorkspaceError::general(format!("Encode materialization outcome: {e}"))
+                })?;
+                Ok((val, None, None))
             }
             OP_WORKSPACE_DEPS => {
                 let req: WorkspaceDepsRequest =
@@ -3257,6 +3296,36 @@ impl UserServiceHandler {
                         ))
                     })?;
                 let val = execute_lens_switch_goal(ws, &req)?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_FILESYSTEM_PROBE => {
+                let req: WorkspaceFilesystemProbeRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.filesystem.probe request: {e}"
+                        ))
+                    })?;
+                let report = ws
+                    .probe_workspace_filesystem(&req)
+                    .map_err(|e| map_materialization_err(&e))?;
+                let val = serde_json::to_value(report).map_err(|e| {
+                    WorkspaceError::general(format!("Encode filesystem capability report: {e}"))
+                })?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_FILESYSTEM_MATERIALIZE => {
+                let req: WorkspaceFilesystemMaterializeRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.filesystem.materialize request: {e}"
+                        ))
+                    })?;
+                let outcome = ws
+                    .materialize_workspace_file(&req)
+                    .map_err(|e| map_materialization_err(&e))?;
+                let val = serde_json::to_value(outcome).map_err(|e| {
+                    WorkspaceError::general(format!("Encode materialization outcome: {e}"))
+                })?;
                 Ok((val, None, None))
             }
             OP_LENS_OPEN => {
@@ -5310,6 +5379,25 @@ fn extract_revoked_actor_target(operation: &str, payload: &Value) -> Option<Stri
             }
         }
         _ => None,
+    }
+}
+
+fn map_materialization_err(err: &MaterializationError) -> WorkspaceError {
+    match err.kind {
+        MaterializationErrorKind::PermissionDenied => {
+            WorkspaceError::permission_denied(err.to_string())
+        }
+        MaterializationErrorKind::InvalidPath
+        | MaterializationErrorKind::ContainmentViolation
+        | MaterializationErrorKind::AlreadyExists
+        | MaterializationErrorKind::NotFound => {
+            WorkspaceError::invalid_invocation(err.to_string())
+        }
+        MaterializationErrorKind::Integrity => WorkspaceError::integrity_error(err.to_string()),
+        MaterializationErrorKind::StorageFailure => WorkspaceError::resource_limit(err.to_string()),
+        MaterializationErrorKind::Unsupported
+        | MaterializationErrorKind::Interrupted
+        | MaterializationErrorKind::Io => WorkspaceError::general(err.to_string()),
     }
 }
 

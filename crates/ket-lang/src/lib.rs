@@ -90,18 +90,22 @@ pub use files::{
     write_output_file, ProjectIgnores,
 };
 pub use filesystem::{
-    classify_io_error, default_clone_backend, force_copy_env_enabled,
-    probe_filesystem_capabilities, probe_filesystem_capabilities_with, redact_path_for_logs,
-    sweep_interrupted_staging, CapabilityAssessment, CapabilityCache, CapabilityCacheConfig,
-    CapabilityStatus, CloneBackend, CloneBackendChain, CloneFailure, CloneFailureKind,
+    classify_apfs_errno, classify_io_error, classify_linux_ficlone_errno,
+    classify_windows_refs_error, default_clone_backend, force_copy_env_enabled,
+    native_clone_backend, probe_filesystem_capabilities, probe_filesystem_capabilities_with,
+    redact_path_for_logs, sweep_interrupted_staging, ApfsCloneBackend, CapabilityAssessment,
+    CapabilityCache, CapabilityCacheConfig, CapabilityStatus, CloneAttemptRecord,
+    CloneAttemptResult, CloneBackend, CloneBackendChain, CloneFailure, CloneFailureKind,
     CloneOutcome, DataClass, EffectiveStrategies, FallbackReason, FileConfidentiality,
     FileMaterializeRequest, FilesystemCapabilityReport, FilesystemMaterializer,
-    ForcedFallbackCloneBackend, ImmutabilityMechanism, MaterializationError,
+    ForcedFallbackCloneBackend, ImmutabilityMechanism, LinuxFicloneBackend, MaterializationError,
     MaterializationErrorKind, MaterializationOutcome, MaterializationStrategy, MaterializerConfig,
     MaterializerPolicy, OsVolumeDetector, PathAccessStatus, PermissionPolicy, ProbeOptions,
-    SharedCapabilityCache, SourceImmutabilityProof, StrategyDecision, StreamMaterializeRequest,
-    SweepReport, ToolLinkSemantics, UnsupportedCloneBackend, VolumeDetector, VolumeRelationship,
-    FILESYSTEM_REPORT_SCHEMA_VERSION, FORCE_COPY_ENV, PROBE_FILE_PREFIX, STAGING_FILE_PREFIX,
+    RecordingCloneBackend, SharedCapabilityCache, SourceImmutabilityProof, StrategyDecision,
+    StreamMaterializeRequest, SweepReport, ToolLinkSemantics, UnsupportedCloneBackend,
+    VolumeDetector, VolumeRelationship, WindowsRefsCloneBackend, APFS_BACKEND_ID,
+    FILESYSTEM_REPORT_SCHEMA_VERSION, FORCE_COPY_ENV, LINUX_FICLONE_BACKEND_ID, PROBE_FILE_PREFIX,
+    STAGING_FILE_PREFIX, WINDOWS_REFS_BACKEND_ID,
 };
 pub mod migration_witness;
 pub mod official;

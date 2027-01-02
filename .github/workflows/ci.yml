@@ -360,7 +360,7 @@ jobs:
           cargo nextest run --profile ci --locked --no-fail-fast \
             --test standalone_cli \
             -p ket-lang --test sandbox --test path_safety --test filesystem \
-            -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants --test service_ipc --test user_service_runtime --test service_idle_and_worker_retirement --test native_service_adapters \
+            -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants --test service_ipc --test user_service_runtime --test service_idle_and_worker_retirement --test native_service_adapters --test native_clone_parity \
             -p ket-cli --test persistence --test cross_process_commits_and_recovery --test ci_standalone_contract --test access --test maintenance --test packaging_and_ci --test user_service_cli --test native_service_lifecycle
 
       - name: Collect test timings and outcomes
@@ -625,7 +625,7 @@ jobs:
           cargo nextest run --profile ci --locked --no-fail-fast `
             --test standalone_cli `
             -p ket-lang --test sandbox --test path_safety --test filesystem `
-            -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants --test service_ipc --test user_service_runtime --test service_idle_and_worker_retirement --test native_service_adapters `
+            -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants --test service_ipc --test user_service_runtime --test service_idle_and_worker_retirement --test native_service_adapters --test native_clone_parity `
             -p ket-cli --test persistence --test cross_process_commits_and_recovery --test ci_standalone_contract --test access --test maintenance --test packaging_and_ci --test user_service_cli --test native_service_lifecycle
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
