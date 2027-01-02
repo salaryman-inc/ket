@@ -912,3 +912,162 @@ fn external_release_updates_replay_over_authenticated_sse() {
         true
     );
 }
+
+#[test]
+fn overlapping_edits_revalidate_independent_checks_with_one_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let keys: Vec<_> = (0..4)
+        .map(|i| {
+            fs::write(
+                dir.path().join(format!("m{i}.py")),
+                format!("def f{i}():\n    return 0\n"),
+            )
+            .unwrap();
+            ActorKeyPair::generate(format!("writer{i}")).unwrap()
+        })
+        .collect();
+    let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
+    ws.set_commit_retry_policy(ket_daemon::CommitRetryPolicy {
+        max_retries: 1,
+        initial_backoff_ms: 0,
+        ..Default::default()
+    });
+    for key in &keys {
+        ws.register_public_key_agent(
+            &key.actor_id,
+            &key.public_key_b64,
+            ket_crypto::CapabilityPolicy::default(),
+        );
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    let (started, waiting) = mpsc::channel();
+    ws.set_custom_verifier(Some(Arc::new(move |_, _| {
+        if count.fetch_add(1, Ordering::SeqCst) < 4 {
+            let (release, wait) = mpsc::channel();
+            started.send(release).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        ket_core::VerificationResult {
+            ok: true,
+            type_errors: vec![],
+            witness_results: vec![],
+            timings: ket_core::VerificationTimings::default(),
+            sandbox: None,
+        }
+    })));
+    let cache = ws.verification_cache.clone();
+    let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
+    std::thread::scope(|scope| {
+        let daemon = &daemon;
+        let requests: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                scope.spawn(move || {
+                    signed_rpc_land(
+                        daemon,
+                        json!({
+                            "actorId": key.actor_id, "symbol": format!("m{i}::f{i}"),
+                            "baseFrontier": "F0", "operationId": format!("edit-{i}"),
+                            "code": format!("def f{i}():\n    return 1\n"),
+                        }),
+                        key,
+                    )
+                })
+            })
+            .collect();
+        let releases: Vec<_> = (0..4)
+            .map(|_| waiting.recv_timeout(Duration::from_secs(10)).unwrap())
+            .collect();
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        for request in requests {
+            let result = request.join().unwrap();
+            assert_eq!(result["status"], "collapsed", "{result}");
+        }
+    });
+    assert_eq!(call(&daemon, "ket_status", &json!({}))["frontier"], "F4");
+    assert_eq!(calls.load(Ordering::SeqCst), 4, "{:?}", cache.stats());
+    assert!(cache.stats().positive_hits >= 3);
+}
+
+#[test]
+fn overlapping_edits_recheck_changed_dependency_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("m.py"),
+        "def price():\n    return 1\n\ndef total():\n    return price() + 1\n",
+    )
+    .unwrap();
+    let mut ws = KetWorkspaceServer::new(dir.path(), None, McpProfile::Full).unwrap();
+    let key = ActorKeyPair::generate("writer").unwrap();
+    ws.register_public_key_agent(
+        "writer",
+        &key.public_key_b64,
+        ket_crypto::CapabilityPolicy::default(),
+    );
+    let other = ActorKeyPair::generate("other").unwrap();
+    ws.register_public_key_agent(
+        "other",
+        &other.public_key_b64,
+        ket_crypto::CapabilityPolicy::default(),
+    );
+    let (started, waiting) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    let (checked, observed) = mpsc::channel();
+    ws.set_custom_verifier(Some(Arc::new(move |graph, _| {
+        let first = gate.lock().unwrap().take();
+        if let Some(wait) = first {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        let combined = graph
+            .nodes
+            .values()
+            .filter(|n| n.body.contains('3'))
+            .count()
+            == 2;
+        if combined {
+            checked.send(()).unwrap();
+        }
+        ket_core::VerificationResult {
+            ok: !combined,
+            type_errors: if combined {
+                vec!["total exceeds limit".into()]
+            } else {
+                vec![]
+            },
+            witness_results: vec![],
+            timings: ket_core::VerificationTimings::default(),
+            sandbox: None,
+        }
+    })));
+    let daemon = KetHttpDaemon::start(Arc::new(Mutex::new(ws)), 0).unwrap();
+    let edit = |key: &ActorKeyPair, symbol: &str, code: &str| {
+        signed_rpc_land(
+            &daemon,
+            json!({
+                "actorId": key.actor_id, "symbol": symbol, "baseFrontier": "F0",
+                "operationId": symbol, "code": code,
+            }),
+            key,
+        )
+    };
+    std::thread::scope(|scope| {
+        let pending =
+            scope.spawn(|| edit(&key, "m::total", "def total():\n    return price() + 3\n"));
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        let price = edit(&other, "m::price", "def price():\n    return 3\n");
+        release.send(()).unwrap();
+        assert_eq!(price["status"], "collapsed", "{price}");
+        let result = pending.join().unwrap();
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(observed.try_recv().is_ok(), "{result}");
+    });
+    assert_eq!(call(&daemon, "ket_status", &json!({}))["frontier"], "F1");
+}
