@@ -1,9 +1,10 @@
 //! Ephemeral loopback signing callback server for warm-service remote sync.
 //!
 //! Keeps ML-DSA-87 private keys strictly inside the CLI process when delegating
-//! remote sync execution to the active local daemon (`#449`), and binds every
+//! remote sync execution to the active local daemon (`#449`), binds every
 //! `SyncHead`, `ReconciledPatch`, and `X-Ket-Cert` `PoP` signature to trusted
-//! pre-sync local workspace context (`#468`).
+//! pre-sync local workspace context (`#468`), and binds `POST .../sync/push`
+//! `HttpPop` `bodySha384` to an approved canonical `SyncPushRequest` payload (`#491`).
 
 use ket_core::CausalPatch;
 use ket_crypto::change_set::{
@@ -15,9 +16,10 @@ use ket_crypto::{
     PatchLogStore, ShortLivedCert,
 };
 use ket_daemon::remote::{
-    audit_entry_digest, inventory_manifest_digest, log_entry_digest,
+    audit_entry_digest, inventory_manifest_digest, log_entry_digest, sync_push_request_digest,
     verify_format_activation_ratchet, ExcisionSyncRecord, ReconciledPatchSignContext,
-    RemoteSyncTrustContext, SyncHeadSignContext, SyncInventory, VerifiedRemoteSnapshot,
+    RemoteSyncTrustContext, SyncHead, SyncHeadSignContext, SyncInventory, SyncPushRequest,
+    VerifiedRemoteSnapshot,
 };
 use ket_daemon::{
     generate_action_nonce, DaemonSignerCallback, RemoteSignRequest, RemoteSignResponse,
@@ -60,12 +62,13 @@ struct ReconciledRemoteSession {
 #[derive(Default)]
 struct SignerSessionState {
     reconciliations: BTreeMap<String, ReconciledRemoteSession>,
-    signed_sync_heads: BTreeSet<String>,
+    approved_push_body_sha384s: BTreeSet<String>,
 }
 
 struct SignerPolicy {
     key: ActorKeyPair,
     cert: Option<ShortLivedCert>,
+    cert_chain: Vec<ShortLivedCert>,
     remote_target: String,
     expected_remote_path_prefix: Option<String>,
     trust: RemoteSyncTrustContext,
@@ -85,7 +88,7 @@ impl RemoteSyncCallbackServer {
         remote_target: &str,
         trust: RemoteSyncTrustContext,
     ) -> Result<Self, String> {
-        Self::start_with_reconcile(key, cert, remote_target, trust, false)
+        Self::start_with_reconcile(key, cert, &[], remote_target, trust, false)
     }
 
     /// Start an ephemeral loopback HTTP signing server bound to `127.0.0.1:0` with an
@@ -93,6 +96,7 @@ impl RemoteSyncCallbackServer {
     pub(crate) fn start_with_reconcile(
         key: ActorKeyPair,
         cert: Option<&ShortLivedCert>,
+        cert_chain: &[ShortLivedCert],
         remote_target: &str,
         trust: RemoteSyncTrustContext,
         reconcile_mixed_allowed: bool,
@@ -122,6 +126,7 @@ impl RemoteSyncCallbackServer {
         let policy = Arc::new(SignerPolicy {
             key,
             cert: cert.cloned(),
+            cert_chain: cert_chain.to_vec(),
             remote_target: remote_target.to_owned(),
             expected_remote_path_prefix,
             trust,
@@ -479,20 +484,26 @@ fn sign_http_pop_request(
             "HTTP PoP request '{method} {path_and_query}' is outside allowed remote sync routes"
         ));
     };
+    if !is_valid_sha384_hex(body_sha384) {
+        return Err("HTTP PoP bodySha384 must be a 96-char hex SHA-384 digest".into());
+    }
     if route_kind == "push" {
         let session = policy
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if session.signed_sync_heads.is_empty() {
+        if session.approved_push_body_sha384s.is_empty() {
             return Err(
                 "HTTP PoP push signing requires an approved SyncHead signature in this session"
                     .into(),
             );
         }
-    }
-    if !is_valid_sha384_hex(body_sha384) {
-        return Err("HTTP PoP bodySha384 must be a 96-char hex SHA-384 digest".into());
+        if !session.approved_push_body_sha384s.contains(body_sha384) {
+            return Err(
+                "HTTP PoP push bodySha384 does not match an approved canonical SyncPushRequest payload"
+                    .into(),
+            );
+        }
     }
     if nonce.is_empty() || nonce.len() > 128 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("HTTP PoP nonce must be a non-empty hex string".into());
@@ -1498,6 +1509,21 @@ fn sign_sync_head_request(
         extra_certs,
         extra_crl,
     )?;
+    if let Some(ref cert) = policy.cert {
+        if !inventory.certs.iter().any(|c| c == cert) {
+            return Err(
+                "SyncInventory is missing the exact client-configured signer certificate".into(),
+            );
+        }
+    }
+    for chain_cert in &policy.cert_chain {
+        if !inventory.certs.iter().any(|c| c == chain_cert) {
+            return Err(format!(
+                "SyncInventory is missing client-configured signer certificate chain entry '{}'",
+                chain_cert.cert_id
+            ));
+        }
+    }
 
     let frontier_patch_ids = validate_frontier_tips_structure(&inventory.frontier_tips)?;
 
@@ -1616,7 +1642,22 @@ fn sign_sync_head_request(
 
     let payload = ket_daemon::remote::sync_head_signing_payload(inventory.version, &ctx.manifest)?;
     let sig = policy.key.sign_bytes(&payload)?;
-    session.signed_sync_heads.insert(ctx.manifest);
+    let actor_certs = ctx.inventory.certs.clone();
+    let approved_push = SyncPushRequest {
+        head: SyncHead {
+            manifest: ctx.manifest,
+            signer: policy.key.actor_id.clone(),
+            signature: sig.clone(),
+        },
+        inventory: *ctx.inventory,
+        signer_cert: policy.cert.clone(),
+        signer_cert_chain: policy.cert_chain.clone(),
+        actor_certs,
+    };
+    let approved_push_body_sha384 = sync_push_request_digest(&approved_push)?;
+    session
+        .approved_push_body_sha384s
+        .insert(approved_push_body_sha384);
     Ok(sig)
 }
 
@@ -1641,7 +1682,7 @@ mod tests {
     use super::*;
     use ket_core::{ActorType, GraphOp, LandingAuthorization, Principal, TracksConfig};
     use ket_crypto::{issue_signed_cert, CertScope};
-    use ket_daemon::remote::{checkpoint_digest, SyncHead};
+    use ket_daemon::remote::checkpoint_digest;
     use ket_daemon::FrontierCheckpoint;
     use std::path::PathBuf;
 
@@ -2218,7 +2259,7 @@ mod tests {
             RemoteSignRequest::SyncHead {
                 context: Box::new(SyncHeadSignContext {
                     manifest: valid_manifest.clone(),
-                    inventory: Box::new(valid_inv),
+                    inventory: Box::new(valid_inv.clone()),
                     previous_remote: None,
                     reconciled_entries: Vec::new(),
                     reconciled_mixed_entries: Vec::new(),
@@ -2231,7 +2272,20 @@ mod tests {
             .ci_key
             .verify_bytes(format!("ket-sync-v1:{valid_manifest}").as_bytes(), &head_sig));
 
-        let push_after_head = send_sign(
+        let approved_push = SyncPushRequest {
+            head: SyncHead {
+                manifest: valid_manifest.clone(),
+                signer: fx.ci_key.actor_id.clone(),
+                signature: head_sig,
+            },
+            inventory: valid_inv.clone(),
+            signer_cert: Some(fx.ci_cert.clone()),
+            signer_cert_chain: Vec::new(),
+            actor_certs: valid_inv.certs,
+        };
+        let approved_push_sha = sync_push_request_digest(&approved_push).unwrap();
+
+        let mismatched_raw_push = send_sign(
             &agent,
             &desc,
             RemoteSignRequest::HttpPop {
@@ -2243,7 +2297,117 @@ mod tests {
                 nonce: "deadbeef".to_string(),
             },
         );
-        assert!(push_after_head.is_ok());
+        assert!(
+            mismatched_raw_push.is_err(),
+            "POST /sync/push PoP with arbitrary bodySha384 must fail even after SyncHead approval"
+        );
+
+        let uppercase_push = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::HttpPop {
+                method: "POST".to_string(),
+                path_and_query: "/v1/repos/acme/app/sync/push".to_string(),
+                body_sha384: approved_push_sha.to_ascii_uppercase(),
+                cert_id: fx.ci_cert.cert_id.clone(),
+                timestamp: now,
+                nonce: "deadbeef".to_string(),
+            },
+        );
+        assert!(
+            uppercase_push.is_err(),
+            "POST /sync/push PoP must reject non-canonical uppercase bodySha384"
+        );
+
+        let mut swapped_head_push = approved_push.clone();
+        swapped_head_push.head.signer = fx.bob_key.actor_id.clone();
+        swapped_head_push.head.signature = fx
+            .bob_key
+            .sign_bytes(format!("ket-sync-v1:{valid_manifest}").as_bytes())
+            .unwrap();
+        let swapped_head_sha = sync_push_request_digest(&swapped_head_push).unwrap();
+
+        let mut altered_actor_certs_push = approved_push.clone();
+        altered_actor_certs_push.actor_certs.clear();
+        let altered_actor_certs_sha = sync_push_request_digest(&altered_actor_certs_push).unwrap();
+
+        let mut extra_actor_cert_push = approved_push.clone();
+        let extra_cert = issue_signed_cert(
+            &fx.ca,
+            "cert-extra-actor",
+            "bob",
+            &fx.bob_key.public_key_b64,
+            now.saturating_sub(10),
+            now + 300,
+            vec!["*".to_string()],
+        )
+        .unwrap();
+        extra_actor_cert_push.actor_certs.push(extra_cert.clone());
+        let extra_actor_cert_sha = sync_push_request_digest(&extra_actor_cert_push).unwrap();
+
+        let mut dropped_signer_cert_push = approved_push.clone();
+        dropped_signer_cert_push.signer_cert = None;
+        let dropped_signer_cert_sha = sync_push_request_digest(&dropped_signer_cert_push).unwrap();
+
+        let mut unexpected_chain_push = approved_push.clone();
+        unexpected_chain_push.signer_cert_chain = vec![extra_cert];
+        let unexpected_chain_sha = sync_push_request_digest(&unexpected_chain_push).unwrap();
+
+        let mut altered_inv_push = approved_push;
+        altered_inv_push.inventory.latest = "e".repeat(96);
+        let altered_inv_sha = sync_push_request_digest(&altered_inv_push).unwrap();
+
+        for (label, tampered_sha) in [
+            ("swapped_head", swapped_head_sha),
+            ("dropped_actor_certs", altered_actor_certs_sha),
+            ("extra_actor_cert", extra_actor_cert_sha),
+            ("dropped_signer_cert", dropped_signer_cert_sha),
+            ("unexpected_signer_cert_chain", unexpected_chain_sha),
+            ("altered_inventory", altered_inv_sha),
+        ] {
+            let res = send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::HttpPop {
+                    method: "POST".to_string(),
+                    path_and_query: "/v1/repos/acme/app/sync/push".to_string(),
+                    body_sha384: tampered_sha,
+                    cert_id: fx.ci_cert.cert_id.clone(),
+                    timestamp: now,
+                    nonce: "deadbeef".to_string(),
+                },
+            );
+            assert!(
+                res.is_err(),
+                "POST /sync/push PoP must reject tampered payload ({label})"
+            );
+        }
+
+        let push_after_head = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::HttpPop {
+                method: "POST".to_string(),
+                path_and_query: "/v1/repos/acme/app/sync/push".to_string(),
+                body_sha384: approved_push_sha.clone(),
+                cert_id: fx.ci_cert.cert_id.clone(),
+                timestamp: now,
+                nonce: "deadbeef".to_string(),
+            },
+        )
+        .unwrap();
+        let expected_pop_payload = canonical_cert_pop_payload(
+            "POST",
+            "/v1/repos/acme/app/sync/push",
+            &approved_push_sha,
+            &fx.ci_cert.cert_id,
+            now,
+            "deadbeef",
+        )
+        .unwrap();
+        assert!(fx
+            .ci_key
+            .verify_bytes(&expected_pop_payload, &push_after_head.signature));
 
         for bad_pop in [
             RemoteSignRequest::HttpPop {
@@ -3535,6 +3699,7 @@ mod tests {
         let server = RemoteSyncCallbackServer::start_with_reconcile(
             fx.base.ci_key.clone(),
             Some(&fx.base.ci_cert),
+            &[],
             "http://127.0.0.1:4180/v1/repos/acme/app",
             fx.trust_v2.clone(),
             true,
@@ -3700,7 +3865,7 @@ mod tests {
             RemoteSignRequest::SyncHead {
                 context: Box::new(SyncHeadSignContext {
                     manifest: rec_r2_manifest.clone(),
-                    inventory: Box::new(rec_r2_inv),
+                    inventory: Box::new(rec_r2_inv.clone()),
                     previous_remote: Some(Box::new(remote_r2)),
                     reconciled_entries: Vec::new(),
                     reconciled_mixed_entries: vec![rechained_r2_json],
@@ -3711,6 +3876,78 @@ mod tests {
         .unwrap();
         let r2_payload = ket_daemon::remote::sync_head_signing_payload(2, &rec_r2_manifest).unwrap();
         assert!(fx.base.ci_key.verify_bytes(&r2_payload, &ok_r2.signature));
+
+        let now_mixed = unix_now();
+        let push_r1 = SyncPushRequest {
+            head: SyncHead {
+                manifest: rec_manifest.clone(),
+                signer: fx.base.ci_key.actor_id.clone(),
+                signature: ok_r1.signature,
+            },
+            inventory: rec_inv.clone(),
+            signer_cert: Some(fx.base.ci_cert.clone()),
+            signer_cert_chain: Vec::new(),
+            actor_certs: rec_inv.certs.clone(),
+        };
+        let push_r2 = SyncPushRequest {
+            head: SyncHead {
+                manifest: rec_r2_manifest,
+                signer: fx.base.ci_key.actor_id.clone(),
+                signature: ok_r2.signature,
+            },
+            inventory: rec_r2_inv.clone(),
+            signer_cert: Some(fx.base.ci_cert.clone()),
+            signer_cert_chain: Vec::new(),
+            actor_certs: rec_r2_inv.certs,
+        };
+        let push_r1_sha = sync_push_request_digest(&push_r1).unwrap();
+        let push_r2_sha = sync_push_request_digest(&push_r2).unwrap();
+        assert!(send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::HttpPop {
+                method: "POST".to_string(),
+                path_and_query: "/v1/repos/acme/app/sync/push".to_string(),
+                body_sha384: push_r1_sha,
+                cert_id: fx.base.ci_cert.cert_id.clone(),
+                timestamp: now_mixed,
+                nonce: "11223344".to_string(),
+            },
+        )
+        .is_ok());
+        assert!(send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::HttpPop {
+                method: "POST".to_string(),
+                path_and_query: "/v1/repos/acme/app/sync/push".to_string(),
+                body_sha384: push_r2_sha,
+                cert_id: fx.base.ci_cert.cert_id.clone(),
+                timestamp: now_mixed,
+                nonce: "55667788".to_string(),
+            },
+        )
+        .is_ok());
+
+        let mut mismatched_mixed = push_r2;
+        mismatched_mixed.head = push_r1.head;
+        let mismatched_mixed_sha = sync_push_request_digest(&mismatched_mixed).unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::HttpPop {
+                    method: "POST".to_string(),
+                    path_and_query: "/v1/repos/acme/app/sync/push".to_string(),
+                    body_sha384: mismatched_mixed_sha,
+                    cert_id: fx.base.ci_cert.cert_id.clone(),
+                    timestamp: now_mixed,
+                    nonce: "99aabbcc".to_string(),
+                },
+            )
+            .is_err(),
+            "mixing R1 SyncHead with R2 inventory must not produce an approved POST /sync/push PoP digest"
+        );
 
         let missing_tip_err = send_sign(
             &agent,
@@ -3966,5 +4203,216 @@ mod tests {
             .is_err(),
             "combining legacy v1 reconciledEntries with reconciledMixedEntries must be rejected"
         );
+    }
+
+    #[test]
+    fn callback_server_binds_push_pop_digest_with_signer_cert_chain() {
+        let mut fx = TestFixture::build();
+        let now = unix_now();
+        let intermediate_key = ActorKeyPair::generate("delegator").unwrap();
+        let intermediate_cert = ket_crypto::sign_cert(
+            &fx.ca,
+            ShortLivedCert {
+                cert_id: "cert-intermediate-1".to_string(),
+                actor_id: intermediate_key.actor_id.clone(),
+                issuer_id: fx.ca.actor_id.clone(),
+                not_before: now.saturating_sub(10),
+                not_after: now + 600,
+                subject_public_key_b64: intermediate_key.public_key_b64.clone(),
+                allowed_nodes: vec!["*".to_string()],
+                scope: Some(CertScope {
+                    allowed_modules: vec!["*".to_string()],
+                    can_issue_certs: true,
+                    can_sync_remote: true,
+                    ..CertScope::default()
+                }),
+                issuer_cert_id: None,
+                issuer_signature: None,
+            },
+        )
+        .unwrap();
+        let leaf_key = ActorKeyPair::generate("delegated-ci").unwrap();
+        let leaf_cert = ket_crypto::sign_cert(
+            &intermediate_key,
+            ShortLivedCert {
+                cert_id: "cert-leaf-1".to_string(),
+                actor_id: leaf_key.actor_id.clone(),
+                issuer_id: intermediate_key.actor_id.clone(),
+                not_before: now.saturating_sub(10),
+                not_after: now + 300,
+                subject_public_key_b64: leaf_key.public_key_b64.clone(),
+                allowed_nodes: vec!["*".to_string()],
+                scope: Some(CertScope {
+                    allowed_modules: vec!["*".to_string()],
+                    can_sync_remote: true,
+                    ..CertScope::default()
+                }),
+                issuer_cert_id: Some(intermediate_cert.cert_id.clone()),
+                issuer_signature: None,
+            },
+        )
+        .unwrap();
+        fx.trust
+            .local_public_keys
+            .insert(leaf_key.actor_id.clone(), leaf_key.public_key_b64.clone());
+        fx.trust
+            .trusted_keys
+            .insert(leaf_key.actor_id.clone(), leaf_key.public_key_b64.clone());
+
+        let cert_chain = vec![intermediate_cert.clone()];
+        let server = RemoteSyncCallbackServer::start_with_reconcile(
+            leaf_key.clone(),
+            Some(&leaf_cert),
+            &cert_chain,
+            "http://127.0.0.1:4180/v1/repos/acme/app",
+            fx.trust.clone(),
+            false,
+        )
+        .unwrap();
+        let desc = server.descriptor();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .build()
+            .into();
+
+        let mut base_inv = fx.pure_push_inventory();
+        base_inv
+            .public_keys
+            .insert(leaf_key.actor_id.clone(), leaf_key.public_key_b64.clone());
+
+        let mut missing_chain_inv = base_inv.clone();
+        missing_chain_inv.certs = vec![leaf_cert.clone()];
+        let missing_chain_manifest = inventory_manifest_digest(&missing_chain_inv).unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: missing_chain_manifest,
+                        inventory: Box::new(missing_chain_inv),
+                        previous_remote: None,
+                        reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: None,
+                    }),
+                },
+            )
+            .is_err(),
+            "SyncHead must reject an inventory omitting a client-configured cert chain entry"
+        );
+
+        let mut tampered_leaf_cert = leaf_cert.clone();
+        tampered_leaf_cert.allowed_nodes = vec!["tampered".to_string()];
+        let mut tampered_leaf_inv = base_inv.clone();
+        tampered_leaf_inv.certs = vec![intermediate_cert.clone(), tampered_leaf_cert];
+        let tampered_leaf_manifest = inventory_manifest_digest(&tampered_leaf_inv).unwrap();
+        assert!(
+            send_sign(
+                &agent,
+                &desc,
+                RemoteSignRequest::SyncHead {
+                    context: Box::new(SyncHeadSignContext {
+                        manifest: tampered_leaf_manifest,
+                        inventory: Box::new(tampered_leaf_inv),
+                        previous_remote: None,
+                        reconciled_entries: Vec::new(),
+                        reconciled_mixed_entries: Vec::new(),
+                        previous_remote_tip_entry: None,
+                    }),
+                },
+            )
+            .is_err(),
+            "SyncHead must reject an inventory whose signer cert differs from the client-configured cert"
+        );
+
+        let mut valid_inv = base_inv;
+        valid_inv.certs = vec![intermediate_cert, leaf_cert.clone()];
+        let valid_manifest = inventory_manifest_digest(&valid_inv).unwrap();
+        let head_sig = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::SyncHead {
+                context: Box::new(SyncHeadSignContext {
+                    manifest: valid_manifest.clone(),
+                    inventory: Box::new(valid_inv.clone()),
+                    previous_remote: None,
+                    reconciled_entries: Vec::new(),
+                    reconciled_mixed_entries: Vec::new(),
+                    previous_remote_tip_entry: None,
+                }),
+            },
+        )
+        .unwrap()
+        .signature;
+
+        let approved_push = SyncPushRequest {
+            head: SyncHead {
+                manifest: valid_manifest,
+                signer: leaf_key.actor_id.clone(),
+                signature: head_sig,
+            },
+            inventory: valid_inv.clone(),
+            signer_cert: Some(leaf_cert.clone()),
+            signer_cert_chain: cert_chain,
+            actor_certs: valid_inv.certs,
+        };
+        let approved_sha = sync_push_request_digest(&approved_push).unwrap();
+
+        let mut dropped_chain_push = approved_push.clone();
+        dropped_chain_push.signer_cert_chain.clear();
+        let dropped_chain_sha = sync_push_request_digest(&dropped_chain_push).unwrap();
+
+        let mut reordered_actor_certs_push = approved_push;
+        reordered_actor_certs_push.actor_certs.reverse();
+        let reordered_actor_certs_sha =
+            sync_push_request_digest(&reordered_actor_certs_push).unwrap();
+
+        for (label, bad_sha) in [
+            ("dropped_signer_cert_chain", dropped_chain_sha),
+            ("reordered_actor_certs", reordered_actor_certs_sha),
+        ] {
+            assert!(
+                send_sign(
+                    &agent,
+                    &desc,
+                    RemoteSignRequest::HttpPop {
+                        method: "POST".to_string(),
+                        path_and_query: "/v1/repos/acme/app/sync/push".to_string(),
+                        body_sha384: bad_sha,
+                        cert_id: leaf_cert.cert_id.clone(),
+                        timestamp: now,
+                        nonce: "abcdef01".to_string(),
+                    },
+                )
+                .is_err(),
+                "POST /sync/push PoP must reject {label}"
+            );
+        }
+
+        let pop_resp = send_sign(
+            &agent,
+            &desc,
+            RemoteSignRequest::HttpPop {
+                method: "POST".to_string(),
+                path_and_query: "/v1/repos/acme/app/sync/push".to_string(),
+                body_sha384: approved_sha.clone(),
+                cert_id: leaf_cert.cert_id.clone(),
+                timestamp: now,
+                nonce: "abcdef01".to_string(),
+            },
+        )
+        .unwrap();
+        let expected_pop = canonical_cert_pop_payload(
+            "POST",
+            "/v1/repos/acme/app/sync/push",
+            &approved_sha,
+            &leaf_cert.cert_id,
+            now,
+            "abcdef01",
+        )
+        .unwrap();
+        assert!(leaf_key.verify_bytes(&expected_pop, &pop_resp.signature));
     }
 }
