@@ -359,6 +359,9 @@ pub struct WorkspaceDepsRequest {
     /// Synchronize against the live frontier when `true`.
     #[serde(default)]
     pub frontier: bool,
+    /// Enforce offline mode when `true` (reuse cached verified environments, block network installs).
+    #[serde(default)]
+    pub offline: bool,
 }
 
 /// Request payload for `workspace.remotes` (`ket remote list|add|set-url|remove`).
@@ -2404,8 +2407,11 @@ pub(crate) fn execute_deps(
     ws: &mut KetWorkspaceServer,
     req: &WorkspaceDepsRequest,
 ) -> WorkspaceResult<Value> {
-    let status = ws
-        .dependencies_detached(&req.dir, req.sync, req.frontier)
+    let snap = ws
+        .prepare_dependencies_snapshot()
+        .map_err(WorkspaceError::from_legacy_message)?;
+    let status = snap
+        .execute_with_offline(&req.dir, req.sync, req.frontier, req.offline)
         .map_err(WorkspaceError::from_legacy_message)?;
     serde_json::to_value(status)
         .map_err(|e| WorkspaceError::general(format!("Encode deps status: {e}")))

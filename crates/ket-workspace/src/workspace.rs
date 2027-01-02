@@ -36,7 +36,14 @@ pub use config_inspect::{
 };
 mod deps;
 pub use deps::fingerprints as dependency_fingerprints;
-pub use deps::DependencyConfig;
+pub use deps::{
+    active_dependency_environment_lease_count, dependency_coalescing_stats, host_abi,
+    normalize_manifest_path, sanitize_for_persistence, ComputedEnvironmentFingerprint,
+    CrashRecoveryReport, DependencyCoalescingStats, DependencyConfig, DependencyInstallPolicy,
+    EnvironmentOrigin, EnvironmentRecord, FingerprintInputsSummary, FingerprintPlatformContext,
+    GenerationLeaseGuard, GenerationLeaseRecord, LensDepsState, LensEcosystemBinding,
+    ProvisioningFailure, PruneGenerationsReport,
+};
 mod diagnostics;
 pub mod genesis_worker;
 mod goals;
@@ -2546,7 +2553,7 @@ impl Checks<'_> {
             Ok(candidate) => candidate,
             Err(reason) => return deps::failure(reason),
         };
-        let graph = &prepared;
+        let graph = &prepared.graph;
         let base = match self.red_base(repo, patches, &policy) {
             Ok(graph) => graph,
             Err(reason) => {
@@ -2790,7 +2797,7 @@ impl Checks<'_> {
             Ok(candidate) => candidate,
             Err(reason) => return deps::failure(reason),
         };
-        let graph = &prepared;
+        let graph = &prepared.graph;
         let mut result = run_verifier_with_options(
             registry,
             self.warm,
@@ -3991,11 +3998,12 @@ impl KetWorkspaceServer {
                 tip_hash: effective_tip,
             });
         let mut server = Self {
+            deps: deps::Dependencies::new(&ket_dir, &genesis_graph)
+                .with_source_root(source_dir.clone()),
             source_dir,
             store_root,
             profile,
             registry,
-            deps: deps::Dependencies::new(&ket_dir, &genesis_graph),
             genesis_graph,
             repo,
             tracks,
@@ -4590,13 +4598,19 @@ impl KetWorkspaceServer {
 
     pub(crate) fn detached_verifier_for_lens_check(
         &self,
+        lens_dir: Option<&Path>,
         actor: Option<&str>,
         cert: Option<&ShortLivedCert>,
         bypass_cache: bool,
     ) -> DetachedVerifier {
         let local_allowed = self.local_deps_allowed_with_cert(actor, cert);
-        self.detached_verifier("repo", Some(local_allowed), None)
-            .with_bypass_cache(bypass_cache)
+        let mut verifier = self
+            .detached_verifier("repo", Some(local_allowed), None)
+            .with_bypass_cache(bypass_cache);
+        verifier.deps = verifier
+            .deps
+            .with_lens_dir(lens_dir.map(Path::to_path_buf));
+        verifier
     }
 
     fn detached_verifier(
@@ -9274,6 +9288,7 @@ impl KetWorkspaceServer {
         self.tracks_config = cfg.tracks;
         self.tests = cfg.tests;
         self.deps.config = cfg.deps;
+        self.deps.reset_host_cache();
         self.external_plugins = cfg.external_plugins;
         self.git_export_policy = cfg.git_export;
         if let Some(act) = cfg.format_activation {

@@ -136,6 +136,8 @@ enum DepsCommand {
     Sync {
         #[arg(long)]
         frontier: bool,
+        #[arg(long)]
+        offline: bool,
     },
 }
 
@@ -3912,7 +3914,8 @@ impl DepsArgs {
         let dir = lens.map_or_else(|| root.clone(), |l| l.lens_root);
         let deps_store_root = store.as_deref().unwrap_or(&root);
         let sync = matches!(command, DepsCommand::Sync { .. });
-        let frontier = matches!(command, DepsCommand::Sync { frontier: true });
+        let frontier = matches!(command, DepsCommand::Sync { frontier: true, .. });
+        let offline = matches!(command, DepsCommand::Sync { offline: true, .. });
         if let service::SelectedStoreBackend::PerUserService {
             client: svc_client,
             store: canonical_store,
@@ -3927,6 +3930,7 @@ impl DepsArgs {
                         dir,
                         sync,
                         frontier,
+                        offline,
                     },
                     &ket_daemon::SystemClock::new(),
                 )
@@ -3938,7 +3942,9 @@ impl DepsArgs {
             return Ok(());
         }
         let mut ws = KetWorkspaceServer::new(root, store, McpProfile::Full)?;
-        let status = ws.dependencies_detached(&dir, sync, frontier)?;
+        let status = ws
+            .prepare_dependencies_snapshot()?
+            .execute_with_offline(&dir, sync, frontier, offline)?;
         println!(
             "{}",
             serde_json::to_string_pretty(&status).map_err(|e| e.to_string())?
