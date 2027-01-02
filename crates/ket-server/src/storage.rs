@@ -2137,6 +2137,11 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
 
     fn upsert_repo(&self, repo: RepoRecord) -> Result<(), StorageError>;
     fn create_repo_if_absent(&self, repo: RepoRecord) -> Result<bool, StorageError>;
+    fn create_repo_if_absent_with_org_cas(
+        &self,
+        expected_org_version: u64,
+        repo: RepoRecord,
+    ) -> Result<bool, StorageError>;
     fn compare_and_swap_repo(
         &self,
         expected_version: u64,
@@ -2759,6 +2764,53 @@ impl MetadataStore for LocalJsonMetadataStore {
         }
         shard.repo = Some(repo);
         Self::write_json_atomic(&path, &shard)?;
+        Ok(true)
+    }
+
+    fn create_repo_if_absent_with_org_cas(
+        &self,
+        expected_org_version: u64,
+        repo: RepoRecord,
+    ) -> Result<bool, StorageError> {
+        validate_identifier(&repo.org, "org")?;
+        validate_identifier(&repo.repo, "repo")?;
+        let org_name = repo.org.clone();
+        let repo_name = repo.repo.clone();
+        let org_dir = self.orgs_dir();
+        let org_path = self.org_file(&org_name)?;
+        let org_in_proc_lock = self.shard_lock(&format!("org:{org_name}"));
+        let _org_in_proc = org_in_proc_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _org_lock = WorkspaceLock::acquire(&org_dir).map_err(StorageError::Io)?;
+        let Some(mut existing_org) = Self::read_json_optional::<OrgRecord>(&org_path)? else {
+            return Err(StorageError::NotFound(format!(
+                "org '{org_name}' not found"
+            )));
+        };
+        if existing_org.version != expected_org_version {
+            return Err(StorageError::Conflict(format!(
+                "concurrent metadata update on org '{org_name}': expected version {expected_org_version}, found {}",
+                existing_org.version
+            )));
+        }
+
+        let repo_dir = self.repo_dir(&org_name, &repo_name)?;
+        let repo_path = repo_dir.join("state.json");
+        let repo_in_proc_lock = self.shard_lock(&format!("repo:{org_name}/{repo_name}"));
+        let _repo_in_proc = repo_in_proc_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _repo_lock = WorkspaceLock::acquire(&repo_dir).map_err(StorageError::Io)?;
+        let mut shard: RepoShardDocument =
+            Self::read_json_optional(&repo_path)?.unwrap_or_default();
+        if shard.repo.is_some() {
+            return Ok(false);
+        }
+        existing_org.version = expected_org_version.saturating_add(1);
+        shard.repo = Some(repo);
+        Self::write_json_atomic(&repo_path, &shard)?;
+        Self::write_json_atomic(&org_path, &existing_org)?;
         Ok(true)
     }
 
@@ -4143,6 +4195,62 @@ impl<B: SqlTableBackend> MetadataStore for StructuredSqlMetadataStore<B> {
         }
     }
 
+    fn create_repo_if_absent_with_org_cas(
+        &self,
+        expected_org_version: u64,
+        repo: RepoRecord,
+    ) -> Result<bool, StorageError> {
+        validate_identifier(&repo.org, "org")?;
+        validate_identifier(&repo.repo, "repo")?;
+        let pk = repo.namespace();
+        let Some(org_raw) = self.backend.select_row("orgs", &repo.org)? else {
+            return Err(StorageError::NotFound(format!(
+                "org '{}' not found",
+                repo.org
+            )));
+        };
+        let mut org: OrgRecord =
+            serde_json::from_str(&org_raw).map_err(|e| StorageError::Codec(e.to_string()))?;
+        if org.version != expected_org_version {
+            return Err(StorageError::Conflict(format!(
+                "concurrent metadata update on org '{}': expected version {expected_org_version}, found {}",
+                repo.org, org.version
+            )));
+        }
+        if self.backend.select_row("repos", &pk)?.is_some() {
+            return Ok(false);
+        }
+        org.version = expected_org_version.saturating_add(1);
+        let updated_org_json =
+            serde_json::to_string(&org).map_err(|e| StorageError::Codec(e.to_string()))?;
+        let repo_json =
+            serde_json::to_string(&repo).map_err(|e| StorageError::Codec(e.to_string()))?;
+        let ops = [
+            SqlWriteOp::CompareAndSwap {
+                table: "orgs".to_string(),
+                pk: repo.org,
+                expected_payload_json: Some(org_raw),
+                new_payload_json: updated_org_json,
+            },
+            SqlWriteOp::InsertIfAbsent {
+                table: "repos".to_string(),
+                pk: pk.clone(),
+                payload_json: repo_json,
+            },
+        ];
+        match self.backend.execute_transaction(&ops) {
+            Ok(()) => Ok(true),
+            Err(StorageError::Conflict(msg)) => {
+                if self.backend.select_row("repos", &pk)?.is_some() {
+                    Ok(false)
+                } else {
+                    Err(StorageError::Conflict(msg))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn compare_and_swap_repo_with_events(
         &self,
         expected_version: u64,
@@ -5474,8 +5582,33 @@ mod tests {
         );
 
         let initial = sample_repo("acme", "atomic");
-        assert!(store.create_repo_if_absent(initial.clone()).unwrap());
+        assert!(matches!(
+            store.create_repo_if_absent_with_org_cas(0, initial.clone()),
+            Err(StorageError::Conflict(_))
+        ));
+        assert!(store.get_repo("acme", "atomic").unwrap().is_none());
+        assert_eq!(store.get_org("acme").unwrap().unwrap().version, 1);
+
+        assert!(store
+            .create_repo_if_absent_with_org_cas(1, initial.clone())
+            .unwrap());
+        assert_eq!(store.get_org("acme").unwrap().unwrap().version, 2);
+        assert!(!store
+            .create_repo_if_absent_with_org_cas(2, initial.clone())
+            .unwrap());
+        assert_eq!(store.get_org("acme").unwrap().unwrap().version, 2);
         assert!(!store.create_repo_if_absent(initial).unwrap());
+
+        assert!(matches!(
+            store.compare_and_swap_org_with_repo_checks_and_events(
+                1,
+                org_after_a.clone(),
+                &[],
+                Vec::new(),
+                OutboxRetention::default(),
+            ),
+            Err(StorageError::Conflict(_))
+        ));
 
         let loaded = store.get_repo("acme", "atomic").unwrap().unwrap();
         assert_eq!(loaded.version, 0);
@@ -5483,7 +5616,7 @@ mod tests {
         assert!(matches!(
             store.compare_and_swap_repo_with_org_check_and_events(
                 0,
-                0,
+                1,
                 loaded.clone(),
                 Vec::new(),
                 OutboxRetention::default(),
@@ -5492,7 +5625,7 @@ mod tests {
         ));
         assert!(matches!(
             store.compare_and_swap_org_with_repo_checks_and_events(
-                1,
+                2,
                 org_after_a.clone(),
                 &[("atomic".to_string(), 99)],
                 Vec::new(),
@@ -5502,21 +5635,21 @@ mod tests {
         ));
         let (org_after_b, _) = store
             .compare_and_swap_org_with_repo_checks_and_events(
-                1,
+                2,
                 org_after_a,
                 &[("atomic".to_string(), 0)],
                 Vec::new(),
                 OutboxRetention::default(),
             )
             .unwrap();
-        assert_eq!(org_after_b.version, 2);
+        assert_eq!(org_after_b.version, 3);
 
         let mut update_a = loaded.clone();
         update_a.latest_frontier = Some("F1".to_string());
         let (after_a, _) = store
             .compare_and_swap_repo_with_org_check_and_events(
                 0,
-                2,
+                3,
                 update_a,
                 Vec::new(),
                 OutboxRetention::default(),

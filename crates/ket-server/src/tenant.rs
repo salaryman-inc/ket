@@ -1560,6 +1560,7 @@ impl TenantManager {
 
     /// Create a repository namespace under `org` with an optional declarative [`TracksConfig`],
     /// validating both [`RepoCapabilityOverride`] and track topology against org ceilings.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn create_repo_with_tracks(
         &self,
         org_id: &str,
@@ -1567,32 +1568,18 @@ impl TenantManager {
         repo_override: RepoCapabilityOverride,
         tracks: Option<&TracksConfig>,
     ) -> Result<RepoRecord, TenantError> {
+        const MAX_CREATE_REPO_CAS_ATTEMPTS: usize = 8;
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
         let org_lock = self.write_lock(org_id)?;
         let _org_guard = org_lock.enter();
-        let org = self
-            .metadata
-            .get_org(org_id)?
-            .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
-        if let Err(err) = org.policy.merge_repo_override(repo_name, &repo_override) {
-            self.record_security_denial(
-                "capability_escalation",
-                "admin",
-                &err,
-                Some(format!("{org_id}/{repo_name}")),
-            );
-            return Err(TenantError::Forbidden(err));
-        }
-        let track_mgr = if let Some(track_cfg) = tracks {
-            let (allowed_tracks, _) = org
-                .policy
-                .effective_scope_bounds(repo_name, &repo_override)
-                .map_err(TenantError::Forbidden)?;
-            if let Err(err) =
-                org.policy
-                    .validate_tracks_config(repo_name, track_cfg, &allowed_tracks)
-            {
+        for attempt in 0..MAX_CREATE_REPO_CAS_ATTEMPTS {
+            let org = self
+                .metadata
+                .get_org(org_id)?
+                .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
+            let expected_org_version = org.version;
+            if let Err(err) = org.policy.merge_repo_override(repo_name, &repo_override) {
                 self.record_security_denial(
                     "capability_escalation",
                     "admin",
@@ -1601,51 +1588,75 @@ impl TenantManager {
                 );
                 return Err(TenantError::Forbidden(err));
             }
-            TrackManager::from_config(SemanticGraph::default(), track_cfg)
-                .map_err(TenantError::BadRequest)?
-        } else {
-            TrackManager::new(SemanticGraph::default())
-        };
-        let record = RepoRecord {
-            advisory_leases: BTreeMap::new(),
-            intake: crate::tenant::intake::Intake::default(),
-            private_lenses: BTreeMap::new(),
-            retired_lenses: std::collections::BTreeSet::new(),
-            restrictions: ket_workspace::security::Restrictions::default(),
-            org: org_id.to_string(),
-            repo: repo_name.to_string(),
-            version: 0,
-            repo_override,
-            retention_override: RepoRetentionQuotaOverride::default(),
-            gc_state: RepoGcState::default(),
-            head: None,
-            inventory: None,
-            latest_frontier: None,
-            latest_merkle_root: None,
-            audit_tip_hash: None,
-            audit_entry_count: 0,
-            tip_state: None,
-            release_trust_roots: Vec::new(),
-            release_attestations: Vec::new(),
-            track_state: track_mgr.export_persisted_state(),
-            github_repository_id: None,
-            enrolled_keys: BTreeMap::new(),
-            enrolled_policies: BTreeMap::new(),
-            format_activation: None,
-            partial_sync_policy: ket_workspace::remote::change_set::PartialSyncDisclosurePolicy::default(),
-            verifier: crate::tenant::verifier::Queue::default(),
-            created_at: unix_now(),
-        };
-        if !self
-            .metadata
-            .create_repo_if_absent(record.clone())
-            .map_err(map_storage_error)?
-        {
-            return Err(TenantError::Conflict(format!(
-                "repo '{org_id}/{repo_name}' already exists"
-            )));
+            let track_mgr = if let Some(track_cfg) = tracks {
+                let (allowed_tracks, _) = org
+                    .policy
+                    .effective_scope_bounds(repo_name, &repo_override)
+                    .map_err(TenantError::Forbidden)?;
+                if let Err(err) =
+                    org.policy
+                        .validate_tracks_config(repo_name, track_cfg, &allowed_tracks)
+                {
+                    self.record_security_denial(
+                        "capability_escalation",
+                        "admin",
+                        &err,
+                        Some(format!("{org_id}/{repo_name}")),
+                    );
+                    return Err(TenantError::Forbidden(err));
+                }
+                TrackManager::from_config(SemanticGraph::default(), track_cfg)
+                    .map_err(TenantError::BadRequest)?
+            } else {
+                TrackManager::new(SemanticGraph::default())
+            };
+            let record = RepoRecord {
+                advisory_leases: BTreeMap::new(),
+                intake: crate::tenant::intake::Intake::default(),
+                private_lenses: BTreeMap::new(),
+                retired_lenses: std::collections::BTreeSet::new(),
+                restrictions: ket_workspace::security::Restrictions::default(),
+                org: org_id.to_string(),
+                repo: repo_name.to_string(),
+                version: 0,
+                repo_override: repo_override.clone(),
+                retention_override: RepoRetentionQuotaOverride::default(),
+                gc_state: RepoGcState::default(),
+                head: None,
+                inventory: None,
+                latest_frontier: None,
+                latest_merkle_root: None,
+                audit_tip_hash: None,
+                audit_entry_count: 0,
+                tip_state: None,
+                release_trust_roots: Vec::new(),
+                release_attestations: Vec::new(),
+                track_state: track_mgr.export_persisted_state(),
+                github_repository_id: None,
+                enrolled_keys: BTreeMap::new(),
+                enrolled_policies: BTreeMap::new(),
+                format_activation: None,
+                partial_sync_policy: ket_workspace::remote::change_set::PartialSyncDisclosurePolicy::default(),
+                verifier: crate::tenant::verifier::Queue::default(),
+                created_at: unix_now(),
+            };
+            match self
+                .metadata
+                .create_repo_if_absent_with_org_cas(expected_org_version, record.clone())
+            {
+                Ok(true) => return Ok(record),
+                Ok(false) => {
+                    return Err(TenantError::Conflict(format!(
+                        "repo '{org_id}/{repo_name}' already exists"
+                    )));
+                }
+                Err(StorageError::Conflict(_)) if attempt + 1 < MAX_CREATE_REPO_CAS_ATTEMPTS => {}
+                Err(err) => return Err(map_storage_error(err)),
+            }
         }
-        Ok(record)
+        Err(TenantError::Conflict(format!(
+            "concurrent metadata update on org '{org_id}' while creating '{org_id}/{repo_name}'"
+        )))
     }
 
     /// Return the active declarative [`TracksConfig`] and [`PersistedTrackState`] for `<org>/<repo>`.

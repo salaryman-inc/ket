@@ -706,7 +706,7 @@ fn ket_server_cli_supports_plan_bound_org_repo_policy_retention_and_ca_revoke() 
         ],
         &env,
     );
-    assert_eq!(org_pol_applied["version"], 1);
+    assert_eq!(org_pol_applied["version"], 2);
     assert_eq!(org_pol_applied["planId"], org_pol_plan);
 
     let org_pol_replay = run_ket_raw(
@@ -767,7 +767,7 @@ fn ket_server_cli_supports_plan_bound_org_repo_policy_retention_and_ca_revoke() 
         ],
         &env,
     );
-    assert_eq!(org_ret_applied["version"], 2);
+    assert_eq!(org_ret_applied["version"], 3);
     assert_eq!(org_ret_applied["planId"], org_ret_plan);
     let org_ret_replay = run_ket_raw(
         &[

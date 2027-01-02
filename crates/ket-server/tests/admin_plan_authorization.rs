@@ -825,7 +825,7 @@ fn org_and_repo_policy_and_retention_plan_preview_revalidation_and_stale_rejecti
     let auth = format!("Bearer {admin_token}");
 
     let initial_org = handle.manager.metadata.get_org("acme").unwrap().unwrap();
-    assert_eq!(initial_org.version, 0);
+    assert_eq!(initial_org.version, 1);
 
     let mut proposed_org_policy =
         OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
@@ -842,11 +842,11 @@ fn org_and_repo_policy_and_retention_plan_preview_revalidation_and_stale_rejecti
     let org_pol_plan = org_pol_dry1_json["planId"].as_str().unwrap().to_string();
     assert!(org_pol_plan.starts_with("plan:"));
     assert_eq!(org_pol_dry1_json["dryRun"], true);
-    assert_eq!(org_pol_dry1_json["orgVersion"], 0);
+    assert_eq!(org_pol_dry1_json["orgVersion"], 1);
     assert_eq!(org_pol_dry1_json["affectedRepoCount"], 1);
     assert_eq!(
         handle.manager.metadata.get_org("acme").unwrap().unwrap().version,
-        0
+        1
     );
 
     let mut org_pol_dry2 = agent
@@ -886,7 +886,7 @@ fn org_and_repo_policy_and_retention_plan_preview_revalidation_and_stale_rejecti
         .unwrap();
     assert_eq!(org_pol_applied.status().as_u16(), 200);
     let org_pol_applied_json: Value = org_pol_applied.body_mut().read_json().unwrap();
-    assert_eq!(org_pol_applied_json["version"], 1);
+    assert_eq!(org_pol_applied_json["version"], 2);
     assert_eq!(org_pol_applied_json["planId"], org_pol_plan);
 
     let mut org_pol_replay = agent
@@ -914,7 +914,7 @@ fn org_and_repo_policy_and_retention_plan_preview_revalidation_and_stale_rejecti
     assert_eq!(repo_pol_dry.status().as_u16(), 200);
     let repo_pol_dry_json: Value = repo_pol_dry.body_mut().read_json().unwrap();
     let repo_pol_plan = repo_pol_dry_json["planId"].as_str().unwrap().to_string();
-    assert_eq!(repo_pol_dry_json["orgVersion"], 1);
+    assert_eq!(repo_pol_dry_json["orgVersion"], 2);
 
     let mut tightened_baseline = CapabilityPolicy::operator_full();
     tightened_baseline.can_sync_remote = false;
@@ -975,7 +975,7 @@ fn org_and_repo_policy_and_retention_plan_preview_revalidation_and_stale_rejecti
     assert_eq!(org_ret_dry.status().as_u16(), 200);
     let org_ret_dry_json: Value = org_ret_dry.body_mut().read_json().unwrap();
     let org_ret_plan = org_ret_dry_json["planId"].as_str().unwrap().to_string();
-    assert_eq!(org_ret_dry_json["orgVersion"], 2);
+    assert_eq!(org_ret_dry_json["orgVersion"], 3);
 
     let mut org_ret_apply = agent
         .put(&format!("{org_ret_url}?planId={org_ret_plan}"))
@@ -984,7 +984,7 @@ fn org_and_repo_policy_and_retention_plan_preview_revalidation_and_stale_rejecti
         .unwrap();
     assert_eq!(org_ret_apply.status().as_u16(), 200);
     let org_ret_apply_json: Value = org_ret_apply.body_mut().read_json().unwrap();
-    assert_eq!(org_ret_apply_json["version"], 3);
+    assert_eq!(org_ret_apply_json["version"], 4);
     assert_eq!(org_ret_apply_json["planId"], org_ret_plan);
 
     let mut repo_pol_stale_after_org = agent
@@ -1270,6 +1270,104 @@ fn ca_revoke_plan_preview_stale_rejection_and_payload_binding() {
     handle.stop();
 }
 
+fn assert_deterministic_create_repo_and_org_cas_interleavings(
+    meta_a: &dyn MetadataStore,
+    meta_b: &dyn MetadataStore,
+) {
+    let org0 = ket_server::OrgRecord {
+        org_id: "interleave".to_string(),
+        display_name: "Interleave Org".to_string(),
+        version: 0,
+        policy: OrgCapabilityPolicy::new("interleave", CapabilityPolicy::operator_full()),
+        retention_policy: RetentionQuotaPolicy::default(),
+        created_at: 100,
+    };
+    assert!(meta_a.create_org_if_absent(org0).unwrap());
+
+    let org_read_by_b = meta_b.get_org("interleave").unwrap().unwrap();
+    assert_eq!(org_read_by_b.version, 0);
+    assert!(meta_b.list_repos("interleave").unwrap().is_empty());
+
+    let template_repo = |name: &str, repo_override: RepoCapabilityOverride| {
+        let mut r = meta_a.get_repo("acme", "app").unwrap().unwrap();
+        r.org = "interleave".to_string();
+        r.repo = name.to_string();
+        r.version = 0;
+        r.repo_override = repo_override;
+        r.retention_override = RepoRetentionQuotaOverride::default();
+        r.enrolled_keys.clear();
+        r.enrolled_policies.clear();
+        r
+    };
+
+    let created_repo = template_repo(
+        "created-between",
+        RepoCapabilityOverride {
+            can_sync_remote: Some(true),
+            ..RepoCapabilityOverride::default()
+        },
+    );
+    assert!(meta_a
+        .create_repo_if_absent_with_org_cas(0, created_repo.clone())
+        .unwrap());
+    assert_eq!(meta_a.get_org("interleave").unwrap().unwrap().version, 1);
+    assert_eq!(meta_b.get_org("interleave").unwrap().unwrap().version, 1);
+
+    assert!(!meta_b
+        .create_repo_if_absent_with_org_cas(1, created_repo)
+        .unwrap());
+    assert_eq!(
+        meta_b.get_org("interleave").unwrap().unwrap().version,
+        1,
+        "failed duplicate repo create must not advance org version"
+    );
+
+    let mut stale_org_update = org_read_by_b;
+    let mut tightened_baseline = CapabilityPolicy::operator_full();
+    tightened_baseline.can_sync_remote = false;
+    stale_org_update.policy = OrgCapabilityPolicy::new("interleave", tightened_baseline.clone());
+    assert!(matches!(
+        meta_b.compare_and_swap_org_with_repo_checks_and_events(
+            0,
+            stale_org_update,
+            &[],
+            Vec::new(),
+            ket_server::OutboxRetention::default(),
+        ),
+        Err(StorageError::Conflict(_))
+    ));
+    let org_after_interleaving_1 = meta_a.get_org("interleave").unwrap().unwrap();
+    assert_eq!(org_after_interleaving_1.version, 1);
+    assert!(org_after_interleaving_1.policy.baseline.can_sync_remote);
+
+    let org_read_by_a = meta_a.get_org("interleave").unwrap().unwrap();
+    assert_eq!(org_read_by_a.version, 1);
+    let mut org_v2 = org_read_by_a;
+    org_v2.policy = OrgCapabilityPolicy::new("interleave", tightened_baseline);
+    let committed_v2 = meta_b.compare_and_swap_org(1, org_v2).unwrap();
+    assert_eq!(committed_v2.version, 2);
+
+    let stale_create_repo = template_repo(
+        "stale-create",
+        RepoCapabilityOverride {
+            can_sync_remote: Some(true),
+            ..RepoCapabilityOverride::default()
+        },
+    );
+    assert!(matches!(
+        meta_a.create_repo_if_absent_with_org_cas(1, stale_create_repo),
+        Err(StorageError::Conflict(_))
+    ));
+    assert!(
+        meta_a
+            .get_repo("interleave", "stale-create")
+            .unwrap()
+            .is_none(),
+        "stale create_repo must not publish against stale org ceilings"
+    );
+    assert_eq!(meta_a.get_org("interleave").unwrap().unwrap().version, 2);
+}
+
 fn run_two_replica_org_policy_retention_and_ca_concurrency(
     meta_a: Arc<dyn MetadataStore>,
     meta_b: Arc<dyn MetadataStore>,
@@ -1314,6 +1412,10 @@ fn run_two_replica_org_policy_retention_and_ca_concurrency(
     .unwrap();
 
     let _ = setup_repo_fixture(&srv_a);
+    assert_deterministic_create_repo_and_org_cas_interleavings(
+        srv_a.manager.metadata.as_ref(),
+        srv_b.manager.metadata.as_ref(),
+    );
     let auth = format!("Bearer {admin_token}");
     let agent = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
 
@@ -1365,7 +1467,7 @@ fn run_two_replica_org_policy_retention_and_ca_concurrency(
     );
     assert_eq!(
         srv_b.manager.metadata.get_org("acme").unwrap().unwrap().version,
-        1
+        2
     );
 
     let org_ret = RetentionQuotaPolicy {
@@ -1410,7 +1512,7 @@ fn run_two_replica_org_policy_retention_and_ca_concurrency(
     );
     assert_eq!(
         srv_a.manager.metadata.get_org("acme").unwrap().unwrap().version,
-        2
+        3
     );
 
     let repo_pol = RepoCapabilityOverride {
@@ -1591,11 +1693,194 @@ fn run_two_replica_org_policy_retention_and_ca_concurrency(
     let mut tightened_org_baseline = CapabilityPolicy::operator_full();
     tightened_org_baseline.can_sync_remote = false;
     let tightened_org = OrgCapabilityPolicy::new("acme", tightened_org_baseline);
+    let org_ret_next = RetentionQuotaPolicy {
+        max_storage_bytes: Some(40_000),
+        gc_grace_secs: 600,
+        ..RetentionQuotaPolicy::default()
+    };
+    let ret_plan_before_create = srv_a
+        .manager
+        .preview_update_org_retention_policy("acme", &org_ret_next)
+        .unwrap()
+        .plan_id;
+    let org_ver_before_create = srv_a.manager.metadata.get_org("acme").unwrap().unwrap().version;
+    let create_compat = agent
+        .post(&format!("{}/v1/orgs/acme/repos", srv_b.addr))
+        .header("Authorization", &auth)
+        .send_json(json!({ "repo": "compat-new" }))
+        .unwrap();
+    assert_eq!(create_compat.status().as_u16(), 201);
+    assert_eq!(
+        srv_a.manager.metadata.get_org("acme").unwrap().unwrap().version,
+        org_ver_before_create + 1
+    );
+    let dup_compat = agent
+        .post(&format!("{}/v1/orgs/acme/repos", srv_a.addr))
+        .header("Authorization", &auth)
+        .send_json(json!({ "repo": "compat-new" }))
+        .unwrap();
+    assert_eq!(dup_compat.status().as_u16(), 409);
+    assert_eq!(
+        srv_a.manager.metadata.get_org("acme").unwrap().unwrap().version,
+        org_ver_before_create + 1
+    );
+    let mut stale_ret_after_create = agent
+        .put(&format!(
+            "{}/v1/orgs/acme/retention?planId={ret_plan_before_create}",
+            srv_a.addr
+        ))
+        .header("Authorization", &auth)
+        .send_json(&org_ret_next)
+        .unwrap();
+    assert_eq!(stale_ret_after_create.status().as_u16(), 409);
+    assert_eq!(
+        stale_ret_after_create
+            .body_mut()
+            .read_json::<Value>()
+            .unwrap()["code"],
+        "E_STALE_PLAN"
+    );
+
+    let tighten_plan_before_sync_repo = srv_a
+        .manager
+        .preview_update_org_policy("acme", &tightened_org)
+        .unwrap()
+        .plan_id;
+    let create_sync_repo = agent
+        .post(&format!("{}/v1/orgs/acme/repos", srv_b.addr))
+        .header("Authorization", &auth)
+        .send_json(json!({
+            "repo": "sync-blocker",
+            "repoOverride": RepoCapabilityOverride {
+                can_sync_remote: Some(true),
+                ..RepoCapabilityOverride::default()
+            }
+        }))
+        .unwrap();
+    assert_eq!(create_sync_repo.status().as_u16(), 201);
+    let tighten_revalidated = agent
+        .put(&format!(
+            "{}/v1/orgs/acme/policy?planId={tighten_plan_before_sync_repo}",
+            srv_a.addr
+        ))
+        .header("Authorization", &auth)
+        .send_json(&tightened_org)
+        .unwrap();
+    assert_eq!(tighten_revalidated.status().as_u16(), 403);
+
+    assert_eq!(
+        agent
+            .put(&format!("{}/v1/repos/acme/sync-blocker/policy", srv_b.addr))
+            .header("Authorization", &auth)
+            .send_json(RepoCapabilityOverride::default())
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
     let escalating_repo = RepoCapabilityOverride {
         can_sync_remote: Some(true),
         ..RepoCapabilityOverride::default()
     };
     let org_tighten_plan = srv_a
+        .manager
+        .preview_update_org_policy("acme", &tightened_org)
+        .unwrap()
+        .plan_id;
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = barrier.clone();
+    let b2 = barrier;
+    let addr_a = srv_a.addr.clone();
+    let addr_b = srv_b.addr.clone();
+    let auth_a = auth.clone();
+    let auth_b = auth.clone();
+    let tightened_for_race = tightened_org.clone();
+    let escalating_for_race = escalating_repo.clone();
+    let t_org_create_race = thread::spawn(move || {
+        let client = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+        b1.wait();
+        let mut resp = client
+            .put(&format!(
+                "{addr_a}/v1/orgs/acme/policy?planId={org_tighten_plan}"
+            ))
+            .header("Authorization", &auth_a)
+            .send_json(&tightened_for_race)
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body: Value = resp.body_mut().read_json().unwrap();
+        (status, body)
+    });
+    let t_create_race = thread::spawn(move || {
+        let client = build_remote_http_agent(Duration::from_secs(10), Duration::from_secs(20));
+        b2.wait();
+        let mut resp = client
+            .post(&format!("{addr_b}/v1/orgs/acme/repos"))
+            .header("Authorization", &auth_b)
+            .send_json(json!({
+                "repo": "raced-create",
+                "repoOverride": escalating_for_race,
+            }))
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body: Value = resp.body_mut().read_json().unwrap();
+        (status, body)
+    });
+    let (org_create_status, _) = t_org_create_race.join().unwrap();
+    let (create_race_status, _) = t_create_race.join().unwrap();
+    assert_ne!(
+        (org_create_status, create_race_status),
+        (200, 201),
+        "incompatible cross-replica org tightening and create_repo must never both commit"
+    );
+    let org_after_create_race = srv_a.manager.metadata.get_org("acme").unwrap().unwrap();
+    if let Some(created) = srv_a
+        .manager
+        .metadata
+        .get_repo("acme", "raced-create")
+        .unwrap()
+    {
+        assert!(
+            org_after_create_race
+                .policy
+                .merge_repo_override("raced-create", &created.repo_override)
+                .is_ok(),
+            "persisted org/new-repo pair must remain invariant-consistent after create_repo race"
+        );
+    }
+
+    if !org_after_create_race.policy.baseline.can_sync_remote {
+        let restored = OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full());
+        assert_eq!(
+            agent
+                .put(&format!("{}/v1/orgs/acme/policy", srv_a.addr))
+                .header("Authorization", &auth)
+                .send_json(&restored)
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+    } else if srv_a
+        .manager
+        .metadata
+        .get_repo("acme", "raced-create")
+        .unwrap()
+        .is_some()
+    {
+        assert_eq!(
+            agent
+                .put(&format!("{}/v1/repos/acme/raced-create/policy", srv_b.addr))
+                .header("Authorization", &auth)
+                .send_json(RepoCapabilityOverride::default())
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+    }
+
+    let org_tighten_plan_2 = srv_a
         .manager
         .preview_update_org_policy("acme", &tightened_org)
         .unwrap()
@@ -1617,7 +1902,7 @@ fn run_two_replica_org_policy_retention_and_ca_concurrency(
         b1.wait();
         let mut resp = client
             .put(&format!(
-                "{addr_a}/v1/orgs/acme/policy?planId={org_tighten_plan}"
+                "{addr_a}/v1/orgs/acme/policy?planId={org_tighten_plan_2}"
             ))
             .header("Authorization", &auth_a)
             .send_json(&tightened_org)
@@ -1694,40 +1979,68 @@ fn two_uncoordinated_postgres_replicas_enforce_org_policy_retention_and_ca_revok
     let Ok(pg_url) = std::env::var("KET_TEST_POSTGRES_URL") else {
         return;
     };
-    let dir = tempdir().unwrap();
-    let meta_a = open_metadata_store_from_url(&pg_url).unwrap();
-    let meta_b = open_metadata_store_from_url(&pg_url).unwrap();
-    let objects: Arc<dyn ket_server::ObjectStore> =
-        Arc::new(LocalFsObjectStore::open(dir.path().join("objects")).unwrap());
-    run_two_replica_org_policy_retention_and_ca_concurrency(meta_a.clone(), meta_b, objects);
-
-    let live_org = meta_a.get_org("acme").unwrap().unwrap();
-    let mut stale = live_org.clone();
-    stale.display_name = "Stale Postgres Org".to_string();
-    assert!(matches!(
-        meta_a.compare_and_swap_org(live_org.version.saturating_sub(1), stale),
-        Err(StorageError::Conflict(_))
-    ));
-
-    let pg_backend = ket_server::PostgresSqlBackend::connect(&pg_url).unwrap();
-    let legacy_pg_json = json!({
-        "orgId": "legacy_pg",
-        "displayName": "Legacy Postgres Org",
-        "policy": OrgCapabilityPolicy::new("legacy_pg", CapabilityPolicy::operator_full()),
-        "createdAt": 88
-    })
-    .to_string();
-    ket_server::SqlTableBackend::upsert_row(&pg_backend, "orgs", "legacy_pg", &legacy_pg_json)
+    let mut admin_client = ket_server::PostgresSqlBackend::connect(&pg_url)
+        .unwrap()
+        .session()
         .unwrap();
-    let pg_store = ket_server::StructuredSqlMetadataStore::new(pg_backend);
-    let legacy_loaded = pg_store.get_org("legacy_pg").unwrap().unwrap();
-    assert_eq!(legacy_loaded.version, 0);
-    let mut legacy_next = legacy_loaded.clone();
-    legacy_next.display_name = "Legacy Postgres Org v1".to_string();
-    let legacy_swapped = pg_store.compare_and_swap_org(0, legacy_next).unwrap();
-    assert_eq!(legacy_swapped.version, 1);
-    assert!(matches!(
-        pg_store.compare_and_swap_org(0, legacy_loaded),
-        Err(StorageError::Conflict(_))
-    ));
+    let schema = format!(
+        "ket_{}",
+        ket_workspace::workspace::generate_action_nonce()
+            .unwrap()
+            .replace('-', "_")
+    );
+    admin_client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .unwrap();
+    let separator = if pg_url.contains('?') { '&' } else { '?' };
+    let scoped_url = format!("{pg_url}{separator}options=-csearch_path%3D{schema}");
+
+    let result = std::panic::catch_unwind(|| {
+        let dir = tempdir().unwrap();
+        let meta_a = open_metadata_store_from_url(&scoped_url).unwrap();
+        let meta_b = open_metadata_store_from_url(&scoped_url).unwrap();
+        let objects: Arc<dyn ket_server::ObjectStore> =
+            Arc::new(LocalFsObjectStore::open(dir.path().join("objects")).unwrap());
+        run_two_replica_org_policy_retention_and_ca_concurrency(meta_a.clone(), meta_b, objects);
+
+        let live_org = meta_a.get_org("acme").unwrap().unwrap();
+        let mut stale = live_org.clone();
+        stale.display_name = "Stale Postgres Org".to_string();
+        assert!(matches!(
+            meta_a.compare_and_swap_org(live_org.version.saturating_sub(1), stale),
+            Err(StorageError::Conflict(_))
+        ));
+
+        let pg_backend = ket_server::PostgresSqlBackend::connect(&scoped_url).unwrap();
+        let legacy_pg_json = json!({
+            "orgId": "legacy_pg",
+            "displayName": "Legacy Postgres Org",
+            "policy": OrgCapabilityPolicy::new("legacy_pg", CapabilityPolicy::operator_full()),
+            "createdAt": 88
+        })
+        .to_string();
+        ket_server::SqlTableBackend::upsert_row(
+            &pg_backend,
+            "orgs",
+            "legacy_pg",
+            &legacy_pg_json,
+        )
+        .unwrap();
+        let pg_store = ket_server::StructuredSqlMetadataStore::new(pg_backend);
+        let legacy_loaded = pg_store.get_org("legacy_pg").unwrap().unwrap();
+        assert_eq!(legacy_loaded.version, 0);
+        let mut legacy_next = legacy_loaded.clone();
+        legacy_next.display_name = "Legacy Postgres Org v1".to_string();
+        let legacy_swapped = pg_store.compare_and_swap_org(0, legacy_next).unwrap();
+        assert_eq!(legacy_swapped.version, 1);
+        assert!(matches!(
+            pg_store.compare_and_swap_org(0, legacy_loaded),
+            Err(StorageError::Conflict(_))
+        ));
+    });
+
+    let _ = admin_client.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"));
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }
