@@ -2903,12 +2903,10 @@ impl TenantManager {
         }
         let mut contract_stubs = Vec::new();
         for (module, language) in stub_groups {
-            if let Some(projected) =
-                ket_lang::project_contract_stub_module(&latest_graph, &module, &language)
-                    .map_err(TenantError::Internal)?
-            {
-                contract_stubs.push(projected);
-            }
+            contract_stubs.extend(
+                ket_lang::project_contract_stub_modules(&latest_graph, &module, &language)
+                    .map_err(TenantError::Internal)?,
+            );
         }
 
         let filtered_inventory = repo.inventory.clone().map(|mut inv| {

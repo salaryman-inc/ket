@@ -2,10 +2,10 @@ use ket_core::{GraphOp, NodeKind, VerificationResult, VerificationTimings};
 use ket_daemon::{
     check_lens_edit_offline, clear_lens_reads, dry_check_human_lens, human_lens_status,
     init_ket_workspace_in, land_human_lens, land_human_lens_detailed, load_lens_conflicts_sidecar,
-    load_lens_reads, open_human_lens, record_lens_file_read, refresh_lens_conflicts_sidecar,
-    sync_human_lens, update_lens_conflicts_sidecar, ConcurrentChangeKind, KetWorkspaceServer,
-    LensCheckEditRequest, LensLandStatus, LocalLensManifest, McpProfile,
-    DEFAULT_MAX_LENS_READ_ENTRIES,
+    load_lens_reads, open_agent_lens, open_human_lens, record_lens_file_read,
+    refresh_lens_conflicts_sidecar, sync_human_lens, update_lens_conflicts_sidecar,
+    ConcurrentChangeKind, KetWorkspaceServer, LensCheckEditRequest, LensLandStatus,
+    LocalLensManifest, McpProfile, DEFAULT_MAX_LENS_READ_ENTRIES,
 };
 use ket_lang::verify_ts_syntax_and_witnesses;
 use std::fs;
@@ -1508,4 +1508,290 @@ fn source_merge_ignores_tampered_cache_and_unsigned_variants() {
     ws.repo.pending_patches[0].signature = None;
     assert!(ws.source_merge(sup).is_err());
     assert_eq!(sup.variants.len(), 2);
+}
+
+#[test]
+fn colliding_rust_module_paths_round_trip_through_human_and_agent_lenses() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let home = tmp.path().join("ket-home");
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    let src_foo_orig = "pub fn from_src() -> i32 {\n    1\n}\n\npub fn shared_name() -> i32 {\n    10\n}\n";
+    let root_foo_orig = "pub fn from_root() -> i32 {\n    2\n}\n\npub fn shared_name() -> i32 {\n    20\n}\n";
+    let dash_ab_orig = "pub fn from_dash() -> i32 {\n    3\n}\n\npub fn common() -> i32 {\n    30\n}\n";
+    let under_ab_orig = "pub fn from_under() -> i32 {\n    4\n}\n\npub fn common() -> i32 {\n    40\n}\n";
+
+    fs::write(root.join("src/foo.rs"), src_foo_orig).unwrap();
+    fs::write(root.join("foo.rs"), root_foo_orig).unwrap();
+    fs::write(root.join("src/a-b.rs"), dash_ab_orig).unwrap();
+    fs::write(root.join("src/a_b.rs"), under_ab_orig).unwrap();
+
+    init_ket_workspace_in(&root, "dev", Some(&home)).unwrap();
+    let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(home);
+
+    let lens_a = open(&ws);
+    let lens_b = open(&ws);
+    let agent_lens = tempdir().unwrap();
+    let agent_manifest = open_agent_lens(
+        &ws.registry,
+        &ws.repo.graph,
+        agent_lens.path(),
+        &ws.repo.frontier_id(),
+    )
+    .unwrap();
+
+    let expected_files = [
+        ("src/foo.rs", src_foo_orig, ["from_src", "shared_name"]),
+        ("foo.rs", root_foo_orig, ["from_root", "shared_name"]),
+        ("src/a-b.rs", dash_ab_orig, ["from_dash", "common"]),
+        ("src/a_b.rs", under_ab_orig, ["from_under", "common"]),
+    ];
+
+    for (dir, m) in [
+        (lens_a.path(), manifest(&lens_a)),
+        (agent_lens.path(), agent_manifest),
+    ] {
+        let mut all_node_ids = std::collections::BTreeSet::new();
+        for (rel, content, expected_names) in expected_files {
+            assert_eq!(fs::read_to_string(dir.join(rel)).unwrap(), content, "{rel}");
+            let file_nodes = m
+                .base_file_nodes
+                .get(rel)
+                .unwrap_or_else(|| panic!("missing base_file_nodes for {rel}"));
+            let node_names = m
+                .base_node_names
+                .get(rel)
+                .unwrap_or_else(|| panic!("missing base_node_names for {rel}"));
+            let decls = m
+                .base_declarations
+                .get(rel)
+                .unwrap_or_else(|| panic!("missing base_declarations for {rel}"));
+            assert_eq!(file_nodes.len(), expected_names.len(), "{rel}: {file_nodes:?}");
+            assert_eq!(node_names.len(), expected_names.len(), "{rel}: {node_names:?}");
+            for (nid, name) in node_names {
+                assert!(
+                    all_node_ids.insert(nid.clone()),
+                    "node {nid} attributed to multiple colliding files"
+                );
+                let graph_node = ws.repo.graph.get_node(nid).unwrap();
+                assert_eq!(graph_node.file_path.as_deref(), Some(rel));
+                assert!(expected_names.contains(&name.as_str()), "{rel}: {name}");
+                assert!(decls.contains_key(name), "{rel}: missing decl hash for {name}");
+            }
+        }
+    }
+
+    let root_foo_v2 = format!(
+        "{}\npub fn added_in_root() -> i32 {{\n    99\n}}\n",
+        root_foo_orig
+            .replace("    2\n", "    200\n")
+            .replace("    20\n", "    2000\n")
+    );
+    let dash_ab_v2 = dash_ab_orig
+        .replace("    3\n", "    300\n")
+        .replace("    30\n", "    3000\n");
+    fs::write(lens_a.path().join("foo.rs"), &root_foo_v2).unwrap();
+    fs::write(lens_a.path().join("src/a-b.rs"), &dash_ab_v2).unwrap();
+
+    let landed = land(&mut ws, &lens_a);
+    assert_eq!(landed, vec!["foo.rs", "src/a-b.rs"]);
+
+    assert_eq!(
+        fs::read_to_string(lens_a.path().join("src/foo.rs")).unwrap(),
+        src_foo_orig
+    );
+    assert_eq!(
+        fs::read_to_string(lens_a.path().join("src/a_b.rs")).unwrap(),
+        under_ab_orig
+    );
+
+    let (updated, preserved) = sync(&ws, &lens_b);
+    assert!(preserved.is_empty(), "{preserved:?}");
+    assert!(updated.contains(&"foo.rs".to_string()), "{updated:?}");
+    assert!(updated.contains(&"src/a-b.rs".to_string()), "{updated:?}");
+    assert_eq!(
+        fs::read_to_string(lens_b.path().join("foo.rs")).unwrap(),
+        root_foo_v2
+    );
+    assert_eq!(
+        fs::read_to_string(lens_b.path().join("src/a-b.rs")).unwrap(),
+        dash_ab_v2
+    );
+    assert_eq!(
+        fs::read_to_string(lens_b.path().join("src/foo.rs")).unwrap(),
+        src_foo_orig
+    );
+    assert_eq!(
+        fs::read_to_string(lens_b.path().join("src/a_b.rs")).unwrap(),
+        under_ab_orig
+    );
+
+    let root_foo_first_edit = root_foo_v2.replace("    200\n", "    201\n");
+    let root_foo_second_edit = root_foo_v2.replace("    2000\n", "    2001\n");
+    fs::write(lens_a.path().join("foo.rs"), &root_foo_first_edit).unwrap();
+    assert_eq!(land(&mut ws, &lens_a), vec!["foo.rs"]);
+
+    fs::write(lens_b.path().join("foo.rs"), &root_foo_second_edit).unwrap();
+    let (merged_updated, merged_preserved) = sync(&ws, &lens_b);
+    assert!(merged_updated.contains(&"foo.rs".to_string()), "{merged_updated:?}");
+    assert_eq!(merged_preserved, vec!["foo.rs"]);
+    let merged_root_foo = fs::read_to_string(lens_b.path().join("foo.rs")).unwrap();
+    assert!(merged_root_foo.contains("201"), "{merged_root_foo}");
+    assert!(merged_root_foo.contains("2001"), "{merged_root_foo}");
+    assert_eq!(land(&mut ws, &lens_b), vec!["foo.rs"]);
+    assert_eq!(
+        fs::read_to_string(lens_b.path().join("src/foo.rs")).unwrap(),
+        src_foo_orig
+    );
+
+    let src_foo_v2 = src_foo_orig.replace("    1\n", "    101\n");
+    let under_ab_v2 = under_ab_orig.replace("    4\n", "    404\n");
+    fs::write(lens_b.path().join("src/foo.rs"), &src_foo_v2).unwrap();
+    fs::write(lens_b.path().join("src/a_b.rs"), &under_ab_v2).unwrap();
+    assert_eq!(land(&mut ws, &lens_b), vec!["src/a_b.rs", "src/foo.rs"]);
+
+    let (sync_a_updated, sync_a_preserved) = sync(&ws, &lens_a);
+    assert!(sync_a_preserved.is_empty(), "{sync_a_preserved:?}");
+    assert!(sync_a_updated.contains(&"src/foo.rs".to_string()), "{sync_a_updated:?}");
+    assert!(sync_a_updated.contains(&"src/a_b.rs".to_string()), "{sync_a_updated:?}");
+    assert_eq!(
+        fs::read_to_string(lens_a.path().join("src/foo.rs")).unwrap(),
+        src_foo_v2
+    );
+    assert_eq!(
+        fs::read_to_string(lens_a.path().join("src/a_b.rs")).unwrap(),
+        under_ab_v2
+    );
+    assert_eq!(
+        fs::read_to_string(lens_a.path().join("src/a-b.rs")).unwrap(),
+        dash_ab_v2
+    );
+    assert!(fs::read_to_string(lens_a.path().join("foo.rs"))
+        .unwrap()
+        .contains("2001"));
+
+    let final_agent = tempdir().unwrap();
+    let final_agent_manifest = open_agent_lens(
+        &ws.registry,
+        &ws.repo.graph,
+        final_agent.path(),
+        &ws.repo.frontier_id(),
+    )
+    .unwrap();
+    for rel in ["src/foo.rs", "foo.rs", "src/a-b.rs", "src/a_b.rs"] {
+        assert!(final_agent_manifest.base_file_nodes.contains_key(rel), "{rel}");
+        assert!(final_agent_manifest.base_node_names.contains_key(rel), "{rel}");
+        assert!(final_agent_manifest.base_declarations.contains_key(rel), "{rel}");
+    }
+    assert_eq!(
+        fs::read_to_string(final_agent.path().join("src/foo.rs")).unwrap(),
+        src_foo_v2
+    );
+    assert_eq!(
+        fs::read_to_string(final_agent.path().join("src/a-b.rs")).unwrap(),
+        dash_ab_v2
+    );
+    assert_eq!(
+        fs::read_to_string(final_agent.path().join("src/a_b.rs")).unwrap(),
+        under_ab_v2
+    );
+    let final_root_foo = fs::read_to_string(final_agent.path().join("foo.rs")).unwrap();
+    assert!(final_root_foo.contains("201") && final_root_foo.contains("2001"));
+}
+
+#[test]
+fn pathless_graph_nodes_retain_projection_metadata_and_edit_compatibility() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let home = tmp.path().join("ket-home");
+    fs::create_dir_all(&root).unwrap();
+    init_ket_workspace_in(&root, "dev", Some(&home)).unwrap();
+    let mut ws = KetWorkspaceServer::new(root, None, McpProfile::Full)
+        .unwrap()
+        .with_key_home(home);
+
+    let alpha: ket_core::SemanticNode = serde_json::from_value(serde_json::json!({
+        "id": "rs_fn_legacy_mod_alpha",
+        "module": "legacy_mod",
+        "kind": "function",
+        "name": "alpha",
+        "language": "rs",
+        "body": "pub fn alpha() -> i32 { 1 }",
+        "exported": true,
+        "spanIndexed": true,
+    }))
+    .unwrap();
+    let beta: ket_core::SemanticNode = serde_json::from_value(serde_json::json!({
+        "id": "rs_fn_legacy_mod_beta",
+        "module": "legacy_mod",
+        "kind": "function",
+        "name": "beta",
+        "language": "rs",
+        "body": "pub fn beta() -> i32 { 2 }",
+        "exported": true,
+        "spanIndexed": true,
+    }))
+    .unwrap();
+    assert!(alpha.file_path.is_none());
+    assert!(beta.file_path.is_none());
+    ws.repo.graph.upsert_node(alpha);
+    ws.repo.graph.upsert_node(beta);
+    ws.repo
+        .frontier_snapshots
+        .insert(ws.repo.frontier_id(), ws.repo.graph.clone());
+    ws.tracks.base_graph = ws.repo.graph.clone();
+
+    let lens_a = open(&ws);
+    let lens_b = open(&ws);
+    let agent_lens = tempdir().unwrap();
+    let agent_m = open_agent_lens(
+        &ws.registry,
+        &ws.repo.graph,
+        agent_lens.path(),
+        &ws.repo.frontier_id(),
+    )
+    .unwrap();
+
+    for m in [manifest(&lens_a), agent_m] {
+        let names = m
+            .base_node_names
+            .get("src/legacy_mod.rs")
+            .expect("pathless nodes must project to src/legacy_mod.rs");
+        assert_eq!(names.len(), 2);
+        assert_eq!(names.get("rs_fn_legacy_mod_alpha").map(String::as_str), Some("alpha"));
+        assert_eq!(names.get("rs_fn_legacy_mod_beta").map(String::as_str), Some("beta"));
+        assert_eq!(m.base_file_nodes["src/legacy_mod.rs"].len(), 2);
+        assert!(m.base_declarations["src/legacy_mod.rs"].contains_key("alpha"));
+        assert!(m.base_declarations["src/legacy_mod.rs"].contains_key("beta"));
+    }
+
+    let path = lens_a.path().join("src/legacy_mod.rs");
+    let updated_src = fs::read_to_string(&path)
+        .unwrap()
+        .replace("{ 1 }", "{ 42 }");
+    fs::write(&path, updated_src).unwrap();
+    assert_eq!(land(&mut ws, &lens_a), vec!["src/legacy_mod.rs"]);
+    assert!(ws
+        .repo
+        .graph
+        .get_node("rs_fn_legacy_mod_alpha")
+        .unwrap()
+        .body
+        .contains("42"));
+    assert!(ws
+        .repo
+        .graph
+        .get_node("rs_fn_legacy_mod_beta")
+        .unwrap()
+        .body
+        .contains('2'));
+
+    let (updated, preserved) = sync(&ws, &lens_b);
+    assert!(preserved.is_empty(), "{preserved:?}");
+    assert_eq!(updated, vec!["src/legacy_mod.rs"]);
+    let synced = fs::read_to_string(lens_b.path().join("src/legacy_mod.rs")).unwrap();
+    assert!(synced.contains("42") && synced.contains("beta"), "{synced}");
 }

@@ -789,10 +789,10 @@ struct TsWarmState {
     linked_dep_paths: BTreeSet<PathBuf>,
     dep_links: BTreeMap<PathBuf, PathBuf>,
     last_graph: Option<SemanticGraph>,
-    written_ts: BTreeMap<ModuleName, (PathBuf, String)>,
-    written_svelte: BTreeMap<ModuleName, (PathBuf, String)>,
+    written_ts: BTreeMap<(ModuleName, String), PathBuf>,
+    written_svelte: BTreeMap<(ModuleName, String), PathBuf>,
     written_assets: BTreeMap<NodeId, PathBuf>,
-    syntax_errors: BTreeMap<(String, ModuleName), Vec<String>>,
+    syntax_errors: BTreeMap<(String, ModuleName, String), Vec<String>>,
     cached_configs: BTreeSet<PathBuf>,
     workers: BTreeMap<PathBuf, TsWarmWorker>,
     has_svelte: bool,
@@ -892,21 +892,22 @@ impl TsWarmState {
 
         if !ts_dirty.is_empty() {
             let projected = TypeScriptLanguageAdapter.project_modules(graph, &ts_dirty)?;
-            let mut returned_mods = BTreeSet::new();
+            let mut returned_keys: BTreeSet<(ModuleName, String)> = BTreeSet::new();
             for module in &projected {
-                returned_mods.insert(module.module_name.clone());
                 let rel = module
                     .file_path
                     .as_deref()
                     .unwrap_or(&module.file_name)
                     .to_string();
+                let mod_key = (module.module_name.clone(), rel.clone());
+                returned_keys.insert(mod_key.clone());
                 let dest = output_path(&self.sources, &rel)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 verify_canonical_parent_within_root(&self.sources, &dest)?;
-                let prev_entry = self.written_ts.get(&module.module_name).cloned();
-                if let Some((old_path, _)) = &prev_entry {
+                let prev_path = self.written_ts.get(&mod_key).cloned();
+                if let Some(old_path) = &prev_path {
                     if old_path == &dest {
                         changed_files.push(dest.clone());
                     } else {
@@ -919,38 +920,43 @@ impl TsWarmState {
                 }
                 fs::write(&dest, &module.code).map_err(|e| e.to_string())?;
                 let syn_errs = check_projected_ts_syntax(std::slice::from_ref(module));
-                let key = ("ts".to_string(), module.module_name.clone());
+                let err_key = ("ts".to_string(), module.module_name.clone(), rel);
                 if syn_errs.is_empty() {
-                    self.syntax_errors.remove(&key);
+                    self.syntax_errors.remove(&err_key);
                 } else {
-                    self.syntax_errors.insert(key, syn_errs);
+                    self.syntax_errors.insert(err_key, syn_errs);
                 }
-                self.written_ts
-                    .insert(module.module_name.clone(), (dest, rel));
+                self.written_ts.insert(mod_key, dest);
             }
-            for dirty_mod in &ts_dirty {
-                if !returned_mods.contains(dirty_mod) {
-                    if let Some((old_path, _)) = self.written_ts.remove(dirty_mod) {
-                        remove_file_and_empty_parents(&old_path, &self.sources);
-                        removed_files.push(old_path);
-                    }
-                    self.syntax_errors
-                        .remove(&("ts".to_string(), dirty_mod.clone()));
+            let stale_ts: Vec<(ModuleName, String)> = self
+                .written_ts
+                .keys()
+                .filter(|(m, _)| ts_dirty.contains(m))
+                .filter(|k| !returned_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in stale_ts {
+                if let Some(old_path) = self.written_ts.remove(&key) {
+                    remove_file_and_empty_parents(&old_path, &self.sources);
+                    removed_files.push(old_path);
                 }
+                self.syntax_errors
+                    .remove(&("ts".to_string(), key.0, key.1));
             }
         }
 
         if !sv_dirty.is_empty() {
             let projected = SvelteLanguageAdapter.project_modules(graph, &sv_dirty)?;
-            let mut returned_mods = BTreeSet::new();
+            let mut returned_keys: BTreeSet<(ModuleName, String)> = BTreeSet::new();
             for mut module in projected {
                 let script = script(&module.code)?;
                 if script.is_empty() {
                     continue;
                 }
-                returned_mods.insert(module.module_name.clone());
                 let base_rel = module.file_path.as_deref().unwrap_or(&module.file_name);
                 let rel = format!("{base_rel}.ts");
+                let mod_key = (module.module_name.clone(), rel.clone());
+                returned_keys.insert(mod_key.clone());
                 module.file_path = Some(rel.clone());
                 module.code = script;
                 let dest = output_path(&self.sources, &rel)?;
@@ -958,8 +964,8 @@ impl TsWarmState {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 verify_canonical_parent_within_root(&self.sources, &dest)?;
-                let prev_entry = self.written_svelte.get(&module.module_name).cloned();
-                if let Some((old_path, _)) = &prev_entry {
+                let prev_path = self.written_svelte.get(&mod_key).cloned();
+                if let Some(old_path) = &prev_path {
                     if old_path == &dest {
                         changed_files.push(dest.clone());
                     } else {
@@ -971,15 +977,19 @@ impl TsWarmState {
                     added_files.push(dest.clone());
                 }
                 fs::write(&dest, &module.code).map_err(|e| e.to_string())?;
-                self.written_svelte
-                    .insert(module.module_name.clone(), (dest, rel));
+                self.written_svelte.insert(mod_key, dest);
             }
-            for dirty_mod in &sv_dirty {
-                if !returned_mods.contains(dirty_mod) {
-                    if let Some((old_path, _)) = self.written_svelte.remove(dirty_mod) {
-                        remove_file_and_empty_parents(&old_path, &self.sources);
-                        removed_files.push(old_path);
-                    }
+            let stale_sv: Vec<(ModuleName, String)> = self
+                .written_svelte
+                .keys()
+                .filter(|(m, _)| sv_dirty.contains(m))
+                .filter(|k| !returned_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in stale_sv {
+                if let Some(old_path) = self.written_svelte.remove(&key) {
+                    remove_file_and_empty_parents(&old_path, &self.sources);
+                    removed_files.push(old_path);
                 }
             }
         }
@@ -1047,15 +1057,9 @@ impl TsWarmState {
         let proj_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let t_wit = Instant::now();
         let files: Vec<(ModuleName, String)> = if lang == "svelte" {
-            self.written_svelte
-                .iter()
-                .map(|(m, (_, rel))| (m.clone(), rel.clone()))
-                .collect()
+            self.written_svelte.keys().cloned().collect()
         } else {
-            self.written_ts
-                .iter()
-                .map(|(m, (_, rel))| (m.clone(), rel.clone()))
-                .collect()
+            self.written_ts.keys().cloned().collect()
         };
         let results = self.run_isolated_witnesses(graph, &files, witnesses, lang, policy)?;
         Ok((results, proj_ms, t_wit.elapsed().as_secs_f64() * 1000.0))
@@ -1097,7 +1101,7 @@ impl TsWarmState {
                     .written_ts
                     .values()
                     .chain(self.written_svelte.values())
-                    .map(|(p, _)| p.clone())
+                    .cloned()
                     .collect();
                 self.cached_configs =
                     ensure_ts_configs(graph, &self.root, &all_files, has_svelte)?;
@@ -1124,21 +1128,15 @@ impl TsWarmState {
         let mut witness_results = Vec::new();
         if type_errors.is_empty() && !witnesses.is_empty() {
             if has_ts {
-                let ts_files: Vec<(ModuleName, String)> = self
-                    .written_ts
-                    .iter()
-                    .map(|(m, (_, rel))| (m.clone(), rel.clone()))
-                    .collect();
+                let ts_files: Vec<(ModuleName, String)> =
+                    self.written_ts.keys().cloned().collect();
                 witness_results.extend(
                     self.run_isolated_witnesses(graph, &ts_files, witnesses, "ts", policy)?,
                 );
             }
             if has_svelte {
-                let sv_files: Vec<(ModuleName, String)> = self
-                    .written_svelte
-                    .iter()
-                    .map(|(m, (_, rel))| (m.clone(), rel.clone()))
-                    .collect();
+                let sv_files: Vec<(ModuleName, String)> =
+                    self.written_svelte.keys().cloned().collect();
                 witness_results.extend(
                     self.run_isolated_witnesses(graph, &sv_files, witnesses, "svelte", policy)?,
                 );
@@ -1335,8 +1333,8 @@ struct RustWarmState {
     incremental_dir: PathBuf,
     project_fingerprint: String,
     last_graph: Option<SemanticGraph>,
-    written_rs: BTreeMap<ModuleName, PathBuf>,
-    written_standalone: BTreeSet<ModuleName>,
+    written_rs: BTreeMap<(ModuleName, String), PathBuf>,
+    written_standalone: BTreeMap<(ModuleName, String), String>,
     written_assets: BTreeMap<NodeId, PathBuf>,
     cached_cargo_roots: Option<BTreeSet<PathBuf>>,
 }
@@ -1369,7 +1367,7 @@ impl RustWarmState {
             project_fingerprint,
             last_graph: None,
             written_rs: BTreeMap::new(),
-            written_standalone: BTreeSet::new(),
+            written_standalone: BTreeMap::new(),
             written_assets: BTreeMap::new(),
             cached_cargo_roots: None,
         })
@@ -1399,30 +1397,38 @@ impl RustWarmState {
         let mut projected_dirty = Vec::new();
         if !dirty_mods.is_empty() {
             projected_dirty = RustLanguageAdapter.project_modules(graph, &dirty_mods)?;
-            let mut returned_mods = BTreeSet::new();
+            let mut returned_keys: BTreeSet<(ModuleName, String)> = BTreeSet::new();
             for m in &projected_dirty {
-                returned_mods.insert(m.module_name.clone());
-                let dest = output_path(
-                    &self.sources,
-                    m.file_path.as_deref().unwrap_or(&m.file_name),
-                )?;
+                let rel = m
+                    .file_path
+                    .as_deref()
+                    .unwrap_or(&m.file_name)
+                    .to_string();
+                let key = (m.module_name.clone(), rel.clone());
+                returned_keys.insert(key.clone());
+                let dest = output_path(&self.sources, &rel)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 verify_canonical_parent_within_root(&self.sources, &dest)?;
-                if let Some(old) = self.written_rs.get(&m.module_name) {
+                if let Some(old) = self.written_rs.get(&key) {
                     if old != &dest {
                         remove_file_and_empty_parents(old, &self.sources);
                     }
                 }
                 fs::write(&dest, &m.code).map_err(|e| e.to_string())?;
-                self.written_rs.insert(m.module_name.clone(), dest);
+                self.written_rs.insert(key, dest);
             }
-            for dirty_mod in &dirty_mods {
-                if !returned_mods.contains(dirty_mod) {
-                    if let Some(old) = self.written_rs.remove(dirty_mod) {
-                        remove_file_and_empty_parents(&old, &self.sources);
-                    }
+            let stale_rs: Vec<(ModuleName, String)> = self
+                .written_rs
+                .keys()
+                .filter(|(m, _)| dirty_mods.contains(m))
+                .filter(|k| !returned_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in stale_rs {
+                if let Some(old) = self.written_rs.remove(&key) {
+                    remove_file_and_empty_parents(&old, &self.sources);
                 }
             }
         }
@@ -1438,42 +1444,65 @@ impl RustWarmState {
         fs::create_dir_all(&self.incremental_dir).map_err(|e| e.to_string())?;
         let mut standalone_layout_changed = !self.standalone_src.join("lib.rs").is_file();
 
-        for m in projected_dirty {
-            if m.module_name == "lib" || m.module_name == "main" {
-                continue;
-            }
-            let standalone: String = m
-                .code
-                .lines()
-                .filter(|line| !line.trim().starts_with("#[tauri::command"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            fs::write(
-                self.standalone_src.join(format!("{}.rs", m.module_name)),
-                standalone,
-            )
-            .map_err(|e| e.to_string())?;
-            if self.written_standalone.insert(m.module_name.clone()) {
-                standalone_layout_changed = true;
-            }
-        }
-        let stale_standalone: Vec<ModuleName> = self
+        let desired_names = crate::rust_lang::assign_standalone_rust_mod_names(
+            self.written_rs
+                .keys()
+                .map(|(m, rel)| (m.as_str(), rel.as_str())),
+        );
+        let dirty_by_key: BTreeMap<(ModuleName, String), &ket_core::ProjectedModule> =
+            projected_dirty
+                .iter()
+                .map(|m| {
+                    let rel = m
+                        .file_path
+                        .as_deref()
+                        .unwrap_or(&m.file_name)
+                        .to_string();
+                    ((m.module_name.clone(), rel), m)
+                })
+                .collect();
+
+        let stale_standalone: Vec<((ModuleName, String), String)> = self
             .written_standalone
             .iter()
-            .filter(|m| !self.written_rs.contains_key(*m))
-            .cloned()
+            .filter(|(k, old_ident)| desired_names.get(*k) != Some(*old_ident))
+            .map(|(k, old_ident)| (k.clone(), old_ident.clone()))
             .collect();
-        for m in stale_standalone {
-            let _ = fs::remove_file(self.standalone_src.join(format!("{m}.rs")));
-            self.written_standalone.remove(&m);
+        for (key, old_ident) in stale_standalone {
+            let _ = fs::remove_file(self.standalone_src.join(format!("{old_ident}.rs")));
+            self.written_standalone.remove(&key);
             standalone_layout_changed = true;
+        }
+
+        for (key, mod_ident) in desired_names {
+            let needs_write =
+                dirty_by_key.contains_key(&key) || !self.written_standalone.contains_key(&key);
+            if needs_write {
+                let raw_code = if let Some(m) = dirty_by_key.get(&key) {
+                    m.code.clone()
+                } else if let Some(src_path) = self.written_rs.get(&key) {
+                    fs::read_to_string(src_path).map_err(|e| e.to_string())?
+                } else {
+                    continue;
+                };
+                let standalone: String = raw_code
+                    .lines()
+                    .filter(|line| !line.trim().starts_with("#[tauri::command"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                fs::write(self.standalone_src.join(format!("{mod_ident}.rs")), standalone)
+                    .map_err(|e| e.to_string())?;
+            }
+            if self.written_standalone.insert(key, mod_ident).is_none() {
+                standalone_layout_changed = true;
+            }
         }
 
         let lib_path = self.standalone_src.join("lib.rs");
         let lib_header = {
             let mod_decls: Vec<String> = self
                 .written_standalone
-                .iter()
+                .values()
                 .map(|m| format!("pub mod {m};"))
                 .collect();
             format!(
@@ -1501,7 +1530,7 @@ impl RustWarmState {
         let inc_arg = format!("incremental={}", self.incremental_dir.display());
         let mod_uses: String = self
             .written_standalone
-            .iter()
+            .values()
             .map(|m| format!("  use crate::{m}::*;"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -1859,7 +1888,7 @@ struct PyWarmState {
     original: Option<PathBuf>,
     project_fingerprint: String,
     last_graph: Option<SemanticGraph>,
-    written_py: BTreeMap<ModuleName, PathBuf>,
+    written_py: BTreeMap<(ModuleName, String), PathBuf>,
     written_assets: BTreeMap<NodeId, PathBuf>,
     failing_modules: BTreeSet<ModuleName>,
     pending_check_mods: BTreeSet<ModuleName>,
@@ -1938,18 +1967,23 @@ impl PyWarmState {
 
         if !dirty_mods.is_empty() {
             let projected = PythonLanguageAdapter.project_modules(graph, &dirty_mods)?;
+            let mut returned_keys: BTreeSet<(ModuleName, String)> = BTreeSet::new();
             let mut returned_mods = BTreeSet::new();
             for m in &projected {
+                let rel = m
+                    .file_path
+                    .as_deref()
+                    .unwrap_or(&m.file_name)
+                    .to_string();
+                let key = (m.module_name.clone(), rel.clone());
+                returned_keys.insert(key.clone());
                 returned_mods.insert(m.module_name.clone());
-                let dest = output_path(
-                    &self.sources,
-                    m.file_path.as_deref().unwrap_or(&m.file_name),
-                )?;
+                let dest = output_path(&self.sources, &rel)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
                 verify_canonical_parent_within_root(&self.sources, &dest)?;
-                if let Some(old) = self.written_py.get(&m.module_name) {
+                if let Some(old) = self.written_py.get(&key) {
                     if old != &dest {
                         remove_file_and_empty_parents(old, &self.sources);
                     }
@@ -1961,13 +1995,22 @@ impl PyWarmState {
                         fs::write(&companion_py, &m.code).map_err(|e| e.to_string())?;
                     }
                 }
-                self.written_py.insert(m.module_name.clone(), dest);
+                self.written_py.insert(key, dest);
+            }
+            let stale_py: Vec<(ModuleName, String)> = self
+                .written_py
+                .keys()
+                .filter(|(m, _)| dirty_mods.contains(m))
+                .filter(|k| !returned_keys.contains(*k))
+                .cloned()
+                .collect();
+            for key in stale_py {
+                if let Some(old) = self.written_py.remove(&key) {
+                    remove_file_and_empty_parents(&old, &self.sources);
+                }
             }
             for dirty_mod in &dirty_mods {
                 if !returned_mods.contains(dirty_mod) {
-                    if let Some(old) = self.written_py.remove(dirty_mod) {
-                        remove_file_and_empty_parents(&old, &self.sources);
-                    }
                     self.failing_modules.remove(dirty_mod);
                     self.pending_check_mods.remove(dirty_mod);
                     check_mods.remove(dirty_mod);
@@ -1992,7 +2035,13 @@ impl PyWarmState {
             ephemeral.path(),
             &BTreeMap::new(),
         )?;
-        let module_names: Vec<ModuleName> = self.written_py.keys().cloned().collect();
+        let module_names: Vec<ModuleName> = self
+            .written_py
+            .keys()
+            .map(|(m, _)| m.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let first_rel = self
             .written_py
             .values()
@@ -2064,19 +2113,21 @@ impl PyWarmState {
         let mut groups: BTreeMap<(String, PathBuf, bool), Vec<(ModuleName, PathBuf)>> =
             BTreeMap::new();
         for module in &check_mods {
-            let Some(file) = self.written_py.get(module) else {
-                continue;
-            };
-            let interpreter = python_interpreter_in(&self.root, self.original.as_deref(), file);
-            let project = ancestors_in(&self.root, file)
-                .find(|dir| dir.join("pyproject.toml").is_file())
-                .map(Path::to_path_buf);
-            let check_imports = project.is_some() || Path::new(&interpreter).is_absolute();
-            let cwd = project.unwrap_or_else(|| self.root.clone());
-            groups
-                .entry((interpreter, cwd, check_imports))
-                .or_default()
-                .push((module.clone(), file.clone()));
+            for ((written_mod, _), file) in &self.written_py {
+                if written_mod != module {
+                    continue;
+                }
+                let interpreter = python_interpreter_in(&self.root, self.original.as_deref(), file);
+                let project = ancestors_in(&self.root, file)
+                    .find(|dir| dir.join("pyproject.toml").is_file())
+                    .map(Path::to_path_buf);
+                let check_imports = project.is_some() || Path::new(&interpreter).is_absolute();
+                let cwd = project.unwrap_or_else(|| self.root.clone());
+                groups
+                    .entry((interpreter, cwd, check_imports))
+                    .or_default()
+                    .push((module.clone(), file.clone()));
+            }
         }
 
         for ((interpreter, cwd, check_imports), items) in groups {

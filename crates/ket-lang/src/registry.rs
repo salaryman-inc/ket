@@ -64,6 +64,81 @@ pub struct StreamingPolyglotSummary {
     pub gate_metrics: ket_core::ByteBudgetMetrics,
 }
 
+/// Group nodes that share a derived module name by distinct source `file_path`.
+///
+/// Pathless nodes (`file_path == None`) remain compatible: if every explicit node in the
+/// group shares one `file_path`, pathless nodes join that path; otherwise they fall back
+/// to `default_path()`.
+pub fn group_module_nodes_by_path<'a>(
+    nodes: &[&'a SemanticNode],
+    default_path: impl FnOnce() -> String,
+) -> BTreeMap<String, Vec<&'a SemanticNode>> {
+    let mut explicit_paths = BTreeSet::new();
+    for node in nodes {
+        if let Some(fp) = node.file_path.as_deref() {
+            explicit_paths.insert(fp);
+        }
+    }
+    let fallback_path = if explicit_paths.len() == 1 {
+        (*explicit_paths
+            .iter()
+            .next()
+            .expect("single explicit path"))
+        .to_owned()
+    } else {
+        default_path()
+    };
+    let mut by_path: BTreeMap<String, Vec<&'a SemanticNode>> = BTreeMap::new();
+    for &node in nodes {
+        let path = node
+            .file_path
+            .as_deref()
+            .map_or_else(|| fallback_path.clone(), str::to_owned);
+        by_path.entry(path).or_default().push(node);
+    }
+    by_path
+}
+
+/// Resolve an existing declaration node for `bind_edit`, respecting `file_path` when provided.
+///
+/// When `file_path` is `Some(fp)`, only nodes whose `file_path` matches `fp` (or pathless
+/// legacy nodes with `file_path == None`) are eligible; nodes explicitly belonging to a
+/// different source file with the same derived module name are never matched.
+pub fn find_bind_target<'a>(
+    graph: &'a SemanticGraph,
+    lang: &str,
+    module: &str,
+    name: &str,
+    file_path: Option<&str>,
+) -> Option<&'a SemanticNode> {
+    let Some(fp) = file_path else {
+        return graph
+            .find_by_module_and_name(module, name)
+            .filter(|n| n.language == lang);
+    };
+    let mut exact: Option<&'a SemanticNode> = None;
+    let mut pathless: Option<&'a SemanticNode> = None;
+    for node in graph.get_nodes_by_module(module) {
+        if node.language != lang || node.name != name {
+            continue;
+        }
+        match node.file_path.as_deref() {
+            Some(node_fp) if node_fp == fp => {
+                if exact.is_none_or(|cur| node.id < cur.id) {
+                    exact = Some(node);
+                }
+            }
+            None => {
+                if pathless.is_none_or(|cur| node.id < cur.id) {
+                    pathless = Some(node);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    exact.or(pathless)
+}
+
 #[derive(Debug, Clone)]
 pub struct LanguageBindRequest {
     pub module: ModuleName,
@@ -262,6 +337,17 @@ pub trait LanguageAdapter: Send + Sync {
         graph: &SemanticGraph,
         input: &LanguageBindRequest,
     ) -> Result<LanguageBindResult, String>;
+    /// Bind an edit scoped to a specific repository-relative source path when available,
+    /// so colliding derived module names never cross-bind declarations across sibling files.
+    fn bind_edit_for_path(
+        &self,
+        graph: &SemanticGraph,
+        input: &LanguageBindRequest,
+        file_path: Option<&str>,
+    ) -> Result<LanguageBindResult, String> {
+        let _ = file_path;
+        self.bind_edit(graph, input)
+    }
     fn project(&self, graph: &SemanticGraph) -> Result<Vec<ProjectedModule>, String>;
     /// Project only the specified modules in `O(|modules|)` time without touching unchanged modules.
     fn project_modules(

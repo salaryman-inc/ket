@@ -610,6 +610,45 @@ pub(crate) fn test_cases(source: &str) -> Vec<(String, String)> {
     tests
 }
 
+pub(crate) fn assign_standalone_rust_mod_names<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BTreeMap<(String, String), String> {
+    let mut grouped: BTreeMap<&'a str, Vec<&'a str>> = BTreeMap::new();
+    for (module_name, rel) in entries {
+        if module_name == "lib" || module_name == "main" {
+            continue;
+        }
+        grouped.entry(module_name).or_default().push(rel);
+    }
+    let mut used: BTreeSet<String> = grouped.keys().map(|k| (*k).to_owned()).collect();
+    let mut assigned = BTreeMap::new();
+    for (module_name, mut paths) in grouped {
+        paths.sort_unstable();
+        paths.dedup();
+        let canonical = format!("src/{module_name}.rs");
+        let primary_idx = paths
+            .iter()
+            .position(|p| *p == canonical.as_str())
+            .unwrap_or(0);
+        let mut dup_idx = 1usize;
+        for (idx, rel) in paths.into_iter().enumerate() {
+            let mod_ident = if idx == primary_idx {
+                module_name.to_owned()
+            } else {
+                loop {
+                    let candidate = format!("{module_name}__ket_path_{dup_idx}");
+                    dup_idx += 1;
+                    if used.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                }
+            };
+            assigned.insert((module_name.to_owned(), rel.to_owned()), mod_ident);
+        }
+    }
+    assigned
+}
+
 impl LanguageAdapter for RustLanguageAdapter {
     crate::official::proxy!("rs");
     fn export_to_dir(&self, graph: &SemanticGraph, out_dir: &Path) -> Result<Vec<String>, String> {
@@ -669,20 +708,30 @@ impl LanguageAdapter for RustLanguageAdapter {
         let src_dir = tmp.path().join("src");
         fs::create_dir_all(&src_dir).map_err(|e| e.to_string())?;
 
+        let standalone_names = assign_standalone_rust_mod_names(projected.iter().map(|m| {
+            (
+                m.module_name.as_str(),
+                m.file_path.as_deref().unwrap_or(m.file_name.as_str()),
+            )
+        }));
         let mut mod_decls = Vec::new();
+        let mut standalone_mods = Vec::new();
         for m in &projected {
-            if m.module_name == "lib" || m.module_name == "main" {
+            let rel = m.file_path.as_deref().unwrap_or(m.file_name.as_str());
+            let Some(mod_ident) = standalone_names.get(&(m.module_name.clone(), rel.to_owned()))
+            else {
                 continue;
-            }
+            };
             let standalone: String = m
                 .code
                 .lines()
                 .filter(|line| !line.trim().starts_with("#[tauri::command"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            fs::write(src_dir.join(format!("{}.rs", m.module_name)), standalone)
+            fs::write(src_dir.join(format!("{mod_ident}.rs")), standalone)
                 .map_err(|e| e.to_string())?;
-            mod_decls.push(format!("pub mod {};", m.module_name));
+            mod_decls.push(format!("pub mod {mod_ident};"));
+            standalone_mods.push(mod_ident.clone());
         }
 
         let lib_path = src_dir.join("lib.rs");
@@ -741,10 +790,9 @@ impl LanguageAdapter for RustLanguageAdapter {
             .collect();
 
         if type_errors.is_empty() && !rs_witnesses.is_empty() {
-            let mod_uses: String = projected
+            let mod_uses: String = standalone_mods
                 .iter()
-                .filter(|m| m.module_name != "lib" && m.module_name != "main")
-                .map(|m| format!("  use crate::{}::*;", m.module_name))
+                .map(|m| format!("  use crate::{m}::*;"))
                 .collect::<Vec<_>>()
                 .join("\n");
             let mut test_fns = Vec::new();

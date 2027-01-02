@@ -1299,8 +1299,12 @@ where
                                     .get_nodes_by_module(&node.module)
                                     .into_iter()
                                     .find(|live| {
-                                        live.name == node.name
+                                        live.language == node.language
+                                            && live.name == node.name
                                             && live.kind == node.kind
+                                            && (node.file_path.is_none()
+                                                || live.file_path.is_none()
+                                                || live.file_path == node.file_path)
                                             && eff_base_graph.get_node(&live.id).is_none()
                                     })
                             });

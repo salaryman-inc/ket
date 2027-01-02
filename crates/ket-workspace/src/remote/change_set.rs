@@ -551,10 +551,9 @@ pub fn filter_graph_for_policy(
 
     let mut contract_stubs = Vec::new();
     for (module, language) in stub_groups {
-        if let Some(projected) = ket_lang::project_contract_stub_module(graph, &module, &language)?
-        {
-            contract_stubs.push(projected);
-        }
+        contract_stubs.extend(ket_lang::project_contract_stub_modules(
+            graph, &module, &language,
+        )?);
     }
     Ok((authorized_nodes, contract_stubs, omitted_nodes, stub_count))
 }

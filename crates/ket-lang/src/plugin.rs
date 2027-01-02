@@ -529,10 +529,10 @@ impl ExternalPluginAdapter {
             serde_json::from_value(v["files"].take()).map_err(|e| e.to_string())?;
         let mut seen = BTreeSet::new();
         for m in &out {
-            if !modules.contains(&&m.module_name) || !seen.insert(&m.module_name) {
+            let path = m.file_path.as_deref().unwrap_or(&m.file_name);
+            if !modules.contains(&&m.module_name) || !seen.insert(path) {
                 return Err("Foreign projection".into());
             }
-            let path = m.file_path.as_deref().unwrap_or(&m.file_name);
             ket_core::validate_relative_path(path)?;
             let assigned = graph
                 .get_nodes_by_module(&m.module_name)
@@ -1757,13 +1757,25 @@ impl LanguageAdapter for ExternalPluginAdapter {
         graph: &SemanticGraph,
         input: &LanguageBindRequest,
     ) -> Result<LanguageBindResult, String> {
+        self.bind_edit_for_path(graph, input, None)
+    }
+
+    fn bind_edit_for_path(
+        &self,
+        graph: &SemanticGraph,
+        input: &LanguageBindRequest,
+        file_path: Option<&str>,
+    ) -> Result<LanguageBindResult, String> {
         let caps = self.capabilities()?;
-        let request = json!({
+        let mut request = json!({
             "module": input.module,
             "code": input.code,
             "targetNodeId": input.target_node_id,
             "behaviorTags": input.behavior_tags
         });
+        if let Some(fp) = file_path {
+            request["filePath"] = json!(fp);
+        }
         let (mut effective_graph, is_minimal) = prepare_bind_graph(graph, &self.pin.id, input);
 
         let mut bound = self.send_bind_edit(&caps, &request, &effective_graph, input)?;
@@ -1892,7 +1904,7 @@ impl LanguageAdapter for ExternalPluginAdapter {
         }
         let mut requests = Vec::new();
         for module in modules {
-            let mut mod_nodes: Vec<&SemanticNode> = graph
+            let mod_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
                 .into_iter()
                 .filter(|n| {
@@ -1905,17 +1917,19 @@ impl LanguageAdapter for ExternalPluginAdapter {
             if mod_nodes.is_empty() {
                 continue;
             }
-            mod_nodes = graph.order_module_nodes(&mod_nodes);
             let default_ext = self.pin.extensions.first().map_or(".txt", String::as_str);
-            let file_path = mod_nodes
-                .iter()
-                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
-                .unwrap_or_else(|| format!("{module}{default_ext}"));
-            let mut rendered_bodies = BTreeMap::new();
-            for n in &mod_nodes {
-                rendered_bodies.insert(n.id.clone(), render_node_body(n, graph)?);
+            for (file_path, group_nodes) in
+                crate::registry::group_module_nodes_by_path(&mod_nodes, || {
+                    format!("{module}{default_ext}")
+                })
+            {
+                let ordered_nodes = graph.order_module_nodes(&group_nodes);
+                let mut rendered_bodies = BTreeMap::new();
+                for n in &ordered_nodes {
+                    rendered_bodies.insert(n.id.clone(), render_node_body(n, graph)?);
+                }
+                requests.push(json!({"module":module,"filePath":file_path,"nodes":ordered_nodes,"renderedBodies":rendered_bodies}));
             }
-            requests.push(json!({"module":module,"filePath":file_path,"nodes":mod_nodes,"renderedBodies":rendered_bodies}));
         }
         let mut out = vec![];
         for (request, res_val) in requests
