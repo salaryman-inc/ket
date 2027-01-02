@@ -69,6 +69,7 @@ mod probes;
 mod read;
 mod readiness;
 pub use readiness::{
+    inspect_filesystem_diagnostics, inspect_filesystem_diagnostics_with_provider,
     inspect_workspace_readiness_readonly, inspect_workspace_readiness_with_env,
     readiness_request_from_mcp_args, CallerReadinessContext, CertificateReadinessSummary, DefaultFilesystemReadinessProvider,
     DependenciesReadinessSection, DependencyEcosystemReadiness, DiskReadinessSummary,

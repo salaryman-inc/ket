@@ -64,7 +64,7 @@ pub(super) struct ReadinessArgs {
     pub(super) fail_if_not_ready: bool,
 }
 
-fn load_cert_file(path: &Path) -> Result<ShortLivedCert, String> {
+pub(crate) fn load_cert_file(path: &Path) -> Result<ShortLivedCert, String> {
     let (file, meta) = open_regular_file_nonblocking_nofollow(path).map_err(|err| {
         let ws_err = match err.kind {
             MaterializationErrorKind::NotFound => {

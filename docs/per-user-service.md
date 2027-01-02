@@ -83,6 +83,7 @@ Ket prefers strictly unprivileged per-user installation on all three platforms:
 - `verification_mode`: `synchronous` (required landing verification stays synchronous in both modes) alongside OS witness sandbox isolation status.
 - `background_sync`: `disabled` by default (explicit opt-in per `(repository, remote)` pair via `ket service sync enroll`; installing or starting the service never enables background remote sync, and standalone commands never start ongoing remote connections). When explicitly enrolled, reports enrolled remotes, freshness, offline state, and durable cursor status without dialing remotes.
 - `service_resources` (when `ket-daemon` is live): shared cache usage and limit (`service.aggregateCacheBytes`), active/registered/cold workspace counts, connected agent count, and memory use (attributed live bytes and OS process RSS when available).
+- `ket doctor --filesystem` (`--cache-dir`, `--projection-dir`, `--lens`, `--force-copy`, `--json`, `--jsonl`): probes actual cache/projection volume boundaries, clone/hardlink/symlink capabilities (`verified`, `unsupported`, `restricted`, `untested`), effective source/dependency/build-output strategies, and fallback reasons without elevated privileges or residual files, redacting sensitive host paths and maintaining standalone (`#399`) / enabled-service (`#411`) parity. See [Native File Cloning](native-file-cloning.md#diagnosing-capabilities-with-ket-doctor---filesystem-354).
 
 ## Safe Upgrades, Compatibility Checks, and Rollback
 

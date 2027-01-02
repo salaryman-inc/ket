@@ -25,6 +25,51 @@ Selection is always driven by **demonstrated capability on the actual `(cache_di
 - **Partial failure cleanup & no silent byte copy:** Native backends never silently fall back to byte-for-byte copying. Every failed clone closes its destination handle and deletes any partial staging file before returning a typed `CloneFailure`, leaving `FilesystemMaterializer` in charge of fallback execution and accurate telemetry.
 - **Embedded vs. per-user service parity:** Both embedded standalone `KetWorkspaceServer` (`#399`, starting zero background services) and the enabled per-user service (`#411`, via `workspace.filesystem.probe` and `workspace.filesystem.materialize`) share identical path-ownership validation, source isolation, native selection, and forced-copy fallback (`KET_LENS_FS_FORCE_COPY=1` or `MaterializerPolicy::ForceCopy`).
 
+## Diagnosing Capabilities with `ket doctor --filesystem` (`#354`)
+
+Before moving large dependency or workspace caches onto a new volume, run `ket doctor --filesystem` to probe the actual `(cache, projection)` directory pair without elevated privileges:
+
+```bash
+# Probe an explicit cache and projection destination pair (machine-readable JSON for KetKeep):
+ket doctor --filesystem --cache-dir /path/to/cache --projection-dir /path/to/lens --json
+
+# Inside an existing lens, explain the current lens or preview moving its cache first:
+ket doctor --filesystem
+ket doctor --filesystem --cache-dir /mnt/fast-volume/ket-cache
+
+# Stream per-check records followed by a summary:
+ket doctor --filesystem --cache-dir /path/to/cache --projection-dir /path/to/lens --jsonl
+
+# Preview forced-copy fallback behavior:
+ket doctor --filesystem --cache-dir /path/to/cache --projection-dir /path/to/lens --force-copy
+```
+
+- **Unprivileged, self-cleaning, and redacted:** Probes create only disposable `.ket-fs-probe-*` files using caller-owned permissions, verify write isolation in place, remove every temporary probe artifact on exit (including error paths), and scrub sensitive host paths and credential tokens before writing output or shared logs.
+- **No implicit service startup & service parity:** In default standalone mode (`#399`), `ket doctor --filesystem` executes in-process via `#417` `FilesystemReadinessProvider` and never starts `ket-daemon`. When per-user service mode is enabled (`#411`), the command requires an initialized workspace and routes through the authenticated `workspace.readiness` operation (failing closed with `E_SERVICE_UNAVAILABLE` if the service is stopped) and reports identical volume, capability, strategy, and fallback diagnostics.
+
+### Supported vs. Verified Status Semantics
+
+Ket **never** assumes copy-on-write cloning from an OS name alone, and a `private_copy` fallback pass **never** counts as native `CoW` support (`nativeCopyOnWriteVerified` is `true` only when a native backend succeeds and passes the write-isolation probe on the actual target paths).
+
+| `capabilityStatus` | Meaning | `nativeCopyOnWriteVerified` | Example Triggers |
+| --- | --- | --- | --- |
+| `verified` | Native `CoW` clone succeeded on disposable files at the actual path pair and passed in-place write-isolation verification. | `true` | Same-volume `APFS`, `Btrfs`, reflink `XFS`, or `ReFS`/`Dev Drive` |
+| `unsupported` | Underlying filesystem, platform backend, or volume boundary does not support native cloning; Ket falls back safely to `private_copy`. | `false` | `ext4`, `tmpfs`, `NTFS`, `ExFAT`, `HFS+`, or cross-volume paths (e.g., `/var/tmp` to `/dev/shm`) |
+| `restricted` | Blocked by policy (`--force-copy` / `KET_LENS_FS_FORCE_COPY=1`), OS/ACL permission denial, unsafe symlink/reparse path, or failed write-isolation check. | `false` | Read-only/unwritable directory (`0555`), symlink destination, `KET_LENS_FS_FORCE_COPY=1` |
+| `untested` | Disposable probe did not run (for example, missing directory, omitted `--projection-dir`, or default non-mutating `ket readiness`). | `false` | Non-existent path, `ket readiness` without `--probe-filesystem` |
+
+For `KetKeep` provisioning, `ket doctor --filesystem --json` emits a versioned schema (`schemaVersion: 1`) containing `executionMode`, `probed`, `status`, `capabilityStatus`, `nativeCopyOnWriteVerified`, `volumeRelationship` (`same_volume`, `cross_volume`, `indeterminate`), and `report` (`cacheAccess`, `destinationAccess`, `cloneCapability`, `hardlinkCapability`, `symlinkCapability`, `strategies.{source,dependency,buildOutput}`, and `fallbackReasons`).
+
+### Placing Caches and Lens Projections for Native Cloning
+
+Native copy-on-write cloning requires **both** the cache/backing store and the lens projection destination to reside on the **same CoW-capable volume**:
+
+1. **Avoid cross-volume splits:** Native cloning and hardlinking cannot cross mount or drive boundaries. Placing caches on one filesystem (for example `/var/tmp` on disk) and lens projections on another (for example `/dev/shm` `tmpfs`, a separate container mount, or a different Windows drive letter) reports `volumeRelationship: "cross_volume"` and falls back to `private_copy` with `cross_volume_boundary`.
+2. **macOS (`APFS`):** Keep both the Ket cache/store and lens directories on the same local `APFS` volume (for example under the same user home or project volume). Avoid `HFS+`, `ExFAT`, or network shares when expecting `apfs-clonefile`.
+3. **Linux (`Btrfs` / reflink `XFS` / `bcachefs`):** Place both cache and lens directories on the same `Btrfs`, `bcachefs`, or reflink-enabled `XFS` (`mkfs.xfs -m reflink=1`) mount. Standard `ext4`, `tmpfs`, and non-reflink `XFS` mounts are safe and supported via `private_copy`, but will report `clone_unsupported_by_filesystem` rather than `verified`.
+4. **Windows (`ReFS` / Windows 11 `Dev Drive`):** Place both cache and lens directories on the same `ReFS` volume or Windows 11 `Dev Drive` (for example both under `D:\ket\cache` and `D:\ket\lenses`). Standard `NTFS` volumes or split `C:\` / `D:\` paths fall back safely to `private_copy`.
+5. **Confirm before moving large caches:** Run `ket doctor --filesystem --cache-dir <candidate-cache> --projection-dir <candidate-lens> --json` and confirm `volumeRelationship == "same_volume"`, `capabilityStatus == "verified"`, `nativeCopyOnWriteVerified == true`, and `strategies.source.strategy == "native_copy_on_write"` before relocating large caches.
+
 ## Automated Coverage vs. Manual / Dedicated-Runner Checks
 
 Tests record every native backend invocation through `RecordingCloneBackend` and assert exact `MaterializationStrategy` and `backend_id` fields so a fallback pass (`PrivateCopy`) **never** counts as native `CoW` coverage.

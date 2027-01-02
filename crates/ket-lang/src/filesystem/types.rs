@@ -414,13 +414,16 @@ impl CapabilityAssessment {
         }
     }
 
-    /// Return a copy with sensitive tokens and paths redacted via `registry`.
+    /// Return a copy with sensitive tokens, opaque identifiers, and host paths redacted via `registry`.
     pub fn redacted(&self, registry: &RedactionRegistry) -> Self {
         Self {
             status: self.status,
             backend_id: self.backend_id.clone(),
             reason: self.reason,
-            detail: self.detail.as_deref().map(|d| registry.redact_text(d)),
+            detail: self
+                .detail
+                .as_deref()
+                .map(|d| ket_core::redact_diagnostic_string(registry, d)),
         }
     }
 }
@@ -492,9 +495,9 @@ impl FilesystemCapabilityReport {
     }
 }
 
-/// Redact a filesystem path for shared logs and diagnostics using `registry`.
-pub fn redact_path_for_logs(path: &Path, registry: &RedactionRegistry) -> String {
-    registry.redact_text(&path.display().to_string())
+/// Replace the entire path, including whitespace and relative components.
+pub fn redact_path_for_logs(_path: &Path, _registry: &RedactionRegistry) -> String {
+    ket_core::REDACTED_HOST_PATH_MARKER.to_owned()
 }
 
 /// Structured category for every error returned by the filesystem API.
@@ -616,7 +619,7 @@ impl MaterializationError {
         Self {
             kind: self.kind,
             operation: self.operation.clone(),
-            message: registry.redact_text(&self.message),
+            message: ket_core::redact_diagnostic_string(registry, &self.message),
             path: self
                 .path
                 .as_deref()

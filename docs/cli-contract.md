@@ -30,7 +30,7 @@ Three mutually exclusive global output flags work before or after any subcommand
   - `ket watch [--once] [--sync] --jsonl` (`snapshot`, `sync`, `origin_frontier` events)
   - `ket log --jsonl` (`entry` records followed by `summary`)
   - `ket daemon logs --jsonl` (`log` line records)
-  - `ket doctor --jsonl` (`check` records followed by `summary`)
+  - `ket doctor --jsonl` and `ket doctor --filesystem --jsonl` (`check` records followed by `summary`)
   - `ket readiness --jsonl` (alias `ket preflight --jsonl`, per-category `check` records followed by `summary`)
   - `ket lens list --jsonl` (`lens` records followed by `summary`)
   - Invoking `--jsonl` on non-streaming commands fails with `E_INVALID_INVOCATION` (exit code `2`) and points callers to `--json`.

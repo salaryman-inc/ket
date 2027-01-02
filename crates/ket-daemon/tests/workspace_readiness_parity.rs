@@ -16,17 +16,18 @@ use ket_daemon::user_service::{
     SERVICE_CONTROL_FILE, SERVICE_REGISTRY_FILE,
 };
 use ket_daemon::{
-    init_ket_workspace_in, inspect_workspace_readiness_readonly,
-    inspect_workspace_readiness_with_env, open_human_lens, DefaultFilesystemReadinessProvider,
-    FilesystemReadinessInput, HostResourceProbe, KetWorkspaceServer, McpProfile, MemoryTelemetry,
-    ObservedUpstreamFrontier, PrerequisiteStatus, ReadinessEnvironment, ResourceProbeOutcome,
-    ResourceThresholds, WorkspaceErrorCode, WorkspaceReadinessRequest,
-    READINESS_REPORT_SCHEMA_VERSION,
+    init_ket_workspace_in, inspect_filesystem_diagnostics_with_provider,
+    inspect_workspace_readiness_readonly, inspect_workspace_readiness_with_env, open_human_lens,
+    DefaultFilesystemReadinessProvider, FilesystemReadinessInput, HostResourceProbe,
+    KetWorkspaceServer, McpProfile, MemoryTelemetry, ObservedUpstreamFrontier, PrerequisiteStatus,
+    ReadinessEnvironment, ResourceProbeOutcome, ResourceThresholds, WorkspaceErrorCode,
+    WorkspaceReadinessRequest, READINESS_REPORT_SCHEMA_VERSION,
 };
 use ket_lang::{
-    native_clone_backend, CapabilityStatus, FilesystemSpaceInfo, MaterializerPolicy,
-    RecordingCloneBackend, SandboxBackend, SandboxCapabilities, PROBE_FILE_PREFIX,
-    STAGING_FILE_PREFIX,
+    native_clone_backend, CapabilityStatus, CloneBackend, CloneFailure, CloneOutcome,
+    FallbackReason, FilesystemSpaceInfo, MaterializationStrategy, MaterializerPolicy,
+    PathAccessStatus, RecordingCloneBackend, SandboxBackend, SandboxCapabilities,
+    UnsupportedCloneBackend, VolumeRelationship, PROBE_FILE_PREFIX, STAGING_FILE_PREFIX,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -1282,4 +1283,171 @@ fn readiness_rejects_symlinks_and_fifos_without_blocking() {
     if let Some(orig) = orig_state {
         fs::write(&state_path, orig).unwrap();
     }
+}
+
+#[derive(Debug)]
+struct SimulatedIsolatedCowBackend;
+
+impl CloneBackend for SimulatedIsolatedCowBackend {
+    fn id(&self) -> &'static str {
+        "simulated-isolated-cow"
+    }
+
+    fn is_available_on_platform(&self) -> bool {
+        true
+    }
+
+    fn clone_file(&self, src: &Path, dst: &Path) -> Result<CloneOutcome, CloneFailure> {
+        let bytes = fs::copy(src, dst)
+            .map_err(|e| CloneFailure::from_io(&e))?;
+        Ok(CloneOutcome {
+            backend_id: self.id().to_owned(),
+            bytes_cloned: bytes,
+            preserved_permissions: false,
+        })
+    }
+}
+
+#[test]
+fn filesystem_readiness_provider_distinguishes_verified_unsupported_restricted_untested_and_redacts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("tenant-secret-cache");
+    let proj = tmp.path().join("tenant-secret-proj");
+    let missing = tmp.path().join("missing-proj");
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+
+    let verified_provider =
+        DefaultFilesystemReadinessProvider::with_backend(Arc::new(SimulatedIsolatedCowBackend));
+    let verified_section = inspect_filesystem_diagnostics_with_provider(
+        &cache,
+        &cache,
+        &FilesystemReadinessInput {
+            cache_dir: Some(cache.clone()),
+            projection_dir: Some(proj.clone()),
+            probe_explicitly: true,
+            policy: MaterializerPolicy::PreferCopyOnWrite,
+            probe_symlinks: true,
+        },
+        &verified_provider,
+    );
+    assert!(verified_section.probed);
+    assert_eq!(verified_section.status, PrerequisiteStatus::Ready);
+    assert_eq!(verified_section.capability_status, CapabilityStatus::Verified);
+    assert_eq!(
+        verified_section.volume_relationship,
+        VolumeRelationship::SameVolume
+    );
+    let verified_rep = verified_section.report.as_ref().unwrap();
+    assert_eq!(verified_rep.clone_capability.status, CapabilityStatus::Verified);
+    assert_eq!(
+        verified_rep.clone_capability.backend_id.as_deref(),
+        Some("simulated-isolated-cow")
+    );
+    assert_eq!(
+        verified_rep.strategies.source.strategy,
+        MaterializationStrategy::NativeCopyOnWrite
+    );
+    assert_eq!(
+        verified_rep.strategies.dependency.strategy,
+        MaterializationStrategy::NativeCopyOnWrite
+    );
+    assert_eq!(
+        verified_rep.strategies.build_output.strategy,
+        MaterializationStrategy::NativeCopyOnWrite
+    );
+    assert!(verified_rep.fallback_reasons.is_empty());
+    let serialized_verified = serde_json::to_string(&verified_section).unwrap();
+    assert!(!serialized_verified.contains("tenant-secret-cache"));
+    assert!(!serialized_verified.contains("tenant-secret-proj"));
+
+    let restricted_section = inspect_filesystem_diagnostics_with_provider(
+        &cache,
+        &cache,
+        &FilesystemReadinessInput {
+            cache_dir: Some(cache.clone()),
+            projection_dir: Some(proj.clone()),
+            probe_explicitly: true,
+            policy: MaterializerPolicy::ForceCopy,
+            probe_symlinks: true,
+        },
+        &verified_provider,
+    );
+    assert!(restricted_section.probed);
+    assert_eq!(restricted_section.status, PrerequisiteStatus::Degraded);
+    assert_eq!(
+        restricted_section.capability_status,
+        CapabilityStatus::Restricted
+    );
+    let restricted_rep = restricted_section.report.as_ref().unwrap();
+    assert_eq!(
+        restricted_rep.clone_capability.reason,
+        Some(FallbackReason::ForcedCopyPolicy)
+    );
+    assert_eq!(
+        restricted_rep.strategies.source.strategy,
+        MaterializationStrategy::PrivateCopy
+    );
+
+    let unsupported_provider =
+        DefaultFilesystemReadinessProvider::with_backend(Arc::new(UnsupportedCloneBackend));
+    let unsupported_section = inspect_filesystem_diagnostics_with_provider(
+        &cache,
+        &cache,
+        &FilesystemReadinessInput {
+            cache_dir: Some(cache.clone()),
+            projection_dir: Some(proj.clone()),
+            probe_explicitly: true,
+            policy: MaterializerPolicy::PreferCopyOnWrite,
+            probe_symlinks: true,
+        },
+        &unsupported_provider,
+    );
+    assert!(unsupported_section.probed);
+    assert_eq!(unsupported_section.status, PrerequisiteStatus::Unsupported);
+    assert_eq!(
+        unsupported_section.capability_status,
+        CapabilityStatus::Unsupported
+    );
+    let unsupported_rep = unsupported_section.report.as_ref().unwrap();
+    assert_eq!(
+        unsupported_rep.clone_capability.reason,
+        Some(FallbackReason::NoNativeCloneBackend)
+    );
+    assert_eq!(
+        unsupported_rep.strategies.source.strategy,
+        MaterializationStrategy::PrivateCopy
+    );
+    assert_eq!(
+        unsupported_rep.strategies.build_output.strategy,
+        MaterializationStrategy::PrivateCopy
+    );
+    assert_eq!(
+        unsupported_rep.strategies.dependency.strategy,
+        MaterializationStrategy::PrivateCopy
+    );
+
+    let untested_section = inspect_filesystem_diagnostics_with_provider(
+        &cache,
+        &cache,
+        &FilesystemReadinessInput {
+            cache_dir: Some(cache.clone()),
+            projection_dir: Some(missing),
+            probe_explicitly: true,
+            policy: MaterializerPolicy::PreferCopyOnWrite,
+            probe_symlinks: true,
+        },
+        &verified_provider,
+    );
+    assert_eq!(untested_section.status, PrerequisiteStatus::Missing);
+    assert_eq!(
+        untested_section.capability_status,
+        CapabilityStatus::Untested
+    );
+    assert_eq!(
+        untested_section.report.as_ref().unwrap().destination_access,
+        PathAccessStatus::Missing
+    );
+    assert_eq!(count_transient_files(&cache), 0);
+    assert_eq!(count_transient_files(&proj), 0);
 }
