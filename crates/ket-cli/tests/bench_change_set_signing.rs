@@ -255,6 +255,20 @@ fn change_set_signing_ci_fixture_verifies_accounting_workflows_modes_and_invaria
                 "Pure MCP atomic batch should carry multiple ops in one patch"
             );
         }
+        if wf["workflow_slug"] == "mixed-agent-handoff" {
+            assert_eq!(
+                wf["landings"], 4,
+                "Two resident handoff rounds should record 2 MCP + 2 lens landings"
+            );
+            assert_eq!(
+                wf["total_patches"], 8,
+                "Two resident handoff rounds should emit 2 MCP + 6 lens patches"
+            );
+            assert_eq!(wf["patches_per_landing"]["min"], 1.0);
+            assert_eq!(wf["patches_per_landing"]["max"], 3.0);
+            assert_eq!(wf["patches_per_landing"]["mean"], 2.0);
+            assert_eq!(wf["operations_per_patch"]["mean"], 1.25);
+        }
         if wf["workflow_slug"] == "review-correction" {
             assert_eq!(
                 wf["total_cs_signatures"].as_u64().unwrap(),

@@ -11,7 +11,7 @@ This harness compares identical retained histories under Ket's current per-patch
   - `pure-mcp-batched`: `ket_edit` with atomic `changes` batch (already emits 1 patch per landing)
   - `pure-mcp-fine-grained`: sequential single-symbol `ket_edit` calls per logical change
   - `filesystem-lens`: human lens landings emitting 1 patch per modified module
-  - `mixed-agent-handoff`: MCP agent + filesystem lens handoff enforcing single-author change sets
+  - `mixed-agent-handoff`: resident `KetWorkspaceServer` MCP agent + `sync_human_lens` + filesystem lens handoff enforcing single-author change sets (reopen workaround from `#508` removed in `#510` after `#507`)
   - `review-correction`: multi-module landing + singleton follow-up correction + independent `ML-DSA-87` reviewer approval
 - **Execution modes & `#402` reuse isolation:** equivalent verified landings in `standalone`, `foreground_mcp`, and `service` modes, measuring `#402` verification evidence reuse (`fresh` vs `check -> land`) independently of `ML-DSA-87` signing savings.
 - **Correctness gates:** bit-for-bit identical projected source and Merkle roots, full historical verification, selective revert of a single member patch and multi-actor causal excision while preserving original signed change-set envelopes post-compaction, and fail-closed tamper rejection.

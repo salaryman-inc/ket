@@ -1211,7 +1211,7 @@ fn run_mixed_agent_handoff(
     seed_rust_repo(&root, 5)?;
     init_ket_workspace_in(&root, "lens-human", Some(&home))?;
     let mut ws =
-        KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home.clone()))?;
+        KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home))?;
     open_human_lens(&ws.registry, &ws.repo.graph, &root, "F0")?;
     let genesis = ws.genesis_graph.clone();
     let mcp_kp = ActorKeyPair::generate("mcp-partner")?;
@@ -1259,14 +1259,19 @@ fn run_mixed_agent_handoff(
             return Err(format!("handoff round {r} {res}"));
         }
 
-        drop(ws);
-        ws = KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home.clone()))?;
         ket_workspace::sync_human_lens(
             &ws.registry,
             &ws.repo.graph,
             &root,
             &ws.repo.frontier_id(),
         )?;
+        let synced_mod0 = fs::read_to_string(root.join("mod0.rs")).map_err(|e| e.to_string())?;
+        let expected_mod0 = format!("v + {}", (r + 1) * 400);
+        if !synced_mod0.contains(&expected_mod0) {
+            return Err(format!(
+                "handoff round {r} resident sync_human_lens did not project MCP edit into mod0.rs"
+            ));
+        }
         for m in 2..5 {
             let content = format!(
                 "pub fn m{m}_a(v: i32) -> i32 {{ v + {} }}\npub fn m{m}_b(v: i32) -> i32 {{ v + {} }}\n",
@@ -1313,7 +1318,7 @@ fn run_mixed_agent_handoff(
     keypairs.insert("lens-human".into(), lens_kp);
     evaluate_workflow_groups(
         "mixed-agent-handoff",
-        "Mixed-agent handoff (MCP agent + filesystem lens, single-author envelopes)",
+        "Mixed-agent handoff (resident MCP agent + filesystem lens, single-author envelopes)",
         "mixed_handoff",
         &genesis,
         &keypairs,
@@ -1514,4 +1519,33 @@ pub(super) fn analyze_opt_in_dogfood_store(
         modeled_post_compact_change_set_bytes: modeled_cs_bytes,
         modeled_savings_percent: modeled_savings_pct,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_agent_handoff_runs_multi_round_sync_and_landing_on_resident_server() {
+        let assumptions = EncodingAssumptions::spec_v1_aligned();
+        let report = run_mixed_agent_handoff(3, &assumptions)
+            .expect("resident mixed-agent-handoff must succeed across multiple rounds without workspace reopen");
+        assert_eq!(report.workflow_slug, "mixed-agent-handoff");
+        assert_eq!(report.path_category, "mixed_handoff");
+        assert_eq!(report.landings, 6);
+        assert_eq!(report.total_patches, 12);
+        assert_eq!(report.total_change_sets, 6);
+        assert_eq!(report.total_cs_signatures, 6);
+        assert_eq!(report.verification_failures, 0);
+        assert!(report.identical_output_ok);
+        assert!(report.full_historical_verification_ok);
+        assert!(report.fsck_ok);
+        assert!(report.cross_author_batching_prevented);
+        assert!((report.patches_per_landing.min - 1.0).abs() < f64::EPSILON);
+        assert!((report.patches_per_landing.max - 3.0).abs() < f64::EPSILON);
+        assert!((report.patches_per_landing.mean - 2.0).abs() < f64::EPSILON);
+        assert!((report.operations_per_patch.min - 1.0).abs() < f64::EPSILON);
+        assert!((report.operations_per_patch.max - 2.0).abs() < f64::EPSILON);
+        assert!((report.operations_per_patch.mean - 1.25).abs() < f64::EPSILON);
+    }
 }
