@@ -1041,9 +1041,10 @@ pub(super) fn plan_file_with_store(
     )?;
     let previous = manifest.effective_base_declarations(rel);
     let local = merge::hashes(registry, lang, source);
-    let personal_or_formatted_view =
-        manifest.projection_mode == super::LensProjectionMode::Personal
-            || manifest.projection_hashes.contains_key(rel);
+    let personal_or_formatted_view = matches!(
+        manifest.projection_mode,
+        super::LensProjectionMode::Personal | super::LensProjectionMode::Canonical
+    ) || manifest.projection_hashes.contains_key(rel);
     let mut seen = BTreeSet::new();
     let mut ops = vec![];
     for mut op in bound.ops {
@@ -5854,7 +5855,16 @@ fn land_human_lens_with_transport_inner(
                             structural_conflicts: sc,
                             ..
                         } => {
-                            unresolved_status.get_or_insert(LensLandStatus::StructuralConflict);
+                            if !matches!(
+                                unresolved_status,
+                                Some(
+                                    LensLandStatus::StructuralConflict
+                                        | LensLandStatus::CausalConflict
+                                        | LensLandStatus::Superposition
+                                )
+                            ) {
+                                unresolved_status = Some(LensLandStatus::StructuralConflict);
+                            }
                             structural_conflicts.extend(sc.iter().cloned());
                         }
                         LensPatchOutcome::VerificationFailed {
@@ -6536,6 +6546,67 @@ impl DetachedManifestLensCheckJob {
                     .map(|op| op.target_node_id().to_string())
                     .collect();
                 let applied = apply_patch_set(&planning_graph, std::slice::from_ref(&local_patch));
+                if !applied.structural_conflicts.is_empty() {
+                    let structural_conflicts: Vec<StructuralConflictDetail> = applied
+                        .structural_conflicts
+                        .iter()
+                        .map(|c| StructuralConflictDetail::from_conflict(c, &planning_graph))
+                        .collect();
+                    let mut base_repo = full_repo_for_local_fallback.unwrap_or(dry_repo);
+                    base_repo.graph = planning_graph;
+                    let candidate = build_detached_candidate_fingerprint(
+                        &workspace_id,
+                        manifest.base_frontier,
+                        live_frontier.clone(),
+                        target_track.clone(),
+                        dry_actor.to_owned(),
+                        &base_repo.graph,
+                        std::slice::from_ref(&local_patch),
+                        fresh,
+                    )
+                    .ok();
+                    let mut report = LensCheckReport {
+                        drift,
+                        ok: false,
+                        status: None,
+                        dry_run: true,
+                        checked_against_frontier: false,
+                        frontier: live_frontier,
+                        working_base,
+                        clean: processed.is_empty(),
+                        files: processed,
+                        verification: empty_verification_result(),
+                        prospective_superpositions: Vec::new(),
+                        active_superpositions: Vec::new(),
+                        prospective_causal_conflicts: Vec::new(),
+                        active_causal_conflicts: Vec::new(),
+                        structural_conflicts,
+                        policy_denial: None,
+                        auth_decision: None,
+                        candidate,
+                        fresh,
+                        explanation: None,
+                        diagnostics: None,
+                    };
+                    if let Some(start) = diag_start {
+                        super::super::explain::attach_lens_check_diagnostics(
+                            &mut report,
+                            diagnostic_options,
+                            "standalone",
+                            start.elapsed().as_secs_f64() * 1000.0,
+                            &base_repo,
+                            &base_repo.graph,
+                            &base_repo.graph,
+                            std::slice::from_ref(&local_patch),
+                            &[],
+                            actor_policy.as_ref(),
+                            effective_actor.as_deref(),
+                            Some(&target_track),
+                            &local_verifier.redaction,
+                        );
+                    }
+                    return Ok(report);
+                }
                 local_graph = applied.graph;
                 attach_preview_store_if_needed(
                     &mut local_graph,
@@ -7090,6 +7161,7 @@ fn prepare_dry_check_human_lens_locked(
                 (!audit.ok).then(|| audit.errors.join(", "))
             };
             let verifier = server.detached_verifier_for_lens_check(
+                Some(work_dir),
                 options.actor_id.as_deref(),
                 options.cert.as_ref(),
                 options.fresh,
@@ -7236,6 +7308,7 @@ fn prepare_dry_check_human_lens_locked(
                     None
                 };
             let verifier = server.detached_verifier_for_lens_check(
+                Some(work_dir),
                 effective_actor.as_deref(),
                 effective_cert.as_ref(),
                 options.fresh,

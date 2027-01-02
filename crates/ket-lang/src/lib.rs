@@ -2,6 +2,7 @@ mod assets;
 pub mod blood;
 pub use blood::BloodLanguageAdapter;
 pub mod cache;
+pub mod canonical_cache;
 pub mod chunk_pack;
 pub mod chunk_store;
 pub mod contracts;
@@ -144,13 +145,18 @@ pub use cache::{
     CachedVerificationPayload, DeterminismTier, NonDeterminismPolicy, VerificationCache,
     VerificationCacheConfig, VerificationCacheKey, VerificationCacheStats,
 };
+pub use canonical_cache::{
+    CanonicalProjectionCache, CanonicalProjectionCacheEntry, CanonicalProjectionCacheKey,
+    CanonicalProjectionCacheStats, CANONICAL_PROJECTION_CACHE_SCHEMA_VERSION,
+};
 pub use contracts::{
     extract_http_client_calls, extract_http_route_handlers, link_graphql_contracts,
     link_openapi_contracts, link_sql_prisma_contracts, normalize_route_path,
 };
 pub use migration_witness::compile_data_witness_for_node;
 pub use plugin::{
-    ExternalPluginAdapter, ExternalPluginCapabilities, PLUGIN_PROTOCOL_VERSION,
+    CanonicalFormatOutput, ExternalPluginAdapter, ExternalPluginCapabilities,
+    PLUGIN_PROTOCOL_VERSION,
 };
 pub use probes::{
     build_pinned_regression_witness, execute_behavioral_probe, format_counterexample_summary,

@@ -629,6 +629,7 @@ mod tests {
             external_plugins: vec![],
             git_export: ket_core::GitExportPolicy::default(),
             formatters: None,
+            canonical_projection: None,
             format_activation: None,
             trust_anchor_mac: None,
         };

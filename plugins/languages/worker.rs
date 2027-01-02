@@ -74,6 +74,15 @@ trait Adapter: Sync {
     ) -> Result<Option<String>, String> {
         Ok(None)
     }
+    fn supports_canonical_format(&self) -> bool {
+        false
+    }
+    fn format_files(&self, _params: &Value) -> Result<Value, String> {
+        Err(format!(
+            "Language plugin '{}' does not support canonical formatting",
+            self.id()
+        ))
+    }
 }
 
 fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, String> {
@@ -818,8 +827,15 @@ fn dispatch_value(
             "packageContext": true,
             "boundedParse": true,
             "sourceModel": "ket.source/v1",
-            "structuralMerge": "ket.merge/v1"
+            "structuralMerge": "ket.merge/v1",
+            "pluginVersion": env!("CARGO_PKG_VERSION"),
+            "canonicalFormat": if adapter.supports_canonical_format() {
+                Some(ket_core::CANONICAL_FORMAT_PROTOCOL)
+            } else {
+                None
+            }
         }))),
+        "plugin/format_files" => adapter.format_files(p).map(DispatchResult::Value),
         "plugin/analyze" => analyze(p).map(DispatchResult::Value),
         "plugin/discover_tests" if p["kind"] == "cases" => analyze(p).map(DispatchResult::Value),
         "plugin/merge" if p["protocol"] == "ket.merge/v1" => {

@@ -44,7 +44,7 @@ use ket_lang::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -319,6 +319,10 @@ pub struct DependencyEcosystemReadiness {
     pub status: PrerequisiteStatus,
     pub manifest_drifted: bool,
     pub cached_provisioned: bool,
+    #[serde(default)]
+    pub certified: bool,
+    #[serde(default)]
+    pub host_unverified: bool,
     pub installer_configured: bool,
     pub auto_update_on_check: bool,
     pub source_only_supported: bool,
@@ -326,6 +330,12 @@ pub struct DependencyEcosystemReadiness {
     pub frontier_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2081,7 +2091,11 @@ impl ManifestScanResult {
     }
 }
 
-fn bounded_fs_manifest_fingerprints(root: &Path) -> ManifestScanResult {
+fn bounded_fs_manifest_fingerprints(
+    root: &Path,
+    deps_cfg: Option<&DependencyConfig>,
+    offline: bool,
+) -> ManifestScanResult {
     const MANIFEST_FILES: [&str; 12] = [
         "package.json",
         "package-lock.json",
@@ -2115,7 +2129,7 @@ fn bounded_fs_manifest_fingerprints(root: &Path) -> ManifestScanResult {
         }
     }
 
-    let mut grouped: BTreeMap<&'static str, Vec<(String, Vec<u8>)>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
     let mut remaining_budget = MAX_CUMULATIVE_MANIFEST_BYTES;
     let mut files_read = 0usize;
 
@@ -2138,7 +2152,7 @@ fn bounded_fs_manifest_fingerprints(root: &Path) -> ManifestScanResult {
                     );
                     break;
                 }
-                grouped.entry(eco).or_default().push((rel, bytes));
+                grouped.entry(eco.to_owned()).or_default().push((rel, bytes));
             }
             Err(BoundedReadError::NotFound) => {}
             Err(BoundedReadError::UnsafeFile(msg)) => {
@@ -2186,24 +2200,21 @@ fn bounded_fs_manifest_fingerprints(root: &Path) -> ManifestScanResult {
         }
     }
 
-    for (eco, mut files) in grouped {
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut h = Sha384::new();
-        for (path, bytes) in files {
-            h.update((path.len() as u64).to_be_bytes());
-            h.update(path.as_bytes());
-            h.update([0]);
-            h.update((bytes.len() as u64).to_be_bytes());
-            h.update(&bytes);
-        }
-        result
-            .fingerprints
-            .insert(eco.to_owned(), hex::encode(h.finalize()));
-    }
+    let empty_layout = BTreeMap::new();
+    result.fingerprints = deps::compute_environment_fingerprints_from_files(
+        &grouped,
+        &empty_layout,
+        deps_cfg,
+        offline,
+    );
     result
 }
 
-fn bounded_graph_manifest_fingerprints(graph: &SemanticGraph) -> ManifestScanResult {
+fn bounded_graph_manifest_fingerprints(
+    graph: &SemanticGraph,
+    deps_cfg: Option<&DependencyConfig>,
+    offline: bool,
+) -> ManifestScanResult {
     let mut result = ManifestScanResult::default();
     let mut files = BTreeMap::new();
     let mut scanned = 0usize;
@@ -2261,24 +2272,10 @@ fn bounded_graph_manifest_fingerprints(graph: &SemanticGraph) -> ManifestScanRes
             }
         }
     }
-    let mut hashes = BTreeMap::new();
-    for ((key, path), node) in files {
-        let h = hashes.entry(key).or_insert_with(Sha384::new);
-        h.update((path.len() as u64).to_be_bytes());
-        h.update(path);
-        if let Some(blob) = &node.blob_ref {
-            h.update([1]);
-            h.update(&blob.sha512);
-        } else {
-            h.update([0]);
-            h.update((node.body.len() as u64).to_be_bytes());
-            h.update(&node.body);
-        }
+    if result.safety_issue.is_none() && !files.is_empty() {
+        result.fingerprints =
+            deps::readiness_graph_environment_fingerprints(graph, deps_cfg, offline);
     }
-    result.fingerprints = hashes
-        .into_iter()
-        .map(|(k, h)| (k.to_owned(), hex::encode(h.finalize())))
-        .collect();
     result
 }
 
@@ -2811,6 +2808,8 @@ fn evaluate_toolchains_section(
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_dependencies_section(
+    source_root: &Path,
+    lens_dir: Option<&Path>,
     ket_dir: &Path,
     wanted_frontier: &BTreeMap<String, String>,
     host_fingerprints: &BTreeMap<String, String>,
@@ -2902,6 +2901,8 @@ fn evaluate_dependencies_section(
     }
 
     evaluate_dependencies_ecosystems(
+        source_root,
+        lens_dir,
         ket_dir,
         &all_ecos,
         wanted_frontier,
@@ -2917,6 +2918,8 @@ fn evaluate_dependencies_section(
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_dependencies_ecosystems(
+    source_root: &Path,
+    lens_dir: Option<&Path>,
     ket_dir: &Path,
     all_ecos: &BTreeSet<String>,
     wanted_frontier: &BTreeMap<String, String>,
@@ -2929,6 +2932,9 @@ fn evaluate_dependencies_ecosystems(
     offline: bool,
 ) -> DependenciesReadinessSection {
     let auto_update = deps_cfg.is_some_and(DependencyConfig::auto_update_on_check);
+    let (lens_id, _) = deps::canonical_lens_identity(source_root, lens_dir);
+    let lens_state = persisted.lenses.get(&lens_id);
+    let lens_failures = persisted.failures.get(&lens_id);
     let mut entries = Vec::new();
     let mut provisioned_count = 0usize;
     let mut missing_or_stale_count = 0usize;
@@ -2944,11 +2950,29 @@ fn evaluate_dependencies_ecosystems(
         let host_matches = effective_fp.is_some_and(|fp| host_fingerprints.get(eco) == Some(fp));
         let cached = effective_fp
             .is_some_and(|fp| is_dep_hash_installed(ket_dir, persisted, fp));
+        let lens_binding = lens_state.and_then(|l| l.ecosystems.get(eco));
+        let last_error = lens_failures
+            .and_then(|m| m.get(eco))
+            .map(|f| f.message.clone());
+        let active_fingerprint = if cached {
+            effective_fp.cloned()
+        } else {
+            lens_binding
+                .and_then(|b| b.active_fingerprint.clone())
+                .or_else(|| host_matches.then(|| effective_fp.cloned()).flatten())
+        };
+        let certified = cached;
+        let host_unverified = host_matches && !cached;
         let previously_synced = persisted.last_synced.get(eco);
         let manifest_drifted = match (frontier_fp.as_ref(), working_fp.as_ref()) {
             (Some(f), Some(w)) if f != w => true,
             _ => effective_fp.is_some_and(|fp| {
-                previously_synced.is_some_and(|prev| prev != fp) && !cached && !host_matches
+                (previously_synced.is_some_and(|prev| prev != fp)
+                    || lens_binding
+                        .and_then(|b| b.active_fingerprint.as_ref())
+                        .is_some_and(|act| act != fp))
+                    && !cached
+                    && !host_matches
             }),
         };
         let installer_configured = deps_cfg
@@ -2958,9 +2982,9 @@ fn evaluate_dependencies_ecosystems(
         let (eco_status, detail, remediation) = if host_matches || cached {
             provisioned_count += 1;
             let note = if cached {
-                "Cached dependency environment matches manifest fingerprint."
+                "Verified immutable dependency environment matches manifest fingerprint."
             } else {
-                "Host workspace dependencies match manifest fingerprint."
+                "Unverified host workspace compatibility baseline matches genesis manifest fingerprint (not certified)."
             };
             (PrerequisiteStatus::Ready, note.to_owned(), None)
         } else {
@@ -2992,7 +3016,9 @@ fn evaluate_dependencies_ecosystems(
                 )
             } else if manifest_drifted {
                 missing_or_stale_count += 1;
-                let msg = if offline {
+                let msg = if let Some(ref err) = last_error {
+                    format!("Manifest for '{eco}' drifted and last provisioning failed: {err}")
+                } else if offline {
                     format!(
                         "Manifest for '{eco}' drifted from last synced environment and cannot download while offline."
                     )
@@ -3008,7 +3034,9 @@ fn evaluate_dependencies_ecosystems(
                 )
             } else {
                 missing_or_stale_count += 1;
-                let msg = if offline {
+                let msg = if let Some(ref err) = last_error {
+                    format!("Dependency environment for '{eco}' provisioning failed: {err}")
+                } else if offline {
                     format!(
                         "Cached dependency environment for '{eco}' is missing and offline mode prevents downloads."
                     )
@@ -3027,17 +3055,23 @@ fn evaluate_dependencies_ecosystems(
             }
         };
 
+        let desired_fingerprint = effective_fp.cloned();
         section_status = section_status.combine(eco_status);
         entries.push(DependencyEcosystemReadiness {
             ecosystem: eco.clone(),
             status: eco_status,
             manifest_drifted,
             cached_provisioned: cached || host_matches,
+            certified,
+            host_unverified,
             installer_configured,
             auto_update_on_check: auto_update,
             source_only_supported: true,
             frontier_fingerprint: frontier_fp,
             working_fingerprint: working_fp,
+            active_fingerprint,
+            desired_fingerprint,
+            last_error,
             detail: Some(detail),
             remediation,
         });
@@ -5146,9 +5180,10 @@ pub fn inspect_workspace_readiness_with_env(
     let detected_languages = detect_workspace_languages_bounded_fs(root);
     let toolchains = evaluate_toolchains_section(root, &detected_languages, env);
 
+    let deps_cfg = parsed_cfg.as_ref().and_then(|c| c.deps.as_ref());
     let working_scan = req.lens_dir.as_deref().map_or_else(
-        || bounded_fs_manifest_fingerprints(root),
-        bounded_fs_manifest_fingerprints,
+        || bounded_fs_manifest_fingerprints(root, deps_cfg, offline),
+        |dir| bounded_fs_manifest_fingerprints(dir, deps_cfg, offline),
     );
     let scoped_rights = evaluate_scoped_rights_from_config(
         root,
@@ -5167,12 +5202,14 @@ pub fn inspect_workspace_readiness_with_env(
     };
     let empty_host_fps = BTreeMap::new();
     let dependencies = evaluate_dependencies_section(
+        root,
+        req.lens_dir.as_deref(),
         &ket_dir,
         &working_scan.fingerprints,
         &empty_host_fps,
         Some(&working_scan.fingerprints),
         working_scan.safety_issue.as_ref(),
-        parsed_cfg.as_ref().and_then(|c| c.deps.as_ref()),
+        deps_cfg,
         env.project_runners_trusted(),
         caller_allows_network,
         offline,
@@ -5546,15 +5583,27 @@ impl KetWorkspaceServer {
             None
         };
 
-        let graph_scan = bounded_graph_manifest_fingerprints(&self.repo.graph);
+        let graph_scan = bounded_graph_manifest_fingerprints(
+            &self.repo.graph,
+            self.deps.config.as_ref(),
+            offline,
+        );
         let working_scan = req.lens_dir.as_deref().map_or_else(
-            || bounded_fs_manifest_fingerprints(&self.source_dir),
-            bounded_fs_manifest_fingerprints,
+            || {
+                bounded_fs_manifest_fingerprints(
+                    &self.source_dir,
+                    self.deps.config.as_ref(),
+                    offline,
+                )
+            },
+            |dir| bounded_fs_manifest_fingerprints(dir, self.deps.config.as_ref(), offline),
         );
         let manifest_safety_issue =
             merge_manifest_issue(graph_scan.safety_issue, working_scan.safety_issue);
         let empty_host_fps = BTreeMap::new();
         let dependencies = evaluate_dependencies_section(
+            &self.source_dir,
+            req.lens_dir.as_deref(),
             &ket_dir,
             &graph_scan.fingerprints,
             &empty_host_fps,

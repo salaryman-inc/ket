@@ -356,6 +356,8 @@ def render(bundle):
         header_extra = []
         if rev:
             header_extra.append(f"rev `{rev[:12]}`")
+        elif meta.get("tree_sha256"):
+            header_extra.append(f"pinned `{meta['tree_sha256'][:12]}`")
         if nodes is not None:
             header_extra.append(f"{nodes:,} nodes")
         if meta.get("files") is not None:

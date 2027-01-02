@@ -242,6 +242,9 @@ pub(crate) fn compute_config_trust_anchor_mac(
     if cfg.git_export != ket_core::GitExportPolicy::default() {
         canonical["gitExport"] = serde_json::json!(&cfg.git_export);
     }
+    if cfg.canonical_projection.is_some() {
+        canonical["canonicalProjection"] = serde_json::json!(&cfg.canonical_projection);
+    }
     if cfg.tracks.is_some() {
         canonical["tracks"] = serde_json::json!(&cfg.tracks);
     }

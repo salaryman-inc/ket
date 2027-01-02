@@ -867,6 +867,18 @@ fn credential_expiry_blocks_dialing_locally_and_recovers_after_refresh() {
     write_private_file(&cert_path, &serde_json::to_string(&expired_cert).unwrap());
     write_private_file(&key_path, &serde_json::to_string(&subject).unwrap());
 
+    let disabled = client
+        .background_sync_disable(
+            &store,
+            &signer,
+            &BackgroundSyncDisableRequest {
+                remote: "origin".to_owned(),
+                clear_cursor: false,
+            },
+            clock.as_ref(),
+        )
+        .unwrap();
+    assert_eq!(disabled.state, BackgroundSyncState::Disabled);
     let calls_before_cert = remote.total_calls();
     client
         .background_sync_enroll(

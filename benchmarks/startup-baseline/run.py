@@ -5,7 +5,7 @@ Benchmarks CLI startup, workspace opens, phase breakdowns, simultaneous
 process-tree peak memory, and surviving daemon/worker lifetimes for:
   Commands: status, check, land, sync, lens_spawn, watch_once
   States:   absent, cold, warm, dormant
-  Fixtures: small (built-in), rs0..rs2, ts0..ts2, rust, kibana
+  Fixtures: small (built-in), rust_verify, ts_verify (built-in pinned), rs0..rs2, ts0..ts2, rust, kibana
 
 All runs operate exclusively on disposable temporary copies with an isolated
 KET_HOME and stop every managed daemon they spawn before exiting.
@@ -208,6 +208,12 @@ def stop_daemon(ket_bin: Path, ws_dir: Path, env: dict):
                 pass
 
 
+PINNED_VERIFY_FIXTURES = {
+    "rust_verify": "fb50b4b8e9cb972a8f2e7c43460c4303210097f30ffd22234c38c7cc66823558",
+    "ts_verify": "5cb9fef61e407c98ea1ec0c5a60074b80ef5ae0ec5cf08cbcd1ff91f0fda1b22",
+}
+
+
 def build_small_fixture(dest: Path):
     """Create a deterministic, self-contained small Rust repository."""
     src = dest / "src"
@@ -228,7 +234,183 @@ def build_small_fixture(dest: Path):
         "}\n"
     )
     (dest / "README.md").write_text("# Small Startup Baseline Fixture\n")
-    return {"files": 8, "target_rel": "src/target.rs", "edit_kind": "rust"}
+    return {
+        "files": 8,
+        "target_rel": "src/target.rs",
+        "edit_kind": "rust",
+        "edit_mode": "replace_target",
+        "self_consistent": True,
+    }
+
+
+def build_rust_verify_fixture(dest: Path):
+    """Create a deterministic, pinned, self-consistent Cargo Rust fixture for verify.run."""
+    src = dest / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    (dest / "Cargo.toml").write_text(
+        "[package]\n"
+        "name = \"ket_startup_rust_verify\"\n"
+        "version = \"0.1.0\"\n"
+        "edition = \"2021\"\n"
+        "\n"
+        "[lib]\n"
+        "path = \"src/lib.rs\"\n"
+    )
+    (dest / ".env").write_text("KET_BENCH_MODE=verify\n")
+    mod_count = 28
+    lib_lines = []
+    for i in range(mod_count):
+        lib_lines.append(f"pub mod mod_{i:02d};")
+        if i == 0:
+            body = (
+                "#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n"
+                "pub struct MetricSample00 {\n"
+                "    pub base: i64,\n"
+                "    pub weight: i64,\n"
+                "}\n\n"
+                "pub fn compute_00(x: i64) -> i64 {\n"
+                "    let sample = MetricSample00 { base: x + 1, weight: 2 };\n"
+                "    sample.base * sample.weight\n"
+                "}\n"
+            )
+        else:
+            prev = f"mod_{i - 1:02d}"
+            body = (
+                f"use crate::{prev}::compute_{i - 1:02d};\n\n"
+                f"#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n"
+                f"pub struct MetricSample{i:02d} {{\n"
+                f"    pub input: i64,\n"
+                f"    pub delta: i64,\n"
+                f"}}\n\n"
+                f"pub fn compute_{i:02d}(x: i64) -> i64 {{\n"
+                f"    let sample = MetricSample{i:02d} {{ input: compute_{i - 1:02d}(x), delta: {i + 1} }};\n"
+                f"    sample.input + sample.delta\n"
+                f"}}\n"
+            )
+        (src / f"mod_{i:02d}.rs").write_text(body)
+    lib_lines.append("pub mod target;")
+    lib_lines.append("")
+    lib_lines.append("pub fn summary_value(x: i64) -> i64 {")
+    lib_lines.append(f"    mod_{mod_count - 1:02d}::compute_{mod_count - 1:02d}(x) + target::entry_value(x)")
+    lib_lines.append("}")
+    lib_lines.append("")
+    (src / "lib.rs").write_text("\n".join(lib_lines))
+    (src / "target.rs").write_text(
+        "use crate::mod_00::compute_00;\n\n"
+        "pub fn bench_mode() -> String {\n"
+        "    std::env::var(\"KET_BENCH_MODE\").unwrap_or_else(|_| \"verify\".to_string())\n"
+        "}\n\n"
+        "pub fn entry_value(x: i64) -> i64 {\n"
+        "    compute_00(x) + 1\n"
+        "}\n"
+    )
+    digest, source_bytes = corpus.fingerprint(dest)
+    expected = PINNED_VERIFY_FIXTURES["rust_verify"]
+    if expected is not None and digest != expected:
+        raise ValueError(
+            f"rust_verify fixture digest {digest} does not match pinned {expected}"
+        )
+    return {
+        "files": mod_count + 4,
+        "tree_sha256": digest,
+        "source_bytes": source_bytes,
+        "target_rel": "src/target.rs",
+        "edit_kind": "rust",
+        "edit_mode": "append_rust",
+        "self_consistent": True,
+        "pinned": True,
+    }
+
+
+def build_ts_verify_fixture(dest: Path):
+    """Create a deterministic, pinned, self-consistent TypeScript fixture for verify.run."""
+    src = dest / "src"
+    src.mkdir(parents=True, exist_ok=True)
+    (dest / "tsconfig.json").write_text(
+        json.dumps(
+            {
+                "compilerOptions": {
+                    "target": "ES2023",
+                    "module": "NodeNext",
+                    "moduleResolution": "NodeNext",
+                    "strict": True,
+                    "noEmit": True,
+                    "allowImportingTsExtensions": True,
+                    "skipLibCheck": True,
+                    "types": [],
+                },
+                "include": ["src/**/*.ts"],
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    (dest / ".env").write_text("KET_BENCH_MODE=verify\n")
+    (src / "env.d.ts").write_text(
+        "declare const process: {\n"
+        "  readonly env: Record<string, string | undefined>;\n"
+        "};\n"
+    )
+    mod_count = 27
+    for i in range(mod_count):
+        if i == 0:
+            body = (
+                "export interface MetricSample00 {\n"
+                "  readonly base: number;\n"
+                "  readonly weight: number;\n"
+                "}\n\n"
+                "export function compute00(x: number): number {\n"
+                "  const sample: MetricSample00 = { base: x + 1, weight: 2 };\n"
+                "  return sample.base * sample.weight;\n"
+                "}\n"
+            )
+        else:
+            prev = f"mod_{i - 1:02d}"
+            body = (
+                f"import {{ compute{i - 1:02d} }} from './{prev}.ts';\n\n"
+                f"export interface MetricSample{i:02d} {{\n"
+                f"  readonly input: number;\n"
+                f"  readonly delta: number;\n"
+                f"}}\n\n"
+                f"export function compute{i:02d}(x: number): number {{\n"
+                f"  const sample: MetricSample{i:02d} = {{ input: compute{i - 1:02d}(x), delta: {i + 1} }};\n"
+                f"  return sample.input + sample.delta;\n"
+                f"}}\n"
+            )
+        (src / f"mod_{i:02d}.ts").write_text(body)
+    (src / "target.ts").write_text(
+        "import { compute00 } from './mod_00.ts';\n\n"
+        "export function benchMode(): string {\n"
+        "  return process.env.KET_BENCH_MODE ?? 'verify';\n"
+        "}\n\n"
+        "export function entryValue(x: number): number {\n"
+        "  return compute00(x) + 1;\n"
+        "}\n"
+    )
+    (src / "index.ts").write_text(
+        f"import {{ compute{mod_count - 1:02d} }} from './mod_{mod_count - 1:02d}.ts';\n"
+        "import { benchMode, entryValue } from './target.ts';\n\n"
+        "export function summaryValue(x: number): number {\n"
+        f"  const modeLen = benchMode().length;\n"
+        f"  return compute{mod_count - 1:02d}(x) + entryValue(x) + modeLen;\n"
+        "}\n"
+    )
+    digest, source_bytes = corpus.fingerprint(dest)
+    expected = PINNED_VERIFY_FIXTURES["ts_verify"]
+    if expected is not None and digest != expected:
+        raise ValueError(
+            f"ts_verify fixture digest {digest} does not match pinned {expected}"
+        )
+    return {
+        "files": mod_count + 5,
+        "tree_sha256": digest,
+        "source_bytes": source_bytes,
+        "target_rel": "src/target.ts",
+        "edit_kind": "ts",
+        "edit_mode": "append_ts",
+        "self_consistent": True,
+        "pinned": True,
+    }
 
 
 def copy_sample_400(source_root: Path, dest: Path, sample: str):
@@ -256,6 +438,10 @@ def copy_sample_400(source_root: Path, dest: Path, sample: str):
 def prepare_source_tree(fixture_name: str, source_dir: Path | None, dest: Path):
     if fixture_name == "small":
         return build_small_fixture(dest)
+    if fixture_name == "rust_verify":
+        return build_rust_verify_fixture(dest)
+    if fixture_name == "ts_verify":
+        return build_ts_verify_fixture(dest)
     if source_dir is None:
         raise ValueError(f"Fixture {fixture_name!r} requires --source-dir")
     if fixture_name in ("rs0", "rs1", "rs2", "ts0", "ts1", "ts2"):
@@ -346,10 +532,11 @@ def setup_service_state(ket_bin: Path, ws_dir: Path, state: str, env: dict, trac
 
 def apply_small_edit(ws_dir: Path, fixture_meta: dict, seq: int):
     """Apply a tiny valid additive edit to a fixture file for check/land."""
+    edit_mode = fixture_meta.get("edit_mode")
     if fixture_meta.get("edit_kind") == "rust":
         target = ws_dir / fixture_meta["target_rel"]
         original = target.read_text()
-        if fixture_meta["target_rel"] == "src/target.rs":
+        if edit_mode == "replace_target" or (edit_mode is None and fixture_meta["target_rel"] == "src/target.rs"):
             edited = f"pub fn entry_value(x: i64) -> i64 {{\n    x + {seq + 10}\n}}\n"
         else:
             edited = original + f"\n#[allow(dead_code)]\nfn ket_bench_probe_{seq}(v: i64) -> i64 {{ v + {seq} }}\n"
@@ -551,10 +738,12 @@ def clone_workspace_isolated(base_ws: Path, ws_dir: Path, target_rel: str | None
         res = sp.run(["cp", "-cR", str(base_ws), str(ws_dir)], capture_output=True)
         if res.returncode == 0:
             return
+        shutil.rmtree(ws_dir, ignore_errors=True)
     elif platform.system() == "Linux":
         res = sp.run(["cp", "-a", "--reflink=always", str(base_ws), str(ws_dir)], capture_output=True)
         if res.returncode == 0:
             return
+        shutil.rmtree(ws_dir, ignore_errors=True)
         # Fallback on ext4: hardlink immutable source files and `.ket-lens/base/`,
         # real-copy `.ket/` (pack/graph stores require nlink == 1), `.ket-lens/` metadata,
         # and the edited target file.
@@ -574,6 +763,7 @@ def clone_workspace_isolated(base_ws: Path, ws_dir: Path, target_rel: str | None
                 if src_t.is_file():
                     _replace_with_copy(src_t, dst_t)
             return
+        shutil.rmtree(ws_dir, ignore_errors=True)
     shutil.copytree(base_ws, ws_dir, symlinks=True)
 
 
@@ -613,12 +803,12 @@ def benchmark_command_state(
             elif cmd_name == "check":
                 apply_small_edit(ws_dir, fixture_meta, run_idx)
                 argv = ["check", "--unsafe-unsandboxed-witnesses"]
-                # Large external repos (rust/kibana) may not build standalone with system rustc/tsc.
-                allow_nonzero = fixture_meta.get("target_rel") != "src/target.rs"
+                # Large external repos and partial 400-file slices may not compile standalone or declare env keys.
+                allow_nonzero = not fixture_meta.get("self_consistent", False)
             elif cmd_name == "land":
                 apply_small_edit(ws_dir, fixture_meta, run_idx)
                 argv = ["land", "-m", f"bench-{run_idx}", "--unsafe-unsandboxed-witnesses"]
-                allow_nonzero = fixture_meta.get("target_rel") != "src/target.rs"
+                allow_nonzero = not fixture_meta.get("self_consistent", False)
             elif cmd_name == "sync":
                 argv = ["sync"]
                 allow_nonzero = False
@@ -667,7 +857,22 @@ def run_uninstrumented_check(unmod_bin: Path, traced_bin: Path, base_ws: Path, k
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("fixture", choices=["small", "rs0", "rs1", "rs2", "ts0", "ts1", "ts2", "rust", "kibana"])
+    parser.add_argument(
+        "fixture",
+        choices=[
+            "small",
+            "rust_verify",
+            "ts_verify",
+            "rs0",
+            "rs1",
+            "rs2",
+            "ts0",
+            "ts1",
+            "ts2",
+            "rust",
+            "kibana",
+        ],
+    )
     parser.add_argument("out", type=Path, help="Output JSON bundle path")
     parser.add_argument("--source-dir", type=Path, default=None, help="Unpacked source archive for rust/kibana/sample fixtures")
     parser.add_argument("--binary", type=Path, default=Path("target/release/ket"))

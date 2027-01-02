@@ -409,6 +409,7 @@ pub(super) fn print(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn checkout(
     ws: &KetWorkspaceServer,
     frontier: &str,
@@ -416,6 +417,8 @@ pub(super) fn checkout(
     paths: &[String],
     plugin_root: Option<&Path>,
     offline: bool,
+    projection_mode: Option<ket_core::ProjectionMode>,
+    projection_config: Option<&ket_core::CanonicalProjectionConfig>,
 ) -> Result<(), String> {
     verified(ws)?;
     let graph = if let Some(name) = frontier.strip_prefix("track:") {
@@ -440,15 +443,32 @@ pub(super) fn checkout(
             ket_core::validate_node_paths(node)
                 .map_err(|e| format!("Unsafe output path: {e}"))?;
         }
-        let registry = if let Some(portable) = ket_workspace::plugins::registry_for(
+        let canonical_cfg =
+            ws.effective_canonical_projection_config(&graph, projection_config)?;
+        let effective_mode = projection_mode.unwrap_or(canonical_cfg.default_mode);
+        let proj_opts = if effective_mode.is_canonical() {
+            ket_core::CanonicalProjectionOptions::canonical(
+                canonical_cfg,
+                ket_core::CanonicalVisibilityContext::checkout_standard(),
+            )?
+        } else {
+            ket_core::CanonicalProjectionOptions::preserved()
+        };
+        let registry = if let Some(mut portable) = ket_workspace::plugins::registry_for(
             &graph,
             ket_workspace::plugins::Operation::Project,
             paths,
             offline,
         )? {
+            portable.set_canonical_projection_cache(std::sync::Arc::clone(
+                ws.registry.canonical_projection_cache(),
+            ));
             std::sync::Arc::new(portable)
         } else if let Some(root) = plugin_root {
             let mut registry = ket_lang::create_default_language_registry();
+            registry.set_canonical_projection_cache(std::sync::Arc::clone(
+                ws.registry.canonical_projection_cache(),
+            ));
             let lock = ket_workspace::plugins::Lock::read(root)?;
             ket_workspace::plugins::register_lock(
                 &mut registry,
@@ -457,7 +477,11 @@ pub(super) fn checkout(
             )?;
             std::sync::Arc::new(registry)
         } else if ws.registry.has_portable_packages() {
-            std::sync::Arc::new(ket_lang::create_default_language_registry())
+            let mut registry = ket_lang::create_default_language_registry();
+            registry.set_canonical_projection_cache(std::sync::Arc::clone(
+                ws.registry.canonical_projection_cache(),
+            ));
+            std::sync::Arc::new(registry)
         } else if offline {
             std::sync::Arc::new(ws.offline_language_registry()?)
         } else {
@@ -477,10 +501,17 @@ pub(super) fn checkout(
             }
         }
         fs::create_dir(dir).map_err(|e| format!("Choose a new output directory: {e}"))?;
-        let files = if paths.is_empty() {
-            registry.export_polyglot_graph(&graph, dir)?
+        let export_res = if paths.is_empty() {
+            registry.export_polyglot_graph_with_options(&graph, dir, &proj_opts)
         } else {
-            registry.export_selected(&graph, dir, &selected)?
+            registry.export_selected_with_options(&graph, dir, &selected, &proj_opts)
+        };
+        let files = match export_res {
+            Ok(files) => files,
+            Err(err) => {
+                let _ = fs::remove_dir(dir);
+                return Err(err);
+            }
         };
         if as_json {
             crate::cli_contract::emit_json_value(&serde_json::json!({
@@ -489,10 +520,16 @@ pub(super) fn checkout(
                 "nodes": graph.nodes.len(),
                 "merkleRoot": graph.merkle_root_hex(),
                 "outDir": dir,
+                "projectionMode": effective_mode.as_str(),
                 "exportedFiles": files,
             }))?;
         } else if !quiet {
-            println!("Exported {} files to {}", files.len(), dir.display());
+            println!(
+                "Exported {} files to {} (mode: {})",
+                files.len(),
+                dir.display(),
+                effective_mode.as_str()
+            );
         }
     } else if as_json {
         let nodes: Vec<_> = graph

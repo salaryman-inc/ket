@@ -23,6 +23,74 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+/// Resolve an executable name on the current `PATH`.
+pub(crate) fn resolve_executable_on_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let candidates: Vec<String> = if cfg!(windows) {
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            format!("{name}.bat"),
+            name.to_owned(),
+        ]
+    } else {
+        vec![name.to_owned()]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for candidate in &candidates {
+            let full = dir.join(candidate);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve and verify an external canonical formatter executable (`rustfmt` or `prettier`).
+///
+/// Fails closed if the tool is missing, unreadable, or violates an optional `SHA-512` pin.
+pub(crate) fn resolve_external_formatter_binary(
+    backend_name: &str,
+    pinned_version: &str,
+    explicit_path: Option<&str>,
+    expected_sha512: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    let resolved = if let Some(explicit) = explicit_path {
+        let p = PathBuf::from(explicit);
+        if !p.is_file() {
+            return Err(format!(
+                "Canonical formatter backend '{backend_name}' (pinned version '{pinned_version}') is unavailable at configured path '{}'. Ingestion and preserved export remain available.",
+                p.display()
+            ));
+        }
+        p
+    } else {
+        resolve_executable_on_path(backend_name).ok_or_else(|| {
+            format!(
+                "Canonical formatter backend '{backend_name}' (pinned version '{pinned_version}') is unavailable: '{backend_name}' was not found on PATH. Install the pinned formatter or use backend='builtin'; ingestion and preserved export remain available."
+            )
+        })?
+    };
+
+    let bytes = fs::read(&resolved).map_err(|e| {
+        format!(
+            "Failed to read canonical formatter backend '{backend_name}' at '{}': {e}",
+            resolved.display()
+        )
+    })?;
+    let actual_sha512 = crate::sha512_hex(&bytes);
+    if let Some(expected) = expected_sha512 {
+        if !actual_sha512.eq_ignore_ascii_case(expected) {
+            return Err(format!(
+                "Canonical formatter backend '{backend_name}' digest mismatch at '{}': expected SHA-512 {expected}, got {actual_sha512}.",
+                resolved.display()
+            ));
+        }
+    }
+    Ok((resolved, actual_sha512))
+}
+
 /// Versioned stdio JSON-RPC protocol identifier required from Tier-2 plugins.
 pub const V2: &str = "ket.plugin/v2";
 
@@ -69,6 +137,39 @@ pub struct ExternalPluginCapabilities {
     /// Optional test runner plugin capability block (`ket.test-runner/v1`).
     #[serde(default)]
     pub test_runner: Option<crate::test_runner::TestRunnerCapabilities>,
+    /// Optional versioned canonical formatting protocol advertised by this plugin (`ket.format/v1`).
+    #[serde(default)]
+    pub canonical_format: Option<String>,
+    /// Optional semantic package version reported by this language plugin binary.
+    #[serde(default)]
+    pub plugin_version: Option<String>,
+}
+
+/// Output returned by a language plugin's deterministic `plugin/format_files` RPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalFormatOutput {
+    pub code: String,
+    pub plugin_version: String,
+    pub backend: String,
+    pub formatter_version: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FormatFilesEntry {
+    file_path: String,
+    code: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FormatFilesResponse {
+    protocol: String,
+    #[serde(default)]
+    plugin_version: Option<String>,
+    backend: String,
+    formatter_version: String,
+    files: Vec<FormatFilesEntry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -322,6 +423,169 @@ impl ExternalPluginAdapter {
 
         let (program, owned_args) = self.resolve_invocation(&staged_entry);
         Ok((scratch, staged_entry, program, owned_args))
+    }
+
+    /// Return the stable plugin identity combining reported version and binary `SHA-512` pin.
+    pub fn canonical_plugin_identity(&self) -> Result<String, String> {
+        let caps = self.capabilities()?;
+        let pkg_ver = caps.plugin_version.as_deref().unwrap_or("0.0.0");
+        Ok(format!("{pkg_ver}:{}", self.pin.expected_sha512))
+    }
+
+    /// Format a complete, already-authorized rendered module inside the plugin trust boundary.
+    ///
+    /// Rejects plugins that do not advertise `ket.format/v1`, enforces pinned backend identity,
+    /// and never allows ambient formatter configuration or project hooks.
+    pub fn format_canonical_source(
+        &self,
+        lang: &str,
+        file_path: &str,
+        source: &str,
+        config: &ket_core::CanonicalProjectionConfig,
+        resolved_external_binary: Option<&Path>,
+    ) -> Result<CanonicalFormatOutput, String> {
+        config.validate()?;
+        ket_core::validate_relative_path(file_path)?;
+        let caps = self.capabilities()?;
+        if caps.canonical_format.as_deref() != Some(ket_core::CANONICAL_FORMAT_PROTOCOL) {
+            return Err(format!(
+                "Language plugin '{}' does not support canonical formatting protocol '{}'. Ingestion and preserved export remain available.",
+                self.pin.id,
+                ket_core::CANONICAL_FORMAT_PROTOCOL
+            ));
+        }
+
+        let (lang_config_val, expected_backend) = match lang {
+            "rs" => (
+                serde_json::to_value(&config.rust).map_err(|e| e.to_string())?,
+                config.rust.backend.as_str(),
+            ),
+            "ts" => (
+                serde_json::to_value(&config.typescript).map_err(|e| e.to_string())?,
+                config.typescript.backend.as_str(),
+            ),
+            other => {
+                return Err(format!(
+                    "Canonical formatting is not supported for language '{other}'"
+                ));
+            }
+        };
+
+        let mut policy_override = None;
+        let mut params = json!({
+            "protocol": ket_core::CANONICAL_FORMAT_PROTOCOL,
+            "config": lang_config_val,
+            "files": [{
+                "filePath": file_path,
+                "source": source,
+            }],
+        });
+
+        if let Some(bin_path) = resolved_external_binary {
+            let mut policy = self.sandbox_policy.clone();
+            if let Some(parent) = bin_path.parent() {
+                policy = policy.with_extra_read_path(parent);
+            }
+            if let Ok(canon_bin) = fs::canonicalize(bin_path) {
+                if let Some(parent) = canon_bin.parent() {
+                    policy = policy.with_extra_read_path(parent);
+                    if let Some(grandparent) = parent.parent() {
+                        if grandparent.file_name().is_some_and(|n| n == "node_modules")
+                            || parent.file_name().is_some_and(|n| n == "bin")
+                        {
+                            policy = policy.with_extra_read_path(grandparent);
+                        }
+                    }
+                }
+            }
+            if lang == "rs" {
+                let cargo_home = std::env::var_os("CARGO_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+                if let Some(ch) = cargo_home {
+                    for mount in crate::sandbox::safe_cargo_mount_paths(&ch) {
+                        policy = policy.with_extra_read_path(mount);
+                    }
+                }
+                if let Ok(rustup_home) = std::env::var("RUSTUP_HOME") {
+                    if !rustup_home.is_empty() {
+                        policy = policy.with_extra_read_path(&rustup_home);
+                        policy = policy.with_extra_env("RUSTUP_HOME", rustup_home);
+                    }
+                } else if let Ok(home) = std::env::var("HOME") {
+                    let default_rustup = PathBuf::from(&home).join(".rustup");
+                    if default_rustup.exists() {
+                        policy = policy.with_extra_read_path(&default_rustup);
+                        policy = policy.with_extra_env(
+                            "RUSTUP_HOME",
+                            default_rustup.to_string_lossy().into_owned(),
+                        );
+                    }
+                }
+                if let Ok(toolchain) = std::env::var("RUSTUP_TOOLCHAIN") {
+                    if !toolchain.is_empty() {
+                        policy = policy.with_extra_env("RUSTUP_TOOLCHAIN", toolchain);
+                    }
+                }
+            } else if lang == "ts" {
+                if let Some(node_path) = resolve_executable_on_path("node") {
+                    if let Some(parent) = node_path.parent() {
+                        policy = policy.with_extra_read_path(parent);
+                    }
+                    if let Ok(canon_node) = fs::canonicalize(&node_path) {
+                        if let Some(parent) = canon_node.parent() {
+                            policy = policy.with_extra_read_path(parent);
+                        }
+                    }
+                }
+            }
+            params["resolvedBackendPath"] = json!(bin_path.to_string_lossy());
+            policy_override = Some(policy);
+        }
+
+        let (raw_reply, _) =
+            self.invoke_rpc("plugin/format_files", &params, policy_override.as_ref())?;
+        let parsed: FormatFilesResponse = serde_json::from_value(raw_reply)
+            .map_err(|e| format!("Invalid plugin/format_files response from '{}': {e}", self.pin.id))?;
+        if parsed.protocol != ket_core::CANONICAL_FORMAT_PROTOCOL {
+            return Err(format!(
+                "Canonical formatter protocol mismatch from '{}': got '{}', expected '{}'",
+                self.pin.id, parsed.protocol, ket_core::CANONICAL_FORMAT_PROTOCOL
+            ));
+        }
+        if parsed.backend != expected_backend {
+            return Err(format!(
+                "Canonical formatter backend mismatch from '{}': got '{}', expected '{}'",
+                self.pin.id, parsed.backend, expected_backend
+            ));
+        }
+        if parsed.formatter_version.trim().is_empty() {
+            return Err(format!(
+                "Canonical formatter '{}' returned an empty formatterVersion",
+                self.pin.id
+            ));
+        }
+        if parsed.files.len() != 1 || parsed.files[0].file_path != file_path {
+            return Err(format!(
+                "Canonical formatter '{}' returned mismatched file list for '{file_path}'",
+                self.pin.id
+            ));
+        }
+        let plugin_version = format!(
+            "{}:{}",
+            parsed
+                .plugin_version
+                .as_deref()
+                .or(caps.plugin_version.as_deref())
+                .unwrap_or("0.0.0"),
+            self.pin.expected_sha512
+        );
+        Ok(CanonicalFormatOutput {
+            code: parsed.files.into_iter().next().expect("checked single file").code,
+            plugin_version,
+            backend: parsed.backend,
+            formatter_version: parsed.formatter_version,
+        })
     }
 
     /// A migration worker may propose lineage only. The host validates both ends.

@@ -1707,6 +1707,14 @@ impl crate::Adapter for RustLanguageAdapter {
         }
         Ok(out)
     }
+
+    fn supports_canonical_format(&self) -> bool {
+        true
+    }
+
+    fn format_files(&self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        crate::canonical_format::format_files_request(params)
+    }
 }
 
 #[cfg(test)]

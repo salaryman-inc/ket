@@ -55,6 +55,7 @@ pub use reads::{
     LensReadsLog, LensRecordReadReport, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_READS_SCHEMA_VERSION,
     MAX_PER_FILE_READ_ENTRIES,
 };
+pub(crate) use registry::canonicalize_best_effort;
 pub use registry::{
     load_lens_registry, register_lens, unregister_lens, validate_external_key_path, LensRegistry,
     LensRegistryEntry,
@@ -140,16 +141,18 @@ pub struct FileStatFingerprint {
     pub hash_prefix: Option<u64>,
 }
 
-/// Projection mode controlling how a local lens handles formatting-only edits.
+/// Projection mode controlling how a local lens renders and handles formatting-only edits.
 ///
 /// `Preserved` (default) allows explicit source-fidelity formatting updates for Git
-/// interoperability; `Personal` filters out proven cosmetic-only diffs so a no-op save
-/// from a personal view never overwrites shared source.
+/// interoperability; `Canonical` renders Rust and TypeScript modules through the project's
+/// deterministic canonical formatter pipeline (`#323`); `Personal` filters out proven
+/// cosmetic-only diffs so a no-op save from a personal view never overwrites shared source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LensProjectionMode {
     #[default]
     Preserved,
+    Canonical,
     Personal,
 }
 
@@ -1222,6 +1225,20 @@ pub fn open_agent_lens_with_options(
     let mut effective_options = options.clone();
     if effective_options.projection_mode == LensProjectionMode::Preserved {
         effective_options.projection_mode = manifest.projection_mode;
+    } else {
+        manifest.projection_mode = effective_options.projection_mode;
+    }
+    if effective_options.projection_mode == LensProjectionMode::Canonical {
+        let _ = prepare_canonical_lens_projection(
+            registry,
+            graph,
+            work_dir,
+            old.as_ref(),
+            &mut manifest,
+            &mut files,
+            None,
+            &effective_options,
+        )?;
     }
     let source_dir = effective_options
         .source_dir
@@ -1302,6 +1319,114 @@ pub fn open_agent_lens_with_options(
         manifest.save(work_dir)?;
     }
     Ok((manifest, summary))
+}
+
+/// Deterministically format Rust and TypeScript lens files through the language plugin
+/// canonical formatter (`#323`) before writing any files to disk.
+#[allow(clippy::too_many_arguments)]
+fn prepare_canonical_lens_projection(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    old: Option<&LocalLensManifest>,
+    next: &mut LocalLensManifest,
+    files: &mut Files,
+    accepted: Option<&Hashes>,
+    options: &LensMaterializeOptions,
+) -> Result<BTreeSet<String>, String> {
+    struct StagedCanonicalFile {
+        rel: String,
+        raw_hash: String,
+        formatted_hash: String,
+        formatted_bytes: Vec<u8>,
+        decls: Option<Hashes>,
+    }
+
+    let cfg = if let Some(ref explicit) = options.canonical_projection {
+        explicit.validate()?;
+        explicit.clone()
+    } else {
+        ket_core::CanonicalProjectionConfig::from_graph(graph)?.unwrap_or_default()
+    };
+
+    let mut unchanged = BTreeSet::new();
+    let mut staged: Vec<StagedCanonicalFile> = Vec::new();
+    for rel in next.base_node_names.keys() {
+        let Some(lang) = language(registry, rel) else {
+            continue;
+        };
+        if !matches!(lang, "rs" | "ts") {
+            continue;
+        }
+        let raw_hash = next.file_hashes[rel].clone();
+        let raw_source = std::str::from_utf8(&files[rel]).map_err(|e| format!("{rel}: {e}"))?;
+        let confidential = is_file_confidential(rel, next, options);
+        let visibility = if confidential {
+            ket_core::CanonicalVisibilityContext::authorized_lens(
+                options.decrypted_confidential,
+                options.private_lens,
+                &options.decrypted_node_ids,
+            )
+        } else {
+            ket_core::CanonicalVisibilityContext::authorized_lens(
+                false,
+                false,
+                &BTreeSet::new(),
+            )
+        };
+        let formatted_out =
+            registry.format_canonical_file(lang, rel, raw_source, &cfg, &visibility)?;
+        let formatted_bytes = formatted_out.code.into_bytes();
+        let formatted_hash = digest(&formatted_bytes);
+        if let Some(prev) = old {
+            if prev.projection_mode == LensProjectionMode::Canonical
+                && prev.file_hashes.get(rel) == Some(&formatted_hash)
+                && (accepted.is_some()
+                    || file_sha512_streaming(work_dir, rel)?.as_ref() == Some(&formatted_hash))
+            {
+                unchanged.insert(rel.clone());
+            }
+        }
+        let formatted_str =
+            std::str::from_utf8(&formatted_bytes).map_err(|e| format!("{rel}: {e}"))?;
+        let decls = merge::hashes(registry, lang, formatted_str);
+        if decls.is_none() && next.base_declarations.contains_key(rel) {
+            return Err(format!(
+                "Canonical formatter produced invalid declarations in {rel}"
+            ));
+        }
+        staged.push(StagedCanonicalFile {
+            rel: rel.clone(),
+            raw_hash,
+            formatted_hash,
+            formatted_bytes,
+            decls,
+        });
+    }
+
+    if !staged.is_empty() {
+        let cache = work_dir.join(".ket-lens/base");
+        if work_dir.join(".ket-lens").is_symlink() || cache.is_symlink() {
+            return Err("Refusing to store the base in a symlink".into());
+        }
+        for StagedCanonicalFile {
+            rel,
+            raw_hash,
+            formatted_hash,
+            formatted_bytes,
+            decls,
+        } in staged
+        {
+            if let Some(decls) = decls {
+                next.base_declarations.insert(rel.clone(), decls);
+            }
+            next.projection_hashes.insert(rel.clone(), raw_hash);
+            crate::write_atomic(&cache.join(&formatted_hash), &formatted_bytes)?;
+            next.file_hashes.insert(rel.clone(), formatted_hash);
+            files.insert(rel, formatted_bytes);
+        }
+    }
+    Ok(unchanged)
 }
 
 /// Compare raw projections before formatting. A formatted disk hash alone would
@@ -1485,23 +1610,38 @@ fn materialize_lens_with_options(
     if let Some(ref previous) = old {
         manifest.projection_mode = previous.projection_mode;
     }
-    let unchanged = if format {
-        prepare_projection(
-            registry,
-            work_dir,
-            old.as_ref(),
-            &mut manifest,
-            &mut files,
-            None,
-            graph.project_root(),
-        )?
-    } else {
-        BTreeSet::new()
-    };
     let mut effective_options = options.clone();
     if effective_options.projection_mode == LensProjectionMode::Preserved {
         effective_options.projection_mode = manifest.projection_mode;
+    } else {
+        manifest.projection_mode = effective_options.projection_mode;
     }
+    let unchanged = if format {
+        if effective_options.projection_mode == LensProjectionMode::Canonical {
+            prepare_canonical_lens_projection(
+                registry,
+                graph,
+                work_dir,
+                old.as_ref(),
+                &mut manifest,
+                &mut files,
+                None,
+                &effective_options,
+            )?
+        } else {
+            prepare_projection(
+                registry,
+                work_dir,
+                old.as_ref(),
+                &mut manifest,
+                &mut files,
+                None,
+                graph.project_root(),
+            )?
+        }
+    } else {
+        BTreeSet::new()
+    };
     let source_dir = effective_options
         .source_dir
         .as_deref()
@@ -1601,6 +1741,7 @@ pub struct LensProjectionSnapshot {
     pub decrypted_confidential: bool,
     pub decrypted_node_ids: BTreeSet<NodeId>,
     pub eager_human: bool,
+    pub canonical_projection: Option<ket_core::CanonicalProjectionConfig>,
     pub redaction: ket_core::RedactionRegistry,
 }
 
@@ -1637,6 +1778,7 @@ impl LensProjectionSnapshot {
             decrypted_confidential: false,
             decrypted_node_ids: BTreeSet::new(),
             eager_human: true,
+            canonical_projection: ws.canonical_projection.clone(),
             redaction: ws.redaction_snapshot(),
         })
     }
@@ -1665,6 +1807,7 @@ impl LensProjectionSnapshot {
             decrypted_confidential: view.decrypted_confidential,
             decrypted_node_ids: view.decrypted_node_ids,
             eager_human: enc_kp.is_some(),
+            canonical_projection: ws.canonical_projection.clone(),
             redaction: ws.redaction_snapshot(),
         })
     }
@@ -1693,6 +1836,10 @@ impl LensProjectionSnapshot {
         opts.decrypted_confidential |= self.decrypted_confidential;
         opts.decrypted_node_ids
             .extend(self.decrypted_node_ids.iter().cloned());
+        if opts.canonical_projection.is_none() {
+            opts.canonical_projection
+                .clone_from(&self.canonical_projection);
+        }
         if opts.redaction.is_none() {
             opts.redaction = Some(self.redaction.clone());
         }
@@ -1902,6 +2049,11 @@ pub fn open_lens_for_actor_with_options(
     effective
         .decrypted_node_ids
         .extend(view.decrypted_node_ids.iter().cloned());
+    if effective.canonical_projection.is_none() {
+        effective
+            .canonical_projection
+            .clone_from(&ws.canonical_projection);
+    }
     if effective.redaction.is_none() {
         effective.redaction = Some(ws.redaction_snapshot());
     }
@@ -2389,19 +2541,33 @@ fn reconcile_with_options(
 ) -> Result<(Vec<String>, Vec<String>, LensMaterializationSummary), String> {
     let (mut next, mut files, blob_assets) =
         project(registry, graph, work_dir, frontier, mode, Some((old, true)))?;
-    let unchanged = prepare_projection(
-        registry,
-        work_dir,
-        Some(old),
-        &mut next,
-        &mut files,
-        Some(accepted),
-        graph.project_root(),
-    )?;
     let mut effective_options = options.clone();
     if effective_options.projection_mode == LensProjectionMode::Preserved {
         effective_options.projection_mode = old.projection_mode;
     }
+    next.projection_mode = effective_options.projection_mode;
+    let unchanged = if effective_options.projection_mode == LensProjectionMode::Canonical {
+        prepare_canonical_lens_projection(
+            registry,
+            graph,
+            work_dir,
+            Some(old),
+            &mut next,
+            &mut files,
+            Some(accepted),
+            &effective_options,
+        )?
+    } else {
+        prepare_projection(
+            registry,
+            work_dir,
+            Some(old),
+            &mut next,
+            &mut files,
+            Some(accepted),
+            graph.project_root(),
+        )?
+    };
     let source_dir = effective_options
         .source_dir
         .as_deref()

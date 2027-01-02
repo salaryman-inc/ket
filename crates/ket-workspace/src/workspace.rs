@@ -36,7 +36,14 @@ pub use config_inspect::{
 };
 mod deps;
 pub use deps::fingerprints as dependency_fingerprints;
-pub use deps::DependencyConfig;
+pub use deps::{
+    active_dependency_environment_lease_count, dependency_coalescing_stats, host_abi,
+    normalize_manifest_path, sanitize_for_persistence, ComputedEnvironmentFingerprint,
+    CrashRecoveryReport, DependencyCoalescingStats, DependencyConfig, DependencyInstallPolicy,
+    EnvironmentOrigin, EnvironmentRecord, FingerprintInputsSummary, FingerprintPlatformContext,
+    GenerationLeaseGuard, GenerationLeaseRecord, LensDepsState, LensEcosystemBinding,
+    ProvisioningFailure, PruneGenerationsReport,
+};
 mod diagnostics;
 pub mod genesis_worker;
 mod goals;
@@ -422,6 +429,8 @@ pub struct PersistedKetConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formatters: Option<ket_lang::ProjectionFormatters>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_projection: Option<ket_core::CanonicalProjectionConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_anchor_mac: Option<String>,
@@ -477,6 +486,8 @@ struct PersistedKetConfigWire {
     #[serde(default)]
     formatters: Option<ket_lang::ProjectionFormatters>,
     #[serde(default)]
+    canonical_projection: Option<ket_core::CanonicalProjectionConfig>,
+    #[serde(default)]
     format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
     #[serde(default)]
     trust_anchor_mac: Option<String>,
@@ -511,6 +522,7 @@ impl<'de> serde::Deserialize<'de> for PersistedKetConfig {
             external_plugins: wire.external_plugins,
             git_export: wire.git_export,
             formatters: wire.formatters,
+            canonical_projection: wire.canonical_projection,
             format_activation: wire.format_activation,
             trust_anchor_mac: wire.trust_anchor_mac,
         })
@@ -2564,7 +2576,7 @@ impl Checks<'_> {
             Ok(candidate) => candidate,
             Err(reason) => return deps::failure(reason),
         };
-        let graph = &prepared;
+        let graph = &prepared.graph;
         let base = match self.red_base(repo, patches, &policy) {
             Ok(graph) => graph,
             Err(reason) => {
@@ -2814,7 +2826,7 @@ impl Checks<'_> {
             Ok(candidate) => candidate,
             Err(reason) => return deps::failure(reason),
         };
-        let graph = &prepared;
+        let graph = &prepared.graph;
         let mut result = run_verifier_with_options(
             registry,
             self.warm,
@@ -3092,6 +3104,7 @@ pub struct KetWorkspaceServer {
     pub migrations: BilingualMigrationTracker,
     pub external_plugins: Vec<ExternalLanguagePluginPin>,
     pub git_export_policy: GitExportPolicy,
+    pub canonical_projection: Option<ket_core::CanonicalProjectionConfig>,
     redaction: Arc<Mutex<RedactionRegistry>>,
     pub excised_patch_ids: BTreeSet<String>,
     pub excision_records: Vec<ExcisionSyncRecord>,
@@ -3536,6 +3549,12 @@ impl KetWorkspaceServer {
             ket_dir.join("cache/semantic-keys.json"),
             read_only,
         )));
+        registry.set_canonical_projection_cache(Arc::new(
+            ket_lang::CanonicalProjectionCache::open(
+                ket_dir.join("cache/canonical-projection.json"),
+                read_only,
+            ),
+        ));
         let object_store = if read_only {
             ContentObjectStore::open_readonly(&store_root)?
         } else {
@@ -3549,6 +3568,9 @@ impl KetWorkspaceServer {
             let cfg: PersistedKetConfig =
                 schema::decode(raw).map_err(|e| format!("{}: {e}", config_path.display()))?;
             cfg.validate_version()?;
+            if let Some(ref canonical) = cfg.canonical_projection {
+                canonical.validate()?;
+            }
             if let Some(ref id) = cfg.key_id {
                 if !identity::is_valid_key_id(id) {
                     return Err("Invalid keyId in .ket/config.json".into());
@@ -4015,11 +4037,12 @@ impl KetWorkspaceServer {
                 tip_hash: effective_tip,
             });
         let mut server = Self {
+            deps: deps::Dependencies::new(&ket_dir, &genesis_graph)
+                .with_source_root(source_dir.clone()),
             source_dir,
             store_root,
             profile,
             registry,
-            deps: deps::Dependencies::new(&ket_dir, &genesis_graph),
             genesis_graph,
             repo,
             tracks,
@@ -4050,6 +4073,7 @@ impl KetWorkspaceServer {
             auto_install_plugins: false,
             external_plugins: Vec::new(),
             git_export_policy: GitExportPolicy::default(),
+            canonical_projection: None,
             redaction: Arc::new(Mutex::new(RedactionRegistry::new())),
             excised_patch_ids: BTreeSet::new(),
             excision_records: Vec::new(),
@@ -4480,6 +4504,43 @@ impl KetWorkspaceServer {
         })
     }
 
+    /// Resolve effective project canonical projection settings for `graph`.
+    ///
+    /// Precedence: explicit `override_config` > `.ket/config.json` (`canonicalProjection`)
+    /// > committed `ket.projection.json` in `graph` > compiled defaults.
+    pub fn effective_canonical_projection_config(
+        &self,
+        graph: &SemanticGraph,
+        override_config: Option<&ket_core::CanonicalProjectionConfig>,
+    ) -> Result<ket_core::CanonicalProjectionConfig, String> {
+        if let Some(explicit) = override_config {
+            explicit.validate()?;
+            return Ok(explicit.clone());
+        }
+        if let Some(ref configured) = self.canonical_projection {
+            configured.validate()?;
+            return Ok(configured.clone());
+        }
+        if let Some(tracked) = ket_core::CanonicalProjectionConfig::from_graph(graph)? {
+            return Ok(tracked);
+        }
+        Ok(ket_core::CanonicalProjectionConfig::default())
+    }
+
+    /// Update and persist the repository's `.ket/config.json` canonical projection settings.
+    pub fn set_canonical_projection_config(
+        &mut self,
+        config: Option<ket_core::CanonicalProjectionConfig>,
+    ) -> Result<(), String> {
+        if let Some(ref cfg) = config {
+            cfg.validate()?;
+        }
+        self.mutate(false, |ws| {
+            ws.canonical_projection = config;
+            Ok(())
+        })
+    }
+
     /// Register a plaintext secret byte sequence in this workspace's central redaction registry.
     pub fn register_redaction_secret(&self, value: &[u8]) {
         self.redaction
@@ -4614,13 +4675,19 @@ impl KetWorkspaceServer {
 
     pub(crate) fn detached_verifier_for_lens_check(
         &self,
+        lens_dir: Option<&Path>,
         actor: Option<&str>,
         cert: Option<&ShortLivedCert>,
         bypass_cache: bool,
     ) -> DetachedVerifier {
         let local_allowed = self.local_deps_allowed_with_cert(actor, cert);
-        self.detached_verifier("repo", Some(local_allowed), None)
-            .with_bypass_cache(bypass_cache)
+        let mut verifier = self
+            .detached_verifier("repo", Some(local_allowed), None)
+            .with_bypass_cache(bypass_cache);
+        verifier.deps = verifier
+            .deps
+            .with_lens_dir(lens_dir.map(Path::to_path_buf));
+        verifier
     }
 
     fn detached_verifier(
@@ -8657,6 +8724,9 @@ impl KetWorkspaceServer {
             let mut registry = contract.registry(false)?;
             registry.formatters.clone_from(&self.registry.formatters);
             registry.set_semantic_key_cache(Arc::clone(self.registry.semantic_key_cache()));
+            registry.set_canonical_projection_cache(Arc::clone(
+                self.registry.canonical_projection_cache(),
+            ));
             registry.extend_opaque_paths(&self.superposition_policy.opaque_paths);
             self.registry = Arc::new(registry);
             self.invalidate_discovered_witnesses_cache();
@@ -8664,6 +8734,9 @@ impl KetWorkspaceServer {
             let mut registry = create_default_language_registry();
             registry.formatters.clone_from(&self.registry.formatters);
             registry.set_semantic_key_cache(Arc::clone(self.registry.semantic_key_cache()));
+            registry.set_canonical_projection_cache(Arc::clone(
+                self.registry.canonical_projection_cache(),
+            ));
             registry.set_opaque_paths(&self.superposition_policy.opaque_paths);
             self.registry = Arc::new(registry);
             self.invalidate_discovered_witnesses_cache();
@@ -8680,6 +8753,9 @@ impl KetWorkspaceServer {
     pub fn offline_language_registry(&self) -> Result<LanguageRegistry, String> {
         let mut registry = create_default_language_registry();
         registry.set_semantic_key_cache(Arc::clone(self.registry.semantic_key_cache()));
+        registry.set_canonical_projection_cache(Arc::clone(
+            self.registry.canonical_projection_cache(),
+        ));
         crate::plugins::register(
             &mut registry,
             &self.store_root,
@@ -8765,6 +8841,7 @@ impl KetWorkspaceServer {
             external_plugins: self.external_plugins.clone(),
             git_export: self.git_export_policy.clone(),
             formatters: self.registry.formatters.clone(),
+            canonical_projection: self.canonical_projection.clone(),
             format_activation: self.format_activation.clone(),
             trust_anchor_mac: None,
         };
@@ -9301,8 +9378,13 @@ impl KetWorkspaceServer {
         self.tracks_config = cfg.tracks;
         self.tests = cfg.tests;
         self.deps.config = cfg.deps;
+        self.deps.reset_host_cache();
         self.external_plugins = cfg.external_plugins;
         self.git_export_policy = cfg.git_export;
+        if let Some(ref canonical) = cfg.canonical_projection {
+            canonical.validate()?;
+        }
+        self.canonical_projection = cfg.canonical_projection;
         if let Some(act) = cfg.format_activation {
             self.format_activation = Some(act);
         }
@@ -16844,6 +16926,7 @@ pub fn init_with_plugins(
         external_plugins,
         git_export: GitExportPolicy::default(),
         formatters: None,
+        canonical_projection: None,
         format_activation: None,
         trust_anchor_mac: None,
     };

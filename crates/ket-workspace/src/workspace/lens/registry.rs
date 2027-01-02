@@ -147,6 +147,7 @@ pub fn unregister_lens(
     if removed.is_some() {
         save_lens_registry_locked(store_root, &registry)?;
     }
+    crate::workspace::deps::unregister_lens_dependency_state(store_root, lens_path);
     Ok(removed)
 }
 

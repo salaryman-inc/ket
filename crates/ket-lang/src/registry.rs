@@ -474,6 +474,7 @@ pub struct LanguageRegistry {
     resource_registry: Option<Arc<crate::resource::ResourceRegistry>>,
     test_runner_registry: Arc<crate::test_runner::TestRunnerRegistry>,
     semantic_key_cache: Arc<crate::semantic_key::SemanticKeyCache>,
+    canonical_projection_cache: Arc<crate::canonical_cache::CanonicalProjectionCache>,
 }
 
 impl std::fmt::Debug for LanguageRegistry {
@@ -514,6 +515,9 @@ impl LanguageRegistry {
                 crate::test_runner::TestRunnerRegistry::with_first_party_defaults(),
             ),
             semantic_key_cache: Arc::new(crate::semantic_key::SemanticKeyCache::in_memory()),
+            canonical_projection_cache: Arc::new(
+                crate::canonical_cache::CanonicalProjectionCache::in_memory(),
+            ),
         }
     }
 
@@ -547,6 +551,22 @@ impl LanguageRegistry {
     /// Access the registry's versioned semantic key cache.
     pub const fn semantic_key_cache(&self) -> &Arc<crate::semantic_key::SemanticKeyCache> {
         &self.semantic_key_cache
+    }
+
+    /// Replace the registry's versioned canonical projection cache (e.g., with a disk-backed
+    /// workspace cache under `.ket/cache/canonical-projection.json`).
+    pub fn set_canonical_projection_cache(
+        &mut self,
+        cache: Arc<crate::canonical_cache::CanonicalProjectionCache>,
+    ) {
+        self.canonical_projection_cache = cache;
+    }
+
+    /// Access the registry's versioned canonical projection cache.
+    pub const fn canonical_projection_cache(
+        &self,
+    ) -> &Arc<crate::canonical_cache::CanonicalProjectionCache> {
+        &self.canonical_projection_cache
     }
 
     /// Attach a lazy [`crate::resource::ResourceRegistry`] for semantic ingestion and projection
@@ -871,6 +891,8 @@ impl LanguageRegistry {
     pub fn inherit_settings(&mut self, other: &Self) {
         self.opaque.extend(other.opaque.iter().cloned());
         self.formatters.clone_from(&other.formatters);
+        self.semantic_key_cache = Arc::clone(&other.semantic_key_cache);
+        self.canonical_projection_cache = Arc::clone(&other.canonical_projection_cache);
     }
 
     pub fn extend_opaque_paths(&mut self, paths: &BTreeSet<String>) {
@@ -1994,6 +2016,348 @@ impl LanguageRegistry {
             if !self.factories.contains_key(lang.as_str()) {
                 continue;
             }
+            let adapter = self.get_adapter(&lang)?;
+            for f in adapter.export_to_dir(graph, out_dir)? {
+                written.insert(f);
+            }
+        }
+        Ok(written.into_iter().collect())
+    }
+
+    fn canonical_format_worker(
+        &self,
+        lang: &str,
+    ) -> Result<Arc<crate::ExternalPluginAdapter>, String> {
+        let adapter = self.get_adapter(lang)?;
+        if let Some(worker) = adapter.source_worker() {
+            return Ok(worker);
+        }
+        crate::official::worker(lang)
+    }
+
+    /// Deterministically format an already-rendered authorized module for `lang` (`rs` or `ts`)
+    /// through the pinned language plugin and versioned rendered-output cache (`#323`).
+    ///
+    /// Non-Rust/non-TypeScript languages pass through unchanged. Fails closed if the configured
+    /// backend is unavailable, mismatched, or reports a formatting/syntax error.
+    pub fn format_canonical_file(
+        &self,
+        lang: &str,
+        file_path: &str,
+        rendered_source: &str,
+        config: &ket_core::CanonicalProjectionConfig,
+        visibility: &ket_core::CanonicalVisibilityContext,
+    ) -> Result<crate::CanonicalFormatOutput, String> {
+        config.validate()?;
+        if !matches!(lang, "rs" | "ts") {
+            return Ok(crate::CanonicalFormatOutput {
+                code: rendered_source.to_owned(),
+                plugin_version: String::new(),
+                backend: "passthrough".to_owned(),
+                formatter_version: "passthrough".to_owned(),
+            });
+        }
+        ket_core::validate_relative_path(file_path)?;
+
+        let worker = self.canonical_format_worker(lang)?;
+        let plugin_version = worker.canonical_plugin_identity()?;
+        let config_digest = config.effective_config_digest(lang)?;
+
+        let (backend_name, formatter_version_key, resolved_external) = match lang {
+            "rs" => match config.rust.backend {
+                ket_core::RustFormatterBackend::Builtin => (
+                    "builtin",
+                    config.rust.effective_version()?.to_owned(),
+                    None,
+                ),
+                ket_core::RustFormatterBackend::Rustfmt => {
+                    let pinned = config.rust.effective_version()?;
+                    let (bin_path, bin_sha) = crate::plugin::resolve_external_formatter_binary(
+                        "rustfmt",
+                        pinned,
+                        config.rust.backend_path.as_deref(),
+                        config.rust.backend_sha512.as_deref(),
+                    )?;
+                    ("rustfmt", format!("{pinned}:{bin_sha}"), Some(bin_path))
+                }
+            },
+            "ts" => match config.typescript.backend {
+                ket_core::TsFormatterBackend::Builtin => (
+                    "builtin",
+                    config.typescript.effective_version()?.to_owned(),
+                    None,
+                ),
+                ket_core::TsFormatterBackend::Prettier => {
+                    let pinned = config.typescript.effective_version()?;
+                    let (bin_path, bin_sha) = crate::plugin::resolve_external_formatter_binary(
+                        "prettier",
+                        pinned,
+                        config.typescript.backend_path.as_deref(),
+                        config.typescript.backend_sha512.as_deref(),
+                    )?;
+                    ("prettier", format!("{pinned}:{bin_sha}"), Some(bin_path))
+                }
+            },
+            _ => unreachable!(),
+        };
+
+        let cache_key = crate::canonical_cache::CanonicalProjectionCacheKey {
+            rendered_input_sha512: crate::sha512_hex(rendered_source.as_bytes()),
+            language: lang.to_owned(),
+            file_path: file_path.to_owned(),
+            config_digest,
+            plugin_version,
+            formatter_backend: backend_name.to_owned(),
+            formatter_version: formatter_version_key,
+            visibility_context: visibility.key_string().to_owned(),
+        };
+
+        if let Some(hit) = self.canonical_projection_cache.get(&cache_key) {
+            return Ok(crate::CanonicalFormatOutput {
+                code: hit.code,
+                plugin_version: hit.plugin_version,
+                backend: hit.formatter_backend,
+                formatter_version: hit.formatter_version,
+            });
+        }
+
+        self.canonical_projection_cache.record_backend_invocation();
+        let output = worker.format_canonical_source(
+            lang,
+            file_path,
+            rendered_source,
+            config,
+            resolved_external.as_deref(),
+        )?;
+
+        let entry = crate::canonical_cache::CanonicalProjectionCacheEntry {
+            code_sha512: crate::sha512_hex(output.code.as_bytes()),
+            code: output.code.clone(),
+            plugin_version: cache_key.plugin_version.clone(),
+            formatter_backend: cache_key.formatter_backend.clone(),
+            formatter_version: cache_key.formatter_version.clone(),
+        };
+        self.canonical_projection_cache
+            .put(cache_key, entry, visibility);
+        let _ = self.canonical_projection_cache.flush();
+
+        Ok(output)
+    }
+
+    /// Project a selected module set for `lang` under explicit [`ket_core::CanonicalProjectionOptions`].
+    ///
+    /// Preserved mode delegates directly to the language adapter without invoking formatters.
+    /// Canonical mode renders complete modules with visibility rules applied and formats Rust
+    /// and TypeScript modules through the pinned language plugin and rendered-output cache.
+    pub fn project_modules_with_options(
+        &self,
+        lang: &str,
+        graph: &SemanticGraph,
+        modules: &BTreeSet<ModuleName>,
+        options: &ket_core::CanonicalProjectionOptions,
+    ) -> Result<Vec<ProjectedModule>, String> {
+        let mut projected = self.get_adapter(lang)?.project_modules(graph, modules)?;
+        if !options.mode.is_canonical() || !matches!(lang, "rs" | "ts") {
+            return Ok(projected);
+        }
+        options.config.validate()?;
+        for module in &mut projected {
+            let path = module
+                .file_path
+                .as_deref()
+                .unwrap_or(&module.file_name)
+                .to_owned();
+            let formatted = self.format_canonical_file(
+                lang,
+                &path,
+                &module.code,
+                &options.config,
+                &options.visibility,
+            )?;
+            module.code = formatted.code;
+        }
+        Ok(projected)
+    }
+
+    /// Export selected paths under explicit [`ket_core::CanonicalProjectionOptions`].
+    ///
+    /// In canonical mode, all selected Rust and TypeScript modules are formatted and validated
+    /// before any file is written to `out_dir`, so formatter failures never leave partial output.
+    pub fn export_selected_with_options(
+        &self,
+        graph: &SemanticGraph,
+        out_dir: &Path,
+        selected: &dyn Fn(&str) -> bool,
+        options: &ket_core::CanonicalProjectionOptions,
+    ) -> Result<Vec<String>, String> {
+        if !options.mode.is_canonical() {
+            return self.export_selected(graph, out_dir, selected);
+        }
+        options.config.validate()?;
+
+        let mut modules: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        let mut assets_to_write = Vec::new();
+        let mut resources = false;
+        for node in graph.nodes.values() {
+            if node.file_path.as_deref().is_some_and(|p| !selected(p)) {
+                continue;
+            }
+            if node.kind == NodeKind::Asset {
+                assets_to_write.push(node);
+            } else if node.kind.is_resource_semantic() {
+                resources = true;
+            } else if !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+                && !node.is_opaque_scope()
+            {
+                modules
+                    .entry(&node.language)
+                    .or_default()
+                    .insert(node.module.as_str().to_owned());
+            }
+        }
+
+        let mut staged_code: Vec<(String, String)> = Vec::new();
+        for (id, names) in modules {
+            for file in self.project_modules_with_options(id, graph, &names, options)? {
+                let path = file.file_path.as_deref().unwrap_or(&file.file_name);
+                if selected(path) {
+                    staged_code.push((path.to_owned(), file.code));
+                }
+            }
+        }
+
+        let mut staged_resources = Vec::new();
+        if resources {
+            let store = graph
+                .store_root()
+                .map(crate::chunk_store::ChunkStore::open_readonly);
+            let codecs = crate::storage_codec::StorageCodecRegistry::default();
+            for r in self
+                .resources()
+                .project_semantic_resources(graph, store.as_ref(), &codecs)?
+            {
+                if selected(&r.file_path) {
+                    staged_resources.push(r);
+                }
+            }
+        }
+
+        let mut written = Vec::new();
+        for asset in assets_to_write {
+            if let Some(path) =
+                crate::assets::write_asset_for_graph(out_dir, graph, asset, false)?
+            {
+                written.push(path);
+            }
+        }
+        for r in staged_resources {
+            written.push(
+                crate::files::write_output_file(out_dir, &r.file_path, &r.bytes)?
+                    .display()
+                    .to_string(),
+            );
+        }
+        for (path, code) in staged_code {
+            written.push(
+                crate::files::write_output_file(out_dir, &path, &code)?
+                    .display()
+                    .to_string(),
+            );
+        }
+        Ok(written)
+    }
+
+    /// Export the entire polyglot graph under explicit [`ket_core::CanonicalProjectionOptions`].
+    ///
+    /// Preserved mode delegates directly to [`Self::export_polyglot_graph`]. Canonical mode
+    /// formats all Rust and TypeScript modules through the pinned plugin trust boundary before
+    /// writing files to `out_dir`.
+    pub fn export_polyglot_graph_with_options(
+        &self,
+        graph: &SemanticGraph,
+        out_dir: &Path,
+        options: &ket_core::CanonicalProjectionOptions,
+    ) -> Result<Vec<String>, String> {
+        if !options.mode.is_canonical() {
+            return self.export_polyglot_graph(graph, out_dir);
+        }
+        options.config.validate()?;
+
+        let mut modules_by_lang: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut has_semantic_resources = false;
+        for node in graph.nodes.values() {
+            if node.kind.is_resource_semantic() {
+                has_semantic_resources = true;
+                continue;
+            }
+            if node.kind != NodeKind::Asset
+                && !node.kind.is_polyglot_resource()
+                && !node.kind.is_secret()
+                && !node.is_opaque_scope()
+            {
+                modules_by_lang
+                    .entry(node.language.to_string())
+                    .or_default()
+                    .insert(node.module.as_str().to_owned());
+            }
+        }
+
+        let mut staged_code: Vec<(String, String)> = Vec::new();
+        let mut non_canonical_langs = Vec::new();
+        for (lang, mods) in &modules_by_lang {
+            if !self.factories.contains_key(lang.as_str()) {
+                continue;
+            }
+            if matches!(lang.as_str(), "rs" | "ts") {
+                for file in self.project_modules_with_options(lang, graph, mods, options)? {
+                    let path = file.file_path.as_deref().unwrap_or(&file.file_name);
+                    staged_code.push((path.to_owned(), file.code));
+                }
+            } else {
+                non_canonical_langs.push(lang.clone());
+            }
+        }
+
+        let staged_resources = if has_semantic_resources {
+            let store = graph
+                .store_root()
+                .map(crate::chunk_store::ChunkStore::open_readonly);
+            let codecs = crate::storage_codec::StorageCodecRegistry::default();
+            if let Some(ref res_reg) = self.resource_registry {
+                res_reg.project_semantic_resources(graph, store.as_ref(), &codecs)?
+            } else {
+                crate::resource::create_default_resource_registry().project_semantic_resources(
+                    graph,
+                    store.as_ref(),
+                    &codecs,
+                )?
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut written = BTreeSet::new();
+        for asset in graph
+            .nodes
+            .values()
+            .filter(|node| node.kind == NodeKind::Asset)
+        {
+            if let Some(path) =
+                crate::assets::write_asset_for_graph(out_dir, graph, asset, false)?
+            {
+                written.insert(path);
+            }
+        }
+        for res in staged_resources {
+            let dest = crate::files::write_output_file(out_dir, &res.file_path, &res.bytes)?;
+            written.insert(dest.to_string_lossy().to_string());
+        }
+        for (path, code) in staged_code {
+            let dest = crate::files::write_output_file(out_dir, &path, &code)?;
+            written.insert(dest.to_string_lossy().to_string());
+        }
+        for lang in non_canonical_langs {
             let adapter = self.get_adapter(&lang)?;
             for f in adapter.export_to_dir(graph, out_dir)? {
                 written.insert(f);

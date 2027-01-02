@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod canonical_format;
 mod incremental;
 mod rust_lang;
 mod rust_scope;

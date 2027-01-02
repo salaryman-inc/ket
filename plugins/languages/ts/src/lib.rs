@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod canonical_format;
 mod cases;
 mod incremental;
 pub mod semantic_key;
