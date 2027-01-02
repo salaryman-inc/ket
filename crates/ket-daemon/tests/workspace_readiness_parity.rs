@@ -844,3 +844,442 @@ fn readiness_scoped_agent_cert_and_354_reusable_filesystem_probe_parity() {
 
     drop(server);
 }
+
+#[cfg(unix)]
+fn create_unix_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(status.success(), "mkfifo failed for {}", path.display());
+}
+
+#[cfg(unix)]
+fn create_unix_symlink(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("symlink creation failed");
+}
+
+fn create_sparse_file(path: &Path, len: u64) {
+    let file = fs::File::create(path).unwrap();
+    file.set_len(len).unwrap();
+}
+
+#[test]
+fn readiness_default_uses_bounded_metadata_and_avoids_history_load() {
+    let fx = ReadinessFixture::create();
+
+    let log_path = fx.repo_root.join(".ket/log.jsonl");
+    fs::write(&log_path, b"{{{ CORRUPT NON-JSONL HISTORY THAT WOULD FAIL REPLAY").unwrap();
+    let genesis_path = fx.repo_root.join(".ket/checkpoints/genesis.json");
+    if genesis_path.exists() {
+        fs::write(&genesis_path, b"{{{ CORRUPT GENESIS CHECKPOINT").unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o000)).unwrap();
+        if genesis_path.exists() {
+            fs::set_permissions(&genesis_path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let latest_fifo = fx.repo_root.join(".ket/checkpoints/latest.json");
+        let _ = fs::remove_file(&latest_fifo);
+        create_unix_fifo(&latest_fifo);
+    }
+
+    let req = WorkspaceReadinessRequest {
+        actor_id: Some("alice".to_owned()),
+        ..WorkspaceReadinessRequest::default()
+    };
+    let env = ReadinessEnvironment {
+        sandbox_override: Some(full_sandbox_caps()),
+        resource_probe: healthy_resource_probe(),
+        ..ReadinessEnvironment::default()
+    };
+
+    let report = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &env,
+        "standalone",
+    );
+    assert!(
+        report.ready,
+        "default readiness must succeed from bounded metadata without opening/replaying history: blocking={:?}",
+        report.blocking_reasons
+    );
+    assert_eq!(report.workspace.status, PrerequisiteStatus::Ready);
+    assert_eq!(report.synchronization.status, PrerequisiteStatus::Ready);
+
+    assert!(
+        KetWorkspaceServer::new_with_key_home(
+            &fx.repo_root,
+            None,
+            McpProfile::Full,
+            Some(fx.key_home.clone()),
+        )
+        .is_err(),
+        "opening full workspace server must fail on corrupted history/checkpoint, confirming readiness avoided loading them"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644));
+        if genesis_path.exists() {
+            let _ = fs::set_permissions(&genesis_path, fs::Permissions::from_mode(0o644));
+        }
+    }
+}
+
+#[test]
+fn readiness_enforces_cumulative_manifest_budget_and_oversized_file_caps_without_false_ready() {
+    let fx = ReadinessFixture::create();
+    let base_env = || ReadinessEnvironment {
+        sandbox_override: Some(full_sandbox_caps()),
+        resource_probe: healthy_resource_probe(),
+        ..ReadinessEnvironment::default()
+    };
+    let req = WorkspaceReadinessRequest {
+        actor_id: Some("alice".to_owned()),
+        ..WorkspaceReadinessRequest::default()
+    };
+
+    let chunk = vec![b'a'; 900 * 1024];
+    for idx in 0..6 {
+        fs::write(fx.repo_root.join(format!("requirements-{idx}.txt")), &chunk).unwrap();
+    }
+    let standalone_budget = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!standalone_budget.ready, "cumulative manifest budget exhaustion must never be ready");
+    assert_eq!(standalone_budget.dependencies.status, PrerequisiteStatus::Unknown);
+    assert_eq!(standalone_budget.dependencies.provisioning_state, "budget_exceeded");
+
+    let embedded_ws = fx.open_embedded();
+    let embedded_budget = embedded_ws.workspace_readiness_with_context(
+        &req,
+        &base_env(),
+        None,
+        &[],
+        None,
+        "standalone",
+    );
+    assert!(!embedded_budget.ready);
+    assert_eq!(embedded_budget.dependencies.status, PrerequisiteStatus::Unknown);
+    assert_eq!(embedded_budget.dependencies.provisioning_state, "budget_exceeded");
+    for idx in 0..6 {
+        let _ = fs::remove_file(fx.repo_root.join(format!("requirements-{idx}.txt")));
+    }
+
+    let cargo_toml = fx.repo_root.join("Cargo.toml");
+    create_sparse_file(&cargo_toml, 1200 * 1024);
+    let big_cargo = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!big_cargo.ready, "oversized Cargo.toml must never report false ready");
+    assert_eq!(big_cargo.trust.status, PrerequisiteStatus::Unknown);
+    assert_eq!(big_cargo.dependencies.status, PrerequisiteStatus::Unknown);
+    let _ = fs::remove_file(&cargo_toml);
+
+    let plugins_lock = fx.repo_root.join(".ket/plugins.lock.json");
+    create_sparse_file(&plugins_lock, 2 * 1024 * 1024 + 64);
+    let big_lock = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!big_lock.ready, "oversized plugins.lock.json must never report false ready");
+    assert_eq!(big_lock.trust.status, PrerequisiteStatus::Unknown);
+    let _ = fs::remove_file(&plugins_lock);
+
+    let deps_state = fx.repo_root.join(".ket/deps-state.json");
+    create_sparse_file(&deps_state, 2 * 1024 * 1024 + 64);
+    let big_deps = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!big_deps.ready, "oversized deps-state.json must never report false ready");
+    assert_eq!(big_deps.dependencies.status, PrerequisiteStatus::Unknown);
+    assert_eq!(big_deps.dependencies.provisioning_state, "size_limit_exceeded");
+    let _ = fs::remove_file(&deps_state);
+
+    let big_key = fx.tmp.path().join("huge-key.json");
+    create_sparse_file(&big_key, 300 * 1024);
+    let big_key_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &ReadinessEnvironment {
+            local_key_path_override: Some(big_key),
+            ..base_env()
+        },
+        "standalone",
+    );
+    assert!(!big_key_rep.ready, "oversized signing key must never report false ready");
+    assert_eq!(
+        big_key_rep.scoped_rights.signing_key_status,
+        PrerequisiteStatus::Unknown
+    );
+    assert_eq!(big_key_rep.scoped_rights.status, PrerequisiteStatus::Unknown);
+
+    let big_lens = fx.tmp.path().join("big-lens");
+    fs::create_dir_all(big_lens.join(".ket-lens")).unwrap();
+    create_sparse_file(&big_lens.join(".ket-lens/manifest.json"), 8 * 1024 * 1024 + 64);
+    let big_lens_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &WorkspaceReadinessRequest {
+            actor_id: Some("alice".to_owned()),
+            lens_dir: Some(big_lens),
+            ..WorkspaceReadinessRequest::default()
+        },
+        &base_env(),
+        "standalone",
+    );
+    assert!(!big_lens_rep.ready, "oversized lens manifest must never report false ready");
+    assert_eq!(big_lens_rep.synchronization.lens_status, PrerequisiteStatus::Unknown);
+
+    let huge_plugin = fx.tmp.path().join("huge-plugin.bin");
+    create_sparse_file(&huge_plugin, 17 * 1024 * 1024);
+    let cfg_path = fx.repo_root.join(".ket/config.json");
+    let orig_cfg = fs::read(&cfg_path).unwrap();
+    let mut cfg_val: Value = serde_json::from_slice(&orig_cfg).unwrap();
+    cfg_val["externalPlugins"] = json!([{
+        "id": "huge-lang",
+        "extensions": ["hgl"],
+        "entryPath": huge_plugin.to_string_lossy(),
+        "expectedSha512": "a".repeat(128)
+    }]);
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
+    let big_plugin_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!big_plugin_rep.ready, "oversized plugin must never report false ready");
+    assert!(matches!(
+        big_plugin_rep.trust.status,
+        PrerequisiteStatus::Denied | PrerequisiteStatus::Unknown
+    ));
+    assert!(big_plugin_rep
+        .trust
+        .external_plugins
+        .iter()
+        .any(|p| p.id == "huge-lang" && p.status == PrerequisiteStatus::Unknown));
+    fs::write(&cfg_path, &orig_cfg).unwrap();
+
+    let state_path = fx.repo_root.join(".ket/state.json");
+    let orig_state = fs::read(&state_path).ok();
+    create_sparse_file(&state_path, 8 * 1024 * 1024 + 64);
+    let big_state_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!big_state_rep.ready, "oversized state.json must never report false ready");
+    assert_eq!(big_state_rep.workspace.status, PrerequisiteStatus::Unknown);
+    assert_eq!(big_state_rep.workspace.provisioning_state, "size_limit_exceeded");
+    if let Some(orig) = orig_state {
+        fs::write(&state_path, orig).unwrap();
+    } else {
+        let _ = fs::remove_file(&state_path);
+    }
+
+    create_sparse_file(&cfg_path, 2 * 1024 * 1024 + 64);
+    let big_cfg_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!big_cfg_rep.ready, "oversized config.json must never report false ready");
+    assert_eq!(big_cfg_rep.workspace.status, PrerequisiteStatus::Unknown);
+    fs::write(&cfg_path, &orig_cfg).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn readiness_rejects_symlinks_and_fifos_without_blocking() {
+    let fx = ReadinessFixture::create();
+    let base_env = || ReadinessEnvironment {
+        sandbox_override: Some(full_sandbox_caps()),
+        resource_probe: healthy_resource_probe(),
+        ..ReadinessEnvironment::default()
+    };
+    let req = WorkspaceReadinessRequest {
+        actor_id: Some("alice".to_owned()),
+        ..WorkspaceReadinessRequest::default()
+    };
+
+    let decoy = fx.tmp.path().join("decoy.json");
+    fs::write(&decoy, b"{}").unwrap();
+
+    let plugins_lock = fx.repo_root.join(".ket/plugins.lock.json");
+    create_unix_symlink(&decoy, &plugins_lock);
+    let sym_lock = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!sym_lock.ready);
+    assert_eq!(sym_lock.trust.status, PrerequisiteStatus::Denied);
+    let _ = fs::remove_file(&plugins_lock);
+
+    create_unix_fifo(&plugins_lock);
+    let fifo_lock = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!fifo_lock.ready);
+    assert_eq!(fifo_lock.trust.status, PrerequisiteStatus::Denied);
+    let _ = fs::remove_file(&plugins_lock);
+
+    let fifo_key = fx.tmp.path().join("key.fifo");
+    create_unix_fifo(&fifo_key);
+    let fifo_key_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &ReadinessEnvironment {
+            local_key_path_override: Some(fifo_key),
+            ..base_env()
+        },
+        "standalone",
+    );
+    assert!(!fifo_key_rep.ready);
+    assert_eq!(
+        fifo_key_rep.scoped_rights.signing_key_status,
+        PrerequisiteStatus::Denied
+    );
+    assert_eq!(fifo_key_rep.scoped_rights.status, PrerequisiteStatus::Denied);
+
+    let fifo_lens = fx.tmp.path().join("fifo-lens");
+    fs::create_dir_all(fifo_lens.join(".ket-lens")).unwrap();
+    create_unix_fifo(&fifo_lens.join(".ket-lens/manifest.json"));
+    let fifo_lens_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &WorkspaceReadinessRequest {
+            actor_id: Some("alice".to_owned()),
+            lens_dir: Some(fifo_lens),
+            ..WorkspaceReadinessRequest::default()
+        },
+        &base_env(),
+        "standalone",
+    );
+    assert!(!fifo_lens_rep.ready);
+    assert_eq!(fifo_lens_rep.synchronization.lens_status, PrerequisiteStatus::Denied);
+
+    let cert_fifo = fx.tmp.path().join("cert.fifo");
+    create_unix_fifo(&cert_fifo);
+    let cert_lens = fx.tmp.path().join("cert-lens");
+    let ws = fx.open_embedded();
+    open_human_lens(&ws.registry, &ws.repo.graph, &cert_lens, &ws.repo.frontier_id()).unwrap();
+    let lens_manifest_path = cert_lens.join(".ket-lens/manifest.json");
+    let mut lens_json: Value =
+        serde_json::from_slice(&fs::read(&lens_manifest_path).unwrap()).unwrap();
+    lens_json["certFile"] = json!(cert_fifo.to_string_lossy());
+    fs::write(
+        &lens_manifest_path,
+        serde_json::to_vec_pretty(&lens_json).unwrap(),
+    )
+    .unwrap();
+    let cert_fifo_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &WorkspaceReadinessRequest {
+            actor_id: Some("alice".to_owned()),
+            lens_dir: Some(cert_lens),
+            ..WorkspaceReadinessRequest::default()
+        },
+        &base_env(),
+        "standalone",
+    );
+    assert!(!cert_fifo_rep.ready);
+    assert_eq!(cert_fifo_rep.scoped_rights.status, PrerequisiteStatus::Denied);
+
+    let deps_state = fx.repo_root.join(".ket/deps-state.json");
+    create_unix_fifo(&deps_state);
+    let fifo_deps_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!fifo_deps_rep.ready);
+    assert_eq!(fifo_deps_rep.dependencies.status, PrerequisiteStatus::Denied);
+    let _ = fs::remove_file(&deps_state);
+
+    let cargo_fifo = fx.repo_root.join("Cargo.toml");
+    create_unix_fifo(&cargo_fifo);
+    let fifo_cargo_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!fifo_cargo_rep.ready);
+    assert_eq!(fifo_cargo_rep.dependencies.status, PrerequisiteStatus::Denied);
+    assert_eq!(fifo_cargo_rep.trust.status, PrerequisiteStatus::Denied);
+    let _ = fs::remove_file(&cargo_fifo);
+
+    let cfg_path = fx.repo_root.join(".ket/config.json");
+    let orig_cfg = fs::read(&cfg_path).unwrap();
+    let _ = fs::remove_file(&cfg_path);
+    create_unix_fifo(&cfg_path);
+    let fifo_cfg_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!fifo_cfg_rep.ready);
+    assert_eq!(fifo_cfg_rep.workspace.status, PrerequisiteStatus::Denied);
+    let _ = fs::remove_file(&cfg_path);
+    fs::write(&cfg_path, &orig_cfg).unwrap();
+
+    let state_path = fx.repo_root.join(".ket/state.json");
+    let orig_state = fs::read(&state_path).ok();
+    let _ = fs::remove_file(&state_path);
+    create_unix_symlink(&decoy, &state_path);
+    let sym_state_rep = inspect_workspace_readiness_with_env(
+        &fx.repo_root,
+        Some(&fx.key_home),
+        &req,
+        &base_env(),
+        "standalone",
+    );
+    assert!(!sym_state_rep.ready);
+    assert_eq!(sym_state_rep.workspace.status, PrerequisiteStatus::Denied);
+    let _ = fs::remove_file(&state_path);
+    if let Some(orig) = orig_state {
+        fs::write(&state_path, orig).unwrap();
+    }
+}

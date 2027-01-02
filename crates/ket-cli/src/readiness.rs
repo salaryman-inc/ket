@@ -16,10 +16,14 @@ use ket_daemon::{
     ReadinessEnvironment, SystemClock, WorkspaceError, WorkspaceReadinessReport,
     WorkspaceReadinessRequest,
 };
-use ket_lang::MaterializerPolicy;
+use ket_lang::filesystem::{is_meta_link_or_reparse, open_regular_file_nonblocking_nofollow};
+use ket_lang::{MaterializationErrorKind, MaterializerPolicy};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+
+const MAX_CLI_CERT_BYTES: u64 = 256 * 1024;
 
 #[derive(Args)]
 pub(super) struct ReadinessArgs {
@@ -61,11 +65,43 @@ pub(super) struct ReadinessArgs {
 }
 
 fn load_cert_file(path: &Path) -> Result<ShortLivedCert, String> {
-    let raw = fs::read(path).map_err(|e| {
-        cli_contract::map_workspace_err(WorkspaceError::missing_dependency(format!(
-            "Failed to read certificate file: {e}"
-        )))
+    let (file, meta) = open_regular_file_nonblocking_nofollow(path).map_err(|err| {
+        let ws_err = match err.kind {
+            MaterializationErrorKind::NotFound => {
+                WorkspaceError::missing_dependency(format!("Certificate file not found: {err}"))
+            }
+            MaterializationErrorKind::ContainmentViolation
+            | MaterializationErrorKind::PermissionDenied => WorkspaceError::permission_denied(
+                format!("Refusing unsafe or inaccessible certificate file: {err}"),
+            ),
+            _ => WorkspaceError::invalid_invocation(format!(
+                "Failed to open certificate file: {err}"
+            )),
+        };
+        cli_contract::map_workspace_err(ws_err)
     })?;
+    if meta.len() > MAX_CLI_CERT_BYTES {
+        return Err(cli_contract::map_workspace_err(
+            WorkspaceError::invalid_invocation(format!(
+                "Certificate file exceeds maximum allowed size ({MAX_CLI_CERT_BYTES} B)"
+            )),
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_CLI_CERT_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| {
+            cli_contract::map_workspace_err(WorkspaceError::invalid_invocation(format!(
+                "Failed to read certificate file: {e}"
+            )))
+        })?;
+    if raw.len() as u64 > MAX_CLI_CERT_BYTES {
+        return Err(cli_contract::map_workspace_err(
+            WorkspaceError::invalid_invocation(format!(
+                "Certificate file exceeds maximum allowed size ({MAX_CLI_CERT_BYTES} B)"
+            )),
+        ));
+    }
     serde_json::from_slice::<ShortLivedCert>(&raw).map_err(|e| {
         cli_contract::map_workspace_err(WorkspaceError::invalid_invocation(format!(
             "Invalid certificate JSON: {e}"
@@ -432,7 +468,9 @@ pub(super) fn run(args: ReadinessArgs) -> Result<(), String> {
             inspect_workspace_readiness_with_env(&root, None, &req, &standalone_env, "standalone")
         }
         ServiceModePolicy::Enabled => {
-            if root.join(".ket/config.json").is_file() {
+            let config_is_regular = fs::symlink_metadata(root.join(".ket/config.json"))
+                .is_ok_and(|meta| !is_meta_link_or_reparse(&meta) && meta.is_file());
+            if config_is_regular {
                 let manifest_ref = discovered_lens.as_ref().map(|d| &d.manifest);
                 match select_backend_for_store(
                     &root,

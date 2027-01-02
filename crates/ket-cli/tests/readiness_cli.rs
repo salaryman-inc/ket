@@ -253,3 +253,91 @@ fn cli_readiness_service_mode_parity_and_fail_closed_when_stopped() {
 
     drop(server);
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_readiness_handles_non_utf8_env_vars_and_unsafe_cert_files() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let state_dir = tmp.path().join("service-state");
+    let machine_cfg = tmp.path().join("machine.json");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("notes.txt"), "non-utf8 env test\n").unwrap();
+
+    let init_out = ket_cmd(&home, &state_dir, &machine_cfg)
+        .current_dir(&repo)
+        .args(["init", "--actor", "alice"])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+
+    let non_utf8_val = OsStr::from_bytes(b"raw-\xff-secret-\xfe-bytes");
+    let out = ket_cmd(&home, &state_dir, &machine_cfg)
+        .current_dir(&repo)
+        .env("KET_PLUGIN_TOKEN_NONUTF8", non_utf8_val)
+        .env("UNRELATED_NONUTF8_VAR", non_utf8_val)
+        .args(["readiness", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "readiness must not panic on non-UTF8 env vars; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["schemaVersion"], 1);
+    assert_eq!(doc["workspace"]["status"], "ready");
+
+    let cert_fifo = tmp.path().join("cert.fifo");
+    let mkfifo_status = Command::new("mkfifo").arg(&cert_fifo).status().unwrap();
+    assert!(mkfifo_status.success());
+    let fifo_out = ket_cmd(&home, &state_dir, &machine_cfg)
+        .current_dir(&repo)
+        .args(["readiness", "--json", "--cert-file"])
+        .arg(&cert_fifo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        fifo_out.status.code(),
+        Some(6),
+        "FIFO --cert-file must fail closed as permission_denied without hanging; stderr={}",
+        String::from_utf8_lossy(&fifo_out.stderr)
+    );
+
+    let decoy = tmp.path().join("decoy.json");
+    fs::write(&decoy, b"{}").unwrap();
+    let cert_link = tmp.path().join("cert.link");
+    std::os::unix::fs::symlink(&decoy, &cert_link).unwrap();
+    let sym_out = ket_cmd(&home, &state_dir, &machine_cfg)
+        .current_dir(&repo)
+        .args(["readiness", "--json", "--cert-file"])
+        .arg(&cert_link)
+        .output()
+        .unwrap();
+    assert_eq!(
+        sym_out.status.code(),
+        Some(6),
+        "symlink --cert-file must fail closed as permission_denied; stderr={}",
+        String::from_utf8_lossy(&sym_out.stderr)
+    );
+
+    let huge_cert = tmp.path().join("huge.cert.json");
+    let file = fs::File::create(&huge_cert).unwrap();
+    file.set_len(300 * 1024).unwrap();
+    let huge_out = ket_cmd(&home, &state_dir, &machine_cfg)
+        .current_dir(&repo)
+        .args(["readiness", "--json", "--cert-file"])
+        .arg(&huge_cert)
+        .output()
+        .unwrap();
+    assert!(
+        !huge_out.status.success(),
+        "oversized --cert-file must be rejected"
+    );
+}

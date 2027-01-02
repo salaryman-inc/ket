@@ -19,11 +19,10 @@ use super::config_inspect::{cache_config_from_report, resolve_workspace_config, 
 use super::deps::{self, is_dep_hash_installed, read_deps_state_readonly, DependencyConfig, DepsPersistedSnapshot};
 use super::filesystem::{probe_workspace_filesystem_paths_with_backend, WorkspaceFilesystemProbeRequest};
 use super::lens::{
-    compute_lens_drift, compute_remote_freshness_multi, LensDriftReport, LensDriftState,
-    LocalLensManifest, ObservedUpstreamFrontier, RemoteFreshnessReport, RemoteFreshnessState,
+    compute_lens_drift, LensDriftReport, LensDriftState, LocalLensManifest,
+    ObservedUpstreamFrontier, RemoteFreshnessReport, RemoteFreshnessState,
 };
-use super::maintenance::{inspect_workspace_trust, TrustInspectionReport};
-use super::{KetWorkspaceServer, PersistedKetConfig, ReadOnlyWorkspaceSnapshot, WorkspaceState};
+use super::{KetWorkspaceServer, PersistedKetConfig, RemoteConfig, RemoteSyncAnchor, WorkspaceState};
 use ket_core::{
     redact_diagnostic_string, ConfigValue, EffectiveConfigReport, RedactionRegistry, SemanticGraph,
     REDACTED_SECRET_MARKER,
@@ -32,21 +31,24 @@ use ket_crypto::{
     schema, verify_signed_cert_with_crl, ActorKeyPair, CapabilityPolicy, CertDecision, CertScope,
     ShortLivedCert,
 };
-use ket_lang::filesystem::is_meta_link_or_reparse;
+use ket_lang::filesystem::{
+    is_meta_link_or_reparse, open_regular_file_nonblocking_nofollow,
+    open_regular_file_rw_nonblocking_nofollow,
+};
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
     default_clone_backend, probe_filesystem_capabilities_with, probe_filesystem_space,
     probe_sandbox_capabilities_uncached, redact_path_for_logs, CapabilityStatus, CloneBackend,
-    FilesystemCapabilityReport, FilesystemSpaceInfo, MaterializerPolicy, ProbeOptions,
-    SandboxCapabilities, VolumeRelationship,
+    FilesystemCapabilityReport, FilesystemSpaceInfo, MaterializationErrorKind, MaterializerPolicy,
+    ProbeOptions, SandboxCapabilities, VolumeRelationship,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256, Sha384};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -62,7 +64,21 @@ const MAX_READINESS_SCOPES: usize = 64;
 const MAX_READINESS_REMOTES: usize = 32;
 const MAX_READINESS_PLUGINS: usize = 32;
 const MAX_READINESS_DIAGNOSTICS: usize = 32;
-const MAX_MANIFEST_READ_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_STATE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_PLUGINS_LOCK_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LENS_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_KEY_OR_CERT_BYTES: u64 = 256 * 1024;
+const MAX_MANIFEST_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_CUMULATIVE_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MANIFEST_FILES: usize = 64;
+const MAX_PLUGIN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CUMULATIVE_PLUGIN_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const MAX_PROC_FILE_BYTES: u64 = 256 * 1024;
+const MAX_GRAPH_SCAN_NODES: usize = 1024;
+const MAX_ASSET_SCAN_NODES: usize = 512;
+const MAX_FINALITY_SCAN: usize = 4096;
 const MAX_TOP_LEVEL_ENTRIES: usize = 256;
 
 const DEFAULT_MIN_AVAILABLE_DISK_BYTES: u64 = 128 * 1024 * 1024;
@@ -898,7 +914,7 @@ impl ReadinessEnvironment {
         self.tool_env_overrides
             .get(key)
             .cloned()
-            .or_else(|| std::env::var(key).ok())
+            .or_else(|| std::env::var_os(key).and_then(|v| v.into_string().ok()))
     }
 
     fn now_unix(&self) -> u64 {
@@ -971,10 +987,211 @@ fn existing_ancestor_for_stat(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[derive(Debug, Clone)]
+enum BoundedReadError {
+    NotFound,
+    UnsafeFile(String),
+    PermissionDenied(String),
+    SizeLimitExceeded { max_bytes: u64, detail: String },
+    BudgetExceeded { max_bytes: u64, detail: String },
+    Io(String),
+}
+
+impl BoundedReadError {
+    fn to_status_and_message(&self, label: &str) -> (PrerequisiteStatus, String) {
+        match self {
+            Self::NotFound => (PrerequisiteStatus::Missing, format!("{label} not found")),
+            Self::UnsafeFile(msg) => (
+                PrerequisiteStatus::Denied,
+                format!("Unsafe symlink, reparse point, or non-regular file at {label}: {msg}"),
+            ),
+            Self::PermissionDenied(msg) => (
+                PrerequisiteStatus::Denied,
+                format!("Permission denied reading {label}: {msg}"),
+            ),
+            Self::SizeLimitExceeded { max_bytes, detail } => (
+                PrerequisiteStatus::Unknown,
+                format!("{label} exceeds bounded inspection limit ({max_bytes} B): {detail}"),
+            ),
+            Self::BudgetExceeded { max_bytes, detail } => (
+                PrerequisiteStatus::Unknown,
+                format!(
+                    "Cumulative bounded inspection budget ({max_bytes} B) exceeded at {label}: {detail}"
+                ),
+            ),
+            Self::Io(msg) => (
+                PrerequisiteStatus::Unknown,
+                format!("Unable to read {label}: {msg}"),
+            ),
+        }
+    }
+}
+
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    remaining_budget: Option<&mut u64>,
+) -> Result<(Vec<u8>, Metadata), BoundedReadError> {
+    let (file, meta) = open_regular_file_nonblocking_nofollow(path).map_err(|err| match err.kind {
+        MaterializationErrorKind::NotFound => BoundedReadError::NotFound,
+        MaterializationErrorKind::ContainmentViolation => {
+            BoundedReadError::UnsafeFile(err.message)
+        }
+        MaterializationErrorKind::PermissionDenied => {
+            BoundedReadError::PermissionDenied(err.message)
+        }
+        _ => BoundedReadError::Io(err.to_string()),
+    })?;
+    if meta.len() > max_bytes {
+        return Err(BoundedReadError::SizeLimitExceeded {
+            max_bytes,
+            detail: format!("reported file size {} B exceeds limit", meta.len()),
+        });
+    }
+    if let Some(rem) = remaining_budget.as_deref() {
+        if meta.len() > *rem {
+            return Err(BoundedReadError::BudgetExceeded {
+                max_bytes: *rem,
+                detail: format!("reported file size {} B exceeds remaining budget", meta.len()),
+            });
+        }
+    }
+    let effective_cap = remaining_budget
+        .as_deref()
+        .copied()
+        .map_or(max_bytes, |rem| max_bytes.min(rem));
+    let mut bytes = Vec::with_capacity((meta.len().min(effective_cap) as usize).min(64 * 1024));
+    file.take(effective_cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| match e.kind() {
+            ErrorKind::PermissionDenied => BoundedReadError::PermissionDenied(e.to_string()),
+            ErrorKind::WouldBlock => {
+                BoundedReadError::UnsafeFile("non-blocking read would block".to_owned())
+            }
+            _ => BoundedReadError::Io(e.to_string()),
+        })?;
+    let actual_len = bytes.len() as u64;
+    if actual_len > max_bytes {
+        return Err(BoundedReadError::SizeLimitExceeded {
+            max_bytes,
+            detail: format!("actual bytes read exceeded {max_bytes} B"),
+        });
+    }
+    if let Some(rem) = remaining_budget {
+        if actual_len > *rem {
+            return Err(BoundedReadError::BudgetExceeded {
+                max_bytes: *rem,
+                detail: format!("actual bytes read exceeded remaining budget ({} B)", *rem),
+            });
+        }
+        *rem = rem.saturating_sub(actual_len);
+    }
+    Ok((bytes, meta))
+}
+
+fn hash_bounded_regular_file_sha512(
+    path: &Path,
+    max_bytes: u64,
+    remaining_budget: &mut u64,
+) -> Result<String, BoundedReadError> {
+    let (mut file, meta) =
+        open_regular_file_nonblocking_nofollow(path).map_err(|err| match err.kind {
+            MaterializationErrorKind::NotFound => BoundedReadError::NotFound,
+            MaterializationErrorKind::ContainmentViolation => {
+                BoundedReadError::UnsafeFile(err.message)
+            }
+            MaterializationErrorKind::PermissionDenied => {
+                BoundedReadError::PermissionDenied(err.message)
+            }
+            _ => BoundedReadError::Io(err.to_string()),
+        })?;
+    if meta.len() > max_bytes {
+        return Err(BoundedReadError::SizeLimitExceeded {
+            max_bytes,
+            detail: format!("reported file size {} B exceeds plugin hash limit", meta.len()),
+        });
+    }
+    if meta.len() > *remaining_budget {
+        return Err(BoundedReadError::BudgetExceeded {
+            max_bytes: *remaining_budget,
+            detail: format!(
+                "reported file size {} B exceeds remaining plugin hash budget",
+                meta.len()
+            ),
+        });
+    }
+    let mut hasher = Sha512::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_read = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| match e.kind() {
+            ErrorKind::PermissionDenied => BoundedReadError::PermissionDenied(e.to_string()),
+            ErrorKind::WouldBlock => {
+                BoundedReadError::UnsafeFile("non-blocking read would block".to_owned())
+            }
+            _ => BoundedReadError::Io(e.to_string()),
+        })?;
+        if n == 0 {
+            break;
+        }
+        let chunk_len = n as u64;
+        total_read = total_read.saturating_add(chunk_len);
+        if total_read > max_bytes {
+            return Err(BoundedReadError::SizeLimitExceeded {
+                max_bytes,
+                detail: format!("actual plugin bytes exceeded {max_bytes} B"),
+            });
+        }
+        if chunk_len > *remaining_budget {
+            return Err(BoundedReadError::BudgetExceeded {
+                max_bytes: *remaining_budget,
+                detail: "cumulative plugin hash budget exhausted".to_owned(),
+            });
+        }
+        *remaining_budget = remaining_budget.saturating_sub(chunk_len);
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn check_regular_file_exists_nofollow(path: &Path) -> Result<bool, BoundedReadError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_meta_link_or_reparse(&meta) || !meta.is_file() {
+                Err(BoundedReadError::UnsafeFile(
+                    "symlink, reparse point, or non-regular file".to_owned(),
+                ))
+            } else {
+                Ok(true)
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            Err(BoundedReadError::PermissionDenied(err.to_string()))
+        }
+        Err(err) => Err(BoundedReadError::Io(err.to_string())),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_bounded_proc_file(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("proc/sys file exceeded bounded limit ({max_bytes} B)"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))
+}
+
 fn probe_os_memory_telemetry() -> ResourceProbeOutcome<MemoryTelemetry> {
     #[cfg(target_os = "linux")]
     {
-        let raw = match fs::read_to_string("/proc/meminfo") {
+        let raw = match read_bounded_proc_file(Path::new("/proc/meminfo"), MAX_PROC_FILE_BYTES) {
             Ok(raw) => raw,
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
                 return ResourceProbeOutcome::Denied(format!(
@@ -1052,10 +1269,10 @@ fn probe_os_memory_telemetry() -> ResourceProbeOutcome<MemoryTelemetry> {
 
 #[cfg(target_os = "linux")]
 fn read_linux_cgroup_memory() -> (Option<u64>, Option<u64>) {
-    let limit = fs::read_to_string("/sys/fs/cgroup/memory.max")
+    let limit = read_bounded_proc_file(Path::new("/sys/fs/cgroup/memory.max"), 4096)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
-    let current = fs::read_to_string("/sys/fs/cgroup/memory.current")
+    let current = read_bounded_proc_file(Path::new("/sys/fs/cgroup/memory.current"), 4096)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
     (limit, current)
@@ -1063,7 +1280,7 @@ fn read_linux_cgroup_memory() -> (Option<u64>, Option<u64>) {
 
 #[cfg(target_os = "linux")]
 fn read_linux_self_rss_bytes() -> Option<u64> {
-    let raw = fs::read_to_string("/proc/self/status").ok()?;
+    let raw = read_bounded_proc_file(Path::new("/proc/self/status"), MAX_PROC_FILE_BYTES).ok()?;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
             let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
@@ -1076,15 +1293,19 @@ fn read_linux_self_rss_bytes() -> Option<u64> {
 fn build_redaction_registry(extra: Option<&RedactionRegistry>) -> RedactionRegistry {
     let mut reg = extra.cloned().unwrap_or_default();
     for key in SENSITIVE_ENV_VARS {
-        if let Ok(val) = std::env::var(key) {
-            if !val.trim().is_empty() {
-                reg.register_secret_str(&val);
+        if let Some(val) = std::env::var_os(key) {
+            let text = val.to_string_lossy();
+            if !text.trim().is_empty() {
+                reg.register_secret_str(&text);
             }
         }
     }
-    for (key, val) in std::env::vars() {
-        if key.starts_with("KET_PLUGIN_TOKEN_") && !val.trim().is_empty() {
-            reg.register_secret_str(&val);
+    for (key, val) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("KET_PLUGIN_TOKEN_") {
+            let text = val.to_string_lossy();
+            if !text.trim().is_empty() {
+                reg.register_secret_str(&text);
+            }
         }
     }
     reg
@@ -1429,7 +1650,7 @@ fn check_command_program(root: &Path, program: &str, env: &ReadinessEnvironment)
 
 fn detect_workspace_languages_from_graph(graph: &SemanticGraph) -> BTreeSet<String> {
     let mut langs = BTreeSet::new();
-    for node in graph.nodes.values() {
+    for node in graph.nodes.values().take(MAX_GRAPH_SCAN_NODES) {
         if node.kind == ket_core::NodeKind::Asset {
             let path = node.file_path.as_deref().unwrap_or(&node.name);
             if path.ends_with("Cargo.toml") {
@@ -1489,12 +1710,28 @@ fn detect_workspace_languages_bounded_fs(root: &Path) -> BTreeSet<String> {
     langs
 }
 
-fn scan_untrusted_rust_triggers_from_graph(graph: &SemanticGraph) -> Vec<String> {
+fn scan_untrusted_rust_triggers_from_graph(
+    graph: &SemanticGraph,
+) -> (Vec<String>, Option<(PrerequisiteStatus, String)>) {
     let mut triggers = Vec::new();
-    for node in graph.nodes.values() {
+    let mut safety_issue: Option<(PrerequisiteStatus, String)> = None;
+    let mut asset_count = 0usize;
+    for node in graph.get_nodes_by_module("__assets__") {
+        asset_count += 1;
+        if asset_count > MAX_ASSET_SCAN_NODES {
+            safety_issue = Some((
+                PrerequisiteStatus::Unknown,
+                format!(
+                    "Workspace asset count exceeded bounded trigger inspection cap ({MAX_ASSET_SCAN_NODES}); cannot confirm absence of untrusted build triggers"
+                ),
+            ));
+            break;
+        }
         let path = node.file_path.as_deref().unwrap_or(&node.name);
         if path == "build.rs" || path.ends_with("/build.rs") {
-            triggers.push(format!("Rust build script '{path}' requires KET_TRUST_PROJECT_RUNNERS=1"));
+            triggers.push(format!(
+                "Rust build script '{path}' requires KET_TRUST_PROJECT_RUNNERS=1"
+            ));
         } else if path == ".cargo/config.toml"
             || path == ".cargo/config"
             || path.starts_with(".cargo/")
@@ -1507,7 +1744,16 @@ fn scan_untrusted_rust_triggers_from_graph(graph: &SemanticGraph) -> Vec<String>
                 "Rust toolchain override '{path}' requires KET_TRUST_PROJECT_RUNNERS=1"
             ));
         } else if path.ends_with("Cargo.toml") {
-            if let Ok(parsed) = node.body.parse::<toml::Value>() {
+            if node.body.len() as u64 > MAX_MANIFEST_FILE_BYTES {
+                safety_issue.get_or_insert_with(|| {
+                    (
+                        PrerequisiteStatus::Unknown,
+                        format!(
+                            "Graph asset '{path}' exceeds bounded inspection limit ({MAX_MANIFEST_FILE_BYTES} B)"
+                        ),
+                    )
+                });
+            } else if let Ok(parsed) = node.body.parse::<toml::Value>() {
                 if parsed
                     .get("lib")
                     .and_then(|l| l.get("proc-macro").or_else(|| l.get("proc_macro")))
@@ -1534,11 +1780,48 @@ fn scan_untrusted_rust_triggers_from_graph(graph: &SemanticGraph) -> Vec<String>
             break;
         }
     }
-    triggers
+    let mut node_count = 0usize;
+    for node in graph.nodes.values() {
+        node_count += 1;
+        if node_count > MAX_GRAPH_SCAN_NODES {
+            safety_issue.get_or_insert_with(|| {
+                (
+                    PrerequisiteStatus::Unknown,
+                    format!(
+                        "Workspace graph size exceeded bounded trigger inspection cap ({MAX_GRAPH_SCAN_NODES} nodes); cannot confirm absence of untrusted build scripts"
+                    ),
+                )
+            });
+            break;
+        }
+        if node.kind == ket_core::NodeKind::Asset {
+            continue;
+        }
+        let path = node.file_path.as_deref().unwrap_or(&node.name);
+        if path == "build.rs" || path.ends_with("/build.rs") {
+            let msg = format!("Rust build script '{path}' requires KET_TRUST_PROJECT_RUNNERS=1");
+            if !triggers.contains(&msg) && triggers.len() < MAX_READINESS_DIAGNOSTICS {
+                triggers.push(msg);
+            }
+        }
+    }
+    (triggers, safety_issue)
 }
 
-fn scan_untrusted_rust_triggers_bounded_fs(root: &Path) -> Vec<String> {
+fn scan_untrusted_rust_triggers_bounded_fs(
+    root: &Path,
+) -> (Vec<String>, Option<(PrerequisiteStatus, String)>) {
     let mut triggers = Vec::new();
+    let mut safety_issue: Option<(PrerequisiteStatus, String)> = None;
+    let cargo_dir = root.join(".cargo");
+    if let Ok(meta) = fs::symlink_metadata(&cargo_dir) {
+        if is_meta_link_or_reparse(&meta) {
+            safety_issue = Some((
+                PrerequisiteStatus::Denied,
+                "Unsafe symlink or reparse point at '.cargo'".to_owned(),
+            ));
+        }
+    }
     for rel in [
         "build.rs",
         ".cargo/config.toml",
@@ -1546,16 +1829,44 @@ fn scan_untrusted_rust_triggers_bounded_fs(root: &Path) -> Vec<String> {
         "rust-toolchain",
         "rust-toolchain.toml",
     ] {
-        if root.join(rel).exists() {
-            triggers.push(format!(
-                "Project file '{rel}' requires KET_TRUST_PROJECT_RUNNERS=1"
-            ));
+        let p = root.join(rel);
+        match fs::symlink_metadata(&p) {
+            Ok(meta) => {
+                if is_meta_link_or_reparse(&meta) {
+                    safety_issue.get_or_insert_with(|| {
+                        (
+                            PrerequisiteStatus::Denied,
+                            format!("Unsafe symlink or reparse point at '{rel}'"),
+                        )
+                    });
+                }
+                triggers.push(format!(
+                    "Project file '{rel}' requires KET_TRUST_PROJECT_RUNNERS=1"
+                ));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                safety_issue.get_or_insert_with(|| {
+                    (
+                        PrerequisiteStatus::Denied,
+                        format!("Permission denied inspecting '{rel}': {err}"),
+                    )
+                });
+            }
+            Err(err) => {
+                safety_issue.get_or_insert_with(|| {
+                    (
+                        PrerequisiteStatus::Unknown,
+                        format!("Unable to inspect '{rel}': {err}"),
+                    )
+                });
+            }
         }
     }
     let cargo_toml = root.join("Cargo.toml");
-    if let Ok(meta) = fs::symlink_metadata(&cargo_toml) {
-        if meta.is_file() && meta.len() <= MAX_MANIFEST_READ_BYTES {
-            if let Ok(text) = fs::read_to_string(&cargo_toml) {
+    match read_bounded_regular_file(&cargo_toml, MAX_MANIFEST_FILE_BYTES, None) {
+        Ok((bytes, _)) => {
+            if let Ok(text) = std::str::from_utf8(&bytes) {
                 if let Ok(parsed) = text.parse::<toml::Value>() {
                     if parsed
                         .get("lib")
@@ -1582,11 +1893,36 @@ fn scan_untrusted_rust_triggers_bounded_fs(root: &Path) -> Vec<String> {
                 }
             }
         }
+        Err(BoundedReadError::NotFound) => {}
+        Err(err) => {
+            let (st, msg) = err.to_status_and_message("Cargo.toml");
+            match safety_issue {
+                Some((existing, _)) if existing.severity() >= st.severity() => {}
+                _ => safety_issue = Some((st, msg)),
+            }
+        }
     }
-    triggers
+    (triggers, safety_issue)
 }
 
-fn bounded_fs_manifest_fingerprints(root: &Path) -> BTreeMap<String, String> {
+#[derive(Debug, Default)]
+struct ManifestScanResult {
+    fingerprints: BTreeMap<String, String>,
+    safety_issue: Option<(PrerequisiteStatus, String, String)>,
+}
+
+impl ManifestScanResult {
+    fn record_issue(&mut self, status: PrerequisiteStatus, state_label: &str, message: String) {
+        match &self.safety_issue {
+            Some((existing, _, _)) if existing.severity() >= status.severity() => {}
+            _ => {
+                self.safety_issue = Some((status, state_label.to_owned(), message));
+            }
+        }
+    }
+}
+
+fn bounded_fs_manifest_fingerprints(root: &Path) -> ManifestScanResult {
     const MANIFEST_FILES: [&str; 12] = [
         "package.json",
         "package-lock.json",
@@ -1601,22 +1937,9 @@ fn bounded_fs_manifest_fingerprints(root: &Path) -> BTreeMap<String, String> {
         "uv.lock",
         "poetry.lock",
     ];
-    let mut grouped: BTreeMap<&'static str, Vec<(String, Vec<u8>)>> = BTreeMap::new();
-    for rel in MANIFEST_FILES {
-        let Some(eco) = deps::ecosystem(rel) else {
-            continue;
-        };
-        let path = root.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_MANIFEST_READ_BYTES {
-            continue;
-        }
-        if let Ok(bytes) = fs::read(&path) {
-            grouped.entry(eco).or_default().push((rel.to_owned(), bytes));
-        }
-    }
+    let mut result = ManifestScanResult::default();
+    let mut candidates: BTreeSet<String> = MANIFEST_FILES.iter().map(|s| (*s).to_owned()).collect();
+
     if let Ok(rd) = fs::read_dir(root) {
         for entry in rd.take(MAX_TOP_LEVEL_ENTRIES).flatten() {
             let name = entry.file_name();
@@ -1628,21 +1951,82 @@ fn bounded_fs_manifest_fingerprints(root: &Path) -> BTreeMap<String, String> {
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
             {
-                let path = entry.path();
-                if let Ok(meta) = fs::symlink_metadata(&path) {
-                    if meta.is_file() && meta.len() <= MAX_MANIFEST_READ_BYTES {
-                        if let Ok(bytes) = fs::read(&path) {
-                            grouped
-                                .entry("python")
-                                .or_default()
-                                .push((name.to_owned(), bytes));
-                        }
-                    }
-                }
+                candidates.insert(name.to_owned());
             }
         }
     }
-    let mut out = BTreeMap::new();
+
+    let mut grouped: BTreeMap<&'static str, Vec<(String, Vec<u8>)>> = BTreeMap::new();
+    let mut remaining_budget = MAX_CUMULATIVE_MANIFEST_BYTES;
+    let mut files_read = 0usize;
+
+    for rel in candidates {
+        let Some(eco) = deps::ecosystem(&rel) else {
+            continue;
+        };
+        let path = root.join(&rel);
+        match read_bounded_regular_file(&path, MAX_MANIFEST_FILE_BYTES, Some(&mut remaining_budget))
+        {
+            Ok((bytes, _)) => {
+                files_read += 1;
+                if files_read > MAX_MANIFEST_FILES {
+                    result.record_issue(
+                        PrerequisiteStatus::Unknown,
+                        "budget_exceeded",
+                        format!(
+                            "Manifest inspection exceeded maximum file count cap ({MAX_MANIFEST_FILES} files)"
+                        ),
+                    );
+                    break;
+                }
+                grouped.entry(eco).or_default().push((rel, bytes));
+            }
+            Err(BoundedReadError::NotFound) => {}
+            Err(BoundedReadError::UnsafeFile(msg)) => {
+                result.record_issue(
+                    PrerequisiteStatus::Denied,
+                    "unsafe_manifest",
+                    format!(
+                        "Unsafe symlink, reparse point, or non-regular file at manifest '{rel}': {msg}"
+                    ),
+                );
+            }
+            Err(BoundedReadError::PermissionDenied(msg)) => {
+                result.record_issue(
+                    PrerequisiteStatus::Denied,
+                    "permission_denied",
+                    format!("Permission denied reading manifest '{rel}': {msg}"),
+                );
+            }
+            Err(BoundedReadError::SizeLimitExceeded { max_bytes, detail }) => {
+                result.record_issue(
+                    PrerequisiteStatus::Unknown,
+                    "budget_exceeded",
+                    format!(
+                        "Manifest '{rel}' exceeds bounded per-file inspection limit ({max_bytes} B): {detail}"
+                    ),
+                );
+            }
+            Err(BoundedReadError::BudgetExceeded { detail, .. }) => {
+                result.record_issue(
+                    PrerequisiteStatus::Unknown,
+                    "budget_exceeded",
+                    format!(
+                        "Cumulative manifest inspection budget ({MAX_CUMULATIVE_MANIFEST_BYTES} B) exceeded at '{rel}': {detail}"
+                    ),
+                );
+                break;
+            }
+            Err(BoundedReadError::Io(msg)) => {
+                result.record_issue(
+                    PrerequisiteStatus::Unknown,
+                    "unreadable",
+                    format!("Unable to read manifest '{rel}': {msg}"),
+                );
+            }
+        }
+    }
+
     for (eco, mut files) in grouped {
         files.sort_by(|a, b| a.0.cmp(&b.0));
         let mut h = Sha384::new();
@@ -1653,26 +2037,134 @@ fn bounded_fs_manifest_fingerprints(root: &Path) -> BTreeMap<String, String> {
             h.update((bytes.len() as u64).to_be_bytes());
             h.update(&bytes);
         }
-        out.insert(eco.to_owned(), hex::encode(h.finalize()));
+        result
+            .fingerprints
+            .insert(eco.to_owned(), hex::encode(h.finalize()));
     }
-    out
+    result
+}
+
+fn bounded_graph_manifest_fingerprints(graph: &SemanticGraph) -> ManifestScanResult {
+    let mut result = ManifestScanResult::default();
+    let mut files = BTreeMap::new();
+    let mut scanned = 0usize;
+    let mut remaining_budget = MAX_CUMULATIVE_MANIFEST_BYTES;
+    for node in graph.get_nodes_by_module("__assets__") {
+        scanned += 1;
+        if scanned > MAX_ASSET_SCAN_NODES {
+            result.record_issue(
+                PrerequisiteStatus::Unknown,
+                "budget_exceeded",
+                format!(
+                    "Workspace asset count exceeded bounded manifest inspection cap ({MAX_ASSET_SCAN_NODES})"
+                ),
+            );
+            break;
+        }
+        let path = node.file_path.as_deref().unwrap_or(&node.name);
+        if node.kind == ket_core::NodeKind::Asset {
+            if let Some(key) = deps::ecosystem(path) {
+                if node.blob_ref.is_none() {
+                    let body_len = node.body.len() as u64;
+                    if body_len > MAX_MANIFEST_FILE_BYTES {
+                        result.record_issue(
+                            PrerequisiteStatus::Unknown,
+                            "budget_exceeded",
+                            format!(
+                                "Graph manifest '{path}' exceeds per-file inspection cap ({MAX_MANIFEST_FILE_BYTES} B)"
+                            ),
+                        );
+                        continue;
+                    }
+                    if body_len > remaining_budget {
+                        result.record_issue(
+                            PrerequisiteStatus::Unknown,
+                            "budget_exceeded",
+                            format!(
+                                "Cumulative graph manifest inspection budget ({MAX_CUMULATIVE_MANIFEST_BYTES} B) exceeded at '{path}'"
+                            ),
+                        );
+                        break;
+                    }
+                    remaining_budget = remaining_budget.saturating_sub(body_len);
+                }
+                files.insert((key, path), node);
+                if files.len() > MAX_MANIFEST_FILES {
+                    result.record_issue(
+                        PrerequisiteStatus::Unknown,
+                        "budget_exceeded",
+                        format!(
+                            "Graph manifest file count exceeded bounded cap ({MAX_MANIFEST_FILES})"
+                        ),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    let mut hashes = BTreeMap::new();
+    for ((key, path), node) in files {
+        let h = hashes.entry(key).or_insert_with(Sha384::new);
+        h.update((path.len() as u64).to_be_bytes());
+        h.update(path);
+        if let Some(blob) = &node.blob_ref {
+            h.update([1]);
+            h.update(&blob.sha512);
+        } else {
+            h.update([0]);
+            h.update((node.body.len() as u64).to_be_bytes());
+            h.update(&node.body);
+        }
+    }
+    result.fingerprints = hashes
+        .into_iter()
+        .map(|(k, h)| (k.to_owned(), hex::encode(h.finalize())))
+        .collect();
+    result
 }
 
 fn current_platform_triple() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-fn check_lockfile_platform_unsupported(ket_dir: &Path) -> Vec<ExternalPluginReadiness> {
+fn check_lockfile_platform_bounded(
+    ket_dir: &Path,
+) -> (
+    Vec<ExternalPluginReadiness>,
+    Option<(PrerequisiteStatus, String)>,
+) {
     let lock_path = ket_dir.join("plugins.lock.json");
-    let Ok(bytes) = fs::read(&lock_path) else {
-        return Vec::new();
+    let (bytes, _) = match read_bounded_regular_file(&lock_path, MAX_PLUGINS_LOCK_BYTES, None) {
+        Ok(pair) => pair,
+        Err(BoundedReadError::NotFound) => return (Vec::new(), None),
+        Err(err) => {
+            return (Vec::new(), Some(err.to_status_and_message(".ket/plugins.lock.json")));
+        }
     };
-    let Ok(lock) = serde_json::from_slice::<crate::plugins::Lock>(&bytes) else {
-        return Vec::new();
+    let lock = match serde_json::from_slice::<crate::plugins::Lock>(&bytes) {
+        Ok(lock) => lock,
+        Err(err) => {
+            return (
+                Vec::new(),
+                Some((
+                    PrerequisiteStatus::Unknown,
+                    format!("Malformed .ket/plugins.lock.json: {err}"),
+                )),
+            );
+        }
     };
     let platform = current_platform_triple();
     let mut out = Vec::new();
-    for (id, req) in lock.packages {
+    let issue = (lock.packages.len() > MAX_READINESS_PLUGINS).then(|| {
+        (
+            PrerequisiteStatus::Unknown,
+            format!(
+                ".ket/plugins.lock.json declares {} packages, exceeding bounded inspection cap ({MAX_READINESS_PLUGINS})",
+                lock.packages.len()
+            ),
+        )
+    });
+    for (id, req) in lock.packages.into_iter().take(MAX_READINESS_PLUGINS) {
         if !req.release.package.platforms.contains_key(&platform) {
             out.push(ExternalPluginReadiness {
                 id,
@@ -1685,69 +2177,57 @@ fn check_lockfile_platform_unsupported(ket_dir: &Path) -> Vec<ExternalPluginRead
             });
         }
     }
-    out
+    (out, issue)
 }
 
 fn inspect_lock_file_readonly(lock_path: &Path) -> (PrerequisiteStatus, String) {
-    match fs::symlink_metadata(lock_path) {
-        Err(err) if err.kind() == ErrorKind::NotFound => (
+    match open_regular_file_rw_nonblocking_nofollow(lock_path) {
+        Ok((file, _)) => match file.try_lock() {
+            Ok(()) => (PrerequisiteStatus::Ready, "available".to_owned()),
+            Err(TryLockError::WouldBlock) => (
+                PrerequisiteStatus::Degraded,
+                "busy (active writer holding .ket/lock)".to_owned(),
+            ),
+            Err(TryLockError::Error(err)) => (
+                PrerequisiteStatus::Unknown,
+                format!("lock probe error: {err}"),
+            ),
+        },
+        Err(err) if err.kind == MaterializationErrorKind::NotFound => (
             PrerequisiteStatus::Ready,
             "not created yet (non-mutating inspection)".to_owned(),
         ),
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => (
+        Err(err) if err.kind == MaterializationErrorKind::ContainmentViolation => (
             PrerequisiteStatus::Denied,
-            "permission denied inspecting .ket/lock".to_owned(),
+            format!("unsafe symlink or non-regular file at .ket/lock: {}", err.message),
         ),
-        Err(err) => (
-            PrerequisiteStatus::Unknown,
-            format!("unable to inspect .ket/lock: {err}"),
-        ),
-        Ok(meta) => {
-            if is_meta_link_or_reparse(&meta) {
-                return (
-                    PrerequisiteStatus::Denied,
-                    "unsafe symlink at .ket/lock".to_owned(),
-                );
-            }
-            if !meta.is_file() {
-                return (
-                    PrerequisiteStatus::Denied,
-                    ".ket/lock is not a regular file".to_owned(),
-                );
-            }
-            match File::options().read(true).write(true).open(lock_path) {
-                Ok(file) => match file.try_lock() {
-                    Ok(()) => (PrerequisiteStatus::Ready, "available".to_owned()),
-                    Err(TryLockError::WouldBlock) => (
-                        PrerequisiteStatus::Degraded,
-                        "busy (active writer holding .ket/lock)".to_owned(),
-                    ),
-                    Err(TryLockError::Error(err)) => (
-                        PrerequisiteStatus::Unknown,
-                        format!("lock probe error: {err}"),
-                    ),
-                },
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
-                    ) && File::open(lock_path).is_ok() =>
-                {
-                    (
-                        PrerequisiteStatus::Degraded,
-                        "read-only (inspection mode)".to_owned(),
-                    )
-                }
-                Err(err) if err.kind() == ErrorKind::PermissionDenied => (
+        Err(err)
+            if matches!(
+                err.kind,
+                MaterializationErrorKind::PermissionDenied | MaterializationErrorKind::StorageFailure
+            ) =>
+        {
+            if open_regular_file_nonblocking_nofollow(lock_path).is_ok() {
+                (
+                    PrerequisiteStatus::Degraded,
+                    "read-only (inspection mode)".to_owned(),
+                )
+            } else if err.kind == MaterializationErrorKind::PermissionDenied {
+                (
                     PrerequisiteStatus::Denied,
                     "permission denied opening .ket/lock".to_owned(),
-                ),
-                Err(err) => (
+                )
+            } else {
+                (
                     PrerequisiteStatus::Unknown,
                     format!("unable to open .ket/lock: {err}"),
-                ),
+                )
             }
         }
+        Err(err) => (
+            PrerequisiteStatus::Unknown,
+            format!("unable to open .ket/lock: {err}"),
+        ),
     }
 }
 
@@ -1758,7 +2238,7 @@ fn find_local_key_readonly(
 ) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("KET_SIGNING_KEY") {
         let p = PathBuf::from(path);
-        if p.exists() {
+        if fs::symlink_metadata(&p).is_ok() {
             return Some(p);
         }
     }
@@ -1777,24 +2257,31 @@ fn find_local_key_readonly(
         );
         for name in ["signer-key.json", "human-key.json"] {
             let cand = home.join("keys").join(&bucket).join(name);
-            if cand.exists() {
+            if fs::symlink_metadata(&cand).is_ok() {
                 return Some(cand);
             }
         }
     }
     for name in ["signer-key.json", "human-key.json"] {
         let cand = root.join(".ket").join(name);
-        if cand.exists() {
+        if fs::symlink_metadata(&cand).is_ok() {
             return Some(cand);
         }
     }
     None
 }
 
-fn inspect_key_file_hygiene(path: &Path) -> (PrerequisiteStatus, Option<bool>, Option<String>, Option<String>) {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+fn inspect_key_file_hygiene(
+    path: &Path,
+) -> (
+    PrerequisiteStatus,
+    Option<bool>,
+    Option<String>,
+    Option<String>,
+) {
+    let (bytes, fd_meta) = match read_bounded_regular_file(path, MAX_KEY_OR_CERT_BYTES, None) {
+        Ok(pair) => pair,
+        Err(BoundedReadError::NotFound) => {
             return (
                 PrerequisiteStatus::Missing,
                 None,
@@ -1802,46 +2289,43 @@ fn inspect_key_file_hygiene(path: &Path) -> (PrerequisiteStatus, Option<bool>, O
                 Some("Local signing key file not found".to_owned()),
             );
         }
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+        Err(BoundedReadError::UnsafeFile(msg)) => {
             return (
                 PrerequisiteStatus::Denied,
                 Some(false),
                 None,
-                Some("Permission denied reading local signing key".to_owned()),
+                Some(format!(
+                    "Local signing key path must be a regular file, not a symlink or FIFO: {msg}"
+                )),
+            );
+        }
+        Err(BoundedReadError::PermissionDenied(msg)) => {
+            return (
+                PrerequisiteStatus::Denied,
+                Some(false),
+                None,
+                Some(format!("Permission denied reading local signing key: {msg}")),
             );
         }
         Err(err) => {
-            return (
-                PrerequisiteStatus::Unknown,
-                None,
-                None,
-                Some(format!("Unable to inspect local signing key: {err}")),
-            );
+            let (st, msg) = err.to_status_and_message("local signing key");
+            return (st, None, None, Some(msg));
         }
     };
-    if is_meta_link_or_reparse(&meta) || !meta.is_file() {
-        return (
-            PrerequisiteStatus::Denied,
-            Some(false),
-            None,
-            Some("Local signing key path must be a regular file, not a symlink".to_owned()),
-        );
-    }
     #[cfg(unix)]
     let perms_safe = {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode().trailing_zeros() >= 6
+        fd_meta.permissions().mode().trailing_zeros() >= 6
     };
     #[cfg(not(unix))]
-    let perms_safe = true;
+    let perms_safe = {
+        let _ = fd_meta;
+        true
+    };
 
-    let actor_id = fs::File::open(path).ok().and_then(|mut file| {
-        let mut buf = Vec::new();
-        let _ = file.by_ref().take(64 * 1024).read_to_end(&mut buf);
-        serde_json::from_slice::<Value>(&buf)
-            .ok()
-            .and_then(|v| v.get("actorId").and_then(Value::as_str).map(str::to_owned))
-    });
+    let actor_id = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("actorId").and_then(Value::as_str).map(str::to_owned));
 
     if !perms_safe {
         return (
@@ -2172,13 +2656,31 @@ fn evaluate_dependencies_section(
     wanted_frontier: &BTreeMap<String, String>,
     host_fingerprints: &BTreeMap<String, String>,
     working_fingerprints: Option<&BTreeMap<String, String>>,
+    manifest_safety_issue: Option<&(PrerequisiteStatus, String, String)>,
     deps_cfg: Option<&DependencyConfig>,
     project_runners_trusted: bool,
     caller_allows_network: Option<bool>,
     offline: bool,
     store_initialized: bool,
 ) -> DependenciesReadinessSection {
-    if !store_initialized && wanted_frontier.is_empty() && working_fingerprints.is_none_or(BTreeMap::is_empty) {
+    if let Some((issue_status, issue_state, issue_msg)) = manifest_safety_issue {
+        return DependenciesReadinessSection {
+            status: *issue_status,
+            provisioning_state: issue_state.clone(),
+            source_only_available: true,
+            offline,
+            trust_required: false,
+            network_required: false,
+            ecosystems: Vec::new(),
+            truncated: 0,
+            detail: Some(issue_msg.clone()),
+        };
+    }
+
+    if !store_initialized
+        && wanted_frontier.is_empty()
+        && working_fingerprints.is_none_or(BTreeMap::is_empty)
+    {
         return DependenciesReadinessSection {
             status: PrerequisiteStatus::Unknown,
             provisioning_state: "unknown".to_owned(),
@@ -2195,18 +2697,20 @@ fn evaluate_dependencies_section(
     let persisted = match read_deps_state_readonly(ket_dir) {
         Ok(state) => state,
         Err(err) => {
-            let status = if err.contains("symlink") || err.contains("Permission denied") {
-                PrerequisiteStatus::Denied
+            let (status, state_label) = if err.contains("symlink")
+                || err.contains("non-regular")
+                || err.contains("non-directory")
+                || err.contains("Permission denied")
+            {
+                (PrerequisiteStatus::Denied, "denied")
+            } else if err.contains("Size limit exceeded") {
+                (PrerequisiteStatus::Unknown, "size_limit_exceeded")
             } else {
-                PrerequisiteStatus::Unknown
+                (PrerequisiteStatus::Unknown, "unreadable")
             };
             return DependenciesReadinessSection {
                 status,
-                provisioning_state: if status == PrerequisiteStatus::Denied {
-                    "denied".to_owned()
-                } else {
-                    "unknown".to_owned()
-                },
+                provisioning_state: state_label.to_owned(),
                 source_only_available: true,
                 offline,
                 trust_required: false,
@@ -2417,6 +2921,7 @@ fn evaluate_runners_section(
     tests: &TestPolicy,
     effective_cfg: Option<&EffectiveConfigReport>,
     untrusted_triggers: &[String],
+    trigger_safety_issue: Option<&(PrerequisiteStatus, String)>,
     unresolved_legacy_tentative_count: usize,
     target_track: Option<&str>,
     env: &ReadinessEnvironment,
@@ -2441,6 +2946,11 @@ fn evaluate_runners_section(
 
     if project_runners_configured && !project_runners_trusted {
         section_status = section_status.combine(PrerequisiteStatus::Denied);
+    }
+    if let Some((issue_status, _)) = trigger_safety_issue {
+        if *issue_status == PrerequisiteStatus::Denied || !project_runners_trusted {
+            section_status = section_status.combine(*issue_status);
+        }
     }
 
     for (runner, argv) in &tests.runners {
@@ -2550,7 +3060,18 @@ fn evaluate_runners_section(
     let truncated = runner_entries.len().saturating_sub(MAX_READINESS_RUNNERS);
     runner_entries.truncate(MAX_READINESS_RUNNERS);
 
-    let detail = if project_runners_configured && !project_runners_trusted {
+    let detail = if let Some((issue_status, issue_msg)) = trigger_safety_issue {
+        if *issue_status == PrerequisiteStatus::Denied || !project_runners_trusted {
+            Some(issue_msg.clone())
+        } else if project_runners_configured && !project_runners_trusted {
+            Some(
+                "Configured project runners, probes, or Cargo build scripts are blocked until KET_TRUST_PROJECT_RUNNERS=1."
+                    .to_owned(),
+            )
+        } else {
+            sandbox_detail
+        }
+    } else if project_runners_configured && !project_runners_trusted {
         Some(
             "Configured project runners, probes, or Cargo build scripts are blocked until KET_TRUST_PROJECT_RUNNERS=1."
                 .to_owned(),
@@ -2658,6 +3179,9 @@ fn build_scoped_rights_from_policy(
     } else if signing_key_status == PrerequisiteStatus::Denied {
         status = PrerequisiteStatus::Denied;
         denial_reason = Some("unsafe_signing_key_permissions".to_owned());
+    } else if signing_key_status == PrerequisiteStatus::Unknown {
+        status = status.combine(PrerequisiteStatus::Unknown);
+        denial_reason = Some("signing_key_unreadable".to_owned());
     } else if signing_key_status == PrerequisiteStatus::Missing && principal_kind == "human" {
         status = status.combine(PrerequisiteStatus::Degraded);
         if detail.is_none() {
@@ -2665,13 +3189,17 @@ fn build_scoped_rights_from_policy(
         }
     }
 
+    let identity_state = if status == PrerequisiteStatus::Denied {
+        "denied"
+    } else if signing_key_status == PrerequisiteStatus::Unknown {
+        "key_unreadable"
+    } else {
+        "authenticated"
+    };
+
     ScopedRightsReadinessSection {
         status,
-        identity_state: if status == PrerequisiteStatus::Denied {
-            "denied".to_owned()
-        } else {
-            "authenticated".to_owned()
-        },
+        identity_state: identity_state.to_owned(),
         actor_id: Some(actor_id.to_owned()),
         principal_kind: principal_kind.to_owned(),
         denial_reason,
@@ -2763,10 +3291,48 @@ fn evaluate_scoped_rights_from_config(
         ),
     };
 
-    let lens_cert: Option<ShortLivedCert> = lens_manifest
-        .and_then(|m| m.cert_file.as_ref())
-        .and_then(|p| fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok());
+    let lens_cert: Option<ShortLivedCert> = if req.cert.is_none() {
+        if let Some(cert_path) = lens_manifest.and_then(|m| m.cert_file.as_deref()) {
+            match read_bounded_regular_file(cert_path, MAX_KEY_OR_CERT_BYTES, None) {
+                Ok((bytes, _)) => match serde_json::from_slice::<ShortLivedCert>(&bytes) {
+                    Ok(parsed) => Some(parsed),
+                    Err(err) => {
+                        return empty_scoped_rights(
+                            PrerequisiteStatus::Denied,
+                            "cert_unreadable",
+                            req.actor_id
+                                .clone()
+                                .or_else(|| lens_manifest.and_then(|m| m.actor_id.clone())),
+                            "agent",
+                            Some("invalid_certificate".to_owned()),
+                            key_status,
+                            key_safe,
+                            format!("Invalid lens certificate JSON: {err}"),
+                        );
+                    }
+                },
+                Err(err) => {
+                    let (st, msg) = err.to_status_and_message("lens certificate file");
+                    return empty_scoped_rights(
+                        st,
+                        "cert_unreadable",
+                        req.actor_id
+                            .clone()
+                            .or_else(|| lens_manifest.and_then(|m| m.actor_id.clone())),
+                        "agent",
+                        Some("cert_unreadable".to_owned()),
+                        key_status,
+                        key_safe,
+                        msg,
+                    );
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let supplied_cert = req.cert.as_ref().or(lens_cert.as_ref());
 
     let resolved_actor = req
@@ -2777,6 +3343,27 @@ fn evaluate_scoped_rights_from_config(
         .or(key_actor);
 
     let Some(actor_id) = resolved_actor else {
+        if matches!(
+            key_status,
+            PrerequisiteStatus::Denied | PrerequisiteStatus::Unknown
+        ) {
+            return empty_scoped_rights(
+                key_status,
+                "key_unreadable",
+                None,
+                "unknown",
+                Some(if key_status == PrerequisiteStatus::Denied {
+                    "unsafe_signing_key".to_owned()
+                } else {
+                    "signing_key_unreadable".to_owned()
+                }),
+                key_status,
+                key_safe,
+                key_detail.unwrap_or_else(|| {
+                    "Local signing key could not be safely inspected.".to_owned()
+                }),
+            );
+        }
         return empty_scoped_rights(
             PrerequisiteStatus::Unknown,
             "unspecified",
@@ -3170,8 +3757,8 @@ fn finalize_report(
         }
     };
 
-    if workspace.status.is_blocking() {
-        let rem = if !workspace.initialized {
+    if workspace.status.is_blocking() || workspace.status == PrerequisiteStatus::Unknown {
+        let rem = if !workspace.initialized && workspace.status == PrerequisiteStatus::Missing {
             Some("Run `ket init` (or `ket clone`) to initialize the workspace.".to_owned())
         } else if workspace.provisioning_state == "recovery_pending" {
             Some("Run `ket fsck` to inspect or recover the pending transaction.".to_owned())
@@ -3205,13 +3792,13 @@ fn finalize_report(
         );
     }
 
-    if trust.status.is_blocking() {
+    if trust.status.is_blocking() || (workspace.initialized && trust.status == PrerequisiteStatus::Unknown) {
         let rem = if trust.requires_reapproval {
             Some("Run `ket trust inspect` and then `ket trust reanchor` to re-approve workspace trust anchors.".to_owned())
         } else if !trust.untrusted_triggers.is_empty() && !trust.project_runners_trusted {
             Some("Review project files and `.ket/config.json`, then set KET_TRUST_PROJECT_RUNNERS=1.".to_owned())
         } else {
-            Some("Inspect external plugin pins and trust anchors with `ket trust inspect`.".to_owned())
+            Some("Inspect external plugin pins, `.ket/plugins.lock.json`, and trust anchors with `ket trust inspect`.".to_owned())
         };
         record(
             "trust",
@@ -3264,12 +3851,25 @@ fn finalize_report(
         }
     }
 
-    if dependencies.status.is_blocking() {
+    if dependencies.status.is_blocking()
+        || (workspace.initialized && dependencies.status == PrerequisiteStatus::Unknown)
+    {
         let first_rem = dependencies
             .ecosystems
             .iter()
             .find_map(|e| e.remediation.clone())
-            .or_else(|| Some("Run `ket deps sync` or use source-only mode.".to_owned()));
+            .or_else(|| {
+                Some(
+                    if dependencies.provisioning_state == "budget_exceeded"
+                        || dependencies.provisioning_state == "size_limit_exceeded"
+                    {
+                        "Reduce manifest or `.ket/deps-state.json` size or inspect manually before agent allocation."
+                            .to_owned()
+                    } else {
+                        "Run `ket deps sync` or use source-only mode.".to_owned()
+                    },
+                )
+            });
         record(
             "dependencies",
             &format!("dependencies_{}", dependencies.provisioning_state),
@@ -3290,7 +3890,7 @@ fn finalize_report(
         );
     }
 
-    if runners.status.is_blocking() {
+    if runners.status.is_blocking() || runners.status == PrerequisiteStatus::Unknown {
         let rem = if runners.project_runners_configured && !runners.project_runners_trusted {
             Some("Review `.ket/config.json` and set KET_TRUST_PROJECT_RUNNERS=1.".to_owned())
         } else if runners.sandbox_status.is_blocking() {
@@ -3303,6 +3903,12 @@ fn finalize_report(
                 .runners
                 .iter()
                 .find_map(|r| r.remediation.clone())
+                .or_else(|| {
+                    (runners.status == PrerequisiteStatus::Unknown).then(|| {
+                        "Inspect workspace build manifests or set KET_TRUST_PROJECT_RUNNERS=1 after manual review."
+                            .to_owned()
+                    })
+                })
         };
         record(
             "runners",
@@ -3329,13 +3935,21 @@ fn finalize_report(
         );
     }
 
-    if scoped_rights.status.is_blocking() {
+    let scoped_rights_safety_unknown = scoped_rights.status == PrerequisiteStatus::Unknown
+        && !matches!(
+            scoped_rights.identity_state.as_str(),
+            "unspecified" | "workspace_uninitialized"
+        );
+    if scoped_rights.status.is_blocking() || scoped_rights_safety_unknown {
         let rem = match scoped_rights.denial_reason.as_deref() {
             Some("certificate_expired" | "certificate_revoked" | "certificate_required") => {
                 Some("Issue or renew a valid short-lived certificate and pass `--cert-file`.".to_owned())
             }
-            Some("unsafe_signing_key_permissions") => {
-                Some("Restrict local signing key file permissions (`chmod 600`).".to_owned())
+            Some("unsafe_signing_key_permissions" | "unsafe_signing_key") => {
+                Some("Use a private regular signing key file with `chmod 600`.".to_owned())
+            }
+            Some("signing_key_unreadable" | "cert_unreadable") => {
+                Some("Ensure the signing key and certificate files are regular files within size limits.".to_owned())
             }
             Some("actor_not_registered") => {
                 Some("Enroll the actor in workspace policy or select a registered `--actor`.".to_owned())
@@ -3377,16 +3991,28 @@ fn finalize_report(
         );
     }
 
-    if synchronization.lens_status.is_blocking() {
+    if synchronization.lens_status.is_blocking()
+        || synchronization.lens_status == PrerequisiteStatus::Unknown
+    {
+        let code = if synchronization.lens_status == PrerequisiteStatus::Stale {
+            "lens_drifted"
+        } else {
+            "lens_unreadable"
+        };
+        let rem = if synchronization.lens_status == PrerequisiteStatus::Stale {
+            Some("Run `ket sync` to update the local lens to the latest frontier.".to_owned())
+        } else {
+            Some("Inspect `.ket-lens/manifest.json` for symlink, permission, schema, or size limit issues.".to_owned())
+        };
         record(
             "synchronization",
-            "lens_drifted",
+            code,
             synchronization.lens_status,
             synchronization
                 .detail
                 .clone()
-                .unwrap_or_else(|| "Local lens is drifted behind the workspace frontier.".to_owned()),
-            Some("Run `ket sync` to update the local lens to the latest frontier.".to_owned()),
+                .unwrap_or_else(|| "Local lens is drifted or could not be safely inspected.".to_owned()),
+            rem,
             true,
         );
     }
@@ -3593,81 +4219,169 @@ fn finalize_report(
     report
 }
 
-fn evaluate_trust_section(
-    trust_report: Option<Result<TrustInspectionReport, String>>,
+#[allow(clippy::too_many_arguments)]
+fn evaluate_trust_bounded(
+    root: &Path,
     ket_dir: &Path,
+    key_home: Option<&Path>,
+    cfg: Option<&PersistedKetConfig>,
+    state: Option<&WorkspaceState>,
     project_runners_trusted: bool,
     untrusted_triggers: &[String],
+    trigger_safety_issue: Option<&(PrerequisiteStatus, String)>,
     store_initialized: bool,
 ) -> TrustReadinessSection {
     let mut plugins = Vec::new();
     let mut section_status = PrerequisiteStatus::Ready;
     let mut trust_anchor_status = "unknown".to_owned();
     let mut requires_reapproval = false;
-    let mut detail = None;
+    let mut detail: Option<String> = None;
 
-    match trust_report {
-        Some(Ok(rep)) => {
-            rep.trust_anchor_status
-                .as_str()
-                .clone_into(&mut trust_anchor_status);
-            requires_reapproval = rep.requires_reapproval;
-            if rep.requires_reapproval {
-                section_status = PrerequisiteStatus::Denied;
-                detail = rep.trust_anchor_error.or_else(|| {
-                    Some(format!(
-                        "Workspace trust anchor is {} and requires explicit re-approval.",
-                        rep.trust_anchor_status.as_str()
-                    ))
-                });
+    if let Some(cfg) = cfg {
+        match super::identity::verify_trust_anchors(root, key_home, cfg, state) {
+            Ok(true) => {
+                "verified".clone_into(&mut trust_anchor_status);
             }
-            for p in &rep.external_plugins {
-                let p_status = if !p.entry_exists {
-                    PrerequisiteStatus::Missing
-                } else if p.digest_matches == Some(false)
-                    || rep.requires_reapproval
-                    || p.entry_error.is_some()
-                {
-                    PrerequisiteStatus::Denied
+            Ok(false) => {
+                "missing_local_trust_anchor".clone_into(&mut trust_anchor_status);
+                requires_reapproval = !cfg.remotes.is_empty() || !cfg.external_plugins.is_empty();
+                if requires_reapproval {
+                    section_status = section_status.combine(PrerequisiteStatus::Denied);
+                    detail = Some(
+                        "Workspace trust anchor is missing_local_trust_anchor and requires explicit re-approval."
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(err) => {
+                let lowered = err.to_ascii_lowercase();
+                if lowered.contains("exceeds maximum") {
+                    "trust_anchor_unreadable".clone_into(&mut trust_anchor_status);
+                    section_status = section_status.combine(PrerequisiteStatus::Unknown);
                 } else {
-                    PrerequisiteStatus::Ready
-                };
-                section_status = section_status.combine(p_status);
-                plugins.push(ExternalPluginReadiness {
-                    id: p.id.clone(),
-                    status: p_status,
-                    entry_exists: p.entry_exists,
-                    digest_matches: p.digest_matches,
-                    detail: p.entry_error.clone(),
-                });
+                    "invalid_trust_anchor".clone_into(&mut trust_anchor_status);
+                    requires_reapproval = true;
+                    section_status = section_status.combine(PrerequisiteStatus::Denied);
+                }
+                detail = Some(err);
             }
         }
-        Some(Err(err)) => {
-            "error".clone_into(&mut trust_anchor_status);
-            let status = if err.to_ascii_lowercase().contains("unsupported") {
-                PrerequisiteStatus::Unsupported
-            } else if err.to_ascii_lowercase().contains("permission")
-                || err.to_ascii_lowercase().contains("symlink")
-            {
-                PrerequisiteStatus::Denied
-            } else {
-                PrerequisiteStatus::Unknown
+
+        let mut remaining_plugin_budget = MAX_CUMULATIVE_PLUGIN_BYTES;
+        if cfg.external_plugins.len() > MAX_READINESS_PLUGINS {
+            section_status = section_status.combine(PrerequisiteStatus::Unknown);
+            detail.get_or_insert_with(|| {
+                format!(
+                    "Workspace declares {} external plugins, exceeding bounded inspection cap ({MAX_READINESS_PLUGINS})",
+                    cfg.external_plugins.len()
+                )
+            });
+        }
+        for pin in cfg.external_plugins.iter().take(MAX_READINESS_PLUGINS) {
+            let expected_valid = pin.expected_sha512.len() == 128
+                && pin.expected_sha512.bytes().all(|b| b.is_ascii_hexdigit());
+            let entry_path = Path::new(&pin.entry_path);
+            let entry = match hash_bounded_regular_file_sha512(
+                entry_path,
+                MAX_PLUGIN_FILE_BYTES,
+                &mut remaining_plugin_budget,
+            ) {
+                Ok(actual) => {
+                    if !expected_valid {
+                        ExternalPluginReadiness {
+                            id: pin.id.clone(),
+                            status: PrerequisiteStatus::Denied,
+                            entry_exists: true,
+                            digest_matches: Some(false),
+                            detail: Some(format!(
+                                "Plugin '{}' has missing or malformed SHA-512 pin (expected 128 hex chars)",
+                                pin.id
+                            )),
+                        }
+                    } else if !actual.eq_ignore_ascii_case(&pin.expected_sha512) {
+                        ExternalPluginReadiness {
+                            id: pin.id.clone(),
+                            status: PrerequisiteStatus::Denied,
+                            entry_exists: true,
+                            digest_matches: Some(false),
+                            detail: Some(format!(
+                                "Plugin '{}' SHA-512 mismatch (possible tampering)",
+                                pin.id
+                            )),
+                        }
+                    } else if requires_reapproval {
+                        ExternalPluginReadiness {
+                            id: pin.id.clone(),
+                            status: PrerequisiteStatus::Denied,
+                            entry_exists: true,
+                            digest_matches: Some(true),
+                            detail: Some(format!(
+                                "Plugin '{}' requires trust re-approval before execution",
+                                pin.id
+                            )),
+                        }
+                    } else {
+                        ExternalPluginReadiness {
+                            id: pin.id.clone(),
+                            status: PrerequisiteStatus::Ready,
+                            entry_exists: true,
+                            digest_matches: Some(true),
+                            detail: None,
+                        }
+                    }
+                }
+                Err(BoundedReadError::NotFound) => ExternalPluginReadiness {
+                    id: pin.id.clone(),
+                    status: PrerequisiteStatus::Missing,
+                    entry_exists: false,
+                    digest_matches: None,
+                    detail: Some(format!("Plugin '{}' entry file not found", pin.id)),
+                },
+                Err(err) => {
+                    let (st, msg) = err.to_status_and_message(&format!("plugin '{}'", pin.id));
+                    let exists = matches!(
+                        err,
+                        BoundedReadError::SizeLimitExceeded { .. }
+                            | BoundedReadError::BudgetExceeded { .. }
+                    );
+                    ExternalPluginReadiness {
+                        id: pin.id.clone(),
+                        status: st,
+                        entry_exists: exists,
+                        digest_matches: None,
+                        detail: Some(msg),
+                    }
+                }
             };
-            section_status = status;
-            detail = Some(err);
-        }
-        None => {
-            if !store_initialized {
-                "uninitialized".clone_into(&mut trust_anchor_status);
-                section_status = PrerequisiteStatus::Unknown;
+            section_status = section_status.combine(entry.status);
+            if entry.status != PrerequisiteStatus::Ready {
+                if let Some(ref d) = entry.detail {
+                    detail.get_or_insert_with(|| d.clone());
+                }
             }
+            plugins.push(entry);
         }
+    } else if !store_initialized {
+        "uninitialized".clone_into(&mut trust_anchor_status);
+        section_status = PrerequisiteStatus::Unknown;
     }
 
-    for unsupported_plugin in check_lockfile_platform_unsupported(ket_dir) {
+    let (lockfile_plugins, lockfile_issue) = check_lockfile_platform_bounded(ket_dir);
+    if let Some((issue_status, issue_msg)) = lockfile_issue {
+        section_status = section_status.combine(issue_status);
+        detail.get_or_insert(issue_msg);
+    }
+    for unsupported_plugin in lockfile_plugins {
         section_status = section_status.combine(unsupported_plugin.status);
         if !plugins.iter().any(|p| p.id == unsupported_plugin.id) {
             plugins.push(unsupported_plugin);
+        }
+    }
+
+    if let Some((issue_status, issue_msg)) = trigger_safety_issue {
+        if *issue_status == PrerequisiteStatus::Denied || !project_runners_trusted {
+            section_status = section_status.combine(*issue_status);
+            detail.get_or_insert_with(|| issue_msg.clone());
         }
     }
 
@@ -3704,15 +4418,15 @@ fn load_lens_manifest_readonly(
     let Some(dir) = lens_dir else {
         return (None, None);
     };
-    let manifest_path = dir.join(".ket-lens/manifest.json");
-    match fs::symlink_metadata(&manifest_path) {
+    let ket_lens_dir = dir.join(".ket-lens");
+    match fs::symlink_metadata(&ket_lens_dir) {
         Ok(meta) => {
-            if is_meta_link_or_reparse(&meta) {
+            if is_meta_link_or_reparse(&meta) || !meta.is_dir() {
                 return (
                     None,
                     Some((
                         PrerequisiteStatus::Denied,
-                        "Lens manifest path is an unsafe symlink.".to_owned(),
+                        "Unsafe symlink or non-directory at .ket-lens.".to_owned(),
                     )),
                 );
             }
@@ -3731,7 +4445,7 @@ fn load_lens_manifest_readonly(
                 None,
                 Some((
                     PrerequisiteStatus::Denied,
-                    "Permission denied inspecting lens manifest.".to_owned(),
+                    "Permission denied inspecting .ket-lens directory.".to_owned(),
                 )),
             );
         }
@@ -3740,30 +4454,58 @@ fn load_lens_manifest_readonly(
                 None,
                 Some((
                     PrerequisiteStatus::Unknown,
-                    format!("Unable to inspect lens manifest: {err}"),
+                    format!("Unable to inspect .ket-lens directory: {err}"),
                 )),
             );
         }
     }
-    match LocalLensManifest::load(dir) {
-        Ok(m) => (Some(m), None),
+
+    let manifest_path = ket_lens_dir.join("manifest.json");
+    let (bytes, _) = match read_bounded_regular_file(&manifest_path, MAX_LENS_MANIFEST_BYTES, None)
+    {
+        Ok(pair) => pair,
         Err(err) => {
-            let st = if err.to_ascii_lowercase().contains("unsupported") {
+            return (None, Some(err.to_status_and_message(".ket-lens/manifest.json")));
+        }
+    };
+    let manifest: LocalLensManifest = match schema::decode(&bytes) {
+        Ok(m) => m,
+        Err(err) => {
+            let lowered = err.to_ascii_lowercase();
+            let st = if lowered.contains("unsupported") || lowered.contains("schemaversion") {
                 PrerequisiteStatus::Unsupported
             } else {
                 PrerequisiteStatus::Unknown
             };
-            (None, Some((st, err)))
+            return (None, Some((st, err)));
         }
+    };
+    if let Err(err) = manifest.validate_bindings(dir, &[]) {
+        let lowered = err.to_ascii_lowercase();
+        let st = if lowered.contains("symlink")
+            || lowered.contains("refusing")
+            || lowered.contains("escape")
+            || lowered.contains("outside")
+            || lowered.contains("permission")
+        {
+            PrerequisiteStatus::Denied
+        } else {
+            PrerequisiteStatus::Unknown
+        };
+        return (None, Some((st, err)));
     }
+    (Some(manifest), None)
 }
 
-fn compute_readonly_remote_freshness(
-    cfg: &PersistedKetConfig,
-    state: Option<&WorkspaceState>,
-    audit_hashes: Option<&[String]>,
+fn compute_bounded_remote_freshness(
+    remotes_cfg: &BTreeMap<String, RemoteConfig>,
+    anchors: Option<&BTreeMap<String, RemoteSyncAnchor>>,
+    local_frontier: Option<&str>,
+    local_audit_count: usize,
+    local_excision_epoch: u64,
+    observed_upstreams: &[ObservedUpstreamFrontier],
 ) -> RemoteFreshnessReport {
-    if cfg.remotes.is_empty() {
+    if remotes_cfg.is_empty() {
         return RemoteFreshnessReport {
             state: RemoteFreshnessState::Unconfigured,
             fetched: false,
@@ -3771,61 +4513,74 @@ fn compute_readonly_remote_freshness(
             remotes: Vec::new(),
         };
     }
-    let anchors = state.map(|s| &s.remote_sync_anchors);
-    let local_excision_epoch = state
-        .and_then(|s| s.excision_records.last())
-        .map_or(0, |r| r.epoch);
-    let mut remotes = Vec::with_capacity(cfg.remotes.len());
-    for (name, rcfg) in &cfg.remotes {
+    let mut remotes = Vec::with_capacity(remotes_cfg.len().min(MAX_READINESS_REMOTES + 1));
+    for (name, rcfg) in remotes_cfg.iter().take(MAX_READINESS_REMOTES + 1) {
         let anchor_key = crate::remote::remote_anchor_key(&rcfg.url);
         let anchor = anchors.and_then(|a| a.get(&anchor_key));
-        let (state_kind, last_frontier, last_at, local_ahead, local_diverged) = match anchor {
-            Some(a) => {
-                if let Some(local_audit) = audit_hashes {
-                    let diverged = !local_audit.starts_with(&a.audit)
+        let observed = observed_upstreams.iter().find(|u| u.remote == *name);
+        let observed_frontier = observed.map(|u| u.frontier.clone());
+
+        let (state_kind, last_frontier, last_at, known_remote_frontier, local_ahead, local_diverged) =
+            match anchor {
+                None => {
+                    let (st, known) = match observed {
+                        Some(obs) => {
+                            let st = if obs.diverged {
+                                RemoteFreshnessState::Diverged
+                            } else if local_frontier == Some(obs.frontier.as_str()) {
+                                RemoteFreshnessState::Unverified
+                            } else if local_audit_count == 0 {
+                                RemoteFreshnessState::Behind
+                            } else {
+                                RemoteFreshnessState::Diverged
+                            };
+                            (st, Some(obs.frontier.clone()))
+                        }
+                        None => (RemoteFreshnessState::Unknown, None),
+                    };
+                    (st, None, None, known, local_audit_count, false)
+                }
+                Some(a) => {
+                    let diverged = local_audit_count < a.audit.len()
                         || local_excision_epoch < a.excision_epoch;
                     let ahead = if diverged {
-                        local_audit.len()
+                        local_audit_count
                     } else {
-                        local_audit.len().saturating_sub(a.audit.len())
+                        local_audit_count.saturating_sub(a.audit.len())
                     };
                     let excision_ahead = !diverged && local_excision_epoch > a.excision_epoch;
-                    let st = if diverged {
+                    let has_local_unpushed = ahead > 0 || excision_ahead;
+                    let remote_moved = observed.is_some_and(|obs| {
+                        a.frontier.as_deref().map_or_else(
+                            || local_frontier != Some(obs.frontier.as_str()),
+                            |sf| obs.frontier != sf,
+                        ) && local_frontier != Some(obs.frontier.as_str())
+                    });
+                    let observed_diverged = observed.is_some_and(|obs| obs.diverged);
+                    let st = if diverged || observed_diverged || (has_local_unpushed && remote_moved)
+                    {
                         RemoteFreshnessState::Diverged
-                    } else if ahead > 0 || excision_ahead {
+                    } else if remote_moved {
+                        RemoteFreshnessState::Behind
+                    } else if has_local_unpushed {
                         RemoteFreshnessState::Ahead
                     } else {
                         RemoteFreshnessState::Unverified
                     };
-                    (st, a.frontier.clone(), a.synced_at_unix, ahead, diverged)
-                } else {
-                    (
-                        RemoteFreshnessState::Unverified,
-                        a.frontier.clone(),
-                        a.synced_at_unix,
-                        0,
-                        false,
-                    )
+                    let known = observed_frontier.clone().or_else(|| a.frontier.clone());
+                    (st, a.frontier.clone(), a.synced_at_unix, known, ahead, diverged)
                 }
-            }
-            None => (
-                RemoteFreshnessState::Unknown,
-                None,
-                None,
-                audit_hashes.map_or(0, <[String]>::len),
-                false,
-            ),
-        };
+            };
         remotes.push(super::lens::RemoteEndpointFreshness {
             name: name.clone(),
             url: scrub_url_userinfo(&rcfg.url),
             state: state_kind,
             fetched: false,
             up_to_date_confirmed: false,
-            last_synced_frontier: last_frontier.clone(),
+            last_synced_frontier: last_frontier,
             last_synced_at_unix: last_at,
-            known_remote_frontier: last_frontier,
-            observed_upstream_frontier: None,
+            known_remote_frontier,
+            observed_upstream_frontier: observed_frontier,
             local_ahead_entries: local_ahead,
             local_diverged_from_last_sync: local_diverged,
         });
@@ -3851,10 +4606,73 @@ fn compute_readonly_remote_freshness(
     }
 }
 
-/// Inspect workspace readiness strictly read-only from disk without opening a mutable
-/// [`KetWorkspaceServer`], creating `.ket/lock`, executing project code, or starting a service.
+fn classify_config_resolve_error(err: &str) -> (PrerequisiteStatus, &'static str, String) {
+    let lowered = err.to_ascii_lowercase();
+    if lowered.contains("symlink")
+        || lowered.contains("reparse")
+        || lowered.contains("permission")
+        || lowered.contains("not a regular file")
+        || lowered.contains("refusing")
+    {
+        (
+            PrerequisiteStatus::Denied,
+            "unsafe_config",
+            format!("Effective configuration blocked by safety check: {err}"),
+        )
+    } else if lowered.contains("unsupported") || lowered.contains("schemaversion") {
+        (
+            PrerequisiteStatus::Unsupported,
+            "unsupported_schema",
+            format!("Unsupported configuration schema: {err}"),
+        )
+    } else {
+        (
+            PrerequisiteStatus::Unknown,
+            "config_unreadable",
+            format!("Effective configuration could not be safely inspected: {err}"),
+        )
+    }
+}
+
+fn merge_safety_issue(
+    a: Option<(PrerequisiteStatus, String)>,
+    b: Option<(PrerequisiteStatus, String)>,
+) -> Option<(PrerequisiteStatus, String)> {
+    match (a, b) {
+        (Some((sa, ma)), Some((sb, mb))) => {
+            if sb.severity() > sa.severity() {
+                Some((sb, mb))
+            } else {
+                Some((sa, ma))
+            }
+        }
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn merge_manifest_issue(
+    a: Option<(PrerequisiteStatus, String, String)>,
+    b: Option<(PrerequisiteStatus, String, String)>,
+) -> Option<(PrerequisiteStatus, String, String)> {
+    match (a, b) {
+        (Some((sa, la, ma)), Some((sb, lb, mb))) => {
+            if sb.severity() > sa.severity() {
+                Some((sb, lb, mb))
+            } else {
+                Some((sa, la, ma))
+            }
+        }
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Inspect workspace readiness strictly read-only from disk using bounded metadata only.
 ///
-/// Works cleanly even on uninitialized, untrusted, unsupported, or partially provisioned paths.
+/// Never opens a mutable [`KetWorkspaceServer`], loads audit history, replays the graph,
+/// creates `.ket/lock`, executes project code, or starts a service. Works cleanly even on
+/// uninitialized, untrusted, unsupported, or partially provisioned paths.
 pub fn inspect_workspace_readiness_readonly(
     root: &Path,
     key_home: Option<&Path>,
@@ -3869,7 +4687,8 @@ pub fn inspect_workspace_readiness_readonly(
     )
 }
 
-/// Inspect workspace readiness strictly read-only using an explicit [`ReadinessEnvironment`].
+/// Inspect workspace readiness strictly read-only using bounded metadata only and an explicit
+/// [`ReadinessEnvironment`].
 pub fn inspect_workspace_readiness_with_env(
     root: &Path,
     key_home: Option<&Path>,
@@ -3883,8 +4702,13 @@ pub fn inspect_workspace_readiness_with_env(
     let offline = env.offline_flag(req.offline, None);
     let thresholds = req.resource_thresholds.unwrap_or_default();
     let (lens_manifest, lens_load_err) = load_lens_manifest_readonly(req.lens_dir.as_deref());
+    let cfg_lens_dir = lens_manifest.as_ref().and(req.lens_dir.as_deref());
 
-    let effective_cfg = resolve_workspace_config(root, req.lens_dir.as_deref(), &[]).ok();
+    let (effective_cfg, effective_cfg_err) =
+        match resolve_workspace_config(root, cfg_lens_dir, &[]) {
+            Ok(cfg) => (Some(cfg), None),
+            Err(err) => (None, Some(classify_config_resolve_error(&err))),
+        };
     let config_violations: Vec<String> = effective_cfg.as_ref().map_or_default(|r| {
         r.violations
             .iter()
@@ -3949,8 +4773,8 @@ pub fn inspect_workspace_readiness_with_env(
         workspace_status = workspace_status.combine(lock_st);
 
         let config_path = ket_dir.join("config.json");
-        if config_path.is_file() {
-            match schema::read::<PersistedKetConfig>(&config_path)
+        match read_bounded_regular_file(&config_path, MAX_CONFIG_FILE_BYTES, None) {
+            Ok((bytes, _)) => match schema::decode::<PersistedKetConfig>(&bytes)
                 .and_then(|c| c.validate_version().map(|()| c))
             {
                 Ok(cfg) => parsed_cfg = Some(cfg),
@@ -3969,22 +4793,38 @@ pub fn inspect_workspace_readiness_with_env(
                     }
                     workspace_detail = Some(err);
                 }
+            },
+            Err(BoundedReadError::NotFound) => {
+                missing_components.push(".ket/config.json".to_owned());
             }
-        } else {
-            missing_components.push(".ket/config.json".to_owned());
+            Err(err) => {
+                let (st, msg) = err.to_status_and_message(".ket/config.json");
+                workspace_status = workspace_status.combine(st);
+                let label = match err {
+                    BoundedReadError::UnsafeFile(_) => "unsafe_config",
+                    BoundedReadError::PermissionDenied(_) => "permission_denied",
+                    BoundedReadError::SizeLimitExceeded { .. }
+                    | BoundedReadError::BudgetExceeded { .. } => "size_limit_exceeded",
+                    _ => "config_unreadable",
+                };
+                label.clone_into(&mut provisioning_state);
+                workspace_detail = Some(msg);
+            }
         }
 
-        let state_path = ket_dir.join("state.json");
-        let has_state = state_path.is_file();
-        let has_log = ket_dir.join("log.jsonl").is_file()
-            || crate::log_pack::log_pack_path(&ket_dir).is_file();
+        let has_log = check_regular_file_exists_nofollow(&ket_dir.join("log.jsonl"))
+            .unwrap_or(false)
+            || check_regular_file_exists_nofollow(&crate::log_pack::log_pack_path(&ket_dir))
+                .unwrap_or(false);
         let cp_dir = ket_dir.join("checkpoints");
-        let has_checkpoint = cp_dir.join("genesis.json").is_file()
-            || cp_dir.join("latest.json").is_file()
-            || cp_dir.join("latest.pack").is_file();
+        let has_checkpoint = check_regular_file_exists_nofollow(&cp_dir.join("genesis.json"))
+            .unwrap_or(false)
+            || check_regular_file_exists_nofollow(&cp_dir.join("latest.json")).unwrap_or(false)
+            || check_regular_file_exists_nofollow(&cp_dir.join("latest.pack")).unwrap_or(false);
 
-        if has_state {
-            match schema::read::<WorkspaceState>(&state_path) {
+        let state_path = ket_dir.join("state.json");
+        match read_bounded_regular_file(&state_path, MAX_STATE_FILE_BYTES, None) {
+            Ok((bytes, _)) => match schema::decode::<WorkspaceState>(&bytes) {
                 Ok(st) => parsed_state = Some(st),
                 Err(err) => {
                     if err.to_ascii_lowercase().contains("unsupported")
@@ -3998,21 +4838,50 @@ pub fn inspect_workspace_readiness_with_env(
                     }
                     workspace_detail.get_or_insert(err);
                 }
+            },
+            Err(BoundedReadError::NotFound) => {
+                if !has_log && !has_checkpoint {
+                    missing_components.push(".ket/state.json".to_owned());
+                }
             }
-        } else if !has_log && !has_checkpoint {
-            missing_components.push(".ket/state.json".to_owned());
+            Err(err) => {
+                let (st, msg) = err.to_status_and_message(".ket/state.json");
+                workspace_status = workspace_status.combine(st);
+                let label = match err {
+                    BoundedReadError::UnsafeFile(_) => "unsafe_state",
+                    BoundedReadError::PermissionDenied(_) => "permission_denied",
+                    BoundedReadError::SizeLimitExceeded { .. }
+                    | BoundedReadError::BudgetExceeded { .. } => "size_limit_exceeded",
+                    _ => "state_unreadable",
+                };
+                if provisioning_state == "present" {
+                    label.clone_into(&mut provisioning_state);
+                }
+                workspace_detail.get_or_insert(msg);
+            }
         }
 
         if !has_checkpoint && !has_log {
             missing_components.push(".ket/checkpoints/genesis.json".to_owned());
         }
-        if ket_dir.join("transaction.json").is_file() {
-            workspace_status = workspace_status.combine(PrerequisiteStatus::Stale);
-            "recovery_pending".clone_into(&mut provisioning_state);
-            workspace_detail = Some(
-                "Pending transaction journal (.ket/transaction.json) requires recovery (`ket fsck`)."
-                    .to_owned(),
-            );
+        match check_regular_file_exists_nofollow(&ket_dir.join("transaction.json")) {
+            Ok(true) => {
+                workspace_status = workspace_status.combine(PrerequisiteStatus::Stale);
+                "recovery_pending".clone_into(&mut provisioning_state);
+                workspace_detail = Some(
+                    "Pending transaction journal (.ket/transaction.json) requires recovery (`ket fsck`)."
+                        .to_owned(),
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let (st, msg) = err.to_status_and_message(".ket/transaction.json");
+                workspace_status = workspace_status.combine(st);
+                if provisioning_state == "present" {
+                    "unsafe_transaction_journal".clone_into(&mut provisioning_state);
+                }
+                workspace_detail.get_or_insert(msg);
+            }
         }
         if !missing_components.is_empty() {
             workspace_status = workspace_status.combine(PrerequisiteStatus::Missing);
@@ -4026,6 +4895,14 @@ pub fn inspect_workspace_readiness_with_env(
         }
     }
 
+    if let Some((err_st, err_state, err_msg)) = effective_cfg_err {
+        workspace_status = workspace_status.combine(err_st);
+        if provisioning_state == "provisioned" || provisioning_state == "present" {
+            err_state.clone_into(&mut provisioning_state);
+        }
+        workspace_detail.get_or_insert(err_msg);
+    }
+
     if !config_violations.is_empty() {
         workspace_status = workspace_status.combine(PrerequisiteStatus::Denied);
         workspace_detail = Some(format!(
@@ -4036,58 +4913,26 @@ pub fn inspect_workspace_readiness_with_env(
 
     let initialized = ket_status == PrerequisiteStatus::Ready && parsed_cfg.is_some();
 
-    let trust_report = if initialized {
-        Some(inspect_workspace_trust(root, key_home))
-    } else {
-        None
-    };
-
-    let readonly_snap = if initialized && missing_components.is_empty() {
-        ReadOnlyWorkspaceSnapshot::load(root).ok()
-    } else {
-        None
-    };
-
-    let mut untrusted_triggers = readonly_snap
-        .as_ref()
-        .map_or_default(|s| scan_untrusted_rust_triggers_from_graph(&s.graph));
-    for t in scan_untrusted_rust_triggers_bounded_fs(root) {
-        if !untrusted_triggers.contains(&t) {
-            untrusted_triggers.push(t);
-        }
-    }
-    let trust = evaluate_trust_section(
-        trust_report,
+    let (untrusted_triggers, trigger_safety_issue) = scan_untrusted_rust_triggers_bounded_fs(root);
+    let trust = evaluate_trust_bounded(
+        root,
         &ket_dir,
+        key_home,
+        parsed_cfg.as_ref(),
+        parsed_state.as_ref(),
         env.project_runners_trusted(),
         &untrusted_triggers,
+        trigger_safety_issue.as_ref(),
         initialized,
     );
 
-    let mut detected_languages = readonly_snap
-        .as_ref()
-        .map_or_default(|s| detect_workspace_languages_from_graph(&s.graph));
-    if detected_languages.is_empty() {
-        detected_languages = detect_workspace_languages_bounded_fs(root);
-    }
+    let detected_languages = detect_workspace_languages_bounded_fs(root);
     let toolchains = evaluate_toolchains_section(root, &detected_languages, env);
 
-    let working_fps = req.lens_dir.as_deref().map_or_else(
+    let working_scan = req.lens_dir.as_deref().map_or_else(
         || bounded_fs_manifest_fingerprints(root),
         bounded_fs_manifest_fingerprints,
     );
-    let (wanted_frontier, host_fps) = if let Some(ref snap) = readonly_snap {
-        let host = deps::fingerprints(&snap.genesis_graph);
-        let mut wanted = deps::fingerprints(&snap.graph);
-        for key in host.keys() {
-            wanted
-                .entry(key.clone())
-                .or_insert_with(|| hex::encode(Sha384::digest(format!("empty:{key}"))));
-        }
-        (wanted, host)
-    } else {
-        (working_fps.clone(), BTreeMap::new())
-    };
     let scoped_rights = evaluate_scoped_rights_from_config(
         root,
         parsed_cfg.as_ref(),
@@ -4103,11 +4948,13 @@ pub fn inspect_workspace_readiness_with_env(
     } else {
         None
     };
+    let empty_host_fps = BTreeMap::new();
     let dependencies = evaluate_dependencies_section(
         &ket_dir,
-        &wanted_frontier,
-        &host_fps,
-        Some(&working_fps),
+        &working_scan.fingerprints,
+        &empty_host_fps,
+        Some(&working_scan.fingerprints),
+        working_scan.safety_issue.as_ref(),
         parsed_cfg.as_ref().and_then(|c| c.deps.as_ref()),
         env.project_runners_trusted(),
         caller_allows_network,
@@ -4116,13 +4963,12 @@ pub fn inspect_workspace_readiness_with_env(
     );
 
     let default_tests = TestPolicy::default();
-    let tests_ref = parsed_cfg
-        .as_ref()
-        .map_or(&default_tests, |c| &c.tests);
+    let tests_ref = parsed_cfg.as_ref().map_or(&default_tests, |c| &c.tests);
     let unresolved_tentative = parsed_state.as_ref().map_or(0, |st| {
         st.finality
             .records
             .values()
+            .take(MAX_FINALITY_SCAN)
             .filter(|r| r.state == ket_core::FinalityState::Tentative)
             .count()
     });
@@ -4131,25 +4977,21 @@ pub fn inspect_workspace_readiness_with_env(
         tests_ref,
         effective_cfg.as_ref(),
         &untrusted_triggers,
+        trigger_safety_issue.as_ref(),
         unresolved_tentative,
         req.target_track.as_deref(),
         env,
     );
 
-    let local_frontier = readonly_snap
-        .as_ref()
-        .map(|s| s.frontier.clone())
-        .or_else(|| {
-            parsed_state.as_ref().map(|st| {
-                let max_idx = st
-                    .frontier_tips
-                    .keys()
-                    .filter_map(|k| k.strip_prefix('F')?.parse::<usize>().ok())
-                    .max()
-                    .unwrap_or(st.log_entry_count);
-                format!("F{max_idx}")
-            })
-        });
+    let local_frontier = parsed_state.as_ref().map(|st| {
+        let max_idx = st
+            .frontier_tips
+            .keys()
+            .filter_map(|k| k.strip_prefix('F')?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(st.log_entry_count);
+        format!("F{max_idx}")
+    });
 
     let lens_drift = match (lens_manifest.as_ref(), local_frontier.as_deref()) {
         (Some(manifest), Some(lf)) => {
@@ -4163,28 +5005,24 @@ pub fn inspect_workspace_readiness_with_env(
         _ => None,
     };
 
-    let audit_hashes: Option<Vec<String>> = readonly_snap.as_ref().map(|snap| {
-        snap.audit_entries
-            .iter()
-            .map(|entry| entry.entry_hash().to_owned())
-            .collect()
-    });
+    let audit_count = parsed_state.as_ref().map_or(0, |s| s.log_entry_count);
+    let local_excision_epoch = parsed_state
+        .as_ref()
+        .and_then(|s| s.excision_records.last())
+        .map_or(0, |r| r.epoch);
     let remote_freshness = parsed_cfg.as_ref().map(|cfg| {
-        compute_readonly_remote_freshness(cfg, parsed_state.as_ref(), audit_hashes.as_deref())
+        compute_bounded_remote_freshness(
+            &cfg.remotes,
+            parsed_state.as_ref().map(|s| &s.remote_sync_anchors),
+            local_frontier.as_deref(),
+            audit_count,
+            local_excision_epoch,
+            &[],
+        )
     });
 
-    let audit_count = readonly_snap.as_ref().map_or_else(
-        || parsed_state.as_ref().map_or(0, |s| s.log_entry_count),
-        |s| s.audit_entries.len(),
-    );
-    let active_superpositions = readonly_snap.as_ref().map_or_else(
-        || parsed_state.as_ref().map_or(0, |s| s.superpositions.len()),
-        |s| s.active_superpositions.len(),
-    );
-    let active_causal_conflicts = readonly_snap.as_ref().map_or_else(
-        || parsed_state.as_ref().map_or(0, |s| s.conflicts.len()),
-        |s| s.active_causal_conflicts.len(),
-    );
+    let active_superpositions = parsed_state.as_ref().map_or(0, |s| s.superpositions.len());
+    let active_causal_conflicts = parsed_state.as_ref().map_or(0, |s| s.conflicts.len());
 
     let synchronization = evaluate_synchronization_section(
         local_frontier,
@@ -4264,19 +5102,19 @@ impl KetWorkspaceServer {
         execution_mode: &str,
     ) -> WorkspaceReadinessReport {
         let started = Instant::now();
-        let ws_redaction = self
-            .redaction
-            .lock()
-            .ok()
-            .map(|r| r.clone());
+        let ws_redaction = self.redaction.lock().ok().map(|r| r.clone());
         let redaction = build_redaction_registry(ws_redaction.as_ref());
         let ket_dir = self.store_root.join(".ket");
         let offline = env.offline_flag(req.offline, service_offline);
         let thresholds = req.resource_thresholds.unwrap_or_default();
         let (lens_manifest, lens_load_err) = load_lens_manifest_readonly(req.lens_dir.as_deref());
+        let cfg_lens_dir = lens_manifest.as_ref().and(req.lens_dir.as_deref());
 
-        let effective_cfg =
-            resolve_workspace_config(&self.store_root, req.lens_dir.as_deref(), &[]).ok();
+        let (effective_cfg, effective_cfg_err) =
+            match resolve_workspace_config(&self.store_root, cfg_lens_dir, &[]) {
+                Ok(cfg) => (Some(cfg), None),
+                Err(err) => (None, Some(classify_config_resolve_error(&err))),
+            };
         let config_violations: Vec<String> = effective_cfg.as_ref().map_or_default(|r| {
             r.violations
                 .iter()
@@ -4290,9 +5128,74 @@ impl KetWorkspaceServer {
         let mut missing_components = Vec::new();
         let mut provisioning_state = "provisioned".to_owned();
         let mut ws_detail = None;
-        if !ket_dir.join("config.json").is_file() {
-            missing_components.push(".ket/config.json".to_owned());
+
+        let mut parsed_cfg: Option<PersistedKetConfig> = None;
+        match read_bounded_regular_file(&ket_dir.join("config.json"), MAX_CONFIG_FILE_BYTES, None) {
+            Ok((bytes, _)) => match schema::decode::<PersistedKetConfig>(&bytes)
+                .and_then(|c| c.validate_version().map(|()| c))
+            {
+                Ok(cfg) => parsed_cfg = Some(cfg),
+                Err(err) => {
+                    if err.to_ascii_lowercase().contains("unsupported")
+                        || err.to_ascii_lowercase().contains("schemaversion")
+                    {
+                        ws_status = ws_status.combine(PrerequisiteStatus::Unsupported);
+                        "unsupported_schema".clone_into(&mut provisioning_state);
+                    } else {
+                        ws_status = ws_status.combine(PrerequisiteStatus::Unknown);
+                        "corrupt_config".clone_into(&mut provisioning_state);
+                    }
+                    ws_detail = Some(err);
+                }
+            },
+            Err(BoundedReadError::NotFound) => {
+                missing_components.push(".ket/config.json".to_owned());
+            }
+            Err(err) => {
+                let (st, msg) = err.to_status_and_message(".ket/config.json");
+                ws_status = ws_status.combine(st);
+                let label = match err {
+                    BoundedReadError::UnsafeFile(_) => "unsafe_config",
+                    BoundedReadError::PermissionDenied(_) => "permission_denied",
+                    BoundedReadError::SizeLimitExceeded { .. }
+                    | BoundedReadError::BudgetExceeded { .. } => "size_limit_exceeded",
+                    _ => "config_unreadable",
+                };
+                label.clone_into(&mut provisioning_state);
+                ws_detail = Some(msg);
+            }
         }
+
+        let mut parsed_state: Option<WorkspaceState> = None;
+        match read_bounded_regular_file(&ket_dir.join("state.json"), MAX_STATE_FILE_BYTES, None) {
+            Ok((bytes, _)) => match schema::decode::<WorkspaceState>(&bytes) {
+                Ok(st) => parsed_state = Some(st),
+                Err(err) => {
+                    ws_status = ws_status.combine(PrerequisiteStatus::Unknown);
+                    if provisioning_state == "provisioned" {
+                        "corrupt_state".clone_into(&mut provisioning_state);
+                    }
+                    ws_detail.get_or_insert(err);
+                }
+            },
+            Err(BoundedReadError::NotFound) => {}
+            Err(err) => {
+                let (st, msg) = err.to_status_and_message(".ket/state.json");
+                ws_status = ws_status.combine(st);
+                let label = match err {
+                    BoundedReadError::UnsafeFile(_) => "unsafe_state",
+                    BoundedReadError::PermissionDenied(_) => "permission_denied",
+                    BoundedReadError::SizeLimitExceeded { .. }
+                    | BoundedReadError::BudgetExceeded { .. } => "size_limit_exceeded",
+                    _ => "state_unreadable",
+                };
+                if provisioning_state == "provisioned" {
+                    label.clone_into(&mut provisioning_state);
+                }
+                ws_detail.get_or_insert(msg);
+            }
+        }
+
         if !missing_components.is_empty() {
             ws_status = ws_status.combine(PrerequisiteStatus::Missing);
             "partially_provisioned".clone_into(&mut provisioning_state);
@@ -4301,10 +5204,28 @@ impl KetWorkspaceServer {
                 missing_components.join(", ")
             ));
         }
-        if ket_dir.join("transaction.json").is_file() {
-            ws_status = ws_status.combine(PrerequisiteStatus::Stale);
-            "recovery_pending".clone_into(&mut provisioning_state);
-            ws_detail = Some("Pending transaction journal (.ket/transaction.json) detected.".to_owned());
+        match check_regular_file_exists_nofollow(&ket_dir.join("transaction.json")) {
+            Ok(true) => {
+                ws_status = ws_status.combine(PrerequisiteStatus::Stale);
+                "recovery_pending".clone_into(&mut provisioning_state);
+                ws_detail = Some("Pending transaction journal (.ket/transaction.json) detected.".to_owned());
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let (st, msg) = err.to_status_and_message(".ket/transaction.json");
+                ws_status = ws_status.combine(st);
+                if provisioning_state == "provisioned" {
+                    "unsafe_transaction_journal".clone_into(&mut provisioning_state);
+                }
+                ws_detail.get_or_insert(msg);
+            }
+        }
+        if let Some((err_st, err_state, err_msg)) = effective_cfg_err {
+            ws_status = ws_status.combine(err_st);
+            if provisioning_state == "provisioned" {
+                err_state.clone_into(&mut provisioning_state);
+            }
+            ws_detail.get_or_insert(err_msg);
         }
         if !config_violations.is_empty() {
             ws_status = ws_status.combine(PrerequisiteStatus::Denied);
@@ -4314,25 +5235,26 @@ impl KetWorkspaceServer {
             ));
         }
 
-        let trust_report = if ket_dir.join("config.json").is_file() {
-            Some(inspect_workspace_trust(
-                &self.store_root,
-                self.key_home_override.as_deref(),
-            ))
-        } else {
-            None
-        };
-        let mut untrusted_triggers = scan_untrusted_rust_triggers_from_graph(&self.repo.graph);
-        for t in scan_untrusted_rust_triggers_bounded_fs(&self.source_dir) {
-            if !untrusted_triggers.contains(&t) {
+        let (mut untrusted_triggers, graph_trigger_issue) =
+            scan_untrusted_rust_triggers_from_graph(&self.repo.graph);
+        let (fs_triggers, fs_trigger_issue) =
+            scan_untrusted_rust_triggers_bounded_fs(&self.source_dir);
+        for t in fs_triggers {
+            if !untrusted_triggers.contains(&t) && untrusted_triggers.len() < MAX_READINESS_DIAGNOSTICS {
                 untrusted_triggers.push(t);
             }
         }
-        let trust = evaluate_trust_section(
-            trust_report,
+        let trigger_safety_issue = merge_safety_issue(graph_trigger_issue, fs_trigger_issue);
+
+        let trust = evaluate_trust_bounded(
+            &self.store_root,
             &ket_dir,
+            self.key_home_override.as_deref(),
+            parsed_cfg.as_ref(),
+            parsed_state.as_ref(),
             env.project_runners_trusted(),
             &untrusted_triggers,
+            trigger_safety_issue.as_ref(),
             true,
         );
 
@@ -4390,10 +5312,9 @@ impl KetWorkspaceServer {
                 repo_name,
             )
         } else {
-            let cfg_opt = schema::read::<PersistedKetConfig>(&ket_dir.join("config.json")).ok();
             evaluate_scoped_rights_from_config(
                 &self.store_root,
-                cfg_opt.as_ref(),
+                parsed_cfg.as_ref(),
                 self.key_home_override.as_deref(),
                 req,
                 lens_manifest.as_ref(),
@@ -4408,18 +5329,20 @@ impl KetWorkspaceServer {
             None
         };
 
-        let wanted_frontier = self.deps.wanted(&self.repo.graph);
-        let host_fps = self.deps.host_fingerprints();
-        let working_fps = req
-            .lens_dir
-            .as_deref()
-            .map(bounded_fs_manifest_fingerprints)
-            .or_else(|| Some(bounded_fs_manifest_fingerprints(&self.source_dir)));
+        let graph_scan = bounded_graph_manifest_fingerprints(&self.repo.graph);
+        let working_scan = req.lens_dir.as_deref().map_or_else(
+            || bounded_fs_manifest_fingerprints(&self.source_dir),
+            bounded_fs_manifest_fingerprints,
+        );
+        let manifest_safety_issue =
+            merge_manifest_issue(graph_scan.safety_issue, working_scan.safety_issue);
+        let empty_host_fps = BTreeMap::new();
         let dependencies = evaluate_dependencies_section(
             &ket_dir,
-            &wanted_frontier,
-            host_fps,
-            working_fps.as_ref(),
+            &graph_scan.fingerprints,
+            &empty_host_fps,
+            Some(&working_scan.fingerprints),
+            manifest_safety_issue.as_ref(),
             self.deps.config.as_ref(),
             env.project_runners_trusted(),
             caller_allows_network,
@@ -4427,12 +5350,19 @@ impl KetWorkspaceServer {
             true,
         );
 
-        let unresolved_tentative = self.unresolved_legacy_tentative_ids().len();
+        let unresolved_tentative = self
+            .finality
+            .records
+            .values()
+            .take(MAX_FINALITY_SCAN)
+            .filter(|r| r.state == ket_core::FinalityState::Tentative)
+            .count();
         let runners = evaluate_runners_section(
             &self.source_dir,
             &self.tests,
             effective_cfg.as_ref(),
             &untrusted_triggers,
+            trigger_safety_issue.as_ref(),
             unresolved_tentative,
             req.target_track.as_deref(),
             env,
@@ -4446,12 +5376,20 @@ impl KetWorkspaceServer {
                 .any(|rec| rec.pre_excision_frontier == manifest.base_frontier);
             compute_lens_drift(manifest, &local_frontier, excision_predates)
         });
-        let remote_freshness = compute_remote_freshness_multi(self, observed_upstreams).ok();
         let audit_count = if self.has_v2_audit_entries() {
             self.mixed_audit_entries.len()
         } else {
             self.log.entries.len()
         };
+        let local_excision_epoch = self.excision_records.last().map_or(0, |r| r.epoch);
+        let remote_freshness = Some(compute_bounded_remote_freshness(
+            &self.remotes,
+            Some(&self.remote_sync_anchors),
+            Some(&local_frontier),
+            audit_count,
+            local_excision_epoch,
+            observed_upstreams,
+        ));
         let synchronization = evaluate_synchronization_section(
             Some(local_frontier),
             audit_count,
