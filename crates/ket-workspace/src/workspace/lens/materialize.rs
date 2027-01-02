@@ -59,6 +59,8 @@ pub struct LensMaterializeOptions {
     pub private_lens: bool,
     /// Projection mode governing whether output is isolated from shared backing caches.
     pub projection_mode: LensProjectionMode,
+    /// Optional project canonical projection configuration used when `projection_mode == Canonical`.
+    pub canonical_projection: Option<ket_core::CanonicalProjectionConfig>,
     /// Optional workspace redaction registry used to scrub sensitive tokens/paths from errors.
     pub redaction: Option<RedactionRegistry>,
     /// Conservative minimum age before automatic scoped sweeps may remove orphaned dead-process

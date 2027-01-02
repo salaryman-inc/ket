@@ -2080,6 +2080,14 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
         }
         Ok(out)
     }
+
+    fn supports_canonical_format(&self) -> bool {
+        true
+    }
+
+    fn format_files(&self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        crate::canonical_format::format_files_request(params)
+    }
 }
 
 pub fn check_projected_ts_syntax(projected: &[ProjectedModule]) -> Vec<String> {

@@ -38,6 +38,12 @@ pub(super) struct CheckoutArgs {
     offline: bool,
     #[arg(long, visible_alias = "out-dir")]
     out: Option<PathBuf>,
+    /// Projection mode (`preserved` or `canonical`; defaults to repository default or `preserved`)
+    #[arg(long, requires = "out")]
+    projection: Option<String>,
+    /// Optional explicit versioned canonical projection config JSON file
+    #[arg(long, requires = "out")]
+    projection_config: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -788,14 +794,28 @@ pub(super) fn run(command: Command) -> Result<(), String> {
         Command::Show { revision } => {
             history::print(&ws, Some(&revision), crate::cli_contract::is_json())
         }
-        Command::Checkout(args) => history::checkout(
-            &ws,
-            &args.frontier,
-            args.out.as_deref(),
-            &args.path,
-            args.plugin_root.as_deref(),
-            args.offline,
-        ),
+        Command::Checkout(args) => {
+            let projection_mode = args
+                .projection
+                .as_deref()
+                .map(ket_core::ProjectionMode::parse_mode)
+                .transpose()?;
+            let projection_config = args
+                .projection_config
+                .as_deref()
+                .map(crate::load_canonical_projection_config)
+                .transpose()?;
+            history::checkout(
+                &ws,
+                &args.frontier,
+                args.out.as_deref(),
+                &args.path,
+                args.plugin_root.as_deref(),
+                args.offline,
+                projection_mode,
+                projection_config.as_ref(),
+            )
+        }
         Command::Revert(args) => history::revert(&mut ws, &lens_dir, manifest.as_ref(), &args),
         Command::Resolve(_) => unreachable!(),
         Command::Track { action } => {

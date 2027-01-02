@@ -1041,9 +1041,10 @@ pub(super) fn plan_file_with_store(
     )?;
     let previous = manifest.effective_base_declarations(rel);
     let local = merge::hashes(registry, lang, source);
-    let personal_or_formatted_view =
-        manifest.projection_mode == super::LensProjectionMode::Personal
-            || manifest.projection_hashes.contains_key(rel);
+    let personal_or_formatted_view = matches!(
+        manifest.projection_mode,
+        super::LensProjectionMode::Personal | super::LensProjectionMode::Canonical
+    ) || manifest.projection_hashes.contains_key(rel);
     let mut seen = BTreeSet::new();
     let mut ops = vec![];
     for mut op in bound.ops {

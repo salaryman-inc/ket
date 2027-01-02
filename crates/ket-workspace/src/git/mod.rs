@@ -34,16 +34,35 @@ pub struct GitExportOptions {
     pub policy: GitExportPolicy,
     pub extra_redaction: Option<RedactionRegistry>,
     pub local_encryption_key: Option<ActorEncryptionKeyPair>,
+    pub projection_mode: ket_core::ProjectionMode,
+    pub canonical_projection: Option<ket_core::CanonicalProjectionConfig>,
 }
 
 impl GitExportOptions {
-    /// Construct export options initialized from a [`GitExportPolicy`].
+    /// Construct export options initialized from a [`GitExportPolicy`] in default preserved mode.
     pub const fn from_policy(policy: GitExportPolicy) -> Self {
         Self {
             policy,
             extra_redaction: None,
             local_encryption_key: None,
+            projection_mode: ket_core::ProjectionMode::Preserved,
+            canonical_projection: None,
         }
+    }
+
+    /// Select an explicit [`ket_core::ProjectionMode`] (`Preserved` or `Canonical`).
+    pub const fn with_projection_mode(mut self, mode: ket_core::ProjectionMode) -> Self {
+        self.projection_mode = mode;
+        self
+    }
+
+    /// Override the project canonical projection configuration for canonical exports.
+    pub fn with_canonical_projection(
+        mut self,
+        config: ket_core::CanonicalProjectionConfig,
+    ) -> Self {
+        self.canonical_projection = Some(config);
+        self
     }
 }
 
@@ -197,18 +216,20 @@ fn project_public_surface(
     policy: &GitExportPolicy,
     enforce_blob_policy: bool,
 ) -> Result<BTreeMap<String, GitBlobContent>> {
-    project_public_surface_typed(ws, graph, policy, enforce_blob_policy)
+    let options = GitExportOptions::from_policy(policy.clone());
+    project_public_surface_typed(ws, graph, &options, enforce_blob_policy)
         .map_err(crate::error::WorkspaceError::into_message)
 }
 
 fn project_public_surface_typed(
     ws: &KetWorkspaceServer,
     graph: &SemanticGraph,
-    policy: &GitExportPolicy,
+    options: &GitExportOptions,
     enforce_blob_policy: bool,
 ) -> crate::error::WorkspaceResult<BTreeMap<String, GitBlobContent>> {
     use crate::error::WorkspaceError;
 
+    let policy = &options.policy;
     let graph = graph.clone().with_store_root(&ws.store_root);
     let (public_graph, blob_assets) = build_public_surface_graph(&graph, policy);
     let dir = tempfile::tempdir().map_err(|e| WorkspaceError::from_io_error("Create git export temp dir", &e))?;
@@ -222,11 +243,28 @@ fn project_public_surface_typed(
         }
     }
 
-    for file in ws
-        .registry
-        .export_polyglot_graph(&public_graph, dir.path())
-        .map_err(WorkspaceError::from_legacy_message)?
-    {
+    let exported_paths = if options.projection_mode.is_canonical() {
+        let canonical_cfg = ws
+            .effective_canonical_projection_config(
+                &public_graph,
+                options.canonical_projection.as_ref(),
+            )
+            .map_err(WorkspaceError::from_legacy_message)?;
+        let proj_opts = ket_core::CanonicalProjectionOptions::canonical(
+            canonical_cfg,
+            ket_core::CanonicalVisibilityContext::public(policy.body_only_policy),
+        )
+        .map_err(WorkspaceError::from_legacy_message)?;
+        ws.registry
+            .export_polyglot_graph_with_options(&public_graph, dir.path(), &proj_opts)
+            .map_err(WorkspaceError::from_legacy_message)?
+    } else {
+        ws.registry
+            .export_polyglot_graph(&public_graph, dir.path())
+            .map_err(WorkspaceError::from_legacy_message)?
+    };
+
+    for file in exported_paths {
         let path = Path::new(&file);
         let rel = path
             .strip_prefix(dir.path())
@@ -694,7 +732,7 @@ pub fn export_with_options_typed(
         .map_err(WorkspaceError::from_legacy_message)?;
     verify(ws).map_err(WorkspaceError::integrity_error)?;
 
-    let mut files = project_public_surface_typed(ws, &ws.repo.graph, &options.policy, true)?;
+    let mut files = project_public_surface_typed(ws, &ws.repo.graph, options, true)?;
     run_pre_commit_leak_gate(ws, &ws.repo.graph, &files, options)
         .map_err(WorkspaceError::permission_denied)?;
 
@@ -733,12 +771,13 @@ pub fn export_with_options_typed(
     let mut before = if cursor.sha.is_empty() {
         BTreeMap::new()
     } else {
-        project_public_surface_typed(ws, &cursor.graph, &options.policy, false)?
+        project_public_surface_typed(ws, &cursor.graph, options, false)?
     };
-    if let Some(tree) = checkout
-        .as_ref()
-        .filter(|_| cursor.sha.is_empty() && ws.registry.formatters.is_some())
-    {
+    if let Some(tree) = checkout.as_ref().filter(|_| {
+        cursor.sha.is_empty()
+            && !options.projection_mode.is_canonical()
+            && ws.registry.formatters.is_some()
+    }) {
         for (path, data) in &files {
             if let GitBlobContent::Bytes(bytes) = data {
                 if tree.modes.contains_key(path)
@@ -753,8 +792,10 @@ pub fn export_with_options_typed(
         }
     }
     let mut formatted = cursor.formatted;
-    format_changes(ws, &before, &mut files, &mut formatted)
-        .map_err(WorkspaceError::from_legacy_message)?;
+    if !options.projection_mode.is_canonical() {
+        format_changes(ws, &before, &mut files, &mut formatted)
+            .map_err(WorkspaceError::from_legacy_message)?;
+    }
     let mut modes = BTreeMap::new();
     if let Some(checkout) = checkout {
         modes = checkout.modes;
