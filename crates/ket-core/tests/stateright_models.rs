@@ -849,3 +849,229 @@ fn stateright_frontier_solver_superposition_and_merkle_invariants() {
         .join()
         .assert_properties();
 }
+
+/// Exhaustive finite-state model verifying #403 verified-before-publish local landing finality:
+/// - New local landings verify in isolation and publish directly to `Settled` (never `Tentative`)
+/// - Failure, timeout, cancellation, missing runner, stale candidate, revoked authority, and
+///   unresolved legacy tentative records all block publication
+/// - Concurrent readers never observe unpublished in-flight candidates
+/// - Post-compromise security actor excision still removes settled compromised patches
+#[derive(Debug, Clone)]
+struct VerifiedLocalLandingModel;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum InFlightOutcome {
+    Pending,
+    Passed,
+    Failed,
+    TimedOut,
+    Cancelled,
+    MissingRunner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct VerifiedLandingState {
+    settled: Vec<&'static str>,
+    legacy_tentative: Vec<&'static str>,
+    frontier_version: u8,
+    authority_valid: bool,
+    in_flight: Option<(&'static str, u8, InFlightOutcome)>,
+    reader_saw_unpublished: bool,
+    new_landing_created_tentative: bool,
+    unverified_published: bool,
+    depth: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum VerifiedLandingAction {
+    StartCandidate(&'static str),
+    FinishVerification(InFlightOutcome),
+    CommitCandidate,
+    ConcurrentAdvance,
+    RevokeAuthority,
+    ReaderObserve,
+    ResolveLegacyTentative { passed: bool },
+    SecurityExcise(&'static str),
+}
+
+impl Model for VerifiedLocalLandingModel {
+    type State = VerifiedLandingState;
+    type Action = VerifiedLandingAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![
+            VerifiedLandingState {
+                settled: vec!["p0"],
+                legacy_tentative: vec![],
+                frontier_version: 0,
+                authority_valid: true,
+                in_flight: None,
+                reader_saw_unpublished: false,
+                new_landing_created_tentative: false,
+                unverified_published: false,
+                depth: 0,
+            },
+            VerifiedLandingState {
+                settled: vec!["p0"],
+                legacy_tentative: vec!["p_legacy"],
+                frontier_version: 0,
+                authority_valid: true,
+                in_flight: None,
+                reader_saw_unpublished: false,
+                new_landing_created_tentative: false,
+                unverified_published: false,
+                depth: 0,
+            },
+        ]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        if state.depth >= 5 {
+            return;
+        }
+        actions.push(VerifiedLandingAction::ReaderObserve);
+        if !state.legacy_tentative.is_empty() {
+            actions.push(VerifiedLandingAction::ResolveLegacyTentative { passed: true });
+            actions.push(VerifiedLandingAction::ResolveLegacyTentative { passed: false });
+        }
+        if state.in_flight.is_none() {
+            actions.push(VerifiedLandingAction::StartCandidate("p1"));
+        } else {
+            actions.push(VerifiedLandingAction::FinishVerification(
+                InFlightOutcome::Passed,
+            ));
+            actions.push(VerifiedLandingAction::FinishVerification(
+                InFlightOutcome::Failed,
+            ));
+            actions.push(VerifiedLandingAction::FinishVerification(
+                InFlightOutcome::TimedOut,
+            ));
+            actions.push(VerifiedLandingAction::FinishVerification(
+                InFlightOutcome::Cancelled,
+            ));
+            actions.push(VerifiedLandingAction::FinishVerification(
+                InFlightOutcome::MissingRunner,
+            ));
+            actions.push(VerifiedLandingAction::CommitCandidate);
+        }
+        actions.push(VerifiedLandingAction::ConcurrentAdvance);
+        if state.authority_valid {
+            actions.push(VerifiedLandingAction::RevokeAuthority);
+        }
+        for &pid in &state.settled {
+            actions.push(VerifiedLandingAction::SecurityExcise(pid));
+        }
+    }
+
+    fn next_state(&self, last: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = last.clone();
+        next.depth += 1;
+        match action {
+            VerifiedLandingAction::StartCandidate(pid) => {
+                if next.in_flight.is_some()
+                    || next.settled.contains(&pid)
+                    || !next.legacy_tentative.is_empty()
+                {
+                    return None;
+                }
+                next.in_flight = Some((pid, next.frontier_version, InFlightOutcome::Pending));
+            }
+            VerifiedLandingAction::FinishVerification(outcome) => {
+                let (pid, base_ver, cur) = next.in_flight?;
+                if cur != InFlightOutcome::Pending || outcome == InFlightOutcome::Pending {
+                    return None;
+                }
+                next.in_flight = Some((pid, base_ver, outcome));
+            }
+            VerifiedLandingAction::CommitCandidate => {
+                let (pid, base_ver, outcome) = next.in_flight.take()?;
+                let can_commit = outcome == InFlightOutcome::Passed
+                    && base_ver == next.frontier_version
+                    && next.authority_valid
+                    && next.legacy_tentative.is_empty();
+                if can_commit {
+                    next.settled.push(pid);
+                    next.frontier_version = next.frontier_version.saturating_add(1);
+                }
+                if next.settled.contains(&pid) && !can_commit {
+                    next.unverified_published = true;
+                }
+                if next.legacy_tentative.contains(&pid) {
+                    next.new_landing_created_tentative = true;
+                }
+            }
+            VerifiedLandingAction::ConcurrentAdvance => {
+                if !next.legacy_tentative.is_empty() || next.settled.contains(&"p_other") {
+                    return None;
+                }
+                next.settled.push("p_other");
+                next.frontier_version = next.frontier_version.saturating_add(1);
+            }
+            VerifiedLandingAction::RevokeAuthority => {
+                next.authority_valid = false;
+            }
+            VerifiedLandingAction::ReaderObserve => {
+                if let Some((pid, _, _)) = next.in_flight {
+                    if next.settled.contains(&pid) || next.legacy_tentative.contains(&pid) {
+                        next.reader_saw_unpublished = true;
+                    }
+                }
+            }
+            VerifiedLandingAction::ResolveLegacyTentative { passed } => {
+                let pid = next.legacy_tentative.first().copied()?;
+                next.legacy_tentative.remove(0);
+                if passed {
+                    next.settled.push(pid);
+                }
+            }
+            VerifiedLandingAction::SecurityExcise(pid) => {
+                if !next.settled.contains(&pid) {
+                    return None;
+                }
+                next.settled.retain(|p| *p != pid);
+            }
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::<Self>::always(
+                "readers never observe unpublished in-flight candidates",
+                |_, s| !s.reader_saw_unpublished,
+            ),
+            Property::<Self>::always("new local landings never create tentative state", |_, s| {
+                !s.new_landing_created_tentative
+            }),
+            Property::<Self>::always(
+                "unverified, stale, or unauthorized candidates never advance authoritative frontier",
+                |_, s| !s.unverified_published,
+            ),
+            Property::<Self>::sometimes(
+                "verified candidate publishes directly to settled without tentative",
+                |_, s| s.settled.contains(&"p1") && s.legacy_tentative.is_empty(),
+            ),
+            Property::<Self>::sometimes(
+                "legacy tentative resolves on upgrade and permits subsequent settled local landing",
+                |_, s| {
+                    s.legacy_tentative.is_empty()
+                        && s.settled.contains(&"p_legacy")
+                        && s.settled.contains(&"p1")
+                },
+            ),
+            Property::<Self>::sometimes(
+                "post-compromise security excision can still remove a settled patch",
+                |_, s| !s.settled.contains(&"p0"),
+            ),
+        ]
+    }
+}
+
+#[test]
+fn stateright_verified_local_landing_finality() {
+    VerifiedLocalLandingModel
+        .checker()
+        .spawn_bfs()
+        .join()
+        .assert_properties();
+}

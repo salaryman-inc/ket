@@ -3,8 +3,11 @@ use super::{
     BTreeSet, LanguageRegistry, SandboxPolicy, SemanticGraph, VerificationResult, Witness,
     WitnessResult,
 };
-use crate::cache::{self, CachedVerificationPayload, DeterminismTier, VerificationCacheKey};
+use crate::cache::{
+    self, CacheLookupResult, CachedVerificationPayload, DeterminismTier, VerificationCacheKey,
+};
 use crate::{LanguageAdapter, VerificationCache};
+use ket_core::{CheckDeterminismClass, EvidenceDecision, EvidenceOutcome, EvidenceReason};
 
 fn languages(graph: &SemanticGraph) -> BTreeSet<&str> {
     graph
@@ -36,6 +39,72 @@ pub fn all_witnesses(
     Ok(witnesses)
 }
 
+type CaseSlot<'c> = Result<
+    (&'c VerificationCache, VerificationCacheKey),
+    (CheckDeterminismClass, EvidenceReason),
+>;
+
+fn blood_case_cache_slot<'c>(
+    cache: &'c VerificationCache,
+    adapter: &dyn LanguageAdapter,
+    graph: &SemanticGraph,
+    witness: &Witness,
+    policy: &SandboxPolicy,
+) -> CaseSlot<'c> {
+    let tier = DeterminismTier::DeterministicUnit;
+    if let Some(bypass) = cache::sandbox_policy_bypass_reason(policy) {
+        cache.record_bypass();
+        Err(bypass)
+    } else {
+        let (digest, net) = cache::full_language_subgraph_digest(graph, "blood", &["blood"]);
+        let blood_ids: BTreeSet<ket_core::NodeId> = graph
+            .nodes
+            .values()
+            .filter(|n| n.language == "blood")
+            .map(|n| n.id.clone())
+            .collect();
+        let nondet = if net {
+            Some((
+                CheckDeterminismClass::NonDeterministic,
+                EvidenceReason::NonDeterministicCheck,
+            ))
+        } else {
+            cache::subgraph_nondeterminism_reason(graph, &blood_ids)
+        };
+        if let Some(bypass) = nondet {
+            cache.record_bypass();
+            Err(bypass)
+        } else {
+            let salt = Some(cache.effective_salt_for_policy(policy));
+            match (
+                cache::verifier_fingerprint_for_adapter_checked(
+                    "blood-case",
+                    adapter,
+                    graph,
+                    tier,
+                    salt.as_deref(),
+                    policy,
+                ),
+                cache::config_and_asset_digest_checked(graph, &[], None),
+            ) {
+                (Ok(verifier_fingerprint), Ok(config_and_asset_digest)) => Ok((
+                    cache,
+                    VerificationCacheKey {
+                        verifier_fingerprint,
+                        witness_or_suite_hash: cache::hash_inline_witness("blood", witness),
+                        transitive_subgraph_digest: digest,
+                        config_and_asset_digest,
+                    },
+                )),
+                (Err(r), _) | (_, Err(r)) => {
+                    cache.record_bypass();
+                    Err((CheckDeterminismClass::EnvironmentDependent, r))
+                }
+            }
+        }
+    }
+}
+
 fn report(
     adapter: &dyn LanguageAdapter,
     graph: &SemanticGraph,
@@ -43,42 +112,104 @@ fn report(
     policy: &SandboxPolicy,
     overlay: Option<&mut crate::blood::Overlay>,
     cache: Option<&VerificationCache>,
+    result_out: &mut VerificationResult,
 ) -> Result<WitnessResult, String> {
     let tier = DeterminismTier::DeterministicUnit;
-    let slot = cache
-        .filter(|_| overlay.is_some() && cache::sandbox_policy_is_cacheable(policy))
-        .and_then(|cache| {
-            let (digest, net) = cache::full_language_subgraph_digest(graph, "blood", &["blood"]);
-            if net {
-                return None;
+    let check_id = witness.id.clone();
+    let slot = if overlay.is_none() {
+        Err((
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceReason::CacheDisabled,
+        ))
+    } else if let Some(cache) = cache {
+        blood_case_cache_slot(cache, adapter, graph, witness, policy)
+    } else {
+        Err(cache::sandbox_policy_bypass_reason(policy).unwrap_or((
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceReason::CacheDisabled,
+        )))
+    };
+    let (store_slot, miss_class, miss_outcome, miss_reason) = match slot {
+        Ok((store, key)) => match store.get_detailed(&key, tier) {
+            CacheLookupResult::Hit(payload) => match *payload {
+                CachedVerificationPayload::SuiteWitness { result }
+                    if result.witness_id == witness.id =>
+                {
+                    result_out.timings.cache_hits += 1;
+                    result_out.timings.evidence.record(EvidenceDecision {
+                        check_id,
+                        class: CheckDeterminismClass::EnvironmentDependent,
+                        outcome: EvidenceOutcome::Reused,
+                        reason: if result.passed {
+                            EvidenceReason::CacheHitFull
+                        } else {
+                            EvidenceReason::CacheHitNegative
+                        },
+                        actual_executed: false,
+                        detail: None,
+                    });
+                    return Ok(result);
+                }
+                _ => {
+                    result_out.timings.cache_misses += 1;
+                    (
+                        Some((store, key)),
+                        CheckDeterminismClass::EnvironmentDependent,
+                        EvidenceOutcome::Recomputed,
+                        EvidenceReason::CacheMiss,
+                    )
+                }
+            },
+            CacheLookupResult::Corrupt => {
+                result_out.timings.cache_misses += 1;
+                (
+                    Some((store, key)),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::TamperedOrCorrupt,
+                )
             }
-            let key = VerificationCacheKey {
-                verifier_fingerprint: cache::verifier_fingerprint_for_adapter(
-                    "blood-case",
-                    adapter,
-                    graph,
-                    tier,
-                    cache.fingerprint_salt().as_deref(),
-                ),
-                witness_or_suite_hash: cache::hash_inline_witness("blood", witness),
-                transitive_subgraph_digest: digest,
-                config_and_asset_digest: cache::config_and_asset_digest(graph, &[], None),
-            };
-            Some((cache, key))
-        });
-    if let Some((store, key)) = &slot {
-        if let Some(CachedVerificationPayload::SuiteWitness { result }) = store.get(key, tier) {
-            if result.witness_id == witness.id {
-                return Ok(result);
+            CacheLookupResult::Expired => {
+                result_out.timings.cache_misses += 1;
+                (
+                    Some((store, key)),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::ExpiredTtl,
+                )
             }
-        }
-    }
+            CacheLookupResult::Bypassed(r) => (
+                None,
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceOutcome::Bypassed,
+                r,
+            ),
+            CacheLookupResult::Miss => {
+                result_out.timings.cache_misses += 1;
+                (
+                    Some((store, key)),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+        },
+        Err((class, reason)) => (None, class, EvidenceOutcome::Bypassed, reason),
+    };
     let cases = std::slice::from_ref(witness);
     let mut result = if let Some(overlay) = overlay {
         overlay.verify(graph, cases, policy)
     } else {
         adapter.verify_with_sandbox(graph, cases, policy)?
     };
+    result_out.timings.evidence.record(EvidenceDecision {
+        check_id,
+        class: miss_class,
+        outcome: miss_outcome,
+        reason: miss_reason,
+        actual_executed: true,
+        detail: None,
+    });
     if !result.type_errors.is_empty() || result.witness_results.len() != 1 {
         return Err(format!(
             "Expected one test outcome for {} without runner errors: {:?}",
@@ -89,7 +220,7 @@ fn report(
     if row.witness_id != witness.id || row.passed != result.ok {
         return Err(format!("Inconsistent test outcome for {}", witness.id));
     }
-    if let Some((store, key)) = slot {
+    if let Some((store, key)) = store_slot {
         store.put(
             &key,
             tier,
@@ -151,6 +282,7 @@ pub(super) fn verify(
                 policy,
                 green_overlay.as_deref_mut(),
                 cache,
+                result,
             )?;
             if let Some(base) = red_base.filter(|_| {
                 green.passed
@@ -174,6 +306,7 @@ pub(super) fn verify(
                     policy,
                     red_overlay.as_deref_mut(),
                     cache,
+                    result,
                 )?
                 .passed
                 {
@@ -186,4 +319,164 @@ pub(super) fn verify(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ket_core::{Contract, Edge, EdgeKind, NodeKind, SemanticNode};
+
+    fn blood_node(id: &str, edges: Vec<Edge>, tags: Vec<String>) -> SemanticNode {
+        SemanticNode {
+            id: id.to_owned(),
+            module: "demo".into(),
+            kind: NodeKind::Function,
+            name: id.to_owned(),
+            language: "blood".into(),
+            file_path: Some("demo.blood".into()),
+            directive: None,
+            order_rank: None,
+            leading_trivia: None,
+            previous_names: vec![],
+            exported: true,
+            is_default_export: false,
+            contract: Contract {
+                signature: format!("fn {id}() -> i32"),
+                behavior_tags: tags,
+                signature_spans: vec![],
+            },
+            body: format!("fn {id}() -> i32 {{ 1 }}"),
+            edges,
+            external_imports: ket_core::SharedExternalImports::default(),
+            symbol_spans: vec![],
+            span_indexed: false,
+            assumptions: vec![],
+            blob_ref: None,
+            secret_metadata: None,
+            confidentiality: None,
+            source_layout: None,
+        }
+    }
+
+    fn case() -> Witness {
+        Witness {
+            id: "blood:demo:case".into(),
+            description: "case".into(),
+            code: "test \"case\" { assert true }".into(),
+            target_nodes: vec!["subject".into()],
+        }
+    }
+
+    fn slot_reason(graph: &SemanticGraph) -> (Option<(CheckDeterminismClass, EvidenceReason)>, u64) {
+        let cache = VerificationCache::in_memory(crate::VerificationCacheConfig::default());
+        let before = cache.stats().bypassed_non_deterministic;
+        let res = blood_case_cache_slot(
+            &cache,
+            &crate::BloodLanguageAdapter,
+            graph,
+            &case(),
+            &SandboxPolicy::default(),
+        );
+        let after = cache.stats().bypassed_non_deterministic;
+        (res.err(), after - before)
+    }
+
+    #[test]
+    fn blood_case_reuse_bypasses_mutable_effects_and_nondeterminism_tags() {
+        let effect = |kind: EdgeKind, to: &str| Edge {
+            to: to.into(),
+            kind,
+        };
+        let cases = [
+            (
+                SemanticGraph::new(vec![blood_node(
+                    "subject",
+                    vec![effect(EdgeKind::EffectDb, "effect:db:store")],
+                    vec![],
+                )]),
+                CheckDeterminismClass::NonDeterministic,
+                EvidenceReason::MutableExternalInput,
+            ),
+            (
+                SemanticGraph::new(vec![blood_node(
+                    "subject",
+                    vec![effect(EdgeKind::EffectFs, "effect:fs:/tmp/x")],
+                    vec![],
+                )]),
+                CheckDeterminismClass::NonDeterministic,
+                EvidenceReason::MutableExternalInput,
+            ),
+            (
+                SemanticGraph::new(vec![blood_node(
+                    "subject",
+                    vec![effect(EdgeKind::EffectEnv, "effect:env:HOME")],
+                    vec![],
+                )]),
+                CheckDeterminismClass::NonDeterministic,
+                EvidenceReason::MutableExternalInput,
+            ),
+            (
+                SemanticGraph::new(vec![blood_node("subject", vec![], vec!["flaky".into()])]),
+                CheckDeterminismClass::NonDeterministic,
+                EvidenceReason::NonDeterministicCheck,
+            ),
+            (
+                SemanticGraph::new(vec![blood_node(
+                    "subject",
+                    vec![],
+                    vec!["external_state".into()],
+                )]),
+                CheckDeterminismClass::NonDeterministic,
+                EvidenceReason::MutableExternalInput,
+            ),
+            (
+                SemanticGraph::new(vec![blood_node(
+                    "subject",
+                    vec![],
+                    vec!["unknown_input".into()],
+                )]),
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceReason::UnknownInput,
+            ),
+            (
+                SemanticGraph::new(vec![blood_node(
+                    "subject",
+                    vec![effect(EdgeKind::EffectNet, "effect:net:https://example.invalid")],
+                    vec![],
+                )]),
+                CheckDeterminismClass::NonDeterministic,
+                EvidenceReason::NonDeterministicCheck,
+            ),
+        ];
+        for (graph, class, reason) in &cases {
+            let (err, bypasses) = slot_reason(graph);
+            assert_eq!(err, Some((*class, *reason)), "graph {graph:?}");
+            assert_eq!(bypasses, 1, "bypass must be recorded for {reason:?}");
+        }
+
+        let clean = SemanticGraph::new(vec![blood_node("subject", vec![], vec![])]);
+        let (err, _) = slot_reason(&clean);
+        assert!(
+            err.is_none_or(|(class, reason)| class != CheckDeterminismClass::NonDeterministic
+                && reason != EvidenceReason::MutableExternalInput),
+            "clean deterministic blood case must not be classified non-deterministic: {err:?}"
+        );
+
+        let policy_bypass = SandboxPolicy::default().with_bypass_verification_cache(true);
+        let cache = VerificationCache::in_memory(crate::VerificationCacheConfig::default());
+        let res = blood_case_cache_slot(
+            &cache,
+            &crate::BloodLanguageAdapter,
+            &clean,
+            &case(),
+            &policy_bypass,
+        );
+        assert_eq!(
+            res.err(),
+            Some((
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceReason::FreshBypass
+            ))
+        );
+    }
 }

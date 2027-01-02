@@ -145,7 +145,7 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
-fn resolve_ui_read_policy(
+pub(super) fn resolve_ui_read_policy(
     view: &Snapshot,
     uri: &Uri,
     headers: &HeaderMap,
@@ -390,9 +390,11 @@ fn prepare_proposal_approve(
     let mut tool_args = json!({
         "slug": slug,
         "approverId": approver,
-        "expectedRevision": body["expectedRevision"],
         "prepareOnly": true,
     });
+    if let Some(revision) = body.get("expectedRevision") {
+        tool_args["expectedRevision"] = revision.clone();
+    }
     if let Some(target_track) = non_empty_str(body, "targetTrack") {
         tool_args["targetTrack"] = json!(target_track);
     }
@@ -654,11 +656,13 @@ fn submit_proposal_approve(
     let mut tool_args = json!({
         "slug": slug,
         "approverId": approver,
-        "expectedRevision": body["expectedRevision"],
         "approverSignature": sig,
         "nonce": body["nonce"],
         "timestamp": body["timestamp"],
     });
+    if let Some(revision) = body.get("expectedRevision") {
+        tool_args["expectedRevision"] = revision.clone();
+    }
     if let Some(target_track) = non_empty_str(body, "targetTrack") {
         tool_args["targetTrack"] = json!(target_track);
     }

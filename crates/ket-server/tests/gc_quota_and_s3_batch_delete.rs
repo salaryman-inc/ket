@@ -10,9 +10,9 @@ use ket_crypto::{
     ActorEncryptionKeyPair, ActorKeyPair, CapabilityPolicy, KeyRegistry, KeyringManifest,
     OrgCapabilityPolicy, RepoCapabilityOverride,
 };
-use ket_daemon::remote::{self, RemoteAuth};
-use ket_daemon::workspace::maintenance::fsck;
-use ket_daemon::{
+use ket_workspace::remote::{self, RemoteAuth};
+use ket_workspace::workspace::maintenance::fsck;
+use ket_workspace::{
     init_ket_workspace_in, land_human_lens, open_human_lens, KetWorkspaceServer, McpProfile,
 };
 use ket_lang::sha512_hex;
@@ -451,6 +451,67 @@ fn server_gc_quota_shredding_and_prometheus_metrics_e2e() {
         .has_object("acme/assets", &orphan_key)
         .unwrap());
 
+    let mut shred_unconfirmed = agent
+        .post(&format!("{repo_url}/gc/shred-scope"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .send_json(ServerShredScopeRequest {
+            scope_id: "secrets/private-lens".to_string(),
+            reason: Some("private lens promoted & retired".to_string()),
+            actor_id: Some("admin".to_string()),
+            sweep_immediately: true,
+            ciphertext_keys: vec![scope_ct_key.clone()],
+            now_unix: Some(1_900_000_060),
+            dry_run: false,
+            plan_id: None,
+        })
+        .unwrap();
+    assert_eq!(shred_unconfirmed.status().as_u16(), 428);
+    let unconfirmed_json: Value = shred_unconfirmed.body_mut().read_json().unwrap();
+    assert_eq!(unconfirmed_json["code"], "E_CONFIRMATION_REQUIRED");
+    assert!(handle
+        .manager
+        .objects
+        .has_object("acme/assets", &scope_ct_key)
+        .unwrap());
+
+    let mut shred_preview_resp = agent
+        .post(&format!("{repo_url}/gc/shred-scope"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .send_json(ServerShredScopeRequest {
+            scope_id: "secrets/private-lens".to_string(),
+            reason: Some("private lens promoted & retired".to_string()),
+            actor_id: Some("admin".to_string()),
+            sweep_immediately: true,
+            ciphertext_keys: vec![scope_ct_key.clone()],
+            now_unix: Some(1_900_000_060),
+            dry_run: true,
+            plan_id: None,
+        })
+        .unwrap();
+    assert_eq!(shred_preview_resp.status().as_u16(), 200);
+    let shred_preview: Value = shred_preview_resp.body_mut().read_json().unwrap();
+    assert_eq!(shred_preview["dryRun"], true);
+    let shred_plan_id = shred_preview["planId"].as_str().unwrap().to_string();
+    assert!(shred_plan_id.starts_with("plan:"));
+
+    let mut shred_stale_resp = agent
+        .post(&format!("{repo_url}/gc/shred-scope"))
+        .header("Authorization", &format!("Bearer {admin_token}"))
+        .send_json(ServerShredScopeRequest {
+            scope_id: "secrets/private-lens".to_string(),
+            reason: Some("private lens promoted & retired".to_string()),
+            actor_id: Some("admin".to_string()),
+            sweep_immediately: true,
+            ciphertext_keys: vec![scope_ct_key.clone()],
+            now_unix: Some(1_900_000_060),
+            dry_run: false,
+            plan_id: Some("plan:000000000000000000000000".to_string()),
+        })
+        .unwrap();
+    assert_eq!(shred_stale_resp.status().as_u16(), 409);
+    let stale_json: Value = shred_stale_resp.body_mut().read_json().unwrap();
+    assert_eq!(stale_json["code"], "E_STALE_PLAN");
+
     let mut shred_resp = agent
         .post(&format!("{repo_url}/gc/shred-scope"))
         .header("Authorization", &format!("Bearer {admin_token}"))
@@ -461,6 +522,8 @@ fn server_gc_quota_shredding_and_prometheus_metrics_e2e() {
             sweep_immediately: true,
             ciphertext_keys: vec![scope_ct_key.clone()],
             now_unix: Some(1_900_000_060),
+            dry_run: false,
+            plan_id: Some(shred_plan_id),
         })
         .unwrap();
     assert_eq!(shred_resp.status().as_u16(), 200);

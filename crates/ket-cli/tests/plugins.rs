@@ -1,5 +1,5 @@
 use ket_crypto::ActorKeyPair;
-use ket_daemon::plugins::{Artifact, Package, Release};
+use ket_workspace::plugins::{Artifact, Package, Release};
 use std::{fs, path::Path, process::Command};
 const TOY: &[u8] = include_bytes!("../../ket-lang/tests/fixtures/plugin_v2.py");
 
@@ -402,7 +402,7 @@ fn reviewed_contract_history_offline_mirror_and_revocation() {
             toy,
             ket_lang::asset_node("ket.plugins", &fs::read(root.join("ket.plugins")).unwrap()),
         ]);
-        let job = ket_daemon::verifier::Job {
+        let job = ket_workspace::verifier::Job {
             subject: ket_crypto::verification::Subject {
                 repository: "private".into(),
                 frontier_id: "F1".into(),
@@ -453,7 +453,7 @@ fn portable_text_opaque_and_forged_contract() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("repo");
     fs::create_dir(&root).unwrap();
-    let mut c = ket_daemon::plugins::Contract::default();
+    let mut c = ket_workspace::plugins::Contract::default();
     c.opaque.insert("private.raw".into());
     c.propose(&root).unwrap();
     for path in ["plain.raw", "private.raw"] {
@@ -904,10 +904,10 @@ fn migration_signed_track_replay_and_outstanding_line_edits() {
     assert!(ket(&root, &["plugin", "migrate", "--apply", plan], false).contains("Stale"));
     let preview = migrate(&root, &[]);
     let migrated = migrate(&root, &["--apply", preview["plan"].as_str().unwrap()]);
-    let ws = ket_daemon::KetWorkspaceServer::new_with_key_home(
+    let ws = ket_workspace::KetWorkspaceServer::new_with_key_home(
         &root,
         None,
-        ket_daemon::McpProfile::Full,
+        ket_workspace::McpProfile::Full,
         Some(dir.path().join("home")),
     )
     .unwrap();
@@ -1050,10 +1050,10 @@ fn historical_text_promotion_attribution_and_rebuild() {
         .iter()
         .all(|e| e["signatureVerified"] == true));
     let open = || {
-        ket_daemon::KetWorkspaceServer::new_with_key_home(
+        ket_workspace::KetWorkspaceServer::new_with_key_home(
             &root,
             None,
-            ket_daemon::McpProfile::Full,
+            ket_workspace::McpProfile::Full,
             Some(dir.path().join("home")),
         )
         .unwrap()

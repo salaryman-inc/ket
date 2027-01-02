@@ -15,6 +15,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+pub mod change_set;
 pub mod crl;
 pub mod envelope;
 pub mod lms;
@@ -213,6 +214,9 @@ impl ActorKeyPair {
     }
 
     pub fn sign_bytes(&self, payload: &[u8]) -> Result<String, String> {
+        let _sign_guard = ket_core::startup_profile_guard("crypto.sign", || {
+            format!("actor={} bytes={}", self.actor_id, payload.len())
+        });
         let sk_b64 = self
             .private_key_b64
             .as_deref()
@@ -1893,6 +1897,35 @@ pub fn partition_goal_entries(
     };
     let patches: Vec<_> = entries.iter().map(|e| &e.patch).collect();
     partition_patch_refs(Some(base), &patches, |p| {
+        goal.map_or_else(
+            || patch_actor(p) == actor || p.goal_id.as_ref().is_some_and(|g| goals.contains(g)),
+            |g| p.goal_id.as_deref() == Some(g),
+        )
+    })
+}
+
+/// Partition an ordered causal patch sequence strictly along causal `Depends` edges.
+///
+/// Used for mixed v1/v2 actor/goal excision; shared change-set membership and member slot
+/// index order never propagate taint.
+pub fn partition_goal_patches(
+    base: &SemanticGraph,
+    patches: &[CausalPatch],
+    actor: &str,
+    goal: Option<&str>,
+    whole: bool,
+) -> ExcisionPartition {
+    let goals: BTreeSet<String> = if whole {
+        patches
+            .iter()
+            .filter(|p| patch_actor(p) == actor)
+            .filter_map(|p| p.goal_id.clone())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let refs: Vec<&CausalPatch> = patches.iter().collect();
+    partition_patch_refs(Some(base), &refs, |p| {
         goal.map_or_else(
             || patch_actor(p) == actor || p.goal_id.as_ref().is_some_and(|g| goals.contains(g)),
             |g| p.goal_id.as_deref() == Some(g),

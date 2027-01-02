@@ -14,8 +14,8 @@ use ket_crypto::{
     ActorKeyPair, CapabilityPolicy, CertScope, OrgCapabilityPolicy, RepoCapabilityOverride,
     ShortLivedCert,
 };
-use ket_daemon::remote::{self, RemoteAuth, SyncRefsResponse};
-use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
+use ket_workspace::remote::{self, RemoteAuth, SyncRefsResponse};
+use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 use ket_server::{
     hosted_workspace_id, migrate_json_dir_to_metadata_store, open_metadata_store_from_url,
     ApproveProposalRequest, CreateProposalRequest, InMemorySqlBackend, KetServerConfig,
@@ -361,6 +361,40 @@ fn atomic_outbox_rollback_publishes_nothing_across_all_backends() {
             .unwrap();
         assert!(!revoked, "{label}");
         assert!(rev_events.is_empty(), "{label}");
+
+        let snapshot = ket_server::TenantTokenRecord {
+            token_sha256: "a".repeat(64),
+            token_id: "token1".into(),
+            org: "acme".into(),
+            repo: "svc".into(),
+            actor_id: "alice".into(),
+            can_write: true,
+            can_manage_policy: false,
+            created_at: 1,
+            expires_at: None,
+            revoked: false,
+            revoked_at: None,
+        };
+        store.register_tenant_token(snapshot.clone()).unwrap();
+        assert!(store.revoke_tenant_token("acme", "svc", "token1", 2).unwrap());
+        let stale = store.revoke_tenant_token_if_current(
+            "acme",
+            "svc",
+            "token1",
+            Some(&snapshot),
+            3,
+            vec![PendingRepoEvent::public(
+                "acme/svc",
+                event_types::SECURITY_ACCESS_CHANGED,
+                Some("admin".into()),
+                None,
+                json!({"action": "token_revoked"}),
+            )],
+            OutboxRetention::default(),
+        );
+        assert!(matches!(stale, Err(StorageError::Conflict(_))), "{label}");
+        let current = store.find_tenant_token(&snapshot.token_sha256).unwrap().unwrap();
+        assert_eq!(current.revoked_at, Some(2), "{label}");
 
         let (window, events) = store.read_repo_events_after("acme", "svc", 0, 64).unwrap();
         assert_eq!(window.latest_seq, 1, "{label}");
@@ -820,7 +854,7 @@ fn retention_expiry_and_reset_recover_via_authorized_snapshot_with_consistent_cu
     .unwrap();
     fs::write(
         root.join("secret_core.ts"),
-        "export function secFn(): number { return 9999; }\n",
+        "export function secFn(): number { return 9999 + 314159; }\n",
     )
     .unwrap();
     let (_, _, alice_kp) = init_ket_workspace_in(&root, "alice", Some(&home)).unwrap();
@@ -926,10 +960,13 @@ fn retention_expiry_and_reset_recover_via_authorized_snapshot_with_consistent_cu
         .unwrap();
     let snap_wire = snap_resp.body_mut().read_to_string().unwrap();
     assert!(
-        !snap_wire.contains("secFn") && !snap_wire.contains("9999"),
+        !snap_wire.contains("secFn") && !snap_wire.contains("9999 + 314159"),
         "reset snapshot must be read-filtered for limited-reader"
     );
     let snap: SyncRefsResponse = serde_json::from_str(&snap_wire).unwrap();
+    let visible = snap.filtered_nodes.as_ref().expect("filtered snapshot nodes");
+    assert!(visible.iter().any(|node| node.id == "fn_public_api_pubFn"));
+    assert!(visible.iter().all(|node| node.module.as_str() != "secret_core"));
     assert_eq!(snap.filtered, Some(true));
     assert_eq!(snap.event_seq, Some(header_seq));
     assert_eq!(header_seq, latest_at_reset);

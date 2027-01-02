@@ -1,0 +1,127 @@
+{
+  "contract_id": "ket-service-budgets",
+  "version": 1,
+  "description": "Synthetic regression fixture: 16 GiB host within all proposed service targets with full N=100 latency samples.",
+  "reference_host": true,
+  "ram": 17179869184,
+  "warmup_secs": 15,
+  "observation_window_secs": 60,
+  "host_baseline": {
+    "os": "Linux 6.12 x86_64 (synthetic 16 GiB fixture)",
+    "cpu": "Synthetic 8-core developer laptop",
+    "cores": 8,
+    "effective_ram_bytes": 17179869184,
+    "idle_load_avg_1m": 0.12,
+    "noisy_host": false,
+    "competing_processes_note": "Isolated synthetic fixture"
+  },
+  "instrumentation_overhead": {
+    "quiet_idle_sampling_mode": "window_endpoints_only_zero_ipc",
+    "proc_snapshot_ms": 0.8,
+    "ipc_calls_during_quiet_window": 0,
+    "notes": "Zero control or IPC calls issued during the quiet idle observation window."
+  },
+  "hardware_gaps": [
+    "Synthetic regression fixture only; does not substitute for physical 8/16/32+ GiB and M4 Max hardware measurements."
+  ],
+  "regimes": {
+    "quiet_idle": {
+      "cold_registered_repos": 12,
+      "resident_repos": 0,
+      "active_subscriptions": 0,
+      "active_jobs": 0,
+      "memory_accounting_method": "pss_mib",
+      "series": {
+        "service_idle_resident_mib": [18.4, 18.6],
+        "service_idle_cold_processes": [0, 0],
+        "service_idle_loaded_graphs": [0, 0],
+        "service_idle_workers": [0, 0],
+        "service_idle_cpu_percent": [0.02],
+        "service_idle_wakeups_per_sec": [0.5],
+        "service_idle_disk_write_bytes": [0],
+        "service_idle_unsolicited_network": [0],
+        "service_idle_repo_polls": [0]
+      },
+      "rss_upper_bound_mib": 24.1
+    },
+    "configured_subscriptions": {
+      "active_subscriptions": 2,
+      "resident_repos": 1,
+      "cpu_percent": 0.14,
+      "wakeups_per_sec": 2.0,
+      "resident_pss_mib": 48.5,
+      "resident_rss_mib": 56.2,
+      "idle_workers": 0,
+      "disk_write_bytes": 0,
+      "unsolicited_network": 0,
+      "notes": "Separated from quiet_idle because active scoped subscriptions keep one workspace resident."
+    },
+    "active_jobs": {
+      "concurrent_jobs": 2,
+      "resident_repos": 3,
+      "cpu_percent": 42.5,
+      "wakeups_per_sec": 180.0,
+      "peak_pss_mib": 412.0,
+      "peak_rss_mib": 465.0,
+      "peak_workers": 2,
+      "notes": "Separated from quiet_idle; reflects active multi-repo verification and churn."
+    }
+  },
+  "aggregate_service": {
+    "multi_repo_16gib": {
+      "service_aggregate_cache_mib": [240.0, 380.0],
+      "service_normal_resident_mib": [490.0, 620.0],
+      "service_aggregate_ingestion_peak_mib": [1950.0, 2410.0],
+      "service_multi_repo_churn_resident_mib": [540.0, 710.0],
+      "service_discovery_ms": [2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 2.3, 2.1, 2.2, 2.0, 3.1],
+      "service_cold_wake_ms": [42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 44.0, 42.0, 43.0, 41.5, 51.0],
+      "service_warm_cache_reuse_ms": [3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 3.7, 3.5, 3.6, 3.4, 4.9],
+      "service_verification_latency_ms": [55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 57.0, 55.0, 56.0, 54.0, 64.0],
+      "service_multi_repo_churn_ms": [12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 13.0, 12.0, 12.5, 11.8, 16.2],
+      "service_foreground_responsiveness_ms": [1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.0, 1.8, 1.9, 1.7, 2.8]
+    }
+  },
+  "standalone_comparisons": {
+    "service_cold_wake_ms": {
+      "workload": "multi_repo_16gib",
+      "unit": "ms",
+      "service_samples": [42.0, 43.0, 41.5, 44.0, 42.0],
+      "standalone_samples": [38.0, 39.0, 37.5, 40.0, 38.5]
+    },
+    "service_warm_cache_reuse_ms": {
+      "workload": "multi_repo_16gib",
+      "unit": "ms",
+      "service_samples": [3.5, 3.6, 3.4, 3.7, 3.5],
+      "standalone_samples": [35.0, 36.0, 34.0, 37.0, 35.5]
+    },
+    "service_verification_latency_ms": {
+      "workload": "multi_repo_16gib",
+      "unit": "ms",
+      "service_samples": [55.0, 56.0, 54.0, 57.0, 55.0],
+      "standalone_samples": [62.0, 63.0, 61.0, 64.0, 62.5]
+    },
+    "service_multi_repo_churn_ms": {
+      "workload": "multi_repo_16gib",
+      "unit": "ms",
+      "service_samples": [12.0, 12.5, 11.8, 13.0, 12.0],
+      "standalone_samples": [41.0, 42.0, 40.5, 43.0, 41.5]
+    },
+    "service_foreground_responsiveness_ms": {
+      "workload": "multi_repo_16gib",
+      "unit": "ms",
+      "service_samples": [1.8, 1.9, 1.7, 2.0, 1.8],
+      "standalone_samples": [2.2, 2.3, 2.1, 2.4, 2.2]
+    }
+  },
+  "per_workspace": {
+    "single_small_repo": {
+      "active_small": [38.2],
+      "idle15": [29.4]
+    }
+  },
+  "incremental_session": {
+    "shared_small_repo": {
+      "additional_agent": [6.4, 8.2]
+    }
+  }
+}

@@ -1,9 +1,24 @@
+use crate::cli_contract::{self, OutputMode};
+use crate::service::{connect_service_for_signer, select_backend_for_store, SelectedStoreBackend};
 use clap::Args;
 use ket_daemon::server::DaemonClient;
-use ket_daemon::{
-    human_lens_status, refresh_lens_conflicts_sidecar, sync_human_lens, KetWorkspaceServer,
-    McpProfile,
+use ket_daemon::service_ipc::{
+    CanonicalStoreIdentity, ResumeSubscriptionResponse, DEFAULT_RESUME_WAIT_TIMEOUT_MS,
 };
+use ket_daemon::user_service::{CallerSigner, SubscriberCancelSignal, UserServiceClient};
+use ket_daemon::{DaemonSyncWorktreeRequest, SystemClock};
+use ket_workspace::{
+    compute_lens_drift,
+    compute_remote_freshness,
+    human_lens_status,
+    refresh_lens_conflicts_sidecar,
+    sync_human_lens,
+    KetWorkspaceServer,
+    LocalLensManifest,
+    McpProfile,
+    RemoteFreshnessReport,
+};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -15,6 +30,9 @@ use std::time::{Duration, SystemTime};
 
 const SSE_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 
+/// Runs standalone by default without starting a daemon. Continuous watch polls
+/// local workspace updates and attaches to SSE automatically when a daemon is
+/// active; `--once` performs a single standalone snapshot and exits.
 #[derive(Args)]
 pub(super) struct Watch {
     /// Backing workspace source directory (auto-discovered when run inside a bound lens)
@@ -26,7 +44,7 @@ pub(super) struct Watch {
     /// Apply incoming changes with the same preservation rules as ket sync
     #[arg(long)]
     sync: bool,
-    /// Print the current status and exit
+    /// Print the current status once in-process and exit without starting listeners
     #[arg(long)]
     once: bool,
     /// Poll interval in milliseconds
@@ -35,12 +53,16 @@ pub(super) struct Watch {
 }
 
 type LensStatus = (String, BTreeMap<String, Option<String>>);
+type FileStamp = Option<(u64, Option<SystemTime>)>;
 
 #[derive(Default)]
 struct WatchState {
     previous: Option<(LensStatus, String)>,
-    last_log: Option<(u64, Option<SystemTime>)>,
+    last_stamp: Option<(FileStamp, FileStamp)>,
     frontier: String,
+    expected_revision: Option<String>,
+    remote_freshness: Option<RemoteFreshnessReport>,
+    standalone_server: Option<KetWorkspaceServer>,
 }
 
 enum SseSignal {
@@ -49,11 +71,23 @@ enum SseSignal {
     Refresh,
 }
 
-struct SseStopGuard(Arc<AtomicBool>);
+struct SseStopGuard {
+    stop: Arc<AtomicBool>,
+    cancel: Option<SubscriberCancelSignal>,
+}
+
+impl SseStopGuard {
+    const fn new(stop: Arc<AtomicBool>, cancel: Option<SubscriberCancelSignal>) -> Self {
+        Self { stop, cancel }
+    }
+}
 
 impl Drop for SseStopGuard {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(ref sig) = self.cancel {
+            sig.cancel();
+        }
     }
 }
 
@@ -90,7 +124,15 @@ fn parse_sse_signal(event_name: &str, data: &str) -> (Option<u64>, Option<SseSig
             }
             "upstream.frontier" => {
                 if let Some(frontier) = env.payload["frontier"].as_str() {
-                    eprintln!("Origin frontier {frontier:?} available. Run ket sync to reconcile.");
+                    if cli_contract::is_jsonl() {
+                        let _ = cli_contract::emit_jsonl_value(&json!({
+                            "type": "origin_frontier",
+                            "frontier": frontier,
+                            "nextSteps": ["ket sync"],
+                        }));
+                    } else if !cli_contract::is_quiet() {
+                        eprintln!("Origin frontier {frontier:?} available. Run ket sync to reconcile.");
+                    }
                 }
                 None
             }
@@ -229,6 +271,125 @@ fn spawn_sse_listener(store_root: PathBuf, tx: mpsc::Sender<SseSignal>, stop: Ar
         });
 }
 
+fn spawn_service_subscription_listener(
+    store: CanonicalStoreIdentity,
+    signer: CallerSigner,
+    tx: mpsc::Sender<SseSignal>,
+    stop: Arc<AtomicBool>,
+    cancel: SubscriberCancelSignal,
+) {
+    let _ = thread::Builder::new()
+        .name("ket-watch-svc".to_owned())
+        .spawn(move || {
+            let clock = SystemClock::new();
+            let mut client: Option<UserServiceClient> = None;
+            let mut cursor_token: Option<String> = None;
+            let mut backoff = SSE_RECONNECT_DELAY;
+            let max_backoff = Duration::from_secs(2);
+            while !stop.load(Ordering::Relaxed) && !cancel.is_cancelled() {
+                if client.is_none() {
+                    if let Ok(c) = connect_service_for_signer(&signer, None) {
+                        client = Some(c);
+                        backoff = SSE_RECONNECT_DELAY;
+                    } else {
+                        sleep_interruptible(&stop, backoff);
+                        backoff = (backoff.saturating_mul(2)).min(max_backoff);
+                        continue;
+                    }
+                }
+                let Some(ref c) = client else {
+                    continue;
+                };
+                let token = if let Some(tok) = cursor_token.clone() {
+                    tok
+                } else if let Ok(sub) = c.subscribe(&store, &signer, None, &clock) {
+                    let _ = tx.send(SseSignal::Connected(Some(sub.current_frontier)));
+                    cursor_token = Some(sub.cursor_token.clone());
+                    backoff = SSE_RECONNECT_DELAY;
+                    sub.cursor_token
+                } else {
+                    client = None;
+                    sleep_interruptible(&stop, backoff);
+                    backoff = (backoff.saturating_mul(2)).min(max_backoff);
+                    continue;
+                };
+                let blocking = c.supports_blocking_subscription_delivery();
+                let wait_ms = blocking.then_some(DEFAULT_RESUME_WAIT_TIMEOUT_MS);
+                match c.resume_subscription_blocking(
+                    &store,
+                    &signer,
+                    token,
+                    None,
+                    None,
+                    None,
+                    wait_ms,
+                    &clock,
+                    Some(&cancel),
+                ) {
+                    Ok(ResumeSubscriptionResponse::Replay {
+                        events,
+                        next_cursor_token,
+                        has_more,
+                        ..
+                    }) => {
+                        backoff = SSE_RECONNECT_DELAY;
+                        cursor_token = Some(next_cursor_token);
+                        if !events.is_empty() {
+                            let latest_frontier = events
+                                .iter()
+                                .rev()
+                                .find_map(|e| {
+                                    e.get("frontier")
+                                        .and_then(|v| v.as_str())
+                                        .or_else(|| {
+                                            e.pointer("/payload/frontier").and_then(|v| v.as_str())
+                                        })
+                                })
+                                .map(str::to_owned);
+                            let sig = latest_frontier
+                                .map_or(SseSignal::Refresh, SseSignal::Frontier);
+                            if tx.send(sig).is_err() {
+                                return;
+                            }
+                        }
+                        if has_more || blocking {
+                            continue;
+                        }
+                    }
+                    Ok(ResumeSubscriptionResponse::ResetRequired {
+                        fresh_cursor_token,
+                        current_frontier,
+                        ..
+                    }) => {
+                        backoff = SSE_RECONNECT_DELAY;
+                        cursor_token = Some(fresh_cursor_token);
+                        if tx.send(SseSignal::Frontier(current_frontier)).is_err() {
+                            return;
+                        }
+                        if blocking {
+                            continue;
+                        }
+                    }
+                    Err(err)
+                        if err.code == ket_workspace::WorkspaceErrorCode::PermissionDenied =>
+                    {
+                        return;
+                    }
+                    Err(_) => {
+                        if stop.load(Ordering::Relaxed) || cancel.is_cancelled() {
+                            return;
+                        }
+                        client = None;
+                        sleep_interruptible(&stop, backoff);
+                        backoff = (backoff.saturating_mul(2)).min(max_backoff);
+                        continue;
+                    }
+                }
+                sleep_interruptible(&stop, Duration::from_millis(250));
+            }
+        });
+}
+
 fn signal_needs_reload(signal: &SseSignal, current_frontier: &str) -> bool {
     match signal {
         SseSignal::Refresh => true,
@@ -278,130 +439,607 @@ impl Watch {
         }
     }
 
+    fn emit_sync_report(frontier: &str, updated: &[String], preserved: &[String]) -> Result<(), String> {
+        match cli_contract::output_mode() {
+            OutputMode::Jsonl => {
+                cli_contract::emit_jsonl_value(&json!({
+                    "type": "sync",
+                    "frontier": frontier,
+                    "updatedCount": updated.len(),
+                    "preservedLocalCount": preserved.len(),
+                    "updatedFiles": updated,
+                    "preservedLocalFiles": preserved,
+                }))?;
+            }
+            OutputMode::Json | OutputMode::Quiet => {}
+            OutputMode::Human => {
+                println!(
+                    "Synced {} (updated={}, preservedLocal={})",
+                    frontier,
+                    updated.len(),
+                    preserved.len()
+                );
+                let _ = io::stdout().flush();
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn refresh_and_report(
         &self,
         src_dir: &Path,
         work_dir: &Path,
         store: Option<&PathBuf>,
-        log: &Path,
+        store_root: &Path,
+        active_daemon: Option<&DaemonClient>,
         state: &mut WatchState,
         force_reload: bool,
     ) -> Result<(), String> {
+        let expected_revision = state.expected_revision.take();
         let mut status = human_lens_status(work_dir)?;
-        let stamp = fs::metadata(log).ok().map(|m| (m.len(), m.modified().ok()));
+        let log_stamp = fs::metadata(store_root.join(".ket/log.jsonl"))
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let state_stamp = fs::metadata(store_root.join(".ket/state.json"))
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let stamp = (log_stamp, state_stamp);
         let mut refreshed_sidecar = false;
-        if force_reload
+        let mut sync_outcome: Option<(Vec<String>, Vec<String>)> = None;
+        let needs_refresh = force_reload
             || state.frontier.is_empty()
-            || stamp != state.last_log
-            || (self.sync && status.0 != state.frontier)
-        {
-            let server = KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)?;
+            || state.last_stamp.as_ref() != Some(&stamp)
+            || (self.sync && status.0 != state.frontier);
+
+        if let Some(client) = active_daemon {
+            state.standalone_server = None;
+            if needs_refresh {
+                if self.sync {
+                    let res = client.sync_worktree(&DaemonSyncWorktreeRequest {
+                        work_dir: work_dir.to_path_buf(),
+                        expected_revision,
+                        only_if_behind: true,
+                        refresh_conflicts: true,
+                        ensure_in_place: false,
+                    })?;
+                    state.frontier = res.frontier;
+                    state.last_stamp = Some(stamp);
+                    state.remote_freshness = res.remote_freshness;
+                    refreshed_sidecar = true;
+                    if res.synced {
+                        if matches!(cli_contract::output_mode(), OutputMode::Json) {
+                            sync_outcome = Some((res.updated, res.preserved));
+                        } else {
+                            Self::emit_sync_report(&state.frontier, &res.updated, &res.preserved)?;
+                        }
+                        status = human_lens_status(work_dir)?;
+                    }
+                } else {
+                    let ctx = client.workspace_context()?;
+                    state.frontier = ctx.frontier;
+                    state.last_stamp = Some(stamp);
+                    state.remote_freshness = ctx.remote_freshness;
+                }
+            }
+        } else if needs_refresh {
+            if let Some(ref mut server) = state.standalone_server {
+                server.refresh_if_stale()?;
+            } else {
+                state.standalone_server = Some(if self.sync {
+                    KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)?
+                } else {
+                    KetWorkspaceServer::open_for_inspection(src_dir.to_path_buf(), store.cloned())?
+                });
+            }
+            let server = state.standalone_server.as_mut().unwrap();
             state.frontier = server.repo.frontier_id();
-            state.last_log = stamp;
+            state.last_stamp = Some(stamp);
+            state.remote_freshness = compute_remote_freshness(server, None).ok();
             if self.sync && status.0 != state.frontier {
-                let (updated, preserved) = sync_human_lens(
-                    &server.registry,
-                    &server.repo.graph,
-                    work_dir,
-                    &state.frontier,
-                )?;
-                println!(
-                    "Synced {} (updated={}, preservedLocal={})",
-                    state.frontier,
-                    updated.len(),
-                    preserved.len()
-                );
-                let _ = io::stdout().flush();
+                let (registry, graph, frontier) = server.with_snapshot(|ws| {
+                    if let Some(ref expected) = expected_revision {
+                        if expected != &ws.revision_id()? {
+                            return Err(
+                                "Workspace advanced during sync. Retry ket watch --sync.".into(),
+                            );
+                        }
+                    }
+                    Ok((
+                        std::sync::Arc::clone(&ws.registry),
+                        ws.repo.graph.clone(),
+                        ws.repo.frontier_id(),
+                    ))
+                })?;
+                let (updated, preserved) = sync_human_lens(&registry, &graph, work_dir, &frontier)?;
+                state.frontier = frontier;
+                if matches!(cli_contract::output_mode(), OutputMode::Json) {
+                    sync_outcome = Some((updated, preserved));
+                } else {
+                    Self::emit_sync_report(&state.frontier, &updated, &preserved)?;
+                }
                 status = human_lens_status(work_dir)?;
             }
             if self.sync {
-                let _ = refresh_lens_conflicts_sidecar(&server, work_dir);
+                let _ = refresh_lens_conflicts_sidecar(server, work_dir);
                 refreshed_sidecar = true;
             }
         }
+
         let current = (status, state.frontier.clone());
         if state.previous.as_ref() != Some(&current) {
             if self.sync
                 && !refreshed_sidecar
                 && work_dir.join(".ket-lens/conflicts.json").is_file()
             {
-                if let Ok(server) =
-                    KetWorkspaceServer::new(src_dir, store.cloned(), McpProfile::Full)
-                {
-                    let _ = refresh_lens_conflicts_sidecar(&server, work_dir);
+                if let Some(client) = active_daemon {
+                    let _ = client.sync_worktree(&DaemonSyncWorktreeRequest {
+                        work_dir: work_dir.to_path_buf(),
+                        expected_revision: None,
+                        only_if_behind: true,
+                        refresh_conflicts: true,
+                        ensure_in_place: false,
+                    });
+                } else if let Some(ref server) = state.standalone_server {
+                    let _ = refresh_lens_conflicts_sidecar(server, work_dir);
                 }
             }
             let ((base, dirty), head) = &current;
-            println!(
-                "Lens {base}, Frontier {head}, local changes={}",
-                dirty.len()
-            );
-            for path in dirty.keys() {
-                println!("  {path}");
+            let manifest = LocalLensManifest::load(work_dir)?;
+            let drift = compute_lens_drift(&manifest, head, false);
+            let dirty_files: Vec<&str> = dirty.keys().map(String::as_str).collect();
+            let incoming_available = base != head;
+            let next_steps: Vec<&str> = if incoming_available {
+                vec!["ket sync", "ket watch --sync"]
+            } else {
+                Vec::new()
+            };
+            match cli_contract::output_mode() {
+                OutputMode::Json => {
+                    let mut payload = json!({
+                        "ok": true,
+                        "baseFrontier": base,
+                        "frontier": head,
+                        "drift": drift,
+                        "remoteFreshness": state.remote_freshness,
+                        "localChanges": dirty_files.len(),
+                        "dirtyFiles": dirty_files,
+                        "incomingChangesAvailable": incoming_available,
+                        "nextSteps": next_steps,
+                    });
+                    if let Some((updated, preserved)) = sync_outcome {
+                        payload["synced"] = json!(true);
+                        payload["updatedCount"] = json!(updated.len());
+                        payload["preservedLocalCount"] = json!(preserved.len());
+                        payload["updatedFiles"] = json!(updated);
+                        payload["preservedLocalFiles"] = json!(preserved);
+                    }
+                    cli_contract::emit_json_value(&payload)?;
+                }
+                OutputMode::Jsonl => {
+                    cli_contract::emit_jsonl_value(&json!({
+                        "type": "snapshot",
+                        "baseFrontier": base,
+                        "frontier": head,
+                        "drift": drift,
+                        "remoteFreshness": state.remote_freshness,
+                        "localChanges": dirty_files.len(),
+                        "dirtyFiles": dirty_files,
+                        "incomingChangesAvailable": incoming_available,
+                        "nextSteps": next_steps,
+                    }))?;
+                }
+                OutputMode::Quiet => {
+                    if !dirty_files.is_empty() || incoming_available {
+                        println!("{base}\t{head}\t{}", dirty_files.len());
+                        let _ = io::stdout().flush();
+                    }
+                }
+                OutputMode::Human => {
+                    println!(
+                        "Lens {base}, Frontier {head}, local changes={}",
+                        dirty.len()
+                    );
+                    if drift.drifted {
+                        println!("{}", drift.format_human());
+                    }
+                    if let Some(ref rf) = state.remote_freshness {
+                        if !rf.remotes.is_empty() {
+                            for line in rf.format_human_lines() {
+                                println!("{line}");
+                            }
+                        }
+                    }
+                    for path in dirty.keys() {
+                        println!("  {path}");
+                    }
+                    if incoming_available {
+                        println!("Incoming changes available. Run ket sync or watch with --sync.");
+                    }
+                    let _ = io::stdout().flush();
+                }
             }
-            if base != head {
-                println!("Incoming changes available. Run ket sync or watch with --sync.");
+            state.previous = Some(current);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn refresh_and_report_service(
+        &self,
+        work_dir: &Path,
+        store_root: &Path,
+        client: &mut UserServiceClient,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        state: &mut WatchState,
+        force_reload: bool,
+    ) -> Result<(), String> {
+        let clock = SystemClock::new();
+        let expected_revision = state.expected_revision.take();
+        let mut status = human_lens_status(work_dir)?;
+        let log_stamp = fs::metadata(store_root.join(".ket/log.jsonl"))
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let state_stamp = fs::metadata(store_root.join(".ket/state.json"))
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        let stamp = (log_stamp, state_stamp);
+        let mut refreshed_sidecar = false;
+        let mut sync_outcome: Option<(Vec<String>, Vec<String>)> = None;
+        let needs_refresh = force_reload
+            || state.frontier.is_empty()
+            || state.last_stamp.as_ref() != Some(&stamp)
+            || (self.sync && status.0 != state.frontier);
+
+        if needs_refresh {
+            if self.sync {
+                let req = DaemonSyncWorktreeRequest {
+                    work_dir: work_dir.to_path_buf(),
+                    expected_revision,
+                    only_if_behind: true,
+                    refresh_conflicts: true,
+                    ensure_in_place: false,
+                };
+                let res = match client.sync_worktree(store, signer, &req, &clock) {
+                    Ok(r) => r,
+                    Err(err)
+                        if matches!(
+                            err.code,
+                            ket_workspace::WorkspaceErrorCode::ServiceUnavailable
+                                | ket_workspace::WorkspaceErrorCode::StaleState
+                        ) =>
+                    {
+                        *client = connect_service_for_signer(signer, None)?;
+                        client
+                            .sync_worktree(store, signer, &req, &clock)
+                            .map_err(cli_contract::map_workspace_err)?
+                    }
+                    Err(err) => return Err(cli_contract::map_workspace_err(err)),
+                };
+                state.frontier = res.frontier;
+                state.last_stamp = Some(stamp);
+                state.remote_freshness = res.remote_freshness;
+                refreshed_sidecar = true;
+                if res.synced {
+                    if matches!(cli_contract::output_mode(), OutputMode::Json) {
+                        sync_outcome = Some((res.updated, res.preserved));
+                    } else {
+                        Self::emit_sync_report(&state.frontier, &res.updated, &res.preserved)?;
+                    }
+                    status = human_lens_status(work_dir)?;
+                }
+            } else {
+                let ctx = match client.workspace_context(store, signer, &clock) {
+                    Ok(c) => c,
+                    Err(err)
+                        if matches!(
+                            err.code,
+                            ket_workspace::WorkspaceErrorCode::ServiceUnavailable
+                                | ket_workspace::WorkspaceErrorCode::StaleState
+                        ) =>
+                    {
+                        *client = connect_service_for_signer(signer, None)?;
+                        client
+                            .workspace_context(store, signer, &clock)
+                            .map_err(cli_contract::map_workspace_err)?
+                    }
+                    Err(err) => return Err(cli_contract::map_workspace_err(err)),
+                };
+                state.frontier = ctx.frontier;
+                state.last_stamp = Some(stamp);
+                state.remote_freshness = ctx.remote_freshness;
             }
-            let _ = io::stdout().flush();
+        }
+
+        let current = (status, state.frontier.clone());
+        if state.previous.as_ref() != Some(&current) {
+            if self.sync
+                && !refreshed_sidecar
+                && work_dir.join(".ket-lens/conflicts.json").is_file()
+            {
+                let _ = client.sync_worktree(
+                    store,
+                    signer,
+                    &DaemonSyncWorktreeRequest {
+                        work_dir: work_dir.to_path_buf(),
+                        expected_revision: None,
+                        only_if_behind: true,
+                        refresh_conflicts: true,
+                        ensure_in_place: false,
+                    },
+                    &clock,
+                );
+            }
+            let ((base, dirty), head) = &current;
+            let manifest = LocalLensManifest::load(work_dir)?;
+            let drift = compute_lens_drift(&manifest, head, false);
+            let dirty_files: Vec<&str> = dirty.keys().map(String::as_str).collect();
+            let incoming_available = base != head;
+            let next_steps: Vec<&str> = if incoming_available {
+                vec!["ket sync", "ket watch --sync"]
+            } else {
+                Vec::new()
+            };
+            match cli_contract::output_mode() {
+                OutputMode::Json => {
+                    let mut payload = json!({
+                        "ok": true,
+                        "baseFrontier": base,
+                        "frontier": head,
+                        "drift": drift,
+                        "remoteFreshness": state.remote_freshness,
+                        "localChanges": dirty_files.len(),
+                        "dirtyFiles": dirty_files,
+                        "incomingChangesAvailable": incoming_available,
+                        "nextSteps": next_steps,
+                    });
+                    if let Some((updated, preserved)) = sync_outcome {
+                        payload["synced"] = json!(true);
+                        payload["updatedCount"] = json!(updated.len());
+                        payload["preservedLocalCount"] = json!(preserved.len());
+                        payload["updatedFiles"] = json!(updated);
+                        payload["preservedLocalFiles"] = json!(preserved);
+                    }
+                    cli_contract::emit_json_value(&payload)?;
+                }
+                OutputMode::Jsonl => {
+                    cli_contract::emit_jsonl_value(&json!({
+                        "type": "snapshot",
+                        "baseFrontier": base,
+                        "frontier": head,
+                        "drift": drift,
+                        "remoteFreshness": state.remote_freshness,
+                        "localChanges": dirty_files.len(),
+                        "dirtyFiles": dirty_files,
+                        "incomingChangesAvailable": incoming_available,
+                        "nextSteps": next_steps,
+                    }))?;
+                }
+                OutputMode::Quiet => {
+                    if !dirty_files.is_empty() || incoming_available {
+                        println!("{base}\t{head}\t{}", dirty_files.len());
+                        let _ = io::stdout().flush();
+                    }
+                }
+                OutputMode::Human => {
+                    println!(
+                        "Lens {base}, Frontier {head}, local changes={}",
+                        dirty.len()
+                    );
+                    if drift.drifted {
+                        println!("{}", drift.format_human());
+                    }
+                    if let Some(ref rf) = state.remote_freshness {
+                        if !rf.remotes.is_empty() {
+                            for line in rf.format_human_lines() {
+                                println!("{line}");
+                            }
+                        }
+                    }
+                    for path in dirty.keys() {
+                        println!("  {path}");
+                    }
+                    if incoming_available {
+                        println!("Incoming changes available. Run ket sync or watch with --sync.");
+                    }
+                    let _ = io::stdout().flush();
+                }
+            }
             state.previous = Some(current);
         }
         Ok(())
     }
 
     pub(super) fn run(&self) -> Result<(), String> {
-        let (src_dir, work_dir, store) = self.resolve_targets()?;
+        if cli_contract::is_json() && !self.once {
+            return Err(cli_contract::CliError::invalid_invocation(
+                "--json with continuous `ket watch` would emit multiple documents",
+            )
+            .with_next_step(
+                "Use `ket watch --jsonl` for streaming events or `ket watch --once --json` for a single snapshot.",
+            )
+            .into_tagged_string());
+        }
+        let (src_dir, work_dir, store) = {
+            let _disc_guard = ket_core::startup_profile_guard("cli.discovery", || {
+                if self.once {
+                    "cmd=watch_once".to_owned()
+                } else {
+                    "cmd=watch".to_owned()
+                }
+            });
+            self.resolve_targets()?
+        };
         let store_root = store.as_deref().unwrap_or(&src_dir).to_path_buf();
-        crate::daemon::ensure(&src_dir, &store_root)?;
-        let log = store_root.join(".ket/log.jsonl");
+        let manifest = LocalLensManifest::load(&work_dir).ok();
+        if let SelectedStoreBackend::PerUserService {
+            client: mut svc_client,
+            store: canonical_store,
+            signer: caller_signer,
+        } = select_backend_for_store(
+            &store_root,
+            Some(&work_dir),
+            manifest.as_ref(),
+            None,
+            None,
+        )? {
+            let mut state = WatchState::default();
+            {
+                let _work_guard = ket_core::startup_profile_guard("cli.command_work", || {
+                    if self.once {
+                        "cmd=watch_once".to_owned()
+                    } else {
+                        "cmd=watch".to_owned()
+                    }
+                });
+                self.refresh_and_report_service(
+                    &work_dir,
+                    &store_root,
+                    &mut svc_client,
+                    &canonical_store,
+                    &caller_signer,
+                    &mut state,
+                    false,
+                )?;
+            }
+            if self.once {
+                return Ok(());
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let cancel = SubscriberCancelSignal::new();
+            let _guard = SseStopGuard::new(stop.clone(), Some(cancel.clone()));
+            let (tx, rx) = mpsc::channel();
+            spawn_service_subscription_listener(
+                canonical_store.clone(),
+                caller_signer.clone(),
+                tx,
+                stop,
+                cancel,
+            );
+            let poll_interval = Duration::from_millis(self.interval_ms);
+            let mut last_poll = std::time::Instant::now();
+            loop {
+                if cli_contract::is_cancelled() {
+                    return Err(
+                        cli_contract::CliError::cancelled("Command cancelled by signal")
+                            .into_tagged_string(),
+                    );
+                }
+                let remaining = poll_interval.saturating_sub(last_poll.elapsed());
+                let wait_slice = remaining.min(Duration::from_millis(50));
+                match rx.recv_timeout(wait_slice) {
+                    Ok(first) => {
+                        let mut force = signal_needs_reload(&first, &state.frontier);
+                        while let Ok(next) = rx.try_recv() {
+                            force |= signal_needs_reload(&next, &state.frontier);
+                        }
+                        self.refresh_and_report_service(
+                            &work_dir,
+                            &store_root,
+                            &mut svc_client,
+                            &canonical_store,
+                            &caller_signer,
+                            &mut state,
+                            force,
+                        )?;
+                        last_poll = std::time::Instant::now();
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if last_poll.elapsed() >= poll_interval {
+                            self.refresh_and_report_service(
+                                &work_dir,
+                                &store_root,
+                                &mut svc_client,
+                                &canonical_store,
+                                &caller_signer,
+                                &mut state,
+                                false,
+                            )?;
+                            last_poll = std::time::Instant::now();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                }
+            }
+        }
+        let active_daemon = crate::daemon::active_owner(&store_root)?;
         let mut state = WatchState::default();
 
-        self.refresh_and_report(&src_dir, &work_dir, store.as_ref(), &log, &mut state, false)?;
+        {
+            let _work_guard = ket_core::startup_profile_guard("cli.command_work", || {
+                if self.once {
+                    "cmd=watch_once".to_owned()
+                } else {
+                    "cmd=watch".to_owned()
+                }
+            });
+            self.refresh_and_report(
+                &src_dir,
+                &work_dir,
+                store.as_ref(),
+                &store_root,
+                active_daemon.as_ref(),
+                &mut state,
+                false,
+            )?;
+        }
         if self.once {
             return Ok(());
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let _guard = SseStopGuard(stop.clone());
+        let _guard = SseStopGuard::new(stop.clone(), None);
         let (tx, rx) = mpsc::channel();
-        spawn_sse_listener(store_root, tx, stop);
+        spawn_sse_listener(store_root.clone(), tx, stop);
 
         let poll_interval = Duration::from_millis(self.interval_ms);
+        let mut last_poll = std::time::Instant::now();
         loop {
-            match rx.recv_timeout(poll_interval) {
+            if cli_contract::is_cancelled() {
+                return Err(cli_contract::CliError::cancelled("Command cancelled by signal")
+                    .into_tagged_string());
+            }
+            let remaining = poll_interval.saturating_sub(last_poll.elapsed());
+            let wait_slice = remaining.min(Duration::from_millis(50));
+            match rx.recv_timeout(wait_slice) {
                 Ok(first) => {
                     let mut force = signal_needs_reload(&first, &state.frontier);
                     while let Ok(next) = rx.try_recv() {
                         force |= signal_needs_reload(&next, &state.frontier);
                     }
+                    let current_daemon = crate::daemon::active_owner(&store_root)?;
                     self.refresh_and_report(
                         &src_dir,
                         &work_dir,
                         store.as_ref(),
-                        &log,
+                        &store_root,
+                        current_daemon.as_ref(),
                         &mut state,
                         force,
                     )?;
+                    last_poll = std::time::Instant::now();
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    self.refresh_and_report(
-                        &src_dir,
-                        &work_dir,
-                        store.as_ref(),
-                        &log,
-                        &mut state,
-                        false,
-                    )?;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    thread::sleep(poll_interval);
-                    self.refresh_and_report(
-                        &src_dir,
-                        &work_dir,
-                        store.as_ref(),
-                        &log,
-                        &mut state,
-                        false,
-                    )?;
+                Err(reason) => {
+                    if cli_contract::is_cancelled() {
+                        return Err(cli_contract::CliError::cancelled("Command cancelled by signal")
+                            .into_tagged_string());
+                    }
+                    if last_poll.elapsed() >= poll_interval {
+                        let current_daemon = crate::daemon::active_owner(&store_root)?;
+                        self.refresh_and_report(
+                            &src_dir,
+                            &work_dir,
+                            store.as_ref(),
+                            &store_root,
+                            current_daemon.as_ref(),
+                            &mut state,
+                            false,
+                        )?;
+                        last_poll = std::time::Instant::now();
+                    } else if reason == mpsc::RecvTimeoutError::Disconnected {
+                        thread::sleep(wait_slice);
+                    }
                 }
             }
         }

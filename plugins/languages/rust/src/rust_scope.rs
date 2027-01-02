@@ -760,7 +760,7 @@ pub(crate) fn parse_rust_source_syn(source: &str) -> Result<ParsedRustFile, Stri
     Ok(out)
 }
 
-const fn rust_signature_byte_end(item_text: &str) -> usize {
+pub(crate) const fn rust_signature_byte_end(item_text: &str) -> usize {
     let bytes = item_text.as_bytes();
     let mut depth_paren = 0usize;
     let mut depth_angle = 0usize;
