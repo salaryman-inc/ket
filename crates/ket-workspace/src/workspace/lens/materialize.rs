@@ -18,11 +18,12 @@ use ket_lang::filesystem::{
     open_source_nofollow, validate_source_file,
 };
 use ket_lang::{
-    default_clone_backend, force_copy_env_enabled, sweep_interrupted_staging, CapabilityStatus,
-    ChunkStore, CloneBackend, FallbackReason, FileMaterializeRequest,
+    default_clone_backend, force_copy_env_enabled, sweep_stale_interrupted_staging_in_dirs,
+    CapabilityStatus, ChunkStore, CloneBackend, FallbackReason, FileMaterializeRequest,
     FilesystemMaterializer, MaterializationError, MaterializationErrorKind,
     MaterializationOutcome, MaterializationStrategy, MaterializerConfig, MaterializerPolicy,
     PermissionPolicy, ProbeOptions, StorageCodecRegistry, StreamMaterializeRequest,
+    DEFAULT_TRANSIENT_STALE_AFTER,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
@@ -31,6 +32,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Relative path inside `<store_root>` for the non-authoritative, content-addressed
 /// verified backing cache used when native copy-on-write is verified.
@@ -59,6 +61,9 @@ pub struct LensMaterializeOptions {
     pub projection_mode: LensProjectionMode,
     /// Optional workspace redaction registry used to scrub sensitive tokens/paths from errors.
     pub redaction: Option<RedactionRegistry>,
+    /// Conservative minimum age before automatic scoped sweeps may remove orphaned dead-process
+    /// staging/probe files (defaults to [`DEFAULT_TRANSIENT_STALE_AFTER`]).
+    pub stale_sweep_after: Option<Duration>,
 }
 
 impl LensMaterializeOptions {
@@ -200,6 +205,20 @@ enum BackingOrigin {
     DirectWrite,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateMatch {
+    Matched,
+    Missing,
+    Mismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateOutcome {
+    Materialized,
+    Missing,
+    Mismatch,
+}
+
 fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
@@ -221,13 +240,14 @@ fn hash_file_stream(path: &Path, buf: &mut [u8]) -> Result<(u64, String), Materi
     Ok((total, hex::encode(hasher.finalize())))
 }
 
-fn backing_cache_rel_for_sha512(sha512: &str) -> Option<String> {
+fn backing_cache_rel_for_sha512(sha512: &str) -> Option<(String, String)> {
     if sha512.len() != 128 || !sha512.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let lowered = sha512.to_ascii_lowercase();
-    let shard = &lowered[..2];
-    Some(format!("v1/{shard}/{lowered}"))
+    let shard = lowered[..2].to_owned();
+    let rel = format!("v1/{shard}/{lowered}");
+    Some((shard, rel))
 }
 
 fn ensure_safe_subdir(parent: &Path, child: &str) -> Result<PathBuf, MaterializationError> {
@@ -287,14 +307,6 @@ fn ensure_safe_subdir(parent: &Path, child: &str) -> Result<PathBuf, Materializa
     Ok(target)
 }
 
-fn try_remove_corrupt_regular_file(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !is_meta_link_or_reparse(&meta) && meta.file_type().is_file() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 /// Determine whether a projected file must be materialized with [`FileConfidentiality::Private`]
 /// and excluded from all shared backing reuse.
 pub(crate) fn is_file_confidential(
@@ -324,7 +336,8 @@ pub(crate) struct LensMaterializationSession {
     store_ket_dir: Option<PathBuf>,
     backing_cache_root: Option<PathBuf>,
     backing_cow_verified: Option<bool>,
-    backing_cache_swept: bool,
+    swept_cache_shards: BTreeSet<String>,
+    stale_sweep_after: Duration,
     projection_mode: LensProjectionMode,
     redaction: Option<RedactionRegistry>,
     hash_buf: Vec<u8>,
@@ -410,21 +423,22 @@ impl LensMaterializationSession {
             summary.push_reason(FallbackReason::ForcedCopyPolicy);
         }
 
-        let mut session = Self {
+        Ok(Self {
             materializer,
             work_dir: canon_work,
             verified_source_root,
             store_ket_dir,
             backing_cache_root,
             backing_cow_verified: None,
-            backing_cache_swept: false,
+            swept_cache_shards: BTreeSet::new(),
+            stale_sweep_after: options
+                .stale_sweep_after
+                .unwrap_or(DEFAULT_TRANSIENT_STALE_AFTER),
             projection_mode: options.projection_mode,
             redaction: options.redaction.clone(),
             hash_buf: vec![0u8; HASH_BUFFER_BYTES],
             summary,
-        };
-        session.sweep_work_dir()?;
-        Ok(session)
+        })
     }
 
     fn format_error(&self, err: &MaterializationError) -> String {
@@ -433,22 +447,44 @@ impl LensMaterializationSession {
             .map_or_else(|| err.to_string(), |r| err.redacted(r).to_string())
     }
 
-    fn sweep_work_dir(&mut self) -> Result<(), String> {
-        let report =
-            sweep_interrupted_staging(&self.work_dir).map_err(|e| self.format_error(&e))?;
+    /// Non-recursively sweep genuinely stale Ket-generated staging/probe files strictly inside
+    /// `work_dir` and the existing parent directories of `rel_paths` (never walking unrelated,
+    /// private, or ignored subtrees).
+    pub(crate) fn sweep_stale_for_rel_paths<'a>(
+        &mut self,
+        rel_paths: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), String> {
+        let mut target_dirs = Vec::new();
+        target_dirs.push(self.work_dir.clone());
+        for rel in rel_paths {
+            if ket_core::validate_relative_path(rel).is_err() {
+                continue;
+            }
+            if let Some(parent) = Path::new(rel).parent() {
+                if !parent.as_os_str().is_empty() {
+                    target_dirs.push(self.work_dir.join(parent));
+                }
+            }
+        }
+        let report = sweep_stale_interrupted_staging_in_dirs(
+            &self.work_dir,
+            &target_dirs,
+            self.stale_sweep_after,
+        )
+        .map_err(|e| self.format_error(&e))?;
         self.summary.swept_transient_files += report.removed_files;
         Ok(())
     }
 
-    fn ensure_backing_cache_swept(&mut self) {
-        if self.backing_cache_swept {
+    fn sweep_backing_cache_shard(&mut self, cache_root: &Path, shard: &str) {
+        if !self.swept_cache_shards.insert(shard.to_owned()) {
             return;
         }
-        self.backing_cache_swept = true;
-        if let Some(ref root) = self.backing_cache_root {
-            if let Ok(report) = sweep_interrupted_staging(root) {
-                self.summary.swept_transient_files += report.removed_files;
-            }
+        let dirs = vec![cache_root.to_path_buf(), cache_root.join("v1").join(shard)];
+        if let Ok(report) =
+            sweep_stale_interrupted_staging_in_dirs(cache_root, &dirs, self.stale_sweep_after)
+        {
+            self.summary.swept_transient_files += report.removed_files;
         }
     }
 
@@ -490,7 +526,6 @@ impl LensMaterializationSession {
 
     fn ensure_backing_cache_root(&mut self) -> Option<PathBuf> {
         if let Some(existing) = self.backing_cache_root.clone() {
-            self.ensure_backing_cache_swept();
             return Some(existing);
         }
         let ket_dir = self.store_ket_dir.clone()?;
@@ -498,51 +533,58 @@ impl LensMaterializationSession {
         let backing_dir = ensure_safe_subdir(&cache_dir, "lens-backing").ok()?;
         let canon = canonicalize_safe_root(&backing_dir, "lens_backing_cache_root").ok()?;
         self.backing_cache_root = Some(canon.clone());
-        self.ensure_backing_cache_swept();
         Some(canon)
     }
 
-    fn candidate_matches_exact(
+    fn classify_candidate(
         &mut self,
         candidate_path: &Path,
         authorized_root: &Path,
         expected_len: u64,
         expected_sha512: &str,
-    ) -> Result<bool, MaterializationError> {
+    ) -> Result<CandidateMatch, MaterializationError> {
         let validated = match validate_source_file(candidate_path, Some(authorized_root)) {
             Ok(v) => v,
+            Err(err) if err.kind == MaterializationErrorKind::NotFound => {
+                return Ok(CandidateMatch::Missing);
+            }
             Err(err)
                 if matches!(
                     err.kind,
-                    MaterializationErrorKind::NotFound
-                        | MaterializationErrorKind::InvalidPath
+                    MaterializationErrorKind::InvalidPath
                         | MaterializationErrorKind::ContainmentViolation
                         | MaterializationErrorKind::PermissionDenied
                 ) =>
             {
-                return Ok(false);
+                return Ok(CandidateMatch::Mismatch);
             }
             Err(err) => return Err(err),
         };
         if validated.len != expected_len {
-            return Ok(false);
+            return Ok(CandidateMatch::Mismatch);
         }
         let (actual_len, actual_sha512) =
             match hash_file_stream(&validated.canon_path, &mut self.hash_buf) {
                 Ok(v) => v,
+                Err(err) if err.kind == MaterializationErrorKind::NotFound => {
+                    return Ok(CandidateMatch::Missing);
+                }
                 Err(err)
                     if matches!(
                         err.kind,
-                        MaterializationErrorKind::NotFound
-                            | MaterializationErrorKind::PermissionDenied
+                        MaterializationErrorKind::PermissionDenied
                             | MaterializationErrorKind::ContainmentViolation
                     ) =>
                 {
-                    return Ok(false);
+                    return Ok(CandidateMatch::Mismatch);
                 }
                 Err(err) => return Err(err),
             };
-        Ok(actual_len == expected_len && actual_sha512.eq_ignore_ascii_case(expected_sha512))
+        if actual_len == expected_len && actual_sha512.eq_ignore_ascii_case(expected_sha512) {
+            Ok(CandidateMatch::Matched)
+        } else {
+            Ok(CandidateMatch::Mismatch)
+        }
     }
 
     fn try_materialize_from_candidate(
@@ -553,15 +595,14 @@ impl LensMaterializationSession {
         expected_len: u64,
         expected_sha512: &str,
         origin: BackingOrigin,
-    ) -> Result<bool, String> {
-        let matched = self
-            .candidate_matches_exact(candidate_path, authorized_root, expected_len, expected_sha512)
-            .map_err(|e| self.format_error(&e))?;
-        if !matched {
-            if origin == BackingOrigin::BackingCache {
-                try_remove_corrupt_regular_file(candidate_path);
-            }
-            return Ok(false);
+    ) -> Result<CandidateOutcome, String> {
+        match self
+            .classify_candidate(candidate_path, authorized_root, expected_len, expected_sha512)
+            .map_err(|e| self.format_error(&e))?
+        {
+            CandidateMatch::Matched => {}
+            CandidateMatch::Missing => return Ok(CandidateOutcome::Missing),
+            CandidateMatch::Mismatch => return Ok(CandidateOutcome::Mismatch),
         }
 
         let mut req = FileMaterializeRequest::editable(candidate_path, &self.work_dir, rel);
@@ -573,18 +614,13 @@ impl LensMaterializationSession {
         match self.materializer.materialize_from_file(&req) {
             Ok(outcome) => {
                 self.summary.record_outcome(&outcome, origin);
-                Ok(true)
+                Ok(CandidateOutcome::Materialized)
             }
-            Err(err)
-                if matches!(
-                    err.kind,
-                    MaterializationErrorKind::Integrity | MaterializationErrorKind::NotFound
-                ) =>
-            {
-                if origin == BackingOrigin::BackingCache {
-                    try_remove_corrupt_regular_file(candidate_path);
-                }
-                Ok(false)
+            Err(err) if err.kind == MaterializationErrorKind::NotFound => {
+                Ok(CandidateOutcome::Missing)
+            }
+            Err(err) if err.kind == MaterializationErrorKind::Integrity => {
+                Ok(CandidateOutcome::Mismatch)
             }
             Err(err) => Err(self.format_error(&err)),
         }
@@ -639,17 +675,19 @@ impl LensMaterializationSession {
                     expected_len,
                     expected_sha512,
                     BackingOrigin::SourceDir,
-                )? {
+                )? == CandidateOutcome::Materialized
+                {
                     return Ok(());
                 }
             }
 
             if self.projection_mode != LensProjectionMode::Personal {
-                if let Some(cache_rel) = backing_cache_rel_for_sha512(expected_sha512) {
+                if let Some((shard, cache_rel)) = backing_cache_rel_for_sha512(expected_sha512) {
+                    let mut replace_corrupt = false;
                     if let Some(existing_cache_root) = self.backing_cache_root.clone() {
-                        self.ensure_backing_cache_swept();
+                        self.sweep_backing_cache_shard(&existing_cache_root, &shard);
                         let cache_candidate = existing_cache_root.join(&cache_rel);
-                        if self.try_materialize_from_candidate(
+                        match self.try_materialize_from_candidate(
                             &cache_candidate,
                             &existing_cache_root,
                             rel,
@@ -657,17 +695,22 @@ impl LensMaterializationSession {
                             expected_sha512,
                             BackingOrigin::BackingCache,
                         )? {
-                            return Ok(());
+                            CandidateOutcome::Materialized => return Ok(()),
+                            CandidateOutcome::Missing => {}
+                            CandidateOutcome::Mismatch => {
+                                replace_corrupt = true;
+                            }
                         }
                     }
 
                     if self.backing_cow_supported() {
                         if let Some(cache_root) = self.ensure_backing_cache_root() {
+                            self.sweep_backing_cache_shard(&cache_root, &shard);
                             let mut cache_req =
                                 StreamMaterializeRequest::editable(&cache_root, &cache_rel);
                             cache_req.expected_sha512 = Some(expected_sha512);
                             cache_req.permissions = PermissionPolicy::standard();
-                            cache_req.overwrite = false;
+                            cache_req.overwrite = replace_corrupt;
                             let populated = match self
                                 .materializer
                                 .materialize_bytes(&cache_req, bytes)
@@ -687,7 +730,8 @@ impl LensMaterializationSession {
                                     expected_len,
                                     expected_sha512,
                                     BackingOrigin::BackingCache,
-                                )? {
+                                )? == CandidateOutcome::Materialized
+                                {
                                     return Ok(());
                                 }
                             }
@@ -739,17 +783,19 @@ impl LensMaterializationSession {
                     expected_len,
                     expected_sha512,
                     BackingOrigin::SourceDir,
-                )? {
+                )? == CandidateOutcome::Materialized
+                {
                     return Ok(());
                 }
             }
 
             if self.projection_mode != LensProjectionMode::Personal {
-                if let Some(cache_rel) = backing_cache_rel_for_sha512(expected_sha512) {
+                if let Some((shard, cache_rel)) = backing_cache_rel_for_sha512(expected_sha512) {
+                    let mut replace_corrupt = false;
                     if let Some(existing_cache_root) = self.backing_cache_root.clone() {
-                        self.ensure_backing_cache_swept();
+                        self.sweep_backing_cache_shard(&existing_cache_root, &shard);
                         let cache_candidate = existing_cache_root.join(&cache_rel);
-                        if self.try_materialize_from_candidate(
+                        match self.try_materialize_from_candidate(
                             &cache_candidate,
                             &existing_cache_root,
                             rel,
@@ -757,19 +803,24 @@ impl LensMaterializationSession {
                             expected_sha512,
                             BackingOrigin::BackingCache,
                         )? {
-                            return Ok(());
+                            CandidateOutcome::Materialized => return Ok(()),
+                            CandidateOutcome::Missing => {}
+                            CandidateOutcome::Mismatch => {
+                                replace_corrupt = true;
+                            }
                         }
                     }
 
                     if self.backing_cow_supported() {
                         if let Some(cache_root) = self.ensure_backing_cache_root() {
+                            self.sweep_backing_cache_shard(&cache_root, &shard);
                             let codecs = StorageCodecRegistry::default();
                             let reader = chunk_store.open_blob_reader(blob_ref, &codecs)?;
                             let mut cache_req =
                                 StreamMaterializeRequest::editable(&cache_root, &cache_rel);
                             cache_req.expected_sha512 = Some(expected_sha512);
                             cache_req.permissions = PermissionPolicy::standard();
-                            cache_req.overwrite = false;
+                            cache_req.overwrite = replace_corrupt;
                             let populated = match self
                                 .materializer
                                 .materialize_reader(&cache_req, reader)
@@ -789,7 +840,8 @@ impl LensMaterializationSession {
                                     expected_len,
                                     expected_sha512,
                                     BackingOrigin::BackingCache,
-                                )? {
+                                )? == CandidateOutcome::Materialized
+                                {
                                     return Ok(());
                                 }
                             }

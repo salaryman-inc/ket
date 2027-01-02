@@ -1157,12 +1157,17 @@ fn selective_lazy_and_eager_modes_compare_logical_vs_incremental_physical_usage(
 }
 
 #[test]
-fn interrupted_staging_and_probe_artifacts_are_ignored_by_status_and_swept_on_refresh() {
+fn interrupted_staging_and_probe_artifacts_protect_lookalikes_active_and_unscoped_while_sweeping_stale()
+{
+    use std::fs::OpenOptions;
+    use std::time::{Duration, SystemTime};
+
     let tmp = test_tempdir();
     let repo = tmp.path().join("repo");
     let key_home = tmp.path().join("key-home");
     fs::create_dir_all(repo.join("nested")).unwrap();
     fs::write(repo.join("nested/mod_a.py"), "def a():\n    return 1\n").unwrap();
+    fs::write(repo.join(".gitignore"), "ignored_dir/\n").unwrap();
 
     init_ket_workspace_in(&repo, "alice", Some(&key_home)).unwrap();
     let ws = KetWorkspaceServer::new_with_key_home(
@@ -1184,12 +1189,52 @@ fn interrupted_staging_and_probe_artifacts_are_ignored_by_status_and_swept_on_re
     )
     .unwrap();
 
-    let orphan_stage = lens.join(format!("{STAGING_FILE_PREFIX}999-1-deadbeef.tmp"));
-    let orphan_probe = lens.join(format!("nested/{PROBE_FILE_PREFIX}access-999-2-cafe.tmp"));
+    let backdate = |path: &Path, age: Duration| {
+        let f = OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() - age).unwrap();
+    };
+
+    let dead_pid = 2_097_143u32;
+    let stale_stage = lens.join(format!("{STAGING_FILE_PREFIX}{dead_pid}-1-deadbeefcafebabe.tmp"));
+    let stale_probe = lens.join(format!(
+        "nested/{PROBE_FILE_PREFIX}access-{dead_pid}-2-cafebabe1234.tmp"
+    ));
+    let fresh_stage = lens.join(format!(
+        "{STAGING_FILE_PREFIX}{}-3-0123456789abcdef.tmp",
+        std::process::id()
+    ));
+    let lookalike_stage = lens.join(".ket-fs-stage-notes.tmp");
+    let lookalike_probe = lens.join("nested/.ket-fs-probe-report.tmp");
     let user_note = lens.join("user_note.txt");
-    fs::write(&orphan_stage, b"partial-write").unwrap();
-    fs::write(&orphan_probe, b"probe-leftover").unwrap();
+
+    fs::create_dir_all(lens.join("ignored_dir")).unwrap();
+    fs::create_dir_all(lens.join("private_untracked")).unwrap();
+    let ignored_stale = lens.join(format!(
+        "ignored_dir/{STAGING_FILE_PREFIX}{dead_pid}-4-deadbeefcafebabe.tmp"
+    ));
+    let private_stale = lens.join(format!(
+        "private_untracked/{STAGING_FILE_PREFIX}{dead_pid}-5-deadbeefcafebabe.tmp"
+    ));
+
+    fs::write(&stale_stage, b"genuine-stale-stage").unwrap();
+    fs::write(&stale_probe, b"genuine-stale-probe").unwrap();
+    fs::write(&fresh_stage, b"live-active-stage").unwrap();
+    fs::write(&lookalike_stage, b"user-lookalike-stage-data").unwrap();
+    fs::write(&lookalike_probe, b"user-lookalike-probe-data").unwrap();
     fs::write(&user_note, b"keep-me").unwrap();
+    fs::write(&ignored_stale, b"ignored-tree-file").unwrap();
+    fs::write(&private_stale, b"private-tree-file").unwrap();
+
+    for old_path in [
+        &stale_stage,
+        &stale_probe,
+        &lookalike_stage,
+        &lookalike_probe,
+        &ignored_stale,
+        &private_stale,
+    ] {
+        backdate(old_path, Duration::from_mins(20));
+    }
 
     #[cfg(unix)]
     let outside_target = {
@@ -1197,7 +1242,7 @@ fn interrupted_staging_and_probe_artifacts_are_ignored_by_status_and_swept_on_re
         fs::write(&outside, b"do-not-delete").unwrap();
         std::os::unix::fs::symlink(
             &outside,
-            lens.join(format!("{STAGING_FILE_PREFIX}symlink.tmp")),
+            lens.join(format!("{STAGING_FILE_PREFIX}{dead_pid}-9-deadbeefcafebabe.tmp")),
         )
         .unwrap();
         outside
@@ -1206,10 +1251,26 @@ fn interrupted_staging_and_probe_artifacts_are_ignored_by_status_and_swept_on_re
     let (base, dirty) = human_lens_status(&lens).unwrap();
     assert_eq!(base, "F0");
     assert!(
-        dirty.keys().all(|k| !k.contains(STAGING_FILE_PREFIX) && !k.contains(PROBE_FILE_PREFIX)),
-        "transient staging/probe files must never appear as dirty lens edits: {dirty:?}"
+        dirty.contains_key(".ket-fs-stage-notes.tmp"),
+        "user lookalike .ket-fs-stage-notes.tmp must remain visible in status: {dirty:?}"
+    );
+    assert!(
+        dirty.contains_key("nested/.ket-fs-probe-report.tmp"),
+        "user lookalike nested/.ket-fs-probe-report.tmp must remain visible in status: {dirty:?}"
     );
     assert!(dirty.contains_key("user_note.txt"));
+    assert!(
+        !dirty
+            .keys()
+            .any(|k| k.contains(&format!("{dead_pid}-1-deadbeefcafebabe"))),
+        "generated staging artifact must not pollute status: {dirty:?}"
+    );
+    assert!(
+        !dirty
+            .keys()
+            .any(|k| k.contains(&format!("{dead_pid}-2-cafebabe1234"))),
+        "generated probe artifact must not pollute status: {dirty:?}"
+    );
 
     let (_, _, sync_summary) = sync_human_lens_with_options(
         &ws.registry,
@@ -1220,15 +1281,188 @@ fn interrupted_staging_and_probe_artifacts_are_ignored_by_status_and_swept_on_re
         &LensMaterializeOptions::from_env(),
     )
     .unwrap();
-    assert!(
-        sync_summary.swept_transient_files >= 2,
-        "refresh must sweep interrupted staging/probe files: {sync_summary:?}"
+    assert_eq!(
+        sync_summary.swept_transient_files, 2,
+        "refresh must sweep only the 2 genuine stale generated artifacts in tracked dirs: {sync_summary:?}"
     );
-    assert!(!orphan_stage.exists());
-    assert!(!orphan_probe.exists());
+    assert!(!stale_stage.exists());
+    assert!(!stale_probe.exists());
+    assert!(
+        fresh_stage.exists(),
+        "live active staging file must never be deleted by automatic sweep"
+    );
+    assert_eq!(
+        fs::read(&lookalike_stage).unwrap(),
+        b"user-lookalike-stage-data"
+    );
+    assert_eq!(
+        fs::read(&lookalike_probe).unwrap(),
+        b"user-lookalike-probe-data"
+    );
     assert_eq!(fs::read(&user_note).unwrap(), b"keep-me");
+    assert_eq!(
+        fs::read(&ignored_stale).unwrap(),
+        b"ignored-tree-file",
+        "ignored subdirectory must never be scanned or deleted"
+    );
+    assert_eq!(
+        fs::read(&private_stale).unwrap(),
+        b"private-tree-file",
+        "unrelated private subdirectory must never be scanned or deleted"
+    );
     #[cfg(unix)]
     assert_eq!(fs::read(&outside_target).unwrap(), b"do-not-delete");
+}
+
+#[test]
+fn concurrent_spawns_against_same_backing_cache_preserve_valid_entries_and_live_staging_files() {
+    use std::fs::OpenOptions;
+    use std::time::{Duration, SystemTime};
+
+    let tmp = test_tempdir();
+    let repo = tmp.path().join("repo");
+    let key_home = tmp.path().join("key-home");
+    fs::create_dir_all(repo.join("assets")).unwrap();
+
+    let clean_py = "def shared_calc(x):\n    return x * 17\n";
+    let clean_bin = pseudo_random(256 * 1024, 919);
+    fs::write(repo.join("shared_calc.py"), clean_py).unwrap();
+    fs::write(repo.join("assets/shared.bin"), &clean_bin).unwrap();
+
+    init_ket_workspace_in(&repo, "alice", Some(&key_home)).unwrap();
+    let mut ws = KetWorkspaceServer::new_with_key_home(
+        &repo,
+        None,
+        McpProfile::Full,
+        Some(key_home),
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("shared_calc.py"),
+        "def shared_calc(x):\n    return x * 9999\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("assets/shared.bin"),
+        pseudo_random(256 * 1024, 920),
+    )
+    .unwrap();
+
+    let snap = capture_lens_projection_snapshot(&mut ws, None, "stale").unwrap();
+    let sim_cow = Arc::new(SimulatedCowBackend::new("sim-cow-concurrent-cache"));
+
+    let cold_barrier = Arc::new(Barrier::new(6));
+    let cold_dirs: Vec<PathBuf> = (0..6)
+        .map(|i| tmp.path().join(format!("cold-cache-lens-{i}")))
+        .collect();
+    let cold_results: Vec<_> = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for dir in &cold_dirs {
+            let s = snap.clone();
+            let b = cold_barrier.clone();
+            let cow = sim_cow.clone();
+            let lens_dir = dir.clone();
+            handles.push(scope.spawn(move || {
+                b.wait();
+                let opts = LensMaterializeOptions::from_env()
+                    .with_policy(MaterializerPolicy::PreferCopyOnWrite)
+                    .with_backend(cow);
+                s.materialize_lens_with_options(
+                    &lens_dir,
+                    None,
+                    &LensMaterializationMode::Eager,
+                    &opts,
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect()
+    });
+
+    for ((_, sum), dir) in cold_results.iter().zip(&cold_dirs) {
+        assert_eq!(fs::read_to_string(dir.join("shared_calc.py")).unwrap(), clean_py);
+        assert_eq!(fs::read(dir.join("assets/shared.bin")).unwrap(), clean_bin);
+        assert_eq!(sum.reused_from_source_dir_files, 0);
+        assert_eq!(sum.reused_from_backing_cache_files, 2);
+        assert_eq!(sum.native_copy_on_write_files, 2);
+    }
+
+    let cache_files = collect_backing_cache_files(&repo);
+    assert_eq!(cache_files.len(), 2);
+
+    let first_shard_dir = cache_files[0].parent().unwrap().to_path_buf();
+    let live_cache_stage = first_shard_dir.join(format!(
+        "{STAGING_FILE_PREFIX}{}-77-0123456789abcdef.tmp",
+        std::process::id()
+    ));
+    let stale_cache_stage = first_shard_dir.join(format!(
+        "{STAGING_FILE_PREFIX}2097143-78-deadbeefcafebabe.tmp"
+    ));
+    fs::write(&live_cache_stage, b"in-flight-cache-stage").unwrap();
+    fs::write(&stale_cache_stage, b"old-crashed-cache-stage").unwrap();
+    {
+        let f = OpenOptions::new().write(true).open(&stale_cache_stage).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_mins(20))
+            .unwrap();
+    }
+
+    for cache_file in &cache_files {
+        fs::write(cache_file, b"corrupt-cache-payload").unwrap();
+    }
+
+    let heal_barrier = Arc::new(Barrier::new(4));
+    let heal_dirs: Vec<PathBuf> = (0..4)
+        .map(|i| tmp.path().join(format!("heal-cache-lens-{i}")))
+        .collect();
+    let heal_results: Vec<_> = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for dir in &heal_dirs {
+            let s = snap.clone();
+            let b = heal_barrier.clone();
+            let cow = sim_cow.clone();
+            let lens_dir = dir.clone();
+            handles.push(scope.spawn(move || {
+                b.wait();
+                let opts = LensMaterializeOptions::from_env()
+                    .with_policy(MaterializerPolicy::PreferCopyOnWrite)
+                    .with_backend(cow);
+                s.materialize_lens_with_options(
+                    &lens_dir,
+                    None,
+                    &LensMaterializationMode::Eager,
+                    &opts,
+                )
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap().unwrap())
+            .collect()
+    });
+
+    for (_, dir) in heal_results.iter().zip(&heal_dirs) {
+        assert_eq!(fs::read_to_string(dir.join("shared_calc.py")).unwrap(), clean_py);
+        assert_eq!(fs::read(dir.join("assets/shared.bin")).unwrap(), clean_bin);
+    }
+    assert!(
+        live_cache_stage.exists(),
+        "concurrent live staging file in shared backing cache must never be deleted"
+    );
+    assert!(
+        !stale_cache_stage.exists(),
+        "genuine stale dead-PID staging file in touched cache shard must be cleaned up"
+    );
+    let healed_cache_files = collect_backing_cache_files(&repo);
+    assert!(
+        healed_cache_files.iter().any(|p| fs::read(p).unwrap() == clean_bin)
+            && healed_cache_files
+                .iter()
+                .any(|p| fs::read(p).unwrap() == clean_py.as_bytes()),
+        "corrupt backing cache entries must be atomically replaced with verified bytes"
+    );
 }
 
 #[test]

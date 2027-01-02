@@ -9,7 +9,7 @@ use super::containment::sync_directory;
 use super::containment::{
     apply_staged_file_permissions, apply_staged_path_permissions, canonicalize_safe_root,
     is_meta_link_or_reparse, is_same_file, open_source_nofollow,
-    reverify_destination_before_publish, sync_file,
+    reverify_destination_before_publish, strip_verbatim, sync_file,
     validate_and_prepare_destination, validate_source_file, verify_source_protected_immutable,
     OsVolumeDetector, VolumeDetector,
 };
@@ -17,23 +17,65 @@ use super::probe::{
     probe_filesystem_capabilities_with, CapabilityCache, SharedCapabilityCache,
 };
 use super::types::{
-    classify_io_error, CapabilityCacheConfig, CapabilityStatus, DataClass, FallbackReason,
-    FileConfidentiality, FileMaterializeRequest, FilesystemCapabilityReport, MaterializationError,
-    MaterializationErrorKind, MaterializationOutcome, MaterializationStrategy, MaterializerPolicy,
-    PermissionPolicy, ProbeOptions, SourceImmutabilityProof, StreamMaterializeRequest, SweepReport,
-    ToolLinkSemantics, VolumeRelationship, PROBE_FILE_PREFIX, STAGING_FILE_PREFIX,
+    classify_io_error, parse_transient_ket_fs_file, CapabilityCacheConfig, CapabilityStatus,
+    DataClass, FallbackReason, FileConfidentiality, FileMaterializeRequest,
+    FilesystemCapabilityReport, MaterializationError, MaterializationErrorKind,
+    MaterializationOutcome, MaterializationStrategy, MaterializerPolicy, PermissionPolicy,
+    ProbeOptions, SourceImmutabilityProof, StreamMaterializeRequest, SweepReport,
+    ToolLinkSemantics, VolumeRelationship, STAGING_FILE_PREFIX,
 };
 use rand_core::RngCore as _;
 use sha2::{Digest, Sha512};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+const LIVE_PID_REUSE_STALE_AFTER: Duration = Duration::from_hours(1);
 
 static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_TRANSIENT_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn active_transient_paths() -> &'static Mutex<HashSet<PathBuf>> {
+    ACTIVE_TRANSIENT_PATHS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn normalize_transient_path(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return strip_verbatim(canon_parent).join(name);
+        }
+    }
+    strip_verbatim(path.to_path_buf())
+}
+
+pub(super) fn register_active_transient_path(path: &Path) -> PathBuf {
+    let key = normalize_transient_path(path);
+    let mut guard = active_transient_paths()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.insert(key.clone());
+    key
+}
+
+pub(super) fn unregister_active_transient_path(key: &Path) {
+    let mut guard = active_transient_paths()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(key);
+}
+
+fn is_active_transient_path(path: &Path) -> bool {
+    let key = normalize_transient_path(path);
+    let guard = active_transient_paths()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.contains(&key)
+}
 
 /// Configuration for [`FilesystemMaterializer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,12 +115,18 @@ impl MaterializerConfig {
 
 struct StagingGuard {
     path: PathBuf,
+    active_key: PathBuf,
     armed: bool,
 }
 
 impl StagingGuard {
-    const fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+    fn new(path: PathBuf) -> Self {
+        let active_key = register_active_transient_path(&path);
+        Self {
+            path,
+            active_key,
+            armed: true,
+        }
     }
 
     fn path(&self) -> &Path {
@@ -95,6 +143,7 @@ impl Drop for StagingGuard {
         if self.armed {
             let _ = fs::remove_file(&self.path);
         }
+        unregister_active_transient_path(&self.active_key);
     }
 }
 
@@ -911,17 +960,31 @@ fn verify_cloned_staged_file(
     Ok(())
 }
 
-fn is_transient_ket_fs_file(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
-        && (name.starts_with(STAGING_FILE_PREFIX) || name.starts_with(PROBE_FILE_PREFIX))
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return true;
+    };
+    if raw <= 0 {
+        return false;
+    }
+    !matches!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None),
+        Err(nix::errno::Errno::ESRCH)
+    )
 }
 
-/// Recursively remove orphaned Ket staging and probe files inside `root` left behind by an
-/// abruptly terminated process (such as `SIGKILL` or power loss).
+#[cfg(not(unix))]
+const fn is_process_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Recursively remove orphaned Ket-generated staging and probe files inside `root` left behind
+/// by an abruptly terminated process (such as `SIGKILL` or power loss).
 ///
-/// Never follows symlinks or Windows reparse points and never deletes user files.
+/// Matches only exact Ket-generated staging/probe filenames, never deletes active in-process
+/// staging/probe files, never follows symlinks or Windows reparse points, and never deletes
+/// user files or lookalikes.
 pub fn sweep_interrupted_staging(root: &Path) -> Result<SweepReport, MaterializationError> {
     let canon_root = canonicalize_safe_root(root, "sweep_interrupted_staging")?;
     let mut report = SweepReport::default();
@@ -948,14 +1011,128 @@ pub fn sweep_interrupted_staging(root: &Path) -> Result<SweepReport, Materializa
                 let is_temp = entry
                     .file_name()
                     .to_str()
-                    .is_some_and(is_transient_ket_fs_file);
-                if is_temp {
+                    .is_some_and(|n| parse_transient_ket_fs_file(n).is_some());
+                if is_temp && !is_active_transient_path(&path) {
                     match fs::remove_file(&path) {
                         Ok(()) => report.removed_files += 1,
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                         Err(_) => report.failed_paths.push(path),
                     }
                 }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+/// Non-recursively sweep genuinely stale Ket-generated staging and probe files strictly inside
+/// the specified `target_dirs` contained within `root`.
+///
+/// Enforces:
+/// - Exact Ket-generated staging/probe filename grammar (never removes user lookalikes).
+/// - Strict directory scoping (never walks unrelated, private, or ignored subtrees).
+/// - Same-owner verification on Unix and symlink/reparse-point refusal.
+/// - Active in-process path protection, cross-process PID liveness checks on Unix, and
+///   conservative `stale_after` mtime age criteria so concurrent operations across threads
+///   and processes are never disrupted.
+pub fn sweep_stale_interrupted_staging_in_dirs(
+    root: &Path,
+    target_dirs: &[PathBuf],
+    stale_after: Duration,
+) -> Result<SweepReport, MaterializationError> {
+    let canon_root = canonicalize_safe_root(root, "sweep_stale_interrupted_staging")?;
+    #[cfg(unix)]
+    let root_uid = {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(&canon_root)
+            .map_err(|e| {
+                MaterializationError::from_io(
+                    "sweep_stale_interrupted_staging",
+                    Some(&canon_root),
+                    &e,
+                )
+            })?
+            .uid()
+    };
+
+    let mut report = SweepReport::default();
+    let mut dirs_to_scan = BTreeSet::new();
+    for dir in target_dirs {
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            continue;
+        };
+        if is_meta_link_or_reparse(&meta) {
+            report.skipped_symlinks += 1;
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon_dir) = fs::canonicalize(dir).map(strip_verbatim) else {
+            continue;
+        };
+        if canon_dir == canon_root || canon_dir.starts_with(&canon_root) {
+            dirs_to_scan.insert(canon_dir);
+        }
+    }
+
+    let now = SystemTime::now();
+    let my_pid = std::process::id();
+
+    for dir in dirs_to_scan {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else { continue };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_meta_link_or_reparse(&meta) {
+                report.skipped_symlinks += 1;
+                continue;
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(artifact) = entry
+                .file_name()
+                .to_str()
+                .and_then(parse_transient_ket_fs_file)
+            else {
+                continue;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != root_uid {
+                    continue;
+                }
+            }
+            if is_active_transient_path(&path) {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(modified) else {
+                continue;
+            };
+            let pid_is_alive = artifact.pid == my_pid || is_process_alive(artifact.pid);
+            let required_age = if pid_is_alive {
+                stale_after.max(LIVE_PID_REUSE_STALE_AFTER)
+            } else {
+                stale_after
+            };
+            if age < required_age {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => report.removed_files += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => report.failed_paths.push(path),
             }
         }
     }

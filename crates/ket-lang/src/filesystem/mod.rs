@@ -38,19 +38,21 @@ pub use containment::{
     ValidatedDestination, ValidatedSource, VolumeDetector,
 };
 pub use materialize::{
-    sweep_interrupted_staging, FilesystemMaterializer, MaterializerConfig,
+    sweep_interrupted_staging, sweep_stale_interrupted_staging_in_dirs, FilesystemMaterializer,
+    MaterializerConfig,
 };
 pub use probe::{
     probe_filesystem_capabilities, probe_filesystem_capabilities_with, CapabilityCache,
     SharedCapabilityCache,
 };
 pub use types::{
-    classify_io_error, redact_path_for_logs, CapabilityAssessment, CapabilityCacheConfig,
-    CapabilityStatus, DataClass, EffectiveStrategies, FallbackReason, FileConfidentiality,
-    FileMaterializeRequest, FilesystemCapabilityReport, ImmutabilityMechanism,
-    MaterializationError, MaterializationErrorKind, MaterializationOutcome,
-    MaterializationStrategy, MaterializerPolicy, PathAccessStatus, PermissionPolicy, ProbeOptions,
-    SourceImmutabilityProof, StrategyDecision, StreamMaterializeRequest, SweepReport,
-    ToolLinkSemantics, VolumeRelationship, FILESYSTEM_REPORT_SCHEMA_VERSION, FORCE_COPY_ENV,
-    PROBE_FILE_PREFIX, STAGING_FILE_PREFIX,
+    classify_io_error, is_generated_transient_ket_fs_file, parse_transient_ket_fs_file,
+    redact_path_for_logs, CapabilityAssessment, CapabilityCacheConfig, CapabilityStatus, DataClass,
+    EffectiveStrategies, FallbackReason, FileConfidentiality, FileMaterializeRequest,
+    FilesystemCapabilityReport, ImmutabilityMechanism, MaterializationError,
+    MaterializationErrorKind, MaterializationOutcome, MaterializationStrategy, MaterializerPolicy,
+    PathAccessStatus, PermissionPolicy, ProbeOptions, SourceImmutabilityProof, StrategyDecision,
+    StreamMaterializeRequest, SweepReport, ToolLinkSemantics, TransientKetFsArtifact,
+    TransientKetFsKind, VolumeRelationship, DEFAULT_TRANSIENT_STALE_AFTER,
+    FILESYSTEM_REPORT_SCHEMA_VERSION, FORCE_COPY_ENV, PROBE_FILE_PREFIX, STAGING_FILE_PREFIX,
 };

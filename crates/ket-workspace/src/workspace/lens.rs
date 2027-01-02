@@ -1240,6 +1240,13 @@ pub fn open_agent_lens_with_options(
         });
         let mut session =
             LensMaterializationSession::open(work_dir, source_dir, store_root, &effective_options)?;
+        session.sweep_stale_for_rel_paths(
+            files
+                .keys()
+                .chain(blob_assets.keys())
+                .chain(manifest.file_hashes.keys())
+                .map(String::as_str),
+        )?;
         for blob_ref in manifest.lazy_assets.values() {
             session.record_dehydrated_asset(blob_ref.byte_len);
         }
@@ -1511,6 +1518,13 @@ fn materialize_lens_with_options(
         });
         let mut session =
             LensMaterializationSession::open(work_dir, source_dir, store_root, &effective_options)?;
+        session.sweep_stale_for_rel_paths(
+            files
+                .keys()
+                .chain(blob_assets.keys())
+                .chain(manifest.file_hashes.keys())
+                .map(String::as_str),
+        )?;
         for blob_ref in manifest.lazy_assets.values() {
             session.record_dehydrated_asset(blob_ref.byte_len);
         }
@@ -1950,6 +1964,7 @@ pub fn hydrate_lens_asset_with_options(
         .or(manifest.source_dir.as_deref());
     let mut session =
         LensMaterializationSession::open(work_dir, source_dir, Some(store_root), &effective)?;
+    session.sweep_stale_for_rel_paths([rel_path])?;
     let chunk_store = ChunkStore::open_readonly(store_root);
     let confidential = is_file_confidential(rel_path, &manifest, &effective);
     session.materialize_blob_asset(rel_path, &blob_ref, &chunk_store, confidential)?;
@@ -2009,6 +2024,12 @@ pub fn hydrate_lens_cone_with_options(
         .or(manifest.source_dir.as_deref());
     let mut session =
         LensMaterializationSession::open(work_dir, source_dir, Some(store_root), &effective)?;
+    let target_rels: Vec<&str> = dirty_cone_node_ids
+        .iter()
+        .filter_map(|id| graph.get_node(id).filter(|n| n.kind == NodeKind::Asset))
+        .map(|node| node.file_path.as_deref().unwrap_or(&node.name))
+        .collect();
+    session.sweep_stale_for_rel_paths(target_rels)?;
     let chunk_store = ChunkStore::open_readonly(store_root);
     let mut hydrated = Vec::new();
     for id in dirty_cone_node_ids {
@@ -2414,6 +2435,7 @@ fn reconcile_with_options(
         .chain(next.lazy_assets.keys())
         .cloned()
         .collect();
+    session.sweep_stale_for_rel_paths(paths.iter().map(String::as_str))?;
     let reconcile_guard = ket_core::startup_profile_guard("lens.materialize", || {
         format!("part=reconcile_files paths={}", paths.len())
     });
@@ -2826,6 +2848,7 @@ pub(super) fn advance_schema(
         Some(&server.store_root),
         &schema_opts,
     )?;
+    session.sweep_stale_for_rel_paths([file])?;
     match files.get(file) {
         Some(bytes) => {
             let expected_hash = digest(bytes);

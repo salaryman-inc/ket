@@ -25,14 +25,6 @@ const IGNORED_LOCAL_FILES: &[&str] = &[
     ".codex/hooks.json",
 ];
 
-fn is_transient_ket_fs_file(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
-        && (name.starts_with(crate::filesystem::STAGING_FILE_PREFIX)
-            || name.starts_with(crate::filesystem::PROBE_FILE_PREFIX))
-}
-
 fn is_ignored_local_file(relative: &Path) -> bool {
     let mut parts = relative.components();
     let (Some(Component::Normal(first)), Some(Component::Normal(second)), None) =
@@ -296,7 +288,7 @@ fn scan_project_dir(
         };
         if SKIP.iter().any(|skip| name_str.eq_ignore_ascii_case(skip))
             || kind.is_symlink()
-            || (!is_dir && is_transient_ket_fs_file(name_str))
+            || (!is_dir && crate::filesystem::is_generated_transient_ket_fs_file(name_str))
         {
             continue;
         }

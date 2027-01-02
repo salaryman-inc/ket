@@ -10,6 +10,7 @@ use super::containment::{
     canonicalize_safe_root, capture_dir_identity, is_meta_link_or_reparse, open_source_nofollow,
     validate_source_file, DirIdentity, OsVolumeDetector, VolumeDetector,
 };
+use super::materialize::{register_active_transient_path, unregister_active_transient_path};
 use super::types::{
     classify_io_error, CapabilityAssessment, CapabilityCacheConfig, CapabilityStatus, DataClass,
     EffectiveStrategies, FallbackReason, FilesystemCapabilityReport, MaterializationError,
@@ -31,7 +32,7 @@ const PROBE_PAYLOAD_BYTES: usize = 8192;
 static PROBE_NONCE: AtomicU64 = AtomicU64::new(1);
 
 struct ProbeArtifactGuard {
-    paths: Vec<PathBuf>,
+    paths: Vec<(PathBuf, PathBuf)>,
 }
 
 impl ProbeArtifactGuard {
@@ -40,14 +41,16 @@ impl ProbeArtifactGuard {
     }
 
     fn track(&mut self, path: PathBuf) {
-        self.paths.push(path);
+        let active_key = register_active_transient_path(&path);
+        self.paths.push((path, active_key));
     }
 }
 
 impl Drop for ProbeArtifactGuard {
     fn drop(&mut self) {
-        for path in self.paths.iter().rev() {
+        for (path, active_key) in self.paths.iter().rev() {
             let _ = fs::remove_file(path);
+            unregister_active_transient_path(active_key);
         }
     }
 }
