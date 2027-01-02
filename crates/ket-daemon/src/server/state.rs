@@ -2263,6 +2263,9 @@ pub(super) struct Dispatcher {
     open_spec: Mutex<WorkspaceOpenSpec>,
     store_root: PathBuf,
     writer: Arc<AsyncMutex<()>>,
+    /// Orders MCP publications across a detached revalidation without holding
+    /// the general writer permit, the workspace mutex, or the store lock.
+    mcp_publication: AsyncMutex<()>,
     read_permits: Arc<Semaphore>,
     registry: Arc<LanguageRegistry>,
     profile: McpProfile,
@@ -2371,6 +2374,7 @@ impl Dispatcher {
             open_spec: Mutex::new(open_spec),
             store_root,
             writer: Arc::default(),
+            mcp_publication: AsyncMutex::default(),
             read_permits: Arc::new(Semaphore::new(configured_max_concurrent_reads())),
             registry: Arc::new(create_default_language_registry()),
             profile,
@@ -3919,6 +3923,11 @@ impl Dispatcher {
         Err(contention.to_string())
     }
 
+    /// Verify initial candidates in parallel. On snapshot drift, keep the edit's
+    /// publication turn for one fresh solve. Rebuilding the job rechecks authority,
+    /// parents and conflicts. Its shared verification cache reuses checks by
+    /// dependency cone, witness and policy only on an eligible clean base.
+    /// External publications still invalidate the result at the final locked check.
     async fn rpc_with_detached_verification(
         self: &Arc<Self>,
         req: Value,
@@ -3945,6 +3954,8 @@ impl Dispatcher {
         let mut latest_frontier;
         let mut attempt = 0usize;
         let mut retry_policy;
+        let mut publication_turn = None;
+        let is_edit = matches!(name.as_str(), "ket_land" | "ket_edit");
 
         loop {
             if is_cancelled(cancel.as_ref()) {
@@ -4019,11 +4030,21 @@ impl Dispatcher {
                 .await
                 .map_err(|e| format!("Detached verification task failed: {e}"))?;
             timings.verification_us += PhaseTimings::elapsed_us(ver_start);
+            for result in preverified.results.values() {
+                timings.cache_hits += u64::from(result.timings.cache_hits);
+                timings.cache_misses += u64::from(result.timings.cache_misses);
+            }
             if is_cancelled(cancel.as_ref()) {
                 return Ok((cancelled_rpc_response(&req), timings));
             }
 
             let q_start = Instant::now();
+            if is_edit && publication_turn.is_none() {
+                publication_turn = Some(self.mcp_publication.lock().await);
+                if is_cancelled(cancel.as_ref()) {
+                    return Ok((cancelled_rpc_response(&req), timings));
+                }
+            }
             let permit = self.writer.clone().lock_owned().await;
             let async_q_us = q_start.elapsed().as_secs_f64() * 1e6;
             if is_cancelled(cancel.as_ref()) {
@@ -4106,6 +4127,10 @@ impl Dispatcher {
             if attempt >= retry_policy.max_attempts() {
                 break;
             }
+            if is_edit && attempt == 1 {
+                continue;
+            }
+            drop(publication_turn.take());
             let sleep_policy = retry_policy;
             let retry_idx = attempt.saturating_sub(1);
             tokio::task::spawn_blocking(move || sleep_policy.sleep_backoff(retry_idx))
