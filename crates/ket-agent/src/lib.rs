@@ -1081,7 +1081,6 @@ impl AgentSigner {
         {
             id.to_owned()
         } else {
-            // Separate proxy processes can share an actor and start in the same millisecond.
             use rand_core::RngCore;
             let mut nonce = [0u8; 16];
             rand_core::OsRng
@@ -1252,8 +1251,6 @@ impl AgentSigner {
                             .into(),
                     );
                 }
-                // The header canonicalizes the parent set. The member below
-                // still has to match the exact signed patch order.
                 let mut header_parents = patch.parents.clone();
                 header_parents.sort_unstable();
                 if candidate.candidate_binding.author != patch.author
@@ -1392,7 +1389,6 @@ impl AgentSigner {
                 args_map.insert("prepareOnly".into(), json!(false));
             }
             if !resolve {
-                // The default frontier can advance while the client signs.
                 request["params"]["arguments"]["baseFrontier"] = json!(patch.base_frontier);
             }
             let used_ref_submit = request["params"]["arguments"]
@@ -1547,7 +1543,6 @@ impl AgentSigner {
         let id = if !resolve && patch.id.starts_with("p_op_") {
             operation_patch_id.ok_or("Unexpected operation patch ID")?
         } else {
-            // Older servers and synthesis patches use numeric IDs.
             let sequence = if resolve {
                 patch.id.strip_prefix("p_synth_")
             } else {

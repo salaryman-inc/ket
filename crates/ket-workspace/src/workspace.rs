@@ -5507,7 +5507,6 @@ impl KetWorkspaceServer {
         )))
     }
 
-    // Both verification and publication must reconstruct the same signed identity.
     fn mcp_edit_patch_id(&self, actor: &str, correlation: &ket_core::PatchCorrelation) -> String {
         correlation
             .operation_patch_id(actor)
@@ -13256,7 +13255,6 @@ impl KetWorkspaceServer {
                     rejection["retryPreparation"] = json!(true);
                     return Ok(rejection);
                 }
-                // These hints can reject a stale submit, never authorize one.
                 if expected_patch_id.is_some_and(|id| id != patch_id)
                     || expected_patch_digest.is_some_and(|d| d != auth.patch_digest_sha512)
                 {
@@ -13280,8 +13278,6 @@ impl KetWorkspaceServer {
                     rejection["retryPreparation"] = json!(expected_patch_digest.is_none());
                     return Ok(rejection);
                 }
-                // Receipt reconciliation ran above. Never overwrite a queued or
-                // historical patch after the bounded receipt cache evicts it.
                 if patch_id.starts_with("p_op_")
                     && (self.tracks.patch_catalog.contains_key(&patch_id)
                         || self.has_committed_patch(&patch_id)

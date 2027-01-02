@@ -1323,7 +1323,6 @@ fn overlapping_signed_lands_keep_their_prepared_identity() {
     ws.add_trusted_ca(&ca);
     let track = ws.default_landing_track();
     let mut pending = Vec::new();
-    // Hold every signed submit until all eight preparations see the same frontier.
     for i in 0..8 {
         let actor = format!("writer-{i}");
         let module = if i < 4 { "first" } else { "second" };
