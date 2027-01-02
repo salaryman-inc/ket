@@ -1763,6 +1763,7 @@ fn native_clone_handles_empty_unaligned_sparse_metadata_and_records_actual_opera
     let ro_src = cache.join("readonly.txt");
     let ro_bytes = b"immutable-source-bytes-kept-intact".to_vec();
     fs::write(&ro_src, &ro_bytes).unwrap();
+    let original_permissions = fs::metadata(&ro_src).unwrap().permissions();
 
     let private_src = cache.join("private_owner_only.env");
     let private_bytes = b"SECRET_KEY=owner-only\n".to_vec();
@@ -1782,7 +1783,7 @@ fn native_clone_handles_empty_unaligned_sparse_metadata_and_records_actual_opera
     }
     #[cfg(windows)]
     {
-        let mut perms = fs::metadata(&ro_src).unwrap().permissions();
+        let mut perms = original_permissions.clone();
         perms.set_readonly(true);
         fs::set_permissions(&ro_src, perms).unwrap();
     }
@@ -1986,15 +1987,12 @@ fn native_clone_handles_empty_unaligned_sparse_metadata_and_records_actual_opera
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(&ro_src).unwrap().permissions().mode() & 0o777, 0o444);
-        fs::set_permissions(&ro_src, fs::Permissions::from_mode(0o644)).unwrap();
     }
     #[cfg(windows)]
     {
         assert!(fs::metadata(&ro_src).unwrap().permissions().readonly());
-        let mut perms = fs::metadata(&ro_src).unwrap().permissions();
-        perms.set_readonly(false);
-        fs::set_permissions(&ro_src, perms).unwrap();
     }
+    fs::set_permissions(&ro_src, original_permissions).unwrap();
 
     assert_eq!(count_transient_files(&cache), 0);
     assert_eq!(count_transient_files(&lens), 0);
