@@ -4,14 +4,15 @@
 //! distributions, and opt-in dogfooding distribution extraction for `#388`.
 
 use super::spec::{
-    cold_verify_change_set_archive, cold_verify_per_patch_archive, compute_log_entry_v2_hash,
-    encode_change_set_jsonl, encode_change_set_sealed_archive, encode_per_patch_jsonl,
-    encode_per_patch_sealed_archive, generate_inclusion_proof, replay_patches_sequentially,
-    sign_change_set, sign_per_patch_log, to_jcs_bytes, verify_selective_revert_and_excision,
-    ChangeSetLogEntry, EncodingAssumptions, MemberPatchPayload, RepositoryBinding,
+    build_log_entry_v2, cold_verify_change_set_archive, cold_verify_per_patch_archive,
+    encode_change_set_jsonl, encode_change_set_sealed_archive, encode_compact_binary_proof,
+    encode_per_patch_jsonl, encode_per_patch_sealed_archive, generate_inclusion_proof,
+    replay_patches_sequentially, repository_binding_from_genesis, sign_change_set,
+    sign_per_patch_log, to_jcs_bytes, verify_selective_revert_and_excision, EncodingAssumptions,
     RevertAndExcisionReport, B64_SIG_INFLATION_BYTES, RAW_ML_DSA_87_SIG_BYTES,
 };
 use ket_core::{CausalPatch, Contract, GraphOp, NodeKind, SemanticGraph, SemanticNode};
+use ket_crypto::change_set::MemberPatchPayload;
 use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy, KeyRegistry, PatchLogStore};
 use ket_workspace::gc::{run_local_gc, GcOptions};
 use ket_workspace::log_pack::read_combined_log_entries_readonly;
@@ -404,7 +405,7 @@ pub(super) fn run_patch_count_sweep(
 ) -> Result<Vec<PatchCountCaseReport>, String> {
     let max_modules = patch_counts.iter().copied().max().unwrap_or(100).max(100);
     let genesis = build_base_graph(max_modules);
-    let repository = RepositoryBinding::from_genesis_graph(&genesis);
+    let repository = repository_binding_from_genesis(&genesis)?;
     let actor_a = ActorKeyPair::generate("bench-agent-a")?;
     let actor_bad = ActorKeyPair::generate("bench-agent-compromised")?;
     let actor_tainted = ActorKeyPair::generate("bench-agent-downstream")?;
@@ -476,7 +477,7 @@ pub(super) fn run_patch_count_sweep(
             pp_sign_total_us += pp_us;
             pp_entries.extend(pp_batch);
 
-            let (env, members, cs_us) = sign_change_set(
+            let (signed, cs_us) = sign_change_set(
                 &actor_a,
                 &repository,
                 &base_frontier,
@@ -488,21 +489,14 @@ pub(super) fn run_patch_count_sweep(
                 None,
             )?;
             cs_sign_total_us += cs_us;
-            total_b64_env_bytes += to_jcs_bytes(&env)?.len() as u64;
-            total_jcs_header_bytes += to_jcs_bytes(&env.header)?.len() as u64;
-            for m in &members {
+            total_b64_env_bytes += to_jcs_bytes(&signed.envelope)?.len() as u64;
+            total_jcs_header_bytes += to_jcs_bytes(&signed.envelope.header)?.len() as u64;
+            for m in &signed.members {
                 total_jcs_member_bytes += to_jcs_bytes(m)?.len() as u64;
             }
-            let entry_hash = compute_log_entry_v2_hash(&cs_prev, landing_idx, &env, &members)?;
-            cs_entries.push(ChangeSetLogEntry {
-                schema_version: 2,
-                index: landing_idx,
-                prev_hash: cs_prev,
-                entry_hash: entry_hash.clone(),
-                envelope: env,
-                members,
-            });
-            cs_prev = entry_hash;
+            let cs_entry = build_log_entry_v2(landing_idx, &cs_prev, signed)?;
+            cs_prev.clone_from(&cs_entry.entry_hash);
+            cs_entries.push(cs_entry);
         }
 
         let pp_jsonl = encode_per_patch_jsonl(&pp_entries)?;
@@ -513,7 +507,7 @@ pub(super) fn run_patch_count_sweep(
         let (pp_graph, _, pp_verify_us) =
             cold_verify_per_patch_archive(&pp_archive, &registry, &genesis)?;
         let (cs_graph, cs_decoded, cs_verify_us) =
-            cold_verify_change_set_archive(&cs_archive, &registry, &genesis)?;
+            cold_verify_change_set_archive(&cs_archive, &repository, &registry, &genesis)?;
 
         let identical_output_ok = pp_graph.merkle_root_hex() == cs_graph.merkle_root_hex()
             && project_rust_files(&pp_graph)? == project_rust_files(&cs_graph)?;
@@ -538,6 +532,7 @@ pub(super) fn run_patch_count_sweep(
 
         let revert_and_excision = verify_selective_revert_and_excision(
             &genesis,
+            &repository,
             &registry,
             &pp_archive,
             &cs_archive,
@@ -555,14 +550,14 @@ pub(super) fn run_patch_count_sweep(
         let member_count = first_cs.envelope.header.member_count;
         let single_proof = generate_inclusion_proof(first_cs, 0)?;
         let single_compact_proof_bytes =
-            single_proof.encode_compact_binary(member_count)?.len() as u64;
-        let single_json_proof_bytes = single_proof.encode_jcs_json()?.len() as u64;
+            encode_compact_binary_proof(&single_proof, member_count)?.len() as u64;
+        let single_json_proof_bytes = to_jcs_bytes(&single_proof)?.len() as u64;
         let mut all_compact_proofs_bytes = 0u64;
         let mut all_json_proofs_bytes = 0u64;
         for m in 0..k {
             let p = generate_inclusion_proof(first_cs, m)?;
-            all_compact_proofs_bytes += p.encode_compact_binary(member_count)?.len() as u64;
-            all_json_proofs_bytes += p.encode_jcs_json()?.len() as u64;
+            all_compact_proofs_bytes += encode_compact_binary_proof(&p, member_count)?.len() as u64;
+            all_json_proofs_bytes += to_jcs_bytes(&p)?.len() as u64;
         }
         let merkle_depth = if k <= 1 {
             0
@@ -791,7 +786,7 @@ fn evaluate_workflow_groups(
     fsck_ok: bool,
     assumptions: &EncodingAssumptions,
 ) -> Result<WorkflowReport, String> {
-    let repository = RepositoryBinding::from_genesis_graph(genesis);
+    let repository = repository_binding_from_genesis(genesis)?;
     let mut registry = KeyRegistry::default();
     for kp in keypairs.values() {
         registry.register_public_key(&kp.actor_id, &kp.public_key_b64);
@@ -843,7 +838,7 @@ fn evaluate_workflow_groups(
         pp_entries.extend(pp_batch);
 
         let base_frontier = group.patches[0].base_frontier.clone();
-        let (env, members, cs_us) = sign_change_set(
+        let (signed_cs, cs_us) = sign_change_set(
             signer,
             &repository,
             &base_frontier,
@@ -855,21 +850,13 @@ fn evaluate_workflow_groups(
             approver,
         )?;
         cs_sign_us_samples.push(cs_us);
-        total_b64_env_bytes += to_jcs_bytes(&env)?.len() as u64;
-        let entry_hash = compute_log_entry_v2_hash(&cs_prev, g_idx, &env, &members)?;
-        let cs_entry = ChangeSetLogEntry {
-            schema_version: 2,
-            index: g_idx,
-            prev_hash: cs_prev,
-            entry_hash: entry_hash.clone(),
-            envelope: env,
-            members,
-        };
+        total_b64_env_bytes += to_jcs_bytes(&signed_cs.envelope)?.len() as u64;
+        let cs_entry = build_log_entry_v2(g_idx, &cs_prev, signed_cs)?;
         let (_, cs_single_acc, _) =
             encode_change_set_sealed_archive(std::slice::from_ref(&cs_entry))?;
         cs_bytes_per_landing_samples.push(cs_single_acc.total_bytes as f64);
+        cs_prev.clone_from(&cs_entry.entry_hash);
         cs_entries.push(cs_entry);
-        cs_prev = entry_hash;
     }
 
     let pp_jsonl = encode_per_patch_jsonl(&pp_entries)?;
@@ -879,7 +866,7 @@ fn evaluate_workflow_groups(
     let (pp_graph, _, pp_verify_us) =
         cold_verify_per_patch_archive(&pp_archive, &registry, genesis)?;
     let (cs_graph, _, cs_verify_us) =
-        cold_verify_change_set_archive(&cs_archive, &registry, genesis)?;
+        cold_verify_change_set_archive(&cs_archive, &repository, &registry, genesis)?;
     let identical_output_ok = pp_graph.merkle_root_hex() == cs_graph.merkle_root_hex()
         && project_rust_files(&pp_graph)? == project_rust_files(&cs_graph)?;
 

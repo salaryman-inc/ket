@@ -2,11 +2,11 @@
 //! verification evidence reuse independently from change-set signing savings.
 
 use super::spec::{
-    compute_log_entry_v2_hash, encode_change_set_jsonl, encode_change_set_sealed_archive,
+    build_log_entry_v2, encode_change_set_jsonl, encode_change_set_sealed_archive,
     encode_per_patch_jsonl, encode_per_patch_sealed_archive, sign_change_set, sign_per_patch_log,
-    ChangeSetLogEntry, RepositoryBinding,
 };
 use ket_core::CausalPatch;
+use ket_crypto::change_set::RepositoryBinding;
 use ket_crypto::{sign_patch, ActorKeyPair, PatchLogStore};
 use ket_workspace::log_pack::read_combined_log_entries_readonly;
 use ket_workspace::workspace::maintenance::fsck;
@@ -197,8 +197,9 @@ fn measure_signing_delta_on_patches(
     let pp_jsonl_bytes = encode_per_patch_jsonl(&pp_entries)?.len() as u64;
     let (_, pp_acc, _) = encode_per_patch_sealed_archive(&pp_entries)?;
 
-    let repository = RepositoryBinding::from_genesis_root("b2".repeat(64));
-    let (env, members, cs_sign_us) = sign_change_set(
+    let repository =
+        RepositoryBinding::from_genesis_root("b2".repeat(64)).map_err(|e| e.to_string())?;
+    let (signed, cs_sign_us) = sign_change_set(
         &kp,
         &repository,
         &patches[0].base_frontier,
@@ -209,16 +210,7 @@ fn measure_signing_delta_on_patches(
         patches,
         None,
     )?;
-    let cs_prev = PatchLogStore::genesis_hash();
-    let entry_hash = compute_log_entry_v2_hash(&cs_prev, 0, &env, &members)?;
-    let cs_entry = ChangeSetLogEntry {
-        schema_version: 2,
-        index: 0,
-        prev_hash: cs_prev,
-        entry_hash,
-        envelope: env,
-        members,
-    };
+    let cs_entry = build_log_entry_v2(0, &PatchLogStore::genesis_hash(), signed)?;
     let cs_jsonl_bytes = encode_change_set_jsonl(std::slice::from_ref(&cs_entry))?.len() as u64;
     let (_, cs_acc, _) = encode_change_set_sealed_archive(std::slice::from_ref(&cs_entry))?;
     Ok((
