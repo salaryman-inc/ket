@@ -1,4 +1,5 @@
 mod agents;
+mod change_set;
 mod history;
 mod mcp;
 mod mcp_relay;
@@ -28,6 +29,7 @@ pub(super) enum Suite {
     All,
     A,
     B,
+    ChangeSetSigning,
     History,
     Mcp,
     Projection,
@@ -115,14 +117,26 @@ pub(super) struct Options {
     #[arg(long)]
     #[serde(skip)]
     real_history_repo: Option<PathBuf>,
+    /// Explicit patch-per-landing cases for Suite `ChangeSetSigning` (default 1,5,10,20,100)
+    #[arg(long, value_delimiter = ',')]
+    patch_counts: Vec<usize>,
+    /// Landings per patch-count case in Suite `ChangeSetSigning` (default 5; 1 with --ci-fixture)
+    #[arg(long)]
+    landings: Option<usize>,
+    /// Rounds per agent workflow in Suite `ChangeSetSigning` (default 3; 1 with --ci-fixture)
+    #[arg(long)]
+    workflow_rounds: Option<usize>,
+    /// Skip multi-process execution mode probes (standalone/foreground-mcp/service) in Suite `ChangeSetSigning`
+    #[arg(long)]
+    skip_modes: bool,
+    /// Optional read-only opt-in `.ket` directory for privacy-preserving dogfooding distributions
+    #[arg(long)]
+    #[serde(skip)]
+    dogfood_store: Option<PathBuf>,
     /// Write both bench.json and bench.md to this directory
     #[arg(long)]
     #[serde(skip)]
     out: Option<PathBuf>,
-    /// Print JSON instead of Markdown to stdout
-    #[arg(long)]
-    #[serde(skip)]
-    json: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -135,6 +149,8 @@ struct Report<'a> {
     mcp_details: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     projection_checks: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change_set_details: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -173,6 +189,7 @@ impl Report<'_> {
         for suite in [
             Suite::A,
             Suite::B,
+            Suite::ChangeSetSigning,
             Suite::History,
             Suite::Mcp,
             Suite::Projection,
@@ -187,6 +204,7 @@ impl Report<'_> {
             let suite_heading = match suite {
                 Suite::A => "Suite A",
                 Suite::B => "Suite B",
+                Suite::ChangeSetSigning => "Suite Change-Set Signing",
                 Suite::History => "Suite History",
                 Suite::Mcp => "Suite MCP",
                 Suite::Projection => "Suite Projection",
@@ -285,7 +303,8 @@ impl Options {
         }
         if matches!(
             self.suite,
-            Suite::History
+            Suite::ChangeSetSigning
+                | Suite::History
                 | Suite::Mcp
                 | Suite::Projection
                 | Suite::Proposals
@@ -311,6 +330,9 @@ impl Options {
                     .map_or_else(|_| "unknown".into(), |n| n.get().to_string()),
             );
         }
+        if self.suite == Suite::ChangeSetSigning && !cfg!(debug_assertions) {
+            environment.insert("pinned rust worker sha512", ket_lang::official::bundled_digest("rs")?);
+        }
         if self.suite == Suite::Projection {
             environment.insert("workers pinned", (!cfg!(debug_assertions)).to_string());
             if let Ok(digest) = ket_lang::official::bundled_digest("rs") {
@@ -327,12 +349,16 @@ impl Options {
             rows: vec![],
             mcp_details: None,
             projection_checks: None,
+            change_set_details: None,
         };
         if matches!(self.suite, Suite::All | Suite::A) {
             agents::run(&mut report)?;
         }
         if matches!(self.suite, Suite::All | Suite::B) {
             scale::run(&mut report)?;
+        }
+        if self.suite == Suite::ChangeSetSigning {
+            change_set::run(&mut report)?;
         }
         if self.suite == Suite::History {
             history::run(&mut report)?;
@@ -356,7 +382,11 @@ impl Options {
             fs::write(dir.join("bench.json"), &json)?;
             fs::write(dir.join("bench.md"), &markdown)?;
         }
-        println!("{}", if self.json { json } else { markdown });
+        if crate::cli_contract::is_json() {
+            println!("{json}");
+        } else if !crate::cli_contract::is_quiet() {
+            println!("{markdown}");
+        }
         if self.check_regressions {
             if let Some(checks) = &report.projection_checks {
                 if !checks["passed"].as_bool().unwrap_or(false) {

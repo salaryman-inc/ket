@@ -836,7 +836,7 @@ fn plugin_ok_false_without_diagnostics_missing_adapters_and_extract_resources_fa
     use ket_core::{Contract, SemanticGraph, SemanticNode};
     use ket_lang::{
         cache::{
-            verifier_fingerprint_for_adapter, CachedVerificationPayload, DeterminismTier,
+            verifier_fingerprint_for_adapter_checked, CachedVerificationPayload, DeterminismTier,
             VerificationCache, VerificationCacheConfig,
         },
         LanguageRegistry, PolyglotResourceLinkResult, WarmVerificationPool,
@@ -972,16 +972,19 @@ fn plugin_ok_false_without_diagnostics_missing_adapters_and_extract_resources_fa
     let (sub_digest, _) =
         ket_lang::cache::full_language_subgraph_digest(&raw_graph, "rawfail", &["rawfail"]);
     let pre_key = ket_lang::VerificationCacheKey {
-        verifier_fingerprint: verifier_fingerprint_for_adapter(
+        verifier_fingerprint: verifier_fingerprint_for_adapter_checked(
             "adapter",
             raw_adapter.as_ref(),
             &raw_graph,
             DeterminismTier::DeterministicUnit,
             None,
-        ),
+            &ket_lang::SandboxPolicy::default(),
+        )
+        .unwrap(),
         witness_or_suite_hash: ket_lang::cache::hash_witness_batch("rawfail", &[]),
         transitive_subgraph_digest: sub_digest,
-        config_and_asset_digest: ket_lang::cache::config_and_asset_digest(&raw_graph, &[], None),
+        config_and_asset_digest: ket_lang::cache::config_and_asset_digest_checked(&raw_graph, &[], None)
+            .unwrap(),
     };
     raw_cache_pre.put(
         &pre_key,
@@ -1115,11 +1118,11 @@ fn plugin_ok_false_without_diagnostics_missing_adapters_and_extract_resources_fa
         .with_runtime("node", vec![]);
 
     let tier = DeterminismTier::DeterministicUnit;
-    let fp_v1 = verifier_fingerprint_for_adapter("adapter", &a_v1, &ingested.graph, tier, None);
-    let fp_v2 = verifier_fingerprint_for_adapter("adapter", &a_v2, &ingested.graph, tier, None);
-    let fp_rt_a = verifier_fingerprint_for_adapter("adapter", &a_rt_a, &ingested.graph, tier, None);
-    let fp_rt_b = verifier_fingerprint_for_adapter("adapter", &a_rt_b, &ingested.graph, tier, None);
-    let fp_rt_c = verifier_fingerprint_for_adapter("adapter", &a_rt_c, &ingested.graph, tier, None);
+    let fp_v1 = ket_lang::cache::verifier_fingerprint_for_adapter_checked("adapter", &a_v1, &ingested.graph, tier, None, &SandboxPolicy::default()).unwrap();
+    let fp_v2 = ket_lang::cache::verifier_fingerprint_for_adapter_checked("adapter", &a_v2, &ingested.graph, tier, None, &SandboxPolicy::default()).unwrap();
+    let fp_rt_a = ket_lang::cache::verifier_fingerprint_for_adapter_checked("adapter", &a_rt_a, &ingested.graph, tier, None, &SandboxPolicy::default()).unwrap();
+    let fp_rt_b = ket_lang::cache::verifier_fingerprint_for_adapter_checked("adapter", &a_rt_b, &ingested.graph, tier, None, &SandboxPolicy::default()).unwrap();
+    let fp_rt_c = ket_lang::cache::verifier_fingerprint_for_adapter_checked("adapter", &a_rt_c, &ingested.graph, tier, None, &SandboxPolicy::default()).unwrap();
     assert_ne!(fp_v1, fp_v2, "different plugin SHA-512 must produce distinct fingerprint");
     assert_ne!(fp_rt_a, fp_rt_b, "different runtime args must produce distinct fingerprint");
     assert_ne!(fp_rt_a, fp_rt_c, "different runtime executable must produce distinct fingerprint");

@@ -25,12 +25,61 @@ pub struct CausalDag {
     pub last_body_writer_by_node: BTreeMap<NodeId, CausalPatch>,
     pub last_name_writer_by_node: BTreeMap<NodeId, CausalPatch>,
     pub last_module_writer_by_node: BTreeMap<NodeId, CausalPatch>,
+    heads: BTreeSet<PatchId>,
 }
 
 impl CausalDag {
+    /// Reconstruct a [`CausalDag`] from persisted maps and compute its maximal causal heads.
+    pub fn from_restored(
+        parents_by_patch: BTreeMap<PatchId, Vec<PatchId>>,
+        last_body_writer_by_node: BTreeMap<NodeId, CausalPatch>,
+        last_name_writer_by_node: BTreeMap<NodeId, CausalPatch>,
+        last_module_writer_by_node: BTreeMap<NodeId, CausalPatch>,
+    ) -> Self {
+        let mut dag = Self {
+            parents_by_patch,
+            last_body_writer_by_node,
+            last_name_writer_by_node,
+            last_module_writer_by_node,
+            heads: BTreeSet::new(),
+        };
+        dag.recompute_heads();
+        dag
+    }
+
+    fn recompute_heads(&mut self) {
+        let mut non_heads: HashSet<&str> = HashSet::new();
+        for parents in self.parents_by_patch.values() {
+            for parent in parents {
+                non_heads.insert(parent.as_str());
+            }
+        }
+        self.heads = self
+            .parents_by_patch
+            .keys()
+            .filter(|pid| !non_heads.contains(pid.as_str()))
+            .cloned()
+            .collect();
+    }
+
+    /// Return all maximal (unreferenced-as-parent) committed patch IDs in deterministic order.
+    pub fn heads(&self) -> Vec<PatchId> {
+        self.heads.iter().cloned().collect()
+    }
+
     pub fn record_committed(&mut self, patch: &CausalPatch) {
-        self.parents_by_patch
-            .insert(patch.id.clone(), patch.parents.clone());
+        let replaced = self
+            .parents_by_patch
+            .insert(patch.id.clone(), patch.parents.clone())
+            .is_some();
+        if replaced {
+            self.recompute_heads();
+        } else {
+            for parent in &patch.parents {
+                self.heads.remove(parent);
+            }
+            self.heads.insert(patch.id.clone());
+        }
         for op in &patch.mutates {
             let nid = op.target_node_id().to_string();
             match op {
@@ -288,6 +337,54 @@ impl KetRepo {
             .get(frontier)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Return the maximal causal DAG head patch IDs present at `frontier`.
+    ///
+    /// Unlike [`Self::tip_patch_ids_at`], which returns only the batch of patches committed in
+    /// that single frontier transition (used for audit log replay boundaries), this includes any
+    /// earlier committed heads not yet superseded in the causal parent graph at `frontier`.
+    pub fn causal_heads_at(&self, frontier: &str) -> Vec<PatchId> {
+        let Some(target_idx) = frontier
+            .strip_prefix('F')
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&idx| frontier == format!("F{idx}"))
+        else {
+            return self.tip_patch_ids_at(frontier);
+        };
+        if target_idx == 0 {
+            return Vec::new();
+        }
+        if self.dag.parents_by_patch.is_empty() || target_idx > self.frontier_index {
+            return self.tip_patch_ids_at(frontier);
+        }
+        if target_idx == self.frontier_index {
+            return self.dag.heads();
+        }
+        let mut heads: BTreeSet<PatchId> = BTreeSet::new();
+        for step in 1..=target_idx {
+            let fid = format!("F{step}");
+            let Some(batch) = self.frontier_tips.get(&fid).filter(|b| !b.is_empty()) else {
+                return self.tip_patch_ids_at(frontier);
+            };
+            let mut superseded: HashSet<&str> = HashSet::new();
+            for pid in batch {
+                if let Some(parents) = self.dag.parents_by_patch.get(pid) {
+                    for parent in parents {
+                        superseded.insert(parent.as_str());
+                    }
+                }
+            }
+            if !superseded.is_empty() {
+                heads.retain(|head| !superseded.contains(head.as_str()));
+            }
+            for pid in batch {
+                if !superseded.contains(pid.as_str()) {
+                    heads.insert(pid.clone());
+                }
+            }
+        }
+        heads.into_iter().collect()
     }
 
     pub fn frontier_id(&self) -> FrontierId {

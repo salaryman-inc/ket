@@ -1,0 +1,22 @@
+[package]
+name = "ket-workspace-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Multi-repository workspace host, canonical store registry, lease-protected residency lifecycle, and scoped isolation shared between the optional local service and ket-server"
+repository.workspace = true
+
+[dependencies]
+ket-core.workspace = true
+ket-crypto.workspace = true
+ket-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

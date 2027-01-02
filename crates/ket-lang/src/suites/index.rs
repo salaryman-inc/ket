@@ -28,8 +28,8 @@ pub use v3::WitnessSummaryOwned;
 
 /// Binary container magic bytes (`KETWIDX\0`).
 const MAGIC: &[u8; 8] = b"KETWIDX\0";
-/// On-disk binary wire format version (v3: file-backed sectioned blocks + deferred hot/edit sections).
-pub const WITNESS_INDEX_FORMAT_VERSION: u32 = v3::WITNESS_INDEX_FORMAT_VERSION_V3;
+/// On-disk binary wire format version (v4: compact file-backed sectioned blocks + shared intern table + zero duplicate `hot_v2`).
+pub const WITNESS_INDEX_FORMAT_VERSION: u32 = v3::WITNESS_INDEX_FORMAT_VERSION_V4;
 const WITNESS_INDEX_FORMAT_VERSION_V2: u32 = 2;
 /// Witness discovery semantics version; bump whenever discovery/association rules change.
 pub const WITNESS_INDEX_SEMANTICS_VERSION: u32 = 1;
@@ -41,6 +41,7 @@ const FLAG_ZSTD: u32 = 1;
 const HEADER_LEN: usize = 8 + 4 + 4 + 8 + 8 + 64 + 8 + 8 + 64;
 const MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
 const MAX_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+#[cfg(test)]
 const ZSTD_LEVEL: i32 = 1;
 const UNCACHEABLE_FINGERPRINT: &str = "uncacheable";
 
@@ -175,11 +176,13 @@ enum DeferredEditSource {
         compressed_len: usize,
         uncompressed_len: usize,
         sha512: [u8; 64],
+        is_v4: bool,
     },
     Inline {
         compressed: Vec<u8>,
         uncompressed_len: usize,
         sha512: [u8; 64],
+        is_v4: bool,
     },
 }
 
@@ -386,6 +389,13 @@ impl WitnessIndex {
     pub fn apply_cache_budgets(&self, budgets: &ket_core::WorkspaceCacheBudgets) {
         if let Some(ref backed) = self.backed {
             backed.apply_cache_budgets(budgets);
+        }
+    }
+
+    /// Attach a shared workspace cache pool to file-backed witness block caches.
+    pub fn attach_cache_pool(&self, pool: &Arc<ket_core::WorkspaceCachePool>) {
+        if let Some(ref backed) = self.backed {
+            backed.attach_cache_pool(pool);
         }
     }
 
@@ -683,6 +693,248 @@ impl WitnessIndex {
 
         let mut index = Self {
             graph_merkle_root: graph.merkle_root_hex(),
+            registry_fingerprints,
+            intern,
+            builtin_sources,
+            plugin_buckets,
+            edit_meta: EditMetaState::Loaded(EditMetadata {
+                sources: edit_sources,
+                plugin_ref_deps,
+            }),
+            suites: Vec::new(),
+            direct_target_pairs: Vec::new(),
+            rs_postings: CsrPostings::default(),
+            ts_postings: CsrPostings::default(),
+            py_postings: CsrPostings::default(),
+            rust_stmt_self_fallback: HashMap::new(),
+            watch_maps: None,
+            backed: None,
+        };
+        index.compact_intern_if_needed();
+        index.rebuild_derived();
+        Ok(index)
+    }
+
+    /// Build a fresh witness index by streaming [`SemanticNode`] values one at a time while
+    /// resolving cross-file symbol metadata against a file-backed [`SemanticGraph`].
+    ///
+    /// Never calls `graph.nodes.values()` and avoids holding all node bodies in RAM.
+    pub fn build_from_streaming_nodes<F>(
+        registry: &LanguageRegistry,
+        file_backed_graph: &SemanticGraph,
+        max_workers: usize,
+        stream_nodes: F,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(&mut dyn FnMut(SemanticNode) -> Result<(), String>) -> Result<(), String>,
+    {
+        let mut all_package_langs = BTreeSet::new();
+        for &(id, _, _) in crate::official::LANGUAGES {
+            if registry.is_package(id) {
+                all_package_langs.insert(id.to_owned());
+            }
+        }
+        let _workers = crate::official::Scope::enter_for_languages(registry, &all_package_langs)?;
+        let registry_fingerprints = registry.witness_registry_fingerprints()?;
+        let mut intern = InternTable::default();
+        let mut combined_sources: Vec<(HotSourceRecord, EditSourceRecord)> = Vec::new();
+
+        let t_scan = std::time::Instant::now();
+        let mut pending_ts: Vec<(NodeId, String, String)> = Vec::new();
+        let mut pending_py: Vec<(NodeId, String, String)> = Vec::new();
+        let mut active_plugin_langs: BTreeSet<String> = BTreeSet::new();
+
+        let mut visitor = |node: SemanticNode| -> Result<(), String> {
+            if !node.kind.is_secret()
+                && !node.is_opaque_scope()
+                && registry.may_discover_plugin_tests(&node.language)
+            {
+                active_plugin_langs.insert(node.language.as_str().to_owned());
+            }
+            let Some(path) = node.file_path.as_deref() else {
+                return Ok(());
+            };
+            if standalone_test(path) && node.kind == NodeKind::Asset {
+                let Ok(source) = String::from_utf8(asset_bytes(&node)?) else {
+                    return Ok(());
+                };
+                if python_file(path) {
+                    pending_py.push((node.id, path.to_owned(), source));
+                } else {
+                    pending_ts.push((node.id, path.to_owned(), source));
+                }
+            } else if node.language == "rs" {
+                if let Some(pair) = extract_rust_source_record(file_backed_graph, &node, &mut intern)?
+                {
+                    combined_sources.push(pair);
+                }
+            }
+            Ok(())
+        };
+        stream_nodes(&mut visitor)?;
+        ket_core::startup_profile_span(
+            "witness.scan_nodes_streaming",
+            t_scan,
+            &format!(
+                "ts={} py={} rs={}",
+                pending_ts.len(),
+                pending_py.len(),
+                combined_sources.len()
+            ),
+        );
+
+        let t_imports = std::time::Instant::now();
+        let parsed_ts = if pending_ts.is_empty() {
+            Vec::new()
+        } else {
+            let batch_inputs: Vec<(&str, &str)> = pending_ts
+                .iter()
+                .map(|(_, path, src)| (path.as_str(), src.as_str()))
+                .collect();
+            crate::ts::relative_imports_batch(&batch_inputs)?
+        };
+        let parsed_py = if pending_py.is_empty() {
+            Vec::new()
+        } else {
+            let batch_inputs: Vec<&str> = pending_py
+                .iter()
+                .map(|(_, _, src)| src.as_str())
+                .collect();
+            crate::python::imports_batch(&batch_inputs)?
+        };
+        ket_core::startup_profile_span("witness.imports_batch", t_imports, "");
+
+        let t_records = std::time::Instant::now();
+        if !pending_ts.is_empty() || !pending_py.is_empty() {
+            let mut needed_modules: HashSet<String> = HashSet::new();
+            let mut need_assets = false;
+            for ((_, path, source), imports) in pending_ts.iter().zip(&parsed_ts) {
+                for imp in imports {
+                    if let Some(file) = relative_file(path, &imp.specifier) {
+                        let stem = file.strip_suffix(".js").unwrap_or(&file);
+                        let module = crate::ts::file_to_ts_module(Path::new(""), Path::new(stem));
+                        needed_modules.insert(format!("{module}__index"));
+                        needed_modules.insert(module);
+                    }
+                }
+                if !need_assets
+                    && source
+                        .split(['\'', '"'])
+                        .skip(1)
+                        .step_by(2)
+                        .any(|lit| relative_file(path, lit).is_some())
+                {
+                    need_assets = true;
+                }
+            }
+            for imports in &parsed_py {
+                for (module, _) in imports.values() {
+                    needed_modules.insert(module.replace('.', "__"));
+                }
+            }
+            let scoped =
+                OwnedScopedModuleIndex::build(file_backed_graph, &needed_modules, need_assets);
+            let lookup = ModuleLookup::ScopedOwned(&scoped);
+            let effective_workers = max_workers.clamp(1, 12);
+
+            if pending_ts.len() >= 128 && effective_workers > 1 {
+                let workers = effective_workers.min(pending_ts.len());
+                let paired_ts: Vec<(NodeId, String, String, Vec<crate::ts::ParsedTsImport>)> =
+                    pending_ts
+                        .into_iter()
+                        .zip(parsed_ts)
+                        .map(|((id, p, s), imp)| (id, p, s, imp))
+                        .collect();
+                let chunk_size = paired_ts.len().div_ceil(workers);
+                let parts: Vec<(InternTable, Vec<(HotSourceRecord, EditSourceRecord)>)> =
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for chunk in paired_ts.chunks(chunk_size) {
+                            handles.push(scope.spawn(move || {
+                                let mut local_intern = InternTable::default();
+                                let mut local_out = Vec::with_capacity(chunk.len());
+                                for (node_id, path, source, imports) in chunk {
+                                    local_out.push(build_ts_source_record_by_id(
+                                        lookup,
+                                        node_id,
+                                        path,
+                                        source,
+                                        imports,
+                                        &mut local_intern,
+                                    ));
+                                }
+                                (local_intern, local_out)
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().expect("witness ts record builder panicked"))
+                            .collect()
+                    });
+                for (local_intern, mut local_records) in parts {
+                    let remap: Vec<u32> = (0..local_intern.len())
+                        .map(|idx| intern.intern(local_intern.resolve(idx as u32)))
+                        .collect();
+                    for (hot, edit) in &mut local_records {
+                        for hc in &mut hot.cases {
+                            for id in &mut hc.unbound_idents {
+                                *id = remap[*id as usize];
+                            }
+                            hc.unbound_idents.sort_unstable();
+                            hc.unbound_idents.dedup();
+                        }
+                        for ec in &mut edit.cases {
+                            for id in &mut ec.bound_idents {
+                                *id = remap[*id as usize];
+                            }
+                            ec.bound_idents.sort_unstable();
+                            ec.bound_idents.dedup();
+                        }
+                    }
+                    combined_sources.extend(local_records);
+                }
+            } else {
+                for ((node_id, path, source), imports) in pending_ts.into_iter().zip(parsed_ts) {
+                    combined_sources.push(build_ts_source_record_by_id(
+                        lookup,
+                        &node_id,
+                        &path,
+                        &source,
+                        &imports,
+                        &mut intern,
+                    ));
+                }
+            }
+            for ((node_id, path, source), imports) in pending_py.into_iter().zip(parsed_py) {
+                combined_sources.push(build_py_source_record_by_id(
+                    lookup,
+                    &node_id,
+                    &path,
+                    &source,
+                    &imports,
+                    &mut intern,
+                ));
+            }
+        }
+        ket_core::startup_profile_span("witness.build_records", t_records, "");
+
+        combined_sources.sort_by(|a, b| a.0.source_node_id.cmp(&b.0.source_node_id));
+        let (builtin_sources, edit_sources): (Vec<_>, Vec<_>) =
+            combined_sources.into_iter().unzip();
+
+        let mut plugin_buckets = Vec::new();
+        let mut plugin_ref_deps = Vec::new();
+        for lang_id in active_plugin_langs {
+            if let Some((bucket, deps)) =
+                discover_plugin_bucket(registry, file_backed_graph, &lang_id)?
+            {
+                plugin_buckets.push(bucket);
+                plugin_ref_deps.push(deps);
+            }
+        }
+
+        let mut index = Self {
+            graph_merkle_root: file_backed_graph.merkle_root_hex(),
             registry_fingerprints,
             intern,
             builtin_sources,
@@ -1090,21 +1342,47 @@ impl WitnessIndex {
     }
 
     fn materialize_from_backed(backed: &v3::BackedWitnessIndex) -> Result<Self, String> {
-        let hot_comp = backed.read_hot_v2_compressed()?;
-        let hdr = ParsedHeader {
-            hot_comp_len: backed.hot_v2.comp_len as usize,
-            hot_uncomp_len: backed.hot_v2.uncomp_len as usize,
-            hot_sha512: backed.hot_v2.sha512,
-            edit_comp_len: backed.edit_v2.comp_len as usize,
-            edit_uncomp_len: backed.edit_v2.uncomp_len as usize,
-            edit_sha512: backed.edit_v2.sha512,
-        };
+        let is_v4 = backed.format_version >= v3::WITNESS_INDEX_FORMAT_VERSION_V4;
         let edit_source = DeferredEditSource::File {
             path: backed.path().to_path_buf(),
             offset: backed.edit_v2.file_offset,
             compressed_len: backed.edit_v2.comp_len as usize,
             uncompressed_len: backed.edit_v2.uncomp_len as usize,
             sha512: backed.edit_v2.sha512,
+            is_v4,
+        };
+        if is_v4 {
+            let (intern, builtin_sources, plugin_buckets) = backed.materialize_v4_hot()?;
+            let mut index = Self {
+                graph_merkle_root: backed.graph_merkle_root.clone(),
+                registry_fingerprints: backed.registry_fingerprints.clone(),
+                intern,
+                builtin_sources,
+                plugin_buckets,
+                edit_meta: EditMetaState::Deferred(edit_source),
+                suites: Vec::new(),
+                direct_target_pairs: Vec::new(),
+                rs_postings: CsrPostings::default(),
+                ts_postings: CsrPostings::default(),
+                py_postings: CsrPostings::default(),
+                rust_stmt_self_fallback: HashMap::new(),
+                watch_maps: None,
+                backed: None,
+            };
+            index.rebuild_derived();
+            return Ok(index);
+        }
+        let hot_v2 = backed
+            .hot_v2
+            .ok_or_else(|| "Legacy witness v3 missing hot_v2 section".to_string())?;
+        let hot_comp = backed.read_hot_v2_compressed()?;
+        let hdr = ParsedHeader {
+            hot_comp_len: hot_v2.comp_len as usize,
+            hot_uncomp_len: hot_v2.uncomp_len as usize,
+            hot_sha512: hot_v2.sha512,
+            edit_comp_len: backed.edit_v2.comp_len as usize,
+            edit_uncomp_len: backed.edit_v2.uncomp_len as usize,
+            edit_sha512: backed.edit_v2.sha512,
         };
         Self::decode_hot_section_from_compressed_with_hasher(
             &hdr,
@@ -1565,6 +1843,7 @@ impl WitnessIndex {
                     compressed_len: backed.edit_v2.comp_len as usize,
                     uncompressed_len: backed.edit_v2.uncomp_len as usize,
                     sha512: backed.edit_v2.sha512,
+                    is_v4: backed.format_version >= v3::WITNESS_INDEX_FORMAT_VERSION_V4,
                 };
                 *self = Self {
                     graph_merkle_root: backed.graph_merkle_root.clone(),
@@ -1597,22 +1876,104 @@ impl WitnessIndex {
             compressed_len: hdr.edit_comp_len,
             uncompressed_len: hdr.edit_uncomp_len,
             sha512: hdr.edit_sha512,
+            is_v4: false,
         });
         self.watch_maps = None;
     }
 
-    /// Encode this index into a v3 file-backed sectioned `zstd`-compressed binary envelope where
-    /// the header, every block, and the full file are protected by `SHA-512`.
+    /// Encode this index into a v4 compact file-backed sectioned `zstd`-compressed binary envelope
+    /// where the header, every block, and the full file are protected by `SHA-512`.
     pub fn encode_binary(&mut self) -> Result<Vec<u8>, String> {
         self.encode_binary_with_hasher(|data| Sha512::digest(data).into())
     }
 
-    /// Encode this index into a v3 file-backed sectioned binary envelope using a caller-provided
-    /// FIPS 180-4 SHA-512 function.
+    /// Encode this index into a v4 compact file-backed sectioned binary envelope using a
+    /// caller-provided FIPS 180-4 SHA-512 function.
     pub fn encode_binary_with_hasher(
         &mut self,
         sha512: fn(&[u8]) -> [u8; 64],
     ) -> Result<Vec<u8>, String> {
+        self.ensure_hot_loaded()?;
+        self.ensure_edit_metadata_loaded()?;
+        if self.compact_intern_if_needed() {
+            self.rebuild_derived();
+        }
+        let edit_payload = self.encode_edit_section_v4()?;
+
+        let mut suites_data: Vec<v3::SuiteInputV4> = Vec::with_capacity(self.suites.len());
+        for &sref in &self.suites {
+            match sref {
+                SuiteRef::Builtin {
+                    source_idx,
+                    case_idx,
+                } => {
+                    let src = &self.builtin_sources[source_idx as usize];
+                    let case = &src.cases[case_idx as usize];
+                    let fallback_ident_ids =
+                        if case.self_if_targets_empty && case.resolved_direct_targets.is_empty() {
+                            case.unbound_idents.clone()
+                        } else {
+                            Vec::new()
+                        };
+                    suites_data.push(v3::SuiteInputV4 {
+                        id: case.id.clone(),
+                        description: case.description.clone(),
+                        self_fallback_ident_ids: fallback_ident_ids,
+                        lang: Some(src.language),
+                        self_if_empty_source: case
+                            .self_if_targets_empty
+                            .then(|| src.source_node_id.clone()),
+                        direct_targets: case.resolved_direct_targets.clone(),
+                        unbound_ident_ids: case.unbound_idents.clone(),
+                    });
+                }
+                SuiteRef::Plugin {
+                    bucket_idx,
+                    case_idx,
+                } => {
+                    let w = &self.plugin_buckets[bucket_idx as usize].witnesses[case_idx as usize];
+                    suites_data.push(v3::SuiteInputV4 {
+                        id: w.id.clone(),
+                        description: w.description.clone(),
+                        self_fallback_ident_ids: Vec::new(),
+                        lang: None,
+                        self_if_empty_source: None,
+                        direct_targets: w.target_nodes.clone(),
+                        unbound_ident_ids: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        let intern_len = self.intern.sorted_len();
+        let mut ident_postings: Vec<v3::IdentPostingSlice<'_>> = Vec::new();
+        for idx in 0..intern_len {
+            let id_u32 = idx as u32;
+            let rs = self.rs_postings.slice(id_u32);
+            let ts = self.ts_postings.slice(id_u32);
+            let py = self.py_postings.slice(id_u32);
+            if !rs.is_empty() || !ts.is_empty() || !py.is_empty() {
+                ident_postings.push((self.intern.sorted_str(idx), rs, ts, py));
+            }
+        }
+
+        v3::encode_v4_binary(
+            &self.graph_merkle_root,
+            &self.registry_fingerprints,
+            &self.rust_stmt_self_fallback,
+            &self.intern,
+            &self.builtin_sources,
+            &self.plugin_buckets,
+            &suites_data,
+            &self.direct_target_pairs,
+            &ident_postings,
+            &edit_payload,
+            sha512,
+        )
+    }
+
+    #[cfg(test)]
+    fn encode_binary_v3(&mut self) -> Result<Vec<u8>, String> {
         self.ensure_hot_loaded()?;
         self.ensure_edit_metadata_loaded()?;
         if self.compact_intern_if_needed() {
@@ -1692,7 +2053,7 @@ impl WitnessIndex {
             &ident_postings,
             &hot_payload,
             &edit_payload,
-            sha512,
+            |data| Sha512::digest(data).into(),
         )
     }
 
@@ -1764,7 +2125,9 @@ impl WitnessIndex {
             return Err("Invalid witness index magic".into());
         }
         let format_version = u32::from_le_bytes(probe[8..12].try_into().unwrap());
-        if format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V3 {
+        if format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V3
+            || format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V4
+        {
             drop(file);
             let backed = v3::open_v3_file(path, sha512)?;
             let edit_source = DeferredEditSource::File {
@@ -1773,6 +2136,7 @@ impl WitnessIndex {
                 compressed_len: backed.edit_v2.comp_len as usize,
                 uncompressed_len: backed.edit_v2.uncomp_len as usize,
                 sha512: backed.edit_v2.sha512,
+                is_v4: backed.format_version >= v3::WITNESS_INDEX_FORMAT_VERSION_V4,
             };
             return Ok(Self {
                 graph_merkle_root: backed.graph_merkle_root.clone(),
@@ -1814,6 +2178,7 @@ impl WitnessIndex {
             compressed_len: hdr.edit_comp_len,
             uncompressed_len: hdr.edit_uncomp_len,
             sha512: hdr.edit_sha512,
+            is_v4: false,
         };
 
         let expected_edit_sha = hdr.edit_sha512;
@@ -1835,7 +2200,7 @@ impl WitnessIndex {
     }
 
     /// Decode and strictly validate an in-memory persisted witness index byte buffer (supports
-    /// both v2 and v3 envelopes and verifies all SHA-512 checksums).
+    /// v2, v3, and v4 envelopes and verifies all SHA-512 checksums).
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 16 || bytes.len() > MAX_ENCODED_BYTES {
             return Err("Invalid witness index file size".into());
@@ -1844,6 +2209,33 @@ impl WitnessIndex {
             return Err("Invalid witness index magic".into());
         }
         let format_version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        if format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V4 {
+            let dec = v3::parse_v4_in_memory(bytes)?;
+            let edit_source = DeferredEditSource::Inline {
+                compressed: dec.edit_comp.to_vec(),
+                uncompressed_len: dec.edit_uncomp_len,
+                sha512: dec.edit_sha512,
+                is_v4: true,
+            };
+            let mut index = Self {
+                graph_merkle_root: dec.graph_merkle_root,
+                registry_fingerprints: dec.registry_fingerprints,
+                intern: dec.intern,
+                builtin_sources: dec.builtin_sources,
+                plugin_buckets: dec.plugin_buckets,
+                edit_meta: EditMetaState::Deferred(edit_source),
+                suites: Vec::new(),
+                direct_target_pairs: Vec::new(),
+                rs_postings: CsrPostings::default(),
+                ts_postings: CsrPostings::default(),
+                py_postings: CsrPostings::default(),
+                rust_stmt_self_fallback: HashMap::new(),
+                watch_maps: None,
+                backed: None,
+            };
+            index.rebuild_derived();
+            return Ok(index);
+        }
         if format_version == v3::WITNESS_INDEX_FORMAT_VERSION_V3 {
             let sec = v3::parse_v3_in_memory(bytes)?;
             let hdr = ParsedHeader {
@@ -1858,6 +2250,7 @@ impl WitnessIndex {
                 compressed: sec.edit_comp.to_vec(),
                 uncompressed_len: sec.edit_uncomp_len,
                 sha512: sec.edit_sha512,
+                is_v4: false,
             };
             return Self::decode_hot_section_from_compressed_with_hasher(
                 &hdr,
@@ -1885,6 +2278,7 @@ impl WitnessIndex {
             compressed: edit_compressed.to_vec(),
             uncompressed_len: hdr.edit_uncomp_len,
             sha512: hdr.edit_sha512,
+            is_v4: false,
         };
         Self::decode_hot_section_from_compressed_with_hasher(
             &hdr,
@@ -2024,6 +2418,7 @@ impl WitnessIndex {
         Ok(index)
     }
 
+    #[cfg(test)]
     fn encode_hot_section(&self) -> Result<Vec<u8>, String> {
         let mut payload = Vec::with_capacity(4096);
         write_str(&mut payload, &self.graph_merkle_root)?;
@@ -2072,6 +2467,7 @@ impl WitnessIndex {
         Ok(payload)
     }
 
+    #[cfg(test)]
     fn encode_edit_section(&self) -> Result<Vec<u8>, String> {
         let EditMetaState::Loaded(ref edit) = self.edit_meta else {
             return Err("Edit metadata not loaded before encoding".into());
@@ -2115,31 +2511,172 @@ impl WitnessIndex {
         Ok(payload)
     }
 
+    fn encode_edit_section_v4(&self) -> Result<Vec<u8>, String> {
+        let EditMetaState::Loaded(ref edit) = self.edit_meta else {
+            return Err("Edit metadata not loaded before encoding".into());
+        };
+        let mut str_set: BTreeSet<&str> = BTreeSet::new();
+        for src in &edit.sources {
+            for dep in &src.body_ref_deps {
+                str_set.insert(dep.as_str());
+            }
+            for case in &src.cases {
+                for t in &case.static_direct_targets {
+                    str_set.insert(t.as_str());
+                }
+                for imp in &case.ts_imports {
+                    str_set.insert(imp.module.as_str());
+                    str_set.insert(imp.imported_name.as_str());
+                    str_set.insert(imp.local_name.as_str());
+                }
+                for b in &case.ts_asset_bases {
+                    str_set.insert(b.as_str());
+                }
+                for imp in &case.py_imports {
+                    str_set.insert(imp.alias.as_str());
+                    str_set.insert(imp.module_dunder.as_str());
+                    str_set.insert(imp.name.as_str());
+                }
+            }
+        }
+        for deps in &edit.plugin_ref_deps {
+            for dep in deps {
+                str_set.insert(dep.as_str());
+            }
+        }
+        let dict: Vec<&str> = str_set.into_iter().collect();
+        let dict_map: HashMap<&str, u32> = dict
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, i as u32))
+            .collect();
+
+        let mut payload = Vec::with_capacity(4096);
+        v3::write_front_coded_strings_witness(&mut payload, &dict)?;
+        write_varint_u32(
+            &mut payload,
+            u32::try_from(edit.sources.len()).map_err(|_| "edit source count overflow")?,
+        );
+        for src in &edit.sources {
+            write_varint_u32(
+                &mut payload,
+                u32::try_from(src.body_ref_deps.len()).map_err(|_| "body_ref_deps overflow")?,
+            );
+            for dep in &src.body_ref_deps {
+                write_varint_u32(&mut payload, dict_map[dep.as_str()]);
+            }
+            write_varint_u32(
+                &mut payload,
+                u32::try_from(src.cases.len()).map_err(|_| "edit case count overflow")?,
+            );
+            for case in &src.cases {
+                let mut mask = 0u8;
+                if !case.static_direct_targets.is_empty() {
+                    mask |= 1 << 0;
+                }
+                if !case.ts_imports.is_empty() {
+                    mask |= 1 << 1;
+                }
+                if !case.ts_asset_bases.is_empty() {
+                    mask |= 1 << 2;
+                }
+                if !case.py_imports.is_empty() {
+                    mask |= 1 << 3;
+                }
+                if !case.bound_idents.is_empty() {
+                    mask |= 1 << 4;
+                }
+                payload.push(mask);
+                if !case.static_direct_targets.is_empty() {
+                    write_varint_u32(
+                        &mut payload,
+                        u32::try_from(case.static_direct_targets.len())
+                            .map_err(|_| "static targets overflow")?,
+                    );
+                    for t in &case.static_direct_targets {
+                        write_varint_u32(&mut payload, dict_map[t.as_str()]);
+                    }
+                }
+                if !case.ts_imports.is_empty() {
+                    write_varint_u32(
+                        &mut payload,
+                        u32::try_from(case.ts_imports.len()).map_err(|_| "ts_imports overflow")?,
+                    );
+                    for imp in &case.ts_imports {
+                        write_varint_u32(&mut payload, dict_map[imp.module.as_str()]);
+                        write_varint_u32(&mut payload, dict_map[imp.imported_name.as_str()]);
+                        write_varint_u32(&mut payload, dict_map[imp.local_name.as_str()]);
+                    }
+                }
+                if !case.ts_asset_bases.is_empty() {
+                    write_varint_u32(
+                        &mut payload,
+                        u32::try_from(case.ts_asset_bases.len())
+                            .map_err(|_| "ts_asset_bases overflow")?,
+                    );
+                    for b in &case.ts_asset_bases {
+                        write_varint_u32(&mut payload, dict_map[b.as_str()]);
+                    }
+                }
+                if !case.py_imports.is_empty() {
+                    write_varint_u32(
+                        &mut payload,
+                        u32::try_from(case.py_imports.len()).map_err(|_| "py_imports overflow")?,
+                    );
+                    for imp in &case.py_imports {
+                        write_varint_u32(&mut payload, dict_map[imp.alias.as_str()]);
+                        write_varint_u32(&mut payload, dict_map[imp.module_dunder.as_str()]);
+                        write_varint_u32(&mut payload, dict_map[imp.name.as_str()]);
+                    }
+                }
+                if !case.bound_idents.is_empty() {
+                    write_sorted_u32_deltas(&mut payload, &case.bound_idents)?;
+                }
+            }
+        }
+        write_varint_u32(
+            &mut payload,
+            u32::try_from(edit.plugin_ref_deps.len()).map_err(|_| "plugin_ref_deps overflow")?,
+        );
+        for deps in &edit.plugin_ref_deps {
+            write_varint_u32(
+                &mut payload,
+                u32::try_from(deps.len()).map_err(|_| "plugin_ref_deps item overflow")?,
+            );
+            for dep in deps {
+                write_varint_u32(&mut payload, dict_map[dep.as_str()]);
+            }
+        }
+        Ok(payload)
+    }
+
     fn ensure_edit_metadata_loaded(&mut self) -> Result<(), String> {
         let deferred = match &self.edit_meta {
             EditMetaState::Loaded(_) => return Ok(()),
             EditMetaState::Deferred(src) => src.clone(),
         };
-        let (compressed, uncompressed_len, expected_sha512) = match deferred {
+        let (compressed, uncompressed_len, expected_sha512, is_v4) = match deferred {
             DeferredEditSource::File {
                 path,
                 offset,
                 compressed_len,
                 uncompressed_len,
                 sha512,
+                is_v4,
             } => {
                 let mut file = File::open(&path).map_err(|e| e.to_string())?;
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|e| e.to_string())?;
                 let mut buf = vec![0u8; compressed_len];
                 file.read_exact(&mut buf).map_err(|e| e.to_string())?;
-                (buf, uncompressed_len, sha512)
+                (buf, uncompressed_len, sha512, is_v4)
             }
             DeferredEditSource::Inline {
                 compressed,
                 uncompressed_len,
                 sha512,
-            } => (compressed, uncompressed_len, sha512),
+                is_v4,
+            } => (compressed, uncompressed_len, sha512, is_v4),
         };
 
         let actual_sha: [u8; 64] = Sha512::digest(&compressed).into();
@@ -2149,6 +2686,129 @@ impl WitnessIndex {
         let payload = decompress_bounded(&compressed, uncompressed_len)?;
         let intern_count = self.intern.sorted_len() as u32;
         let mut r = Reader::new(&payload);
+
+        if is_v4 {
+            let dict = v3::read_front_coded_strings_witness(&mut r, true)?;
+            let get_dict = |idx: u32| -> Result<String, String> {
+                dict.get(idx as usize)
+                    .cloned()
+                    .ok_or_else(|| format!("Witness v4 edit dict index {idx} out of bounds"))
+            };
+            let src_count = r.read_varint_u32()? as usize;
+            if src_count != self.builtin_sources.len() {
+                return Err("Witness index v4 edit source count mismatch".into());
+            }
+            let mut sources = Vec::with_capacity(src_count);
+            for hot_src in &self.builtin_sources {
+                let dep_len = r.read_varint_u32()? as usize;
+                let mut body_ref_deps = Vec::with_capacity(dep_len.min(r.remaining()));
+                for _ in 0..dep_len {
+                    body_ref_deps.push(get_dict(r.read_varint_u32()?)?);
+                }
+                let case_count = r.read_varint_u32()? as usize;
+                if case_count != hot_src.cases.len() {
+                    return Err("Witness index v4 edit case count mismatch".into());
+                }
+                let mut cases = Vec::with_capacity(case_count);
+                for _ in 0..case_count {
+                    let mask = r.read_u8()?;
+                    if (mask & !0x1f) != 0 {
+                        return Err(format!("Invalid witness v4 edit case mask {mask}"));
+                    }
+                    let static_direct_targets = if (mask & (1 << 0)) != 0 {
+                        let n = r.read_varint_u32()? as usize;
+                        let mut v = Vec::with_capacity(n.min(r.remaining()));
+                        for _ in 0..n {
+                            v.push(get_dict(r.read_varint_u32()?)?);
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let ts_imports = if (mask & (1 << 1)) != 0 {
+                        let n = r.read_varint_u32()? as usize;
+                        let mut v = Vec::with_capacity(n.min(r.remaining() / 3));
+                        for _ in 0..n {
+                            let module = get_dict(r.read_varint_u32()?)?;
+                            let imported_name = get_dict(r.read_varint_u32()?)?;
+                            let local_name = get_dict(r.read_varint_u32()?)?;
+                            v.push(CachedTsImport {
+                                module,
+                                imported_name,
+                                local_name,
+                            });
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let ts_asset_bases = if (mask & (1 << 2)) != 0 {
+                        let n = r.read_varint_u32()? as usize;
+                        let mut v = Vec::with_capacity(n.min(r.remaining()));
+                        for _ in 0..n {
+                            v.push(get_dict(r.read_varint_u32()?)?);
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let py_imports = if (mask & (1 << 3)) != 0 {
+                        let n = r.read_varint_u32()? as usize;
+                        let mut v = Vec::with_capacity(n.min(r.remaining() / 3));
+                        for _ in 0..n {
+                            let alias = get_dict(r.read_varint_u32()?)?;
+                            let module_dunder = get_dict(r.read_varint_u32()?)?;
+                            let name = get_dict(r.read_varint_u32()?)?;
+                            v.push(CachedPyImport {
+                                alias,
+                                module_dunder,
+                                name,
+                            });
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let bound_idents = if (mask & (1 << 4)) != 0 {
+                        r.read_sorted_u32_deltas(intern_count)?
+                    } else {
+                        Vec::new()
+                    };
+                    cases.push(EditCaseRecord {
+                        static_direct_targets,
+                        ts_imports,
+                        ts_asset_bases,
+                        py_imports,
+                        bound_idents,
+                    });
+                }
+                sources.push(EditSourceRecord {
+                    body_ref_deps,
+                    cases,
+                });
+            }
+            let bucket_count = r.read_varint_u32()? as usize;
+            if bucket_count != self.plugin_buckets.len() {
+                return Err("Witness index v4 edit plugin bucket count mismatch".into());
+            }
+            let mut plugin_ref_deps = Vec::with_capacity(bucket_count);
+            for _ in 0..bucket_count {
+                let n = r.read_varint_u32()? as usize;
+                let mut v = Vec::with_capacity(n.min(r.remaining()));
+                for _ in 0..n {
+                    v.push(get_dict(r.read_varint_u32()?)?);
+                }
+                plugin_ref_deps.push(v);
+            }
+            if r.remaining() != 0 {
+                return Err("Trailing bytes in witness index v4 edit section".into());
+            }
+            self.edit_meta = EditMetaState::Loaded(EditMetadata {
+                sources,
+                plugin_ref_deps,
+            });
+            return Ok(());
+        }
 
         let src_count = r.read_u32()? as usize;
         if src_count != self.builtin_sources.len() {
@@ -2852,24 +3512,108 @@ impl<'a> ScopedModuleIndex<'a> {
     }
 }
 
+struct OwnedScopedSymbol {
+    id: NodeId,
+    name: String,
+    language: ket_core::SharedStr,
+    is_default_export: bool,
+    exported: bool,
+}
+
+struct OwnedScopedModuleIndex {
+    by_module: HashMap<String, Vec<OwnedScopedSymbol>>,
+    assets_by_name: HashMap<String, NodeId>,
+}
+
+impl OwnedScopedModuleIndex {
+    fn build(
+        graph: &SemanticGraph,
+        needed_modules: &HashSet<String>,
+        need_assets: bool,
+    ) -> Self {
+        let mut by_module: HashMap<String, Vec<OwnedScopedSymbol>> =
+            HashMap::with_capacity(needed_modules.len());
+        let mut assets_by_name: HashMap<String, NodeId> = HashMap::new();
+        if needed_modules.is_empty() && !need_assets {
+            return Self {
+                by_module,
+                assets_by_name,
+            };
+        }
+        graph.visit_all_node_metas(|m| {
+            if needed_modules.contains(m.module.as_str()) {
+                by_module
+                    .entry(m.module.as_str().to_owned())
+                    .or_default()
+                    .push(OwnedScopedSymbol {
+                        id: m.id.clone(),
+                        name: m.name.clone(),
+                        language: m.language.clone(),
+                        is_default_export: m.is_default_export,
+                        exported: m.exported,
+                    });
+            }
+            if need_assets && m.module.as_str() == "__assets__" {
+                assets_by_name
+                    .entry(m.name.clone())
+                    .or_insert_with(|| m.id.clone());
+            }
+        });
+        Self {
+            by_module,
+            assets_by_name,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ModuleLookup<'a> {
     Graph(&'a SemanticGraph),
     Scoped(&'a ScopedModuleIndex<'a>),
+    ScopedOwned(&'a OwnedScopedModuleIndex),
 }
 
 impl<'a> ModuleLookup<'a> {
-    fn visit_module(self, module: &str, mut f: impl FnMut(&'a SemanticNode)) {
+    fn visit_ts_symbols(
+        self,
+        module: &str,
+        mut f: impl FnMut(&str, &str, &str, bool, bool),
+    ) {
         match self {
             Self::Graph(graph) => {
                 for node in graph.get_nodes_by_module(module) {
-                    f(node);
+                    f(
+                        node.id.as_str(),
+                        node.name.as_str(),
+                        node.language.as_str(),
+                        node.is_default_export,
+                        node.exported,
+                    );
                 }
             }
             Self::Scoped(scoped) => {
                 if let Some(nodes) = scoped.by_module.get(module) {
                     for &node in nodes {
-                        f(node);
+                        f(
+                            node.id.as_str(),
+                            node.name.as_str(),
+                            node.language.as_str(),
+                            node.is_default_export,
+                            node.exported,
+                        );
+                    }
+                }
+            }
+            Self::ScopedOwned(scoped) => {
+                if let Some(nodes) = scoped.by_module.get(module) {
+                    for node in nodes {
+                        f(
+                            node.id.as_str(),
+                            node.name.as_str(),
+                            node.language.as_str(),
+                            node.is_default_export,
+                            node.exported,
+                        );
                     }
                 }
             }
@@ -2883,16 +3627,22 @@ impl<'a> ModuleLookup<'a> {
                 .by_module
                 .get(module)
                 .is_some_and(|nodes| !nodes.is_empty()),
+            Self::ScopedOwned(scoped) => scoped
+                .by_module
+                .get(module)
+                .is_some_and(|nodes| !nodes.is_empty()),
         }
     }
 
-    fn find_by_module_and_name(self, module: &str, name: &str) -> Option<&'a SemanticNode> {
+    fn find_id_by_module_and_name(self, module: &str, name: &str) -> Option<&'a str> {
         match self {
-            Self::Graph(graph) => graph.find_by_module_and_name(module, name),
+            Self::Graph(graph) => graph
+                .find_by_module_and_name(module, name)
+                .map(|n| n.id.as_str()),
             Self::Scoped(scoped) => {
                 if module == "__assets__" {
                     if let Some(&asset) = scoped.assets_by_name.get(name) {
-                        return Some(asset);
+                        return Some(asset.id.as_str());
                     }
                 }
                 scoped
@@ -2901,6 +3651,20 @@ impl<'a> ModuleLookup<'a> {
                     .iter()
                     .copied()
                     .find(|n| n.name == name)
+                    .map(|n| n.id.as_str())
+            }
+            Self::ScopedOwned(scoped) => {
+                if module == "__assets__" {
+                    if let Some(asset_id) = scoped.assets_by_name.get(name) {
+                        return Some(asset_id.as_str());
+                    }
+                }
+                scoped
+                    .by_module
+                    .get(module)?
+                    .iter()
+                    .find(|n| n.name == name)
+                    .map(|n| n.id.as_str())
             }
         }
     }
@@ -2909,6 +3673,17 @@ impl<'a> ModuleLookup<'a> {
 fn build_ts_source_record(
     lookup: ModuleLookup<'_>,
     node: &SemanticNode,
+    path: &str,
+    source: &str,
+    parsed_imports: &[crate::ts::ParsedTsImport],
+    intern: &mut InternTable,
+) -> (HotSourceRecord, EditSourceRecord) {
+    build_ts_source_record_by_id(lookup, &node.id, path, source, parsed_imports, intern)
+}
+
+fn build_ts_source_record_by_id(
+    lookup: ModuleLookup<'_>,
+    node_id: &str,
     path: &str,
     source: &str,
     parsed_imports: &[crate::ts::ParsedTsImport],
@@ -2936,7 +3711,7 @@ fn build_ts_source_record(
     }
     let ts_asset_bases: Vec<String> = asset_bases_set.into_iter().collect();
     let all_idents = intern_code_idents(source, intern);
-    let static_direct_targets = vec![node.id.clone()];
+    let static_direct_targets = vec![node_id.to_owned()];
 
     let mut hot_case = HotCaseRecord {
         id: format!("suite:{path}"),
@@ -2956,7 +3731,7 @@ fn build_ts_source_record(
 
     (
         HotSourceRecord {
-            source_node_id: node.id.clone(),
+            source_node_id: node_id.to_owned(),
             language: WitnessLang::TypeScript,
             path: path.to_owned(),
             is_rust_statement: false,
@@ -2977,6 +3752,17 @@ fn build_py_source_record(
     parsed_imports: &BTreeMap<String, (String, String)>,
     intern: &mut InternTable,
 ) -> (HotSourceRecord, EditSourceRecord) {
+    build_py_source_record_by_id(lookup, &node.id, path, source, parsed_imports, intern)
+}
+
+fn build_py_source_record_by_id(
+    lookup: ModuleLookup<'_>,
+    node_id: &str,
+    path: &str,
+    source: &str,
+    parsed_imports: &BTreeMap<String, (String, String)>,
+    intern: &mut InternTable,
+) -> (HotSourceRecord, EditSourceRecord) {
     let py_imports: Vec<CachedPyImport> = parsed_imports
         .iter()
         .map(|(alias, (module, name))| CachedPyImport {
@@ -2986,7 +3772,7 @@ fn build_py_source_record(
         })
         .collect();
     let all_idents = intern_code_idents(source, intern);
-    let static_direct_targets = vec![node.id.clone()];
+    let static_direct_targets = vec![node_id.to_owned()];
 
     let mut hot_case = HotCaseRecord {
         id: format!("suite:{path}"),
@@ -3006,7 +3792,7 @@ fn build_py_source_record(
 
     (
         HotSourceRecord {
-            source_node_id: node.id.clone(),
+            source_node_id: node_id.to_owned(),
             language: WitnessLang::Python,
             path: path.to_owned(),
             is_rust_statement: false,
@@ -3037,19 +3823,22 @@ fn resolve_ts_case(
             index_mod = format!("{}__index", imp.module);
             index_mod.as_str()
         };
-        lookup.visit_module(module_key, |symbol| {
-            if symbol.language == "ts"
-                && match imp.imported_name.as_str() {
-                    "default" => symbol.is_default_export,
-                    "*" => symbol.exported,
-                    name => name == symbol.name,
+        lookup.visit_ts_symbols(
+            module_key,
+            |sym_id, sym_name, sym_lang, is_default_export, exported| {
+                if sym_lang == "ts"
+                    && match imp.imported_name.as_str() {
+                        "default" => is_default_export,
+                        "*" => exported,
+                        name => name == sym_name,
+                    }
+                {
+                    bound.insert(imp.imported_name.as_str());
+                    bound.insert(imp.local_name.as_str());
+                    direct.insert(sym_id.to_owned());
                 }
-            {
-                bound.insert(imp.imported_name.as_str());
-                bound.insert(imp.local_name.as_str());
-                direct.insert(symbol.id.clone());
-            }
-        });
+            },
+        );
     }
 
     for base in &edit_case.ts_asset_bases {
@@ -3058,8 +3847,8 @@ fn resolve_ts_case(
             &format!("{base}.js"),
             &format!("{base}/index.js"),
         ] {
-            if let Some(asset) = lookup.find_by_module_and_name("__assets__", candidate) {
-                direct.insert(asset.id.clone());
+            if let Some(asset_id) = lookup.find_id_by_module_and_name("__assets__", candidate) {
+                direct.insert(asset_id.to_owned());
             }
         }
     }
@@ -3090,10 +3879,10 @@ fn resolve_py_case(
     let mut bound: BTreeSet<&str> = BTreeSet::new();
 
     for imp in &edit_case.py_imports {
-        if let Some(symbol) = lookup.find_by_module_and_name(&imp.module_dunder, &imp.name) {
+        if let Some(sym_id) = lookup.find_id_by_module_and_name(&imp.module_dunder, &imp.name) {
             bound.insert(imp.name.as_str());
             bound.insert(imp.alias.as_str());
-            direct.insert(symbol.id.clone());
+            direct.insert(sym_id.to_owned());
         }
     }
 
@@ -3238,6 +4027,7 @@ fn write_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn write_str_vec(out: &mut Vec<u8>, items: &[String]) -> Result<(), String> {
     write_varint_u32(
         out,
@@ -3610,6 +4400,20 @@ mod tests {
         assert_exact_equivalence(&registry, &graph, &decoded, "decoded_file_v3_backed");
         assert!(decoded.is_file_backed());
         assert!(matches!(decoded.edit_meta, EditMetaState::Deferred(_)));
+
+        let v3_path = tmp_idx_dir.path().join("witness-index.v3.bin");
+        let encoded_v3 = index.encode_binary_v3().expect("encode legacy v3");
+        std::fs::write(&v3_path, &encoded_v3).unwrap();
+        let decoded_v3 =
+            WitnessIndex::decode_binary_file(&v3_path).expect("decode legacy v3 witness index");
+        assert!(decoded_v3.is_file_backed());
+        assert_exact_equivalence(&registry, &graph, &decoded_v3, "decoded_legacy_v3");
+        assert!(
+            encoded.len() < encoded_v3.len(),
+            "v4 witness index ({} B) must be smaller than legacy v3 ({} B)",
+            encoded.len(),
+            encoded_v3.len()
+        );
 
         let v2_path = tmp_idx_dir.path().join("witness-index.v2.bin");
         let encoded_v2 = index.encode_binary_v2().expect("encode legacy v2");

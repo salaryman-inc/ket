@@ -47,7 +47,11 @@ jobs:
           echo "Workflow security checks passed."
 
       - name: Validate resource budgets and report fixtures
-        run: python3 -B -m unittest discover -s benchmarks/resources
+        run: |
+          python3 -B -m unittest discover -s benchmarks/resources
+          python3 -B -m unittest discover -s benchmarks/service-budgets
+          python3 -B -m unittest discover -s benchmarks/startup-baseline
+          python3 -B -m unittest discover -s benchmarks/change-set-signing
 
       - name: Detect whether non-documentation files changed
         id: changes
@@ -177,7 +181,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+          cargo build --locked -p ket-daemon -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           cargo tree --locked -p ket-cli --edges normal,no-proc-macro > runtime-deps.txt
           if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte|blood)) v' runtime-deps.txt; then exit 1; fi
 
@@ -317,7 +321,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+          cargo build --locked -p ket-daemon -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           cargo tree --locked -p ket-cli --edges normal,no-proc-macro > runtime-deps.txt
           if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte|blood)) v' runtime-deps.txt; then exit 1; fi
 
@@ -354,9 +358,10 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --profile ci --locked --no-fail-fast \
+            --test standalone_cli \
             -p ket-lang --test sandbox --test path_safety --test filesystem \
-            -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants \
-            -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci
+            -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants --test service_ipc --test user_service_runtime --test service_idle_and_worker_retirement --test native_service_adapters --test native_clone_parity \
+            -p ket-cli --test persistence --test cross_process_commits_and_recovery --test ci_standalone_contract --test access --test maintenance --test packaging_and_ci --test user_service_cli --test native_service_lifecycle
 
       - name: Collect test timings and outcomes
         if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
@@ -581,7 +586,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
+          cargo build --locked -p ket-daemon -p ket-lang-ts -p ket-lang-rust -p ket-lang-python -p ket-lang-svelte -p ket-lang-blood -p ket-lang-hcl -p ket-lang-container -p ket-lang-kubernetes
           cargo tree --locked -p ket-cli --edges normal,no-proc-macro > runtime-deps.txt
           if grep -E '(oxc_parser|syn|ket-lang-(rust|python|ts|svelte|blood)) v' runtime-deps.txt; then exit 1; fi
 
@@ -618,9 +623,10 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           cargo nextest run --profile ci --locked --no-fail-fast `
+            --test standalone_cli `
             -p ket-lang --test sandbox --test path_safety --test filesystem `
-            -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants `
-            -p ket-cli --test persistence --test access --test maintenance --test packaging_and_ci
+            -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants --test service_ipc --test user_service_runtime --test service_idle_and_worker_retirement --test native_service_adapters --test native_clone_parity `
+            -p ket-cli --test persistence --test cross_process_commits_and_recovery --test ci_standalone_contract --test access --test maintenance --test packaging_and_ci --test user_service_cli --test native_service_lifecycle
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Collect test timings and outcomes

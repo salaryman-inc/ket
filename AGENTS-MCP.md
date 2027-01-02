@@ -1,6 +1,6 @@
 # Connecting coding agents to Ket
 
-From an initialized workspace, `ket agent-proxy --cert <cert> --key <key>` starts or discovers the shared daemon. Omit `--daemon` for automatic discovery. The examples below pin a port and profile explicitly. Give each agent its own key pair and short-lived certificate. A standard MCP host can launch `ket agent-proxy` as a stdio server. The proxy connects to the daemon and signs edits locally.
+From an initialized workspace, `ket agent-proxy --cert <cert> --key <key>` runs a **foreground stdio MCP session directly in-process** with warm session-local caches, scoped local signing, read tracking, cancellation, recoverable drafts, and clean exit on EOF — **without starting an HTTP daemon or opening any background listener**. When an explicit daemon is already running (e.g. `ket daemon start`), `--backend auto` (the default for `ket agent-proxy`) delegates to that active owner; pass `--backend embedded` to stay strictly in-process, `--backend service` to require an active daemon, or `--daemon http://127.0.0.1:4173` to pin an explicit loopback daemon. A second foreground client also runs in-process without causing live daemon promotion. Give each agent its own key pair and short-lived certificate. A standard MCP host can launch `ket agent-proxy` (or `ket serve . --profile agent --cert <cert> --key <key>`) as a stdio server.
 
 ## Provision a client
 
@@ -10,36 +10,58 @@ From an initialized workspace, generate the key on the agent's machine. Store it
 ket actor keygen alice --key "$HOME/alice.key" --public-out "$HOME/alice.pub"
 ```
 
-The workspace operator (or an orchestrator agent granted `--can-issue-certs`) issues the certificate and starts the daemon. Replace `pricing` with the module the agent can edit. See [Keys and access](ACCESS.md) for delegating approval, proposal, sync, or sub-delegated certificate capabilities to specialized reviewer, release, or orchestrator agents.
+The workspace operator (or an orchestrator agent granted `--can-issue-certs`) issues the certificate. Replace `pricing` with the module the agent can edit. See [Keys and access](ACCESS.md) for delegating approval, proposal, sync, or sub-delegated certificate capabilities to specialized reviewer, release, or orchestrator agents.
 
 ```sh
 ket cert issue alice --public-key "$HOME/alice.pub" --out "$HOME/alice.cert" \
   --allowed-modules pricing --allowed-tracks dev --ttl 3600
-ket daemon start . --profile agent --port 4173
 ```
 
-Give the agent the signed certificate. Run the proxy from the workspace root or provide the matching bearer token via `KET_DAEMON_TOKEN` in its environment. Keep that token private. The proxy accepts a numeric IPv4 loopback origin, ignores ambient HTTP proxies and disables redirects.
+### Foreground stdio (no daemon or HTTP listener)
+
+Run directly against the initialized workspace with no installed service or background listener:
 
 ```sh
+ket agent-proxy --profile agent --cert "$HOME/alice.cert" --key "$HOME/alice.key"
+```
+
+Equivalent direct `ket serve` invocation with local signing:
+
+```sh
+ket serve . --profile agent --cert "$HOME/alice.cert" --key "$HOME/alice.key"
+```
+
+### Optional explicit daemon delegation
+
+Start a shared daemon explicitly only when you want shared HTTP `/mcp`, Web Review UI, or origin SSE subscriptions:
+
+```sh
+ket daemon start . --profile agent --port 4173
 ket agent-proxy --daemon http://127.0.0.1:4173 \
   --cert "$HOME/alice.cert" --key "$HOME/alice.key"
 ```
 
-For hosts that use a JSON server configuration, set the working directory or token as above and supply absolute file paths.
+When connecting to an explicit daemon, run the proxy from the workspace root or provide the matching bearer token via `KET_DAEMON_TOKEN` in its environment. Keep that token private. The proxy accepts a numeric IPv4 loopback origin, ignores ambient HTTP proxies and disables redirects. Use `--backend <embedded|auto|service>` (or `KET_SERVICE_MODE`) to control delegation:
+
+- `embedded` (aliases `foreground`, `standalone`): always run in-process foreground stdio; never probe or connect to a daemon. Default for `ket serve`.
+- `auto`: delegate to an already-running healthy daemon if one exists, otherwise run in-process foreground stdio without implicit HTTP startup or live promotion. Default for `ket agent-proxy`.
+- `service` (alias `daemon`): require an already-running daemon and fail closed if none is active.
+
+For hosts that use a JSON server configuration (foreground zero-HTTP default), set the working directory to the workspace root and supply absolute file paths:
 
 ```json
 {
   "mcpServers": {
     "ket": {
       "command": "ket",
-      "args": ["agent-proxy", "--daemon", "http://127.0.0.1:4173",
+      "args": ["agent-proxy", "--profile", "agent",
                "--cert", "/home/alice/alice.cert", "--key", "/home/alice/alice.key"]
     }
   }
 }
 ```
 
-Call `ket_read` before editing so Ket tracks your causal read dependencies at one consistent Frontier. For a single symbol or file, pass `symbol`, `nodeId`, `file`, or `module`. For multi-symbol or cross-file refactors, prefer a grouped context read (`symbols` / `nodeIds` plus optional bounded `depth: 1..=3`, `direction`, `codeMode`, `limit`, `maxBytes`, and snapshot-pinned `cursor` / `pinSnapshot`) so related declarations, contracts, callers, and verification context arrive in one turn, then dry-run and land atomically with `ket_check({ changes: [...] })` and `ket_land({ changes: [...] })`. Omit `actorId`, `cert`, `prepareOnly`, `readSignature`, `timestamp`, and `clientSignature`. The proxy supplies the identity for read tracking, signs grouped and single reads, and sends the full certificate on checks and writes. It also signs `ket_edit` and `ket_resolve_superposition` in the full profile. Renew an expired certificate with the operator and restart the proxy.
+Call `ket_read` before editing so Ket tracks your causal read dependencies at one consistent Frontier. For workspace health, `ket_status` returns bounded summary metadata by default on repositories with more than 256 nodes (`summaryOnly: true`, `nodesOmitted: true`, `nodeCount`, `moduleCount`, `assetCount`, counts, bounded recent-10 history slices for `finality`/`counterexamples`/`pendingPatches`/`quarantinedPatches`/`activeSuperpositions`/`activeCausalConflicts`/`registeredWitnesses`/`secretAudit` with ML-DSA lifecycle signatures omitted, and `logIntegrity`) without enumerating all node metadata; small workspaces (`<= 256` nodes) continue to inline `nodes` and `testWitnesses` unless `summaryOnly: true` or `includeNodes: false` is passed, and any workspace supports bounded pagination via `includeNodes: true` or `section` (`nodes`, `finality`, `counterexamples`, `pendingPatches`, `quarantinedPatches`, `activeSuperpositions`, `activeCausalConflicts`, `registeredWitnesses`, `testWitnesses`, `secretAudit`, `secretLifecycle`), `limit` (1..=1000, default 100), `cursor` (`offset:<n>`), and `includeDetails: true` for untruncated history sections. Likewise, unpaginated `ket_explore` keeps inline `nodes` and `testWitnesses` on small workspaces (`<= 256` nodes) and defaults to a bounded 100-node page (`defaultPaged: true`, `truncated: true`, `nextCursor`, `O(limit)` metadata lookups, bounded recent-10 history slices and goals) on larger workspaces; `ket_explore({ summaryOnly: true })` uses bounded O(1)-meta module-index summaries (`summaryMode: "module_index"`, default 50 modules per page with `limit`/`cursor` pagination) on large workspaces (`> 256` nodes or `> 50` modules), and `ket_list_nodes` (in `--profile full`) follows the same `<= 256` inline / 100-node default page and `O(limit)` module-indexed pagination contract. For a single symbol or file, pass `symbol`, `nodeId`, `file`, or `module`. For multi-symbol or cross-file refactors, prefer a grouped context read (`symbols` / `nodeIds` plus optional bounded `depth: 1..=3`, `direction`, `codeMode`, `limit`, `maxBytes`, and snapshot-pinned `cursor` / `pinSnapshot`) so related declarations, contracts, callers, and verification context arrive in one turn, then dry-run and land atomically with `ket_check({ changes: [...] })` and `ket_land({ changes: [...] })`. Omit `actorId`, `cert`, `prepareOnly`, `readSignature`, `timestamp`, and `clientSignature`. The proxy supplies the identity for read tracking, signs grouped and single reads, and sends the full certificate on checks and writes. It also signs `ket_edit` and `ket_resolve_superposition` in the full profile. Renew an expired certificate with the operator and restart the proxy.
 
 The proxy requests a preparation including the binding graph. It runs the language adapter locally on the requested source, reconstructs the expected typed patch and compares it with the proposal before signing. This depends on the daemon's workspace view, including graph contents, default parents and read history. Use an explicit node ID, base Frontier and parents for a pinned edit. The signer trusts the configured local workspace for that context. The graph is transferred on each preparation, with a 128 MiB response limit. A rejected stale signature allows up to two fresh preparations. A lost response can mean the edit committed. Check history before resubmitting.
 
@@ -62,9 +84,26 @@ The proxy requests a preparation including the binding graph. It runs the langua
 
 To force strict serialized execution for hosts that require FIFO responses, pass `--serialized` (equivalent to `--max-concurrent-reads 1`) or set `KET_PROXY_SERIALIZED=1` in the MCP server environment. See [Authenticated MCP Latency & Concurrency Study](docs/mcp-latency-benchmark.md) for release-mode throughput and tail latency by concurrency level.
 
-## Waiting for behavioral verification
+## Behavioral verification, finality, and unified signed change sets
 
-When [behavioral probes](README.md#project-tests-and-behavioral-probes) are enabled, a successful `ket_land` can return `status: "collapsed"` with `finality.state: "tentative"`. Subscribe to `ket://status` before landing. Read it after the response and again on each update. Look up the returned patch ID in `finality`. A `settled` entry passed verification. An `excised` entry has been removed from the active graph, so refresh the affected nodes before continuing. If a worker cannot run, the record stays tentative and its reason describes the problem.
+When [behavioral probes](README.md#project-tests-and-behavioral-probes) are enabled, `ket_land` runs all required checks and configured behavioral probes in isolation **before** advancing the authoritative Frontier, revalidating both the candidate and actor authority at commit. A successful `ket_land` returns `status: "collapsed"` with `finality.state: "settled"` immediately across standalone, MCP, and daemon/service modes. If any probe fails, times out, is cancelled, or has a missing/untrusted runner, publication is blocked (`ok: false`), the Frontier does not advance, other readers never observe the candidate, and the response reports the exact reason and any parsed counterexample trace (which can be pinned via `ket_pin_counterexample`). Workspaces upgraded from older Ket versions resolve legacy `tentative` records safely on open before permitting new landings; independent asynchronous hosted proposal verification gates continue to report progress on `ket://status` and `proposal.verification` events.
+
+On repositories that have explicitly activated `ket-change-set-v1` via a signed `FormatActivationRecord` (default writes remain gated on `ket-patch-v1:` until all `#387` rollout gates pass), MCP `ket_land`/`ket_edit`/`ket_resolve` and filesystem lens `ket land` share one unified authenticated change-set publication pipeline across standalone foreground and per-user service modes:
+
+- **Single-actor local signing:** `ket agent-proxy` (`AgentSigner` / `ClientChangeSetSigner`) validates `bindingContext` and every member operation locally before signing ONE `ML-DSA-87` `SignedChangeSet` (`signedChangeSet`), keeping private keys strictly in-process and preserving scoped certificates, certificate rotation, ordering barriers, and stale preparation retries.
+- **Preserved granularities:** Atomic MCP `changes` batches remain a single member (`memberCount = 1`), while multi-file filesystem lens landings preserve independent per-module/file member `patchId`s without introducing false causal dependencies between independent siblings.
+- **Publication response & idempotent reconciliation:** Activated change-set landings return `protocolFormat: "ket-change-set-v1"`, `changeSetId`, `memberPatchIds`, `goalId`, `status`, `finality`, and `memberFinality` (matching `@ket/agent`'s typed `agent.check()`, `agent.land()`, and `agent.resolve()` helpers). Lost responses reconcile idempotently via `operationId` / `expectedChangeSetId` without duplicate commits; conflicting `operationId` reuse fails closed.
+- **Private drafts & explicit checkpoints:** Intermediate file saves, `ket_check` / `ket check` dry-runs (no `ket land --dry-run` alias exists), `.ket/recovery/blocked-landings.json`, `.ket/mcp-drafts/`, and encrypted private lenses remain strictly private until explicit publication or authorized declassification. Ket never combines distinct actors or unrelated tasks on a timer.
+
+## Explaining semantic decisions and verbose MCP diagnostics
+
+Operational MCP tools (`ket_check`, `ket_land`, `ket_edit`, `ket_resolve`, `ket_resolve_superposition`, `ket_status`, `ket_explore`, `ket_diff`, `ket_changes`, and `ket_solve`) expose opt-in equivalents of the CLI `-v`, `-vv`, and `--explain` flags across both standalone foreground stdio and per-user service modes:
+
+- `explain: true` (equivalent to CLI `--explain`): attaches an additive `explanation` object (`schemaVersion: 1`) reporting `outcome`, `summary`, capability-filtered `changedNodes` and reverse-dependency `affectedNodes`, `testSelection` provenance paths, `#402` `reuseAndInvalidation` reasons, `conflictScope`, `resourceConstraints`, safe `remediation`, and explicit `uncertainties` (marking unknown/non-deterministic/restricted boundaries rather than inventing causes).
+- `verbose: true` or `verbosity: "verbose"` (equivalent to CLI `-v`/`--verbose`): attaches an additive `diagnostics` object with `level: "verbose"`, `executionMode` (`standalone` or `service_mcp`), phase timings, and cache/evidence counters.
+- `diagnostics: true` or `verbosity: "diagnostic"` (equivalent to CLI `-vv`): elevates `diagnostics.level` to `"diagnostic"` and includes bounded `deep` telemetry (sandbox isolation, per-check evidence decisions, workspace state, phase timings, and strictly caller-scoped service/worker/verification-job diagnostics when connected to the per-user service).
+
+When omitted (the default), Ket skips provenance path reconstruction and scoped service diagnostic queries entirely, returning the exact concise payload with unchanged decisions. All `explanation` and `diagnostics` fields enforce live actor permissions and redact secrets, host paths, restricted dependencies (`<REDACTED:restricted_dependency>`), and restricted identities.
 
 ## Resources and subscriptions
 
@@ -78,14 +117,20 @@ Direct clients can run `ket serve . --profile agent` over newline-delimited stdi
 | URI | Contents |
 | --- | --- |
 | `ket://frontier` | Frontier ID, tip patch IDs, graph Merkle root, and resumable event cursor (`cursor`, `cursorSeq`, `streamEpoch`) |
-| `ket://status` | Nodes, pending patches, conflicts, test witnesses, patch finality and audit integrity |
-| `ket://superpositions` | Active superpositions and causal conflicts |
+| `ket://status` | Frontier, node/module/asset counts, bounded recent-10 history slices (pending/quarantined patches, conflicts, patch finality, counterexamples, registered witnesses, compact secret audit), audit integrity, and (on small workspaces up to 256 nodes) inline nodes & test witnesses |
+| `ket://superpositions` | Bounded recent-10 capability-filtered active superpositions and causal conflicts (supports `limit`, `cursor`, `section`, `includeDetails` via params or URI query) |
 | `ket://node/{id}` | Semantic node and rendered code, without changing tracked reads |
 | `ket://symbol/{symbol}` | Symbol-scoped node view and push notifications only when that symbol changes |
 | `ket://goal/{goalId}` | Goal-scoped status, finality, proposals, and push notifications for that Goal |
 | `ket://track/{track}` | Track-scoped state, proposals, and push notifications for that Track |
-| `ket://releases` | Signed release summaries and withdrawal status. Use `ket_releases` with an optional `label` for inspection. |
-| `ket://tracks` | Tracks, `integrateFrom` graph, active proposals, gate status, and proposal lifecycle events |
+| `ket://goals` | Goals (legacy JSON array up to 10 visible goals; bounded recent-10 paginated envelope above 10 or with `limit`/`cursor`/`status`/`query`/`includeDetails`) |
+| `ket://releases` | Bounded recent-10 signed release summaries and withdrawal status (supports `limit`, `cursor`, `includeDetails`, or `ket_releases` with `label`) |
+| `ket://tracks` | Tracks, `integrateFrom` graph, gates, and bounded recent-10 proposals, `emittedEvents`, and per-track `patchIds` (supports `section`, `limit`, `cursor`, `includeDetails`) |
+| `ket://drafts` | Recoverable session drafts (`prepared`, `in_flight`, `checked`, `failed`, `cancelled`, `interrupted`) with credential redaction, actor/policy scoping, and `operationId` commit reconciliation (`alreadyCommitted`, `committedPatchId`) |
+
+### Session teardown and recoverable drafts
+
+When a foreground stdio session reaches EOF, encounters a broken pipe, or is killed (`SIGKILL`), Ket releases session-local caches and language workers immediately, escalates any unresolved superpositions owned by that session on clean disconnect, and preserves uncommitted or failed edit/check drafts under private `.ket/mcp-drafts/` files (`0600` on Unix / current-user ACL on Windows, credentials and signatures stripped). On reconnect, read `ket://drafts` to inspect recoverable edit payloads and verify whether an interrupted `operationId` already landed before retrying. Cleanly landed edits retire their drafts automatically.
 
 To resume after missed updates without reloading the repository on every event, subscribe to a scoped URI (`ket://goal/{goalId}`, `ket://track/{track}`, or `ket://symbol/{symbol}`) and call `ket_changes` with your last event `sinceCursor` and semantic `sinceFrontier` / `sinceMerkleRoot`. Event cursors advance on both Frontier changes and non-Frontier verification/Proposal updates (`frontierChanged: false`). On lag, reconnect gaps, cursor expiry, excision, incompatible history, or permission changes, `ket_changes` sets `stale: true` and `resetRequired: true`; reconcile to a fresh authorized snapshot with `includeSnapshot: true`. See [Resumable scoped subscriptions](docs/resumable-subscriptions.md) and the zero-poll headless example in [examples/resumable-scoped-watcher](examples/resumable-scoped-watcher/README.md).
 
@@ -147,14 +192,15 @@ try {
     limit: 16,
   });
   if (!ctx.ok) throw new Error(ctx.reason);
-  const check = await agent.call("ket_check", {
+  const check = await agent.check({
     changes: [
       { symbol: "pricing::price", code: "export function price() { return 42; }" },
       { symbol: "orders::total", edits: [{ old: "price()", new: "price() + 1" }] },
     ],
+    baseFrontier: ctx.frontier,
   });
   if (!check.ok) throw new Error(String(check.summary ?? check.reason));
-  const result = await agent.call("ket_land", {
+  const result = await agent.land({
     changes: [
       { symbol: "pricing::price", code: "export function price() { return 42; }" },
       { symbol: "orders::total", edits: [{ old: "price()", new: "price() + 1" }] },
@@ -163,6 +209,7 @@ try {
     intent: "Update price and caller atomically",
   });
   if (!result.ok) console.error(result);
+  // On ket-change-set-v1 activated repos, result includes changeSetId, memberPatchIds, goalId, status, finality, and memberFinality.
 } finally {
   agent.close();
 }

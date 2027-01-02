@@ -276,6 +276,36 @@ private def handleBatchLine (line : String) : String :=
     let next := exciseActorFromFinality st badActor
     let joinIds (ps : List SignedPatch) := String.intercalate "," (ps.map (·.id))
     s!"{joinIds next.settled}|{joinIds next.tentative}"
+  | ["finality-local-land", settledCsv, tentativeCsv, newPatchId, outcomeTag, candidateMatch, authValid] =>
+    let mkSimple (pid actor : String) : SignedPatch := {
+      id := pid,
+      principal := { actorId := actor, actorType := .agent, delegatedBy := "op" },
+      parents := [],
+      supersedes := [],
+      readDeps := [],
+      mutates := [],
+      removedWitnesses := [],
+      coSigned := false
+    }
+    let st : FinalityState := {
+      settled := (splitCsv settledCsv).map (fun pid => mkSimple pid "op"),
+      tentative := (splitCsv tentativeCsv).map (fun pid => mkSimple pid "legacy"),
+      crystallizedWitnesses := []
+    }
+    let outcome : LocalVerificationOutcome :=
+      match outcomeTag with
+      | "passed" => .passed
+      | "timed_out" => .timedOut
+      | "cancelled" => .cancelled
+      | "missing_runner" => .missingRunner
+      | other => .failed other
+    let reval : CommitRevalidation := {
+      candidateMatches := candidateMatch == "true",
+      authorityValid := authValid == "true"
+    }
+    let next := publishVerifiedLocalLanding st (mkSimple newPatchId "alice") outcome reval
+    let joinIds (ps : List SignedPatch) := String.intercalate "," (ps.map (·.id))
+    s!"{joinIds next.settled}|{joinIds next.tentative}"
   | ["migration", eventKind, statusTag, srcHash, tgtHash, srcCHash, tgtCHash, liveSrcExists, liveTgtExists, liveSrcHash, liveTgtHash, liveSrcCHash, liveTgtCHash, reqWitsCsv, execWitsCsv, arg1] =>
     let reqWits : List DataWitness := (splitCsv reqWitsCsv).map (fun wid => {
       id := wid,

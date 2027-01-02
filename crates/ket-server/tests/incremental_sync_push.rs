@@ -8,8 +8,8 @@ use ket_crypto::{
     sign_patch, ActorKeyPair, CapabilityPolicy, LogEntry, OrgCapabilityPolicy, PatchLogStore,
     RepoCapabilityOverride,
 };
-use ket_daemon::object_store::{FrontierCheckpoint, NodeHeader};
-use ket_daemon::remote::{SyncHead, SyncInventory, SyncPushRequest};
+use ket_workspace::object_store::{FrontierCheckpoint, NodeHeader};
+use ket_workspace::remote::{SyncHead, SyncInventory, SyncPushRequest};
 use ket_lang::create_default_language_registry;
 use ket_server::{
     CaService, InMemoryObjectStore, InMemorySqlBackend, MetadataStore, ObjectStore,
@@ -148,6 +148,7 @@ fn build_push_request(
         track_heads: BTreeMap::new(),
         required_plugins: BTreeMap::new(),
         opaque_path_hashes: std::collections::BTreeSet::new(),
+        format_activation: None,
     };
     let inv_bytes = serde_json::to_vec(&inventory).unwrap();
     let manifest = sha384_hex(&inv_bytes);

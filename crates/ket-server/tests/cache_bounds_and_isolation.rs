@@ -9,8 +9,8 @@ use ket_crypto::{
     sign_patch, ActorKeyPair, CapabilityPolicy, LogEntry, OrgCapabilityPolicy, PatchLogStore,
     RepoCapabilityOverride,
 };
-use ket_daemon::object_store::{FrontierCheckpoint, NodeHeader};
-use ket_daemon::remote::{SyncHead, SyncInventory, SyncPushRequest};
+use ket_workspace::object_store::{FrontierCheckpoint, NodeHeader};
+use ket_workspace::remote::{SyncHead, SyncInventory, SyncPushRequest};
 use ket_server::{
     CaService, InMemoryObjectStore, InMemorySqlBackend, KetServerConfig, KetServerHandle,
     MetadataStore, ObjectStore, StructuredSqlMetadataStore, TenantCaller, TenantManager,
@@ -240,6 +240,7 @@ impl TenantPushState {
             track_heads: BTreeMap::new(),
             required_plugins: BTreeMap::new(),
             opaque_path_hashes: BTreeSet::new(),
+            format_activation: None,
         };
         let manifest = sha384_hex(&serde_json::to_vec(&inventory).unwrap());
         let signature = self

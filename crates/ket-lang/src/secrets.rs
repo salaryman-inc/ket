@@ -597,93 +597,110 @@ fn collect_declared_env_contracts(
     (declared, synthesized_env_nodes)
 }
 
-/// Cross-language `.env` and `NodeKind::Secret` contract linker.
-///
-/// Links `process.env.X`, `import.meta.env.X`, `std::env::var("X")`, `os.environ["X"]`,
-/// and `os.getenv("X")` in TS/Svelte, Rust, and Python nodes to declared `NodeKind::Secret`
-/// or `.env`-derived `NodeKind::EnvVar` nodes via `EdgeKind::UsesResource` + `Assumption::Contract`.
-pub fn link_env_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
-    let (declared, synthesized) = collect_declared_env_contracts(graph);
-    let mut added_nodes = Vec::new();
-    let mut added_edges = Vec::new();
-    let mut added_assumptions = Vec::new();
+/// Precompiled `.env` / `Secret` contract table for single-pass streaming consumer linking.
+pub(crate) struct EnvContractIndex {
+    declared: BTreeMap<String, (NodeId, String, String)>,
+}
 
-    for (env_node, source_asset_id) in synthesized {
-        let env_id = env_node.id.clone();
-        added_nodes.push(env_node);
-        added_edges.push((
-            source_asset_id,
-            Edge {
-                to: env_id.into(),
-                kind: EdgeKind::Implements,
+impl EnvContractIndex {
+    pub(crate) fn build(graph: &SemanticGraph) -> (Self, PolyglotResourceLinkResult) {
+        let (declared_map, synthesized) = collect_declared_env_contracts(graph);
+        let mut added_nodes = Vec::new();
+        let mut added_edges = Vec::new();
+
+        for (env_node, source_asset_id) in synthesized {
+            let env_id = env_node.id.clone();
+            added_nodes.push(env_node);
+            added_edges.push((
+                source_asset_id,
+                Edge {
+                    to: env_id.into(),
+                    kind: EdgeKind::Implements,
+                },
+            ));
+        }
+
+        let declared = declared_map
+            .into_iter()
+            .map(|(k, decl)| {
+                let hash = hash_contract(&decl.contract);
+                let summary = format_contract_summary(&decl.contract);
+                (k, (decl.node_id, hash, summary))
+            })
+            .collect();
+
+        (
+            Self { declared },
+            PolyglotResourceLinkResult {
+                added_nodes,
+                added_edges,
+                added_assumptions: Vec::new(),
             },
-        ));
+        )
     }
 
-    if declared.is_empty() {
-        return PolyglotResourceLinkResult {
-            added_nodes,
-            added_edges,
-            added_assumptions,
-        };
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.declared.is_empty()
     }
 
-    let contract_meta: BTreeMap<&str, (String, String)> = declared
-        .iter()
-        .map(|(k, decl)| {
-            (
-                k.as_str(),
-                (
-                    hash_contract(&decl.contract),
-                    format_contract_summary(&decl.contract),
-                ),
-            )
-        })
-        .collect();
-
-    for node in graph.nodes.values() {
+    pub(crate) fn link_consumer_node(
+        &self,
+        node: &SemanticNode,
+        added_edges: &mut Vec<(NodeId, Edge)>,
+        added_assumptions: &mut Vec<(NodeId, Assumption)>,
+    ) {
         if node.kind == NodeKind::Asset
             || node.kind.is_polyglot_resource()
             || node.kind.is_secret()
             || node.kind.is_resource_semantic()
         {
-            continue;
+            return;
         }
         let refs = extract_env_var_refs(node);
         if refs.is_empty() {
-            continue;
+            return;
         }
         let mut linked = BTreeSet::new();
         for env_ref in refs {
-            if let Some(decl) = declared.get(&env_ref.key) {
-                if linked.insert(decl.node_id.clone()) {
-                    let (expected_contract_hash, expected_summary) =
-                        contract_meta[env_ref.key.as_str()].clone();
+            if let Some((target_id, expected_contract_hash, expected_summary)) =
+                self.declared.get(&env_ref.key)
+            {
+                if linked.insert(target_id.as_str()) {
                     added_edges.push((
                         node.id.clone(),
                         Edge {
-                            to: decl.node_id.as_str().into(),
+                            to: target_id.as_str().into(),
                             kind: EdgeKind::UsesResource,
                         },
                     ));
                     added_assumptions.push((
                         node.id.clone(),
                         Assumption::Contract {
-                            node_id: decl.node_id.clone(),
-                            expected_contract_hash,
-                            expected_summary,
+                            node_id: target_id.clone(),
+                            expected_contract_hash: expected_contract_hash.clone(),
+                            expected_summary: expected_summary.clone(),
                         },
                     ));
                 }
             }
         }
     }
+}
 
-    PolyglotResourceLinkResult {
-        added_nodes,
-        added_edges,
-        added_assumptions,
+/// Cross-language `.env` and `NodeKind::Secret` contract linker.
+///
+/// Links `process.env.X`, `import.meta.env.X`, `std::env::var("X")`, `os.environ["X"]`,
+/// and `os.getenv("X")` in TS/Svelte, Rust, and Python nodes to declared `NodeKind::Secret`
+/// or `.env`-derived `NodeKind::EnvVar` nodes via `EdgeKind::UsesResource` + `Assumption::Contract`.
+pub fn link_env_contracts(graph: &SemanticGraph) -> PolyglotResourceLinkResult {
+    let (index, mut res) = EnvContractIndex::build(graph);
+    if index.is_empty() {
+        return res;
     }
+    for node in graph.nodes.values() {
+        index.link_consumer_node(node, &mut res.added_edges, &mut res.added_assumptions);
+    }
+    res
 }
 
 /// Validate live code <-> `.env` contracts across `graph`.
