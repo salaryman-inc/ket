@@ -13,6 +13,7 @@ use super::mcp::{
 use super::resources::{self, Subscriptions, UpdateMeta};
 use super::state::{Dispatcher, EventRecord};
 use crate::workspace::KetWorkspaceServer;
+use crate::HostedWorkspaceEngine;
 use ket_core::PhaseTimings;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -148,8 +149,13 @@ impl Drop for ForegroundMcpSession {
 }
 
 impl ForegroundMcpSession {
-    /// Open an in-process foreground MCP session without binding any HTTP or TCP listener.
-    pub fn new(workspace: KetWorkspaceServer) -> Result<Self, String> {
+    /// Open an in-process foreground MCP session in hosted mode without binding any HTTP or TCP
+    /// listener.
+    pub fn new(mut workspace: KetWorkspaceServer) -> Result<Self, String> {
+        workspace.enter_hosted_mode();
+        if workspace.has_caller_signing_keys() {
+            return Err("Hosted foreground MCP session must not hold caller signing keys".into());
+        }
         let store_root = workspace.store_root.clone();
         let initial_watermark = SessionWatermark::from_workspace(&workspace);
         let session_id = random_token().map_or_else(
@@ -202,6 +208,11 @@ impl ForegroundMcpSession {
             watcher_state,
             watcher_thread: Mutex::new(Some(watcher_thread)),
         })
+    }
+
+    /// Open an in-process foreground MCP session from a [`HostedWorkspaceEngine`].
+    pub fn new_hosted(engine: HostedWorkspaceEngine) -> Result<Self, String> {
+        Self::new(engine.into_workspace())
     }
 
     /// Install a callback receiving server-initiated JSON-RPC notifications
@@ -995,5 +1006,92 @@ mod tests {
         assert!(session.is_closed());
         assert!(!tmp.path().join(".ket/daemon.json").exists());
         assert!(!tmp.path().join(".ket/daemon.lock").exists());
+    }
+
+    #[test]
+    fn foreground_session_enforces_hosted_mode_and_isolates_signing_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key_home = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("m.py"), "def price():\n    return 1\n").unwrap();
+        let (_, _, owner_key) =
+            crate::init_ket_workspace_in(tmp.path(), "owner", Some(key_home.path())).unwrap();
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            tmp.path(),
+            None,
+            McpProfile::Agent,
+            Some(key_home.path().to_path_buf()),
+        )
+        .unwrap();
+        ws.keys.keys.insert("owner".into(), owner_key.clone());
+        assert!(!ws.is_hosted_mode());
+        assert!(ws.has_caller_signing_keys());
+
+        let session = ForegroundMcpSession::new(ws).unwrap();
+        let (is_hosted, has_keys, signer_blocked, enc_blocked) = session
+            .runtime
+            .block_on(session.dispatcher.query(|ws| {
+                Ok((
+                    ws.is_hosted_mode(),
+                    ws.has_caller_signing_keys(),
+                    ws.local_signer().is_err(),
+                    ws.local_encryption_key().is_err(),
+                ))
+            }))
+            .unwrap();
+        assert!(is_hosted);
+        assert!(!has_keys);
+        assert!(signer_blocked);
+        assert!(enc_blocked);
+
+        let (prep_resp, _) = session
+            .request_with_control(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ket_land",
+                        "arguments": {
+                            "actorId": "owner",
+                            "symbol": "price",
+                            "code": "def price():\n    return 7\n",
+                            "prepareOnly": true
+                        }
+                    }
+                }),
+                Some(Duration::from_secs(10)),
+                None,
+            )
+            .unwrap();
+        let prep = parse_tool_payload(&prep_resp).unwrap();
+        assert_eq!(prep["ok"], true, "{prep}");
+        let mut patch: ket_core::CausalPatch =
+            serde_json::from_value(prep["unsignedPatch"].clone()).unwrap();
+        let sig = ket_crypto::sign_patch(&mut patch, &owner_key).unwrap();
+
+        let (land_resp, _) = session
+            .request_with_control(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "ket_land",
+                        "arguments": {
+                            "actorId": "owner",
+                            "symbol": "price",
+                            "code": "def price():\n    return 7\n",
+                            "prepareOnly": false,
+                            "clientSignature": sig
+                        }
+                    }
+                }),
+                Some(Duration::from_secs(10)),
+                None,
+            )
+            .unwrap();
+        let landed = parse_tool_payload(&land_resp).unwrap();
+        assert_eq!(landed["ok"], true, "{landed}");
+        session.close();
     }
 }

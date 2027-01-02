@@ -23,12 +23,21 @@ use ket_daemon::user_service::{
     LandChangeSetSubmitRequest, UserServiceClient, UserServiceConfig, UserServiceServer,
     OP_LENS_LAND_SUBMIT_CHANGE_SET,
 };
-use ket_daemon::workspace::maintenance::fsck;
-use ket_daemon::workspace::private_lens::PrivateDraft;
-use ket_daemon::{
-    dry_check_human_lens_with_options, land_human_lens_with_transport, open_human_lens,
-    sync_human_lens, CandidateScopeMode, DaemonLandPrepareRequest, DaemonLandReconcileRequest,
-    KetWorkspaceServer, LensCheckOptions, LensLandOptions, LensLandStatus, ManualClock,
+use ket_workspace::workspace::maintenance::fsck;
+use ket_workspace::workspace::private_lens::PrivateDraft;
+use ket_daemon::ManualClock;
+use ket_workspace::{
+    dry_check_human_lens_with_options,
+    land_human_lens_with_transport,
+    open_human_lens,
+    sync_human_lens,
+    CandidateScopeMode,
+    DaemonLandPrepareRequest,
+    DaemonLandReconcileRequest,
+    KetWorkspaceServer,
+    LensCheckOptions,
+    LensLandOptions,
+    LensLandStatus,
     McpProfile,
 };
 use serde_json::{json, Value};
@@ -235,7 +244,7 @@ fn forward_to_service(
                 .map(str::to_owned);
             let out = client
                 .call_tool(store, caller, op_id, name, args, clock)
-                .map_err(ket_daemon::WorkspaceError::into_message)?;
+                .map_err(ket_workspace::WorkspaceError::into_message)?;
             Ok(json!({
                 "jsonrpc": "2.0",
                 "id": msg["id"],
@@ -1472,7 +1481,7 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         ApplicationConstraints, RepositoryBinding,
     };
     use ket_daemon::server::DaemonWorkspaceContext;
-    use ket_daemon::{
+    use ket_workspace::{
         prepare_lens_land, verify_and_sign_prepared_lens_change_set,
         verify_pre_reconciled_lens_change_set, LocalLensLandTrust,
     };
@@ -1484,7 +1493,7 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
     let (fixture, mut ws) = TestFixture::new(true);
     let lens_dir = fixture.dir.path().join("tamper-lens");
     open_human_lens(&ws.registry, &ws.repo.graph, &lens_dir, &ws.repo.frontier_id()).unwrap();
-    let mut manifest = ket_daemon::LocalLensManifest::load(&lens_dir).unwrap();
+    let mut manifest = ket_workspace::LocalLensManifest::load(&lens_dir).unwrap();
     manifest.store_root = Some(fixture.store.clone());
     manifest.source_dir = Some(fixture.store.clone());
     manifest.save(&lens_dir).unwrap();
@@ -1727,7 +1736,7 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
     }
 
     {
-        let fake_pre = ket_daemon::workspace::PublishedChangeSetReport {
+        let fake_pre = ket_workspace::workspace::PublishedChangeSetReport {
             change_set_id: format!("cs1_{}", "b".repeat(128)),
             log_index: 0,
             entry_hash: "c".repeat(128),
@@ -1826,7 +1835,7 @@ fn tampered_service_and_daemon_lens_candidates_fail_closed_without_signing_or_su
         if scenario == "spoofed_pre_reconciled" {
             prepare_payload.unsigned_change_set = None;
             prepare_payload.pre_reconciled_change_set =
-                Some(ket_daemon::workspace::PublishedChangeSetReport {
+                Some(ket_workspace::workspace::PublishedChangeSetReport {
                     change_set_id: format!("cs1_{}", "e".repeat(128)),
                     log_index: 0,
                     entry_hash: "f".repeat(128),
@@ -2141,7 +2150,7 @@ fn agent_signer_rejects_tampered_change_set_candidate_headers_without_signing_or
 #[allow(clippy::redundant_clone)]
 fn same_file_multi_declaration_exact_per_node_verification_and_normal_landings() {
     use ket_core::{Contract, GraphOp, NodeKind, NodeProjection, SemanticNode};
-    use ket_daemon::{
+    use ket_workspace::{
         prepare_lens_land, verify_and_sign_prepared_lens_change_set, LocalLensLandTrust,
         LocalLensManifest,
     };
@@ -2479,16 +2488,16 @@ fn same_file_multi_declaration_exact_per_node_verification_and_normal_landings()
     )
     .expect("honest multi-declaration + asset edit must verify and sign");
     let empty_cosigners = BTreeMap::new();
-    let mut pub_opts1 = ket_daemon::workspace::ChangeSetPublicationOptions::new(&empty_cosigners);
+    let mut pub_opts1 = ket_workspace::workspace::ChangeSetPublicationOptions::new(&empty_cosigners);
     pub_opts1.verify.expected_candidate_binding = Some(&binding1);
     let outcome1 = ws
         .land_signed_change_set_for_publication(&signed1, &pub_opts1)
         .unwrap();
     assert!(matches!(
         outcome1,
-        ket_daemon::workspace::ChangeSetPublicationOutcome::Landed { .. }
+        ket_workspace::workspace::ChangeSetPublicationOutcome::Landed { .. }
     ));
-    let _ = ket_daemon::reconcile_lens_land(
+    let _ = ket_workspace::reconcile_lens_land(
         &ws,
         &DaemonLandReconcileRequest {
             work_dir: lens_dir.clone(),
@@ -2549,14 +2558,14 @@ fn same_file_multi_declaration_exact_per_node_verification_and_normal_landings()
         &operator,
     )
     .expect("legitimate delete + add + contract change + file delete must verify and sign");
-    let mut pub_opts2 = ket_daemon::workspace::ChangeSetPublicationOptions::new(&empty_cosigners);
+    let mut pub_opts2 = ket_workspace::workspace::ChangeSetPublicationOptions::new(&empty_cosigners);
     pub_opts2.verify.expected_candidate_binding = Some(&binding2);
     let outcome2 = ws
         .land_signed_change_set_for_publication(&signed2, &pub_opts2)
         .unwrap();
     assert!(matches!(
         outcome2,
-        ket_daemon::workspace::ChangeSetPublicationOutcome::Landed { .. }
+        ket_workspace::workspace::ChangeSetPublicationOutcome::Landed { .. }
     ));
     assert_eq!(ws.repo.frontier_id(), "F2");
     assert_eq!(ws.audit_entry_count(), 2);

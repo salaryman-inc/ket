@@ -9,7 +9,7 @@
 //! portable `examples/ci-standalone/check_and_land.py` automation script.
 
 use ket_crypto::{sign_cert, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File};

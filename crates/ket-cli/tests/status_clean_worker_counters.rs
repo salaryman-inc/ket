@@ -4,7 +4,7 @@
 //! legacy manifests, and 400-file repos) while preserving detection of real edits
 //! including same-size edits and restored-mtime edits.
 
-use ket_daemon::LocalLensManifest;
+use ket_workspace::LocalLensManifest;
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};

@@ -5,7 +5,7 @@ use ket_core::{
     GraphOp, NodeKind, SuperpositionNode, SuperpositionVariant,
 };
 use ket_crypto::sign_patch;
-use ket_daemon::{refresh_lens_after_resolve, KetWorkspaceServer, LocalLensManifest};
+use ket_workspace::{refresh_lens_after_resolve, KetWorkspaceServer, LocalLensManifest};
 use ket_lang::LanguageBindRequest;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

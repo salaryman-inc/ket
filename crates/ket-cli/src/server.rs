@@ -6,7 +6,7 @@ use clap::{Args, Subcommand};
 use ket_crypto::{
     ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, ReleaseTrustRoot, RepoCapabilityOverride,
 };
-use ket_daemon::remote::{
+use ket_workspace::remote::{
     allow_insecure_http_from_env, build_remote_http_agent, validate_remote_http_url,
     DEFAULT_REMOTE_CONNECT_TIMEOUT, DEFAULT_REMOTE_REQUEST_TIMEOUT,
 };

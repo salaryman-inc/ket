@@ -13,10 +13,10 @@ use ket_crypto::change_set::{
     ReplayPolicy, SignedChangeSet, MIN_WRITE_PROTOCOL_VERSION_V2, PROTOCOL_VERSION,
 };
 use ket_crypto::{ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, RepoCapabilityOverride};
-use ket_daemon::remote::{self, RemoteAuth};
+use ket_workspace::remote::{self, RemoteAuth};
 use ket_daemon::server::SystemClock;
 use ket_daemon::user_service::{UserServiceConfig, UserServiceServer};
-use ket_daemon::{
+use ket_workspace::{
     init_ket_workspace_in, KetWorkspaceServer, McpProfile, WorkspaceChangeSetPublishOptions,
 };
 use ket_server::{KetServerConfig, KetServerHandle};

@@ -3,7 +3,7 @@ use ket_crypto::{
     patch_digest_sha512, sign_cert, ActorKeyPair, CapabilityPolicy, CertScope, OrgCapabilityPolicy,
     RepoCapabilityOverride, ShortLivedCert,
 };
-use ket_daemon::remote::{
+use ket_workspace::remote::{
     inventory_manifest_digest, sync_push_request_digest, ReconciledPatchSignContext,
     RemoteSyncTrustContext, SyncHead, SyncHeadSignContext, SyncInventory, SyncPushRequest,
     SyncRefsResponse, VerifiedRemoteSnapshot,
@@ -12,9 +12,8 @@ use ket_daemon::server::{
     DaemonClient, DaemonRemoteSyncRequest, DaemonSyncWorktreeRequest, RemoteSignRequest,
     RemoteSignResponse,
 };
-use ket_daemon::{
-    DaemonLandPrepareRequest, KetHttpDaemon, KetWorkspaceServer, LocalLensManifest, McpProfile,
-};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{DaemonLandPrepareRequest, KetWorkspaceServer, LocalLensManifest, McpProfile};
 use ket_server::{
     Ed25519OidcSigner, KetServerConfig, KetServerHandle, OidcIssueRequest, OidcIssueResponse,
     OidcProviderConfig, OidcProviderKind, StaticJwksProvider,

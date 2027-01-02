@@ -4,7 +4,8 @@
 
 use ket_agent::{AgentClient, AgentSigner};
 use ket_crypto::{sign_cert, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert};
-use ket_daemon::{KetHttpDaemon, KetWorkspaceServer, McpProfile};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::fs;
 use std::sync::{Arc, Mutex};

@@ -3,7 +3,7 @@
 //! plan-bound authorization digests for destructive operations.
 
 use ket_core::RedactionRegistry;
-use ket_daemon::{
+use ket_workspace::{
     classify_legacy_message, WorkspaceError, WorkspaceErrorCategory, WorkspaceErrorCode,
 };
 use serde::Serialize;

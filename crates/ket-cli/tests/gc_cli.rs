@@ -4,7 +4,7 @@ use ket_crypto::{
     ActorEncryptionKeyPair, ActorKeyPair, CapabilityPolicy, KeyRegistry, KeyringManifest,
     OrgCapabilityPolicy, RepoCapabilityOverride,
 };
-use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
+use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 use ket_lang::sha512_hex;
 use ket_server::{KetServerConfig, KetServerHandle};
 use serde_json::Value;

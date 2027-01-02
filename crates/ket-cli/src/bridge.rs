@@ -1,6 +1,6 @@
 use clap::{Args, Subcommand};
 use ket_crypto::{ActorKeyPair, ShortLivedCert};
-use ket_daemon::{git, remote, KetWorkspaceServer, McpProfile};
+use ket_workspace::{git, remote, KetWorkspaceServer, McpProfile};
 use std::fs;
 use std::path::PathBuf;
 
@@ -246,7 +246,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             if let Some(ref raw) = oversized_blob_mode {
                 policy.blob_policy.oversized_mode = ket_core::OversizedBlobMode::parse_mode(raw)?;
             }
-            let options = ket_daemon::GitExportOptions::from_policy(policy);
+            let options = ket_workspace::GitExportOptions::from_policy(policy);
             let sha = git::sync_with_options(&mut ws, &git_dir, &remote, &branch, &options)?;
             println!("Synced {} at {sha}", ws.repo.frontier_id());
         }

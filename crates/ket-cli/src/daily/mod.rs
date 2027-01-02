@@ -11,9 +11,13 @@ use base64::Engine;
 use clap::Subcommand;
 use ket_core::CausalPatch;
 use ket_crypto::{sign_patch, ActorKeyPair, ShortLivedCert};
-use ket_daemon::{
-    resolve_local_signer, validate_external_key_path, DaemonWorkspaceContext, KetWorkspaceServer,
-    LocalLensManifest, McpProfile,
+use ket_daemon::DaemonWorkspaceContext;
+use ket_workspace::{
+    resolve_local_signer,
+    validate_external_key_path,
+    KetWorkspaceServer,
+    LocalLensManifest,
+    McpProfile,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -127,13 +131,13 @@ pub(crate) struct RevertArgs {
 
 pub(crate) fn parse_revert_selection(
     args: &RevertArgs,
-) -> Result<ket_daemon::RevertSelection, String> {
+) -> Result<ket_workspace::RevertSelection, String> {
     if let Some(ref cs) = args.change_set {
         let trimmed = cs.trim();
         if trimmed.is_empty() {
             return Err("--change-set must not be empty".into());
         }
-        return Ok(ket_daemon::RevertSelection::ChangeSet {
+        return Ok(ket_workspace::RevertSelection::ChangeSet {
             change_set_id: trimmed.to_owned(),
         });
     }
@@ -141,7 +145,7 @@ pub(crate) fn parse_revert_selection(
         return Err("Provide at least one patch ID or --change-set <changeSetId>".into());
     }
     if args.targets.len() == 1 && args.targets[0].trim().starts_with("cs1_") {
-        return Ok(ket_daemon::RevertSelection::ChangeSet {
+        return Ok(ket_workspace::RevertSelection::ChangeSet {
             change_set_id: args.targets[0].trim().to_owned(),
         });
     }
@@ -151,7 +155,7 @@ pub(crate) fn parse_revert_selection(
                 .into(),
         );
     }
-    Ok(ket_daemon::RevertSelection::Patches {
+    Ok(ket_workspace::RevertSelection::Patches {
         patch_ids: args.targets.iter().map(|t| t.trim().to_owned()).collect(),
     })
 }
@@ -766,7 +770,7 @@ pub(super) fn run(command: Command) -> Result<(), String> {
             cursor,
             limit,
         } => {
-            let page = ws.dependency_inventory(&ket_daemon::range::inventory::Query {
+            let page = ws.dependency_inventory(&ket_workspace::range::inventory::Query {
                 at,
                 from,
                 base_pin,

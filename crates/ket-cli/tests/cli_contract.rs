@@ -5,7 +5,8 @@
 //! existing client compatibility.
 
 use ket_crypto::{ActorKeyPair, CapabilityPolicy, LogEntry, PatchLogStore};
-use ket_daemon::{KetHttpDaemon, KetWorkspaceServer, McpProfile};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write as _;

@@ -14,8 +14,8 @@ use crate::workspace::{
     LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome,
 };
 use crate::{
-    KetWorkspaceServer, WorkspaceError, IPC_ERROR_CATEGORY_HEADER, IPC_ERROR_CODE_HEADER,
-    IPC_ERROR_PAYLOAD_HEADER,
+    HostedWorkspaceEngine, KetWorkspaceServer, WorkspaceError, IPC_ERROR_CATEGORY_HEADER,
+    IPC_ERROR_CODE_HEADER, IPC_ERROR_PAYLOAD_HEADER,
 };
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
@@ -389,9 +389,26 @@ async fn sync(State(state): State<Shared>) -> Response {
 
 async fn range_diff(
     State(state): State<Shared>,
+    uri: Uri,
+    headers: HeaderMap,
     Query(query): Query<ket_core::diff::DiffQuery>,
 ) -> Response {
-    match state.query(move |ws| ws.range_diff(&query)).await {
+    let view = match state.ensure_snapshot().await {
+        Ok(view) => view,
+        Err(err) => {
+            let typed = WorkspaceError::service_unavailable(err);
+            return ipc_json_error_response(StatusCode::SERVICE_UNAVAILABLE, &typed, false);
+        }
+    };
+    let policy = match super::ui::resolve_ui_read_policy(&view, &uri, &headers) {
+        Ok(Some(policy)) => policy,
+        Ok(None) => ket_crypto::CapabilityPolicy::default(),
+        Err(resp) => return *resp,
+    };
+    match state
+        .query(move |ws| ws.range_diff_for_policy(&query, &policy))
+        .await
+    {
         Ok(diff) => Json(diff).into_response(),
         Err(err) => {
             let typed = WorkspaceError::from_legacy_message(err);
@@ -649,8 +666,15 @@ impl std::fmt::Debug for KetHttpDaemon {
 }
 
 impl KetHttpDaemon {
+    /// Start the loopback HTTP daemon in hosted mode, stripping any caller signing keys
+    /// from `workspace` and disabling local signer access.
     pub fn start(workspace: Arc<Mutex<KetWorkspaceServer>>, port: u16) -> Result<Self, String> {
         Self::start_with_auth(workspace, port, None)
+    }
+
+    /// Start the loopback HTTP daemon from an already-isolated [`HostedWorkspaceEngine`].
+    pub fn start_hosted(engine: HostedWorkspaceEngine, port: u16) -> Result<Self, String> {
+        Self::start(Arc::new(Mutex::new(engine.into_workspace())), port)
     }
 
     pub fn start_with_auth(
@@ -723,16 +747,19 @@ impl KetHttpDaemon {
         let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
         let host = local_addr.to_string();
         let addr = format!("http://{host}");
-        let root = workspace
-            .lock()
-            .unwrap_or_else(|poisoned| {
+        let root = {
+            let mut ws = workspace.lock().unwrap_or_else(|poisoned| {
                 let guard = poisoned.into_inner();
                 guard.invalidate_disk_revision();
                 workspace.clear_poison();
                 guard
-            })
-            .store_root
-            .clone();
+            });
+            ws.enter_hosted_mode();
+            if ws.has_caller_signing_keys() {
+                return Err("Hosted HTTP daemon must not hold caller signing keys".into());
+            }
+            ws.store_root.clone()
+        };
         let activity = Arc::new(Mutex::new(Activity::new(clock.now_monotonic())));
         let sessions = Arc::new(Sessions::new(Arc::clone(&clock)));
         let state = Arc::new(Dispatcher::new_with_lifecycle(

@@ -15,15 +15,14 @@ use ket_crypto::{
     canonical_cert_pop_payload, patch_digest_sha512, sign_patch, ActorKeyPair, LogEntry,
     PatchLogStore, ShortLivedCert,
 };
-use ket_daemon::remote::{
+use ket_workspace::remote::{
     audit_entry_digest, inventory_manifest_digest, log_entry_digest, sync_push_request_digest,
     verify_format_activation_ratchet, ExcisionSyncRecord, ReconciledPatchSignContext,
     RemoteSyncTrustContext, SyncHead, SyncHeadSignContext, SyncInventory, SyncPushRequest,
     VerifiedRemoteSnapshot,
 };
-use ket_daemon::{
-    generate_action_nonce, DaemonSignerCallback, RemoteSignRequest, RemoteSignResponse,
-};
+use ket_daemon::{DaemonSignerCallback, RemoteSignRequest, RemoteSignResponse};
+use ket_workspace::generate_action_nonce;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -118,7 +117,7 @@ impl RemoteSyncCallbackServer {
         let addr = listener
             .local_addr()
             .map_err(|e| format!("Read loopback remote signer address: {e}"))?;
-        let expected_remote_path_prefix = if ket_daemon::remote::is_http_remote(remote_target) {
+        let expected_remote_path_prefix = if ket_workspace::remote::is_http_remote(remote_target) {
             Some(remote_base_path_prefix(remote_target)?)
         } else {
             None
@@ -561,8 +560,8 @@ fn validate_frontier_tips_structure(
 
 fn validate_merged_goals(
     inventory: &SyncInventory,
-    local_goals: &ket_daemon::workspace::GoalRegistry,
-    remote_goals: &ket_daemon::workspace::GoalRegistry,
+    local_goals: &ket_workspace::workspace::GoalRegistry,
+    remote_goals: &ket_workspace::workspace::GoalRegistry,
 ) -> Result<(), String> {
     for (id, g) in local_goals {
         if inventory.goals.get(id).is_none_or(|n| !n.succeeds(g)) {
@@ -1028,7 +1027,7 @@ fn verify_reconciled_push_inventory(
 
     validate_merged_goals(inventory, &policy.trust.local_goals, &prev.inventory.goals)?;
     let expected_releases =
-        ket_daemon::releases::merge(&policy.trust.local_releases, &prev.inventory.releases)?;
+        ket_workspace::releases::merge(&policy.trust.local_releases, &prev.inventory.releases)?;
     if inventory.releases != expected_releases {
         return Err("SyncHead releases do not match deterministic local/remote merge".into());
     }
@@ -1322,7 +1321,7 @@ fn verify_reconciled_mixed_push_inventory(
 
     validate_merged_goals(inventory, &policy.trust.local_goals, &prev.inventory.goals)?;
     let expected_releases =
-        ket_daemon::releases::merge(&policy.trust.local_releases, &prev.inventory.releases)?;
+        ket_workspace::releases::merge(&policy.trust.local_releases, &prev.inventory.releases)?;
     if inventory.releases != expected_releases {
         return Err("SyncHead releases do not match deterministic local/remote merge".into());
     }
@@ -1458,7 +1457,7 @@ fn sign_sync_head_request(
                 ));
             }
         }
-        ket_daemon::releases::ensure_extension(&prev.inventory.releases, &inventory.releases)?;
+        ket_workspace::releases::ensure_extension(&prev.inventory.releases, &inventory.releases)?;
     } else if let Some(anchor) = policy.trust.remote_sync_anchor(&policy.remote_target) {
         if !anchor.audit.is_empty() || anchor.excision_epoch > 0 {
             return Err(
@@ -1620,7 +1619,7 @@ fn sign_sync_head_request(
         }
         validate_merged_goals(inventory, &policy.trust.local_goals, &prev.inventory.goals)?;
         let expected_releases =
-            ket_daemon::releases::merge(&policy.trust.local_releases, &prev.inventory.releases)?;
+            ket_workspace::releases::merge(&policy.trust.local_releases, &prev.inventory.releases)?;
         if inventory.releases != expected_releases {
             return Err(
                 "SyncHead fast-forward push releases do not match deterministic merge".into(),
@@ -1640,7 +1639,7 @@ fn sign_sync_head_request(
         );
     }
 
-    let payload = ket_daemon::remote::sync_head_signing_payload(inventory.version, &ctx.manifest)?;
+    let payload = ket_workspace::remote::sync_head_signing_payload(inventory.version, &ctx.manifest)?;
     let sig = policy.key.sign_bytes(&payload)?;
     let actor_certs = ctx.inventory.certs.clone();
     let approved_push = SyncPushRequest {
@@ -1682,8 +1681,8 @@ mod tests {
     use super::*;
     use ket_core::{ActorType, GraphOp, LandingAuthorization, Principal, TracksConfig};
     use ket_crypto::{issue_signed_cert, CertScope};
-    use ket_daemon::remote::checkpoint_digest;
-    use ket_daemon::FrontierCheckpoint;
+    use ket_workspace::remote::checkpoint_digest;
+    use ket_workspace::FrontierCheckpoint;
     use std::path::PathBuf;
 
     fn test_cert_and_key() -> (ActorKeyPair, ActorKeyPair, ShortLivedCert) {
@@ -2850,7 +2849,7 @@ mod tests {
         let remote_url = "http://127.0.0.1:4180/v1/repos/acme/app";
         fx.trust.remote_sync_anchors.insert(
             format!("http:{remote_url}"),
-            ket_daemon::workspace::RemoteSyncAnchor {
+            ket_workspace::workspace::RemoteSyncAnchor {
                 audit: vec![log_entry_digest(&fx.entry_common).unwrap()],
                 excision_epoch: 0,
                 latest: "1".repeat(96),
@@ -3438,7 +3437,7 @@ mod tests {
                 format_activation: Some(self.activation.clone()),
             };
             let manifest = inventory_manifest_digest(&inventory).unwrap();
-            let payload = ket_daemon::remote::sync_head_signing_payload(2, &manifest).unwrap();
+            let payload = ket_workspace::remote::sync_head_signing_payload(2, &manifest).unwrap();
             let signature = self.base.bob_key.sign_bytes(&payload).unwrap();
             VerifiedRemoteSnapshot {
                 head: SyncHead {
@@ -3487,7 +3486,7 @@ mod tests {
         )
         .unwrap();
         let expected_payload =
-            ket_daemon::remote::sync_head_signing_payload(2, &valid_v2_manifest).unwrap();
+            ket_workspace::remote::sync_head_signing_payload(2, &valid_v2_manifest).unwrap();
         assert!(fx.base.ci_key.verify_bytes(&expected_payload, &ok.signature));
 
         let mut v1_ancestor_public_keys = BTreeMap::new();
@@ -3722,7 +3721,7 @@ mod tests {
             },
         )
         .unwrap();
-        let r1_payload = ket_daemon::remote::sync_head_signing_payload(2, &rec_manifest).unwrap();
+        let r1_payload = ket_workspace::remote::sync_head_signing_payload(2, &rec_manifest).unwrap();
         assert!(fx.base.ci_key.verify_bytes(&r1_payload, &ok_r1.signature));
 
         let entry_remote_2 = make_signed_v2_entry(
@@ -3761,7 +3760,7 @@ mod tests {
         let r2_sig = fx
             .base
             .bob_key
-            .sign_bytes(&ket_daemon::remote::sync_head_signing_payload(2, &r2_manifest).unwrap())
+            .sign_bytes(&ket_workspace::remote::sync_head_signing_payload(2, &r2_manifest).unwrap())
             .unwrap();
         let remote_r2 = VerifiedRemoteSnapshot {
             head: SyncHead {
@@ -3874,7 +3873,7 @@ mod tests {
             },
         )
         .unwrap();
-        let r2_payload = ket_daemon::remote::sync_head_signing_payload(2, &rec_r2_manifest).unwrap();
+        let r2_payload = ket_workspace::remote::sync_head_signing_payload(2, &rec_r2_manifest).unwrap();
         assert!(fx.base.ci_key.verify_bytes(&r2_payload, &ok_r2.signature));
 
         let now_mixed = unix_now();

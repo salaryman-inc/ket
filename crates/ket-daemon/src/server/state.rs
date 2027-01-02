@@ -2346,6 +2346,10 @@ impl Dispatcher {
                     guard
                 }
             };
+            ws.enter_hosted_mode();
+            if ws.has_caller_signing_keys() {
+                return Err("Hosted workspace dispatcher must not hold caller signing keys".into());
+            }
             let _lock = ws.lock_current()?;
             ws.security = crate::security::Forwarder(Some(events.clone()));
             let snap = Snapshot::capture(&ws)?;
@@ -2504,7 +2508,7 @@ impl Dispatcher {
         let reopened = tokio::task::spawn_blocking(move || {
             let mut ws = match hook {
                 Some(ref f) => f(&spec.source_dir, &spec.store_root, spec.profile)?,
-                None => KetWorkspaceServer::new_with_key_home(
+                None => KetWorkspaceServer::open_hosted_with_key_home(
                     &spec.source_dir,
                     Some(spec.store_root.clone()),
                     spec.profile,
@@ -2512,6 +2516,10 @@ impl Dispatcher {
                 )?,
             };
             ws.apply_open_spec(&spec);
+            ws.enter_hosted_mode();
+            if ws.has_caller_signing_keys() {
+                return Err("Hosted workspace wake must not hold caller signing keys".into());
+            }
             let _lock = ws.lock_current()?;
             ws.security = crate::security::Forwarder(Some(events));
             let snap = Arc::new(Snapshot::capture(&ws)?);

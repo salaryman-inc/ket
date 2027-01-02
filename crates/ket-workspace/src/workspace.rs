@@ -3363,6 +3363,9 @@ impl KetWorkspaceServer {
         for key in self.keys.keys.values_mut() {
             key.private_key_b64 = None;
         }
+        for ca in self.trusted_cas.values_mut() {
+            ca.private_key_b64 = None;
+        }
     }
 
     /// Return `true` when this workspace enforces hosted mode (no caller signing keys).
@@ -3375,6 +3378,7 @@ impl KetWorkspaceServer {
         self.keys
             .keys
             .values()
+            .chain(self.trusted_cas.values())
             .any(|key| key.private_key_b64.is_some())
     }
 

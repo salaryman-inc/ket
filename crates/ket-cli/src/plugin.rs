@@ -1,6 +1,6 @@
 //! Explicit per-machine trust and per-workspace package activation.
 use crate::cli_contract::{self, CliError};
-use ket_daemon::{
+use ket_workspace::{
     plugins::{Contract, Lock, Manager, Operation, FILE},
     KetWorkspaceServer, McpProfile,
 };
@@ -120,7 +120,7 @@ pub(super) fn init(
     interactive: bool,
     offline: bool,
 ) -> Result<Vec<ExternalLanguagePluginPin>, String> {
-    let offline = offline || ket_daemon::plugins::offline();
+    let offline = offline || ket_workspace::plugins::offline();
     let manager = Manager::open()?;
     if src.join(FILE).is_file() {
         let contract = read_contract(src)?;
@@ -203,7 +203,7 @@ fn selected_graph(
     frontier: Option<&str>,
 ) -> Result<ket_core::SemanticGraph, String> {
     if let Some(name) = frontier.and_then(|f| f.strip_prefix("track:")) {
-        return ket_daemon::plugins::track_graph(ws, name);
+        return ket_workspace::plugins::track_graph(ws, name);
     }
     if let Some(id) = frontier {
         return ws
@@ -215,7 +215,7 @@ fn selected_graph(
 
 impl Args {
     pub(super) fn run(mut self) -> Result<(), String> {
-        self.offline |= ket_daemon::plugins::offline();
+        self.offline |= ket_workspace::plugins::offline();
         let mut manager = Manager::open()?;
         let root = &self.root;
         let workspace = root.join(".ket/config.json").exists();
@@ -334,7 +334,7 @@ impl Args {
                 crate::service::fail_closed_if_service_enabled("plugin show", Some(root), None)?;
                 let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
                 let graph = if let Some(name) = track {
-                    ket_daemon::plugins::track_graph(&ws, &name)?
+                    ket_workspace::plugins::track_graph(&ws, &name)?
                 } else {
                     selected_graph(&ws, frontier.as_deref())?
                 };

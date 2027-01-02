@@ -1,7 +1,8 @@
 //! End-to-end tests for `ket config` CLI commands, runtime enforcement,
 //! secret/path redaction, and parity across standalone CLI, stdio MCP, and HTTP daemon.
 
-use ket_daemon::{KetHttpDaemon, KetWorkspaceServer, McpProfile};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};

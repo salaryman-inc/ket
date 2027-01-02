@@ -1,7 +1,8 @@
 //! Integration tests for Issue #406: foreground stdio MCP without an installed service.
 
 use ket_crypto::{sign_cert, ActorKeyPair, CertScope, ShortLivedCert};
-use ket_daemon::{list_stored_drafts, KetWorkspaceServer, McpDraftRecord, McpDraftStatus, McpProfile, MCP_DRAFTS_SCHEMA_VERSION};
+use ket_daemon::{list_stored_drafts, McpDraftRecord, McpDraftStatus, MCP_DRAFTS_SCHEMA_VERSION};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};

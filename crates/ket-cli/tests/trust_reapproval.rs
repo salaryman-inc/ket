@@ -2,7 +2,7 @@
 //! configured `remotes` and `externalPlugins` after a clean-machine restore.
 
 use ket_crypto::{ActorKeyPair, PatchLogStore};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use ket_lang::ExternalLanguagePluginPin;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};

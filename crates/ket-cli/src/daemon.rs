@@ -1,5 +1,5 @@
 use crate::{bridge, cli_contract, daily, parse_profile, DaemonClient, KetHttpDaemon, KetWorkspaceServer};
-use ket_daemon::WorkspaceError;
+use ket_workspace::WorkspaceError;
 use std::fmt::Write;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -516,10 +516,11 @@ impl Start {
             .value("sandbox.allowUnsandboxed")
             .and_then(ket_core::ConfigValue::as_bool)
             .unwrap_or(false);
-        ket_daemon::workspace::use_genesis_worker_process()?;
-        ket_daemon::workspace::set_genesis_worker_unsafe_unsandboxed(effective_unsandboxed);
-        let mut ws = KetWorkspaceServer::new(&src, store.clone(), parse_profile(effective_profile))?
-            .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
+        ket_workspace::workspace::use_genesis_worker_process()?;
+        ket_workspace::workspace::set_genesis_worker_unsafe_unsandboxed(effective_unsandboxed);
+        let mut ws =
+            KetWorkspaceServer::open_hosted(&src, store.clone(), parse_profile(effective_profile))?
+                .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
         ws.set_config_flag_overrides(flag_overrides);
         if let Some(setting) = resolved_cfg.get("cache.totalBudgetBytes") {
             if setting.effective_scope != ket_core::ConfigScope::Default {
@@ -551,7 +552,7 @@ impl Start {
         let origin = ws
             .remotes
             .get("origin")
-            .filter(|r| !effective_offline && ket_daemon::remote::is_http_remote(&r.url))
+            .filter(|r| !effective_offline && ket_workspace::remote::is_http_remote(&r.url))
             .cloned();
         let event_replay_capacity = resolved_cfg
             .value("daemon.eventReplayCapacity")

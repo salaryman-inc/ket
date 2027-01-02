@@ -1,6 +1,6 @@
 use ket_core::CausalPatch;
 use ket_crypto::{sign_patch, ActorKeyPair, LmsReleaseAttestation};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -390,7 +390,7 @@ fn persistence_lms_serializes_independent_workspaces_and_burns_failed_output() {
 
 #[test]
 fn isolated_key_home_leaves_preexisting_user_keys_and_env_untouched() {
-    use ket_daemon::{init_ket_workspace_in, land_human_lens, open_human_lens};
+    use ket_workspace::{init_ket_workspace_in, land_human_lens, open_human_lens};
 
     let existing_home = tempfile::tempdir().unwrap();
     let existing_keys = existing_home.path().join("keys/preserved-checkout");

@@ -2,7 +2,7 @@
 //! (Stream fresh ingestion with bounded queues, staged bodies, backpressure, and atomic publication).
 
 use ket_core::IngestBudgetConfig;
-use ket_daemon::workspace::{
+use ket_workspace::workspace::{
     genesis_already_published, run_genesis_worker, KetWorkspaceServer, McpProfile,
     GENESIS_IN_PROCESS_ENV,
 };
@@ -474,7 +474,7 @@ fn streaming_genesis_is_deterministic_across_worker_counts_and_preserves_standal
             "{label}: ket init failed: {}",
             String::from_utf8_lossy(&init.stderr)
         );
-        ket_daemon::workspace::maintenance::fsck(repo_dir, false, None)
+        ket_workspace::workspace::maintenance::fsck(repo_dir, false, None)
             .unwrap_or_else(|e| panic!("{label}: ket fsck failed: {e}"));
 
         let ws = KetWorkspaceServer::new(repo_dir, None, McpProfile::Full).unwrap();
@@ -678,7 +678,7 @@ fn fault_disk_full_or_unwritable_companion_cleans_up_and_recovers_cleanly() {
         "ket init after recovery failed: {}",
         String::from_utf8_lossy(&init.stderr)
     );
-    ket_daemon::workspace::maintenance::fsck(&repo_dir, false, None)
+    ket_workspace::workspace::maintenance::fsck(&repo_dir, false, None)
         .unwrap_or_else(|e| panic!("fsck after recovery failed: {e}"));
 }
 
@@ -968,7 +968,7 @@ fn assert_compact_v4_v5_v4_on_disk(root: &Path) -> (Vec<u8>, Vec<u8>) {
         "witness index v4 must decode cleanly"
     );
 
-    let fsck_out = ket_daemon::workspace::maintenance::fsck(root, false, None).unwrap();
+    let fsck_out = ket_workspace::workspace::maintenance::fsck(root, false, None).unwrap();
     assert!(fsck_out.starts_with("OK."), "fsck failed on {}: {fsck_out}", root.display());
     assert_no_leftover_staging_or_temp_artifacts(root);
     (kgraph_bytes, witness_bytes)
@@ -1004,9 +1004,9 @@ fn forced_streaming_and_default_compact_formats_match_v4_v5_v4_and_integrity() {
             write_file(dir, &rel, src.as_bytes());
         }
     }
-    ket_daemon::init_ket_workspace_in(&forced_dir, "dev", Some(&forced_home)).unwrap();
-    ket_daemon::init_ket_workspace_in(&forced_dir_2, "dev", Some(&forced_home_2)).unwrap();
-    ket_daemon::init_ket_workspace_in(&default_dir, "dev", Some(&default_home)).unwrap();
+    ket_workspace::init_ket_workspace_in(&forced_dir, "dev", Some(&forced_home)).unwrap();
+    ket_workspace::init_ket_workspace_in(&forced_dir_2, "dev", Some(&forced_home_2)).unwrap();
+    ket_workspace::init_ket_workspace_in(&default_dir, "dev", Some(&default_home)).unwrap();
 
     let forced_home_str = forced_home.to_string_lossy().into_owned();
     let forced_home_2_str = forced_home_2.to_string_lossy().into_owned();
@@ -1149,7 +1149,7 @@ fn forced_streaming_and_default_compact_formats_match_v4_v5_v4_and_integrity() {
     pack_bytes[tamper_idx] ^= 0x5a;
     fs::write(&forced_packs[0], &pack_bytes).unwrap();
     assert!(
-        ket_daemon::workspace::maintenance::fsck(&forced_dir, false, None).is_err(),
+        ket_workspace::workspace::maintenance::fsck(&forced_dir, false, None).is_err(),
         "tampering with streaming-emitted .kpack block must fail closed under v4 integrity checks"
     );
 }

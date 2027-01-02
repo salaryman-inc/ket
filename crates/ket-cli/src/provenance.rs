@@ -5,7 +5,7 @@ use ket_crypto::{
     provenance::verify_with_runners, ActorKeyPair, KeyRegistry, LmsReleaseAttestation,
     ReleaseTrustRoot, ShortLivedCert, SlsaProvenanceBundle,
 };
-use ket_daemon::{
+use ket_workspace::{
     load_pinned_release_trust_roots, remote, write_atomic, KetWorkspaceServer, McpProfile,
 };
 use std::fs;

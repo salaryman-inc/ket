@@ -145,7 +145,7 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
-fn resolve_ui_read_policy(
+pub(super) fn resolve_ui_read_policy(
     view: &Snapshot,
     uri: &Uri,
     headers: &HeaderMap,

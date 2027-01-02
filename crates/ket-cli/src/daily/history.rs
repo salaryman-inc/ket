@@ -8,7 +8,7 @@ use ket_crypto::change_set::{
     verify_envelope_crypto, verify_mixed_audit_log_integrity, AuditLogEntry,
 };
 use ket_crypto::{sign_patch, verify_patch_signature};
-use ket_daemon::{
+use ket_workspace::{
     generate_operation_id, ChangeSetPublicationOptions, KetWorkspaceServer, LocalLensManifest,
     PreparedRevertPayload, RevertExecutionOutcome, RevertPrepareOptions, RevertPreview,
     RevertPreviewRequest,
@@ -419,7 +419,7 @@ pub(super) fn checkout(
 ) -> Result<(), String> {
     verified(ws)?;
     let graph = if let Some(name) = frontier.strip_prefix("track:") {
-        ket_daemon::plugins::track_graph(ws, name)?
+        ket_workspace::plugins::track_graph(ws, name)?
     } else {
         match ws.release_graph(frontier)? {
             Some(graph) => graph,
@@ -440,20 +440,20 @@ pub(super) fn checkout(
             ket_core::validate_node_paths(node)
                 .map_err(|e| format!("Unsafe output path: {e}"))?;
         }
-        let registry = if let Some(portable) = ket_daemon::plugins::registry_for(
+        let registry = if let Some(portable) = ket_workspace::plugins::registry_for(
             &graph,
-            ket_daemon::plugins::Operation::Project,
+            ket_workspace::plugins::Operation::Project,
             paths,
             offline,
         )? {
             std::sync::Arc::new(portable)
         } else if let Some(root) = plugin_root {
             let mut registry = ket_lang::create_default_language_registry();
-            let lock = ket_daemon::plugins::Lock::read(root)?;
-            ket_daemon::plugins::register_lock(
+            let lock = ket_workspace::plugins::Lock::read(root)?;
+            ket_workspace::plugins::register_lock(
                 &mut registry,
                 &lock,
-                offline || ket_daemon::plugins::offline(),
+                offline || ket_workspace::plugins::offline(),
             )?;
             std::sync::Arc::new(registry)
         } else if ws.registry.has_portable_packages() {

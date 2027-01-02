@@ -29,19 +29,44 @@ use ket_daemon::server::{
     DaemonClient, DaemonRemoteAuth, DaemonRemoteSyncRequest, DaemonSyncWorktreeRequest,
     DaemonWorkspaceContext,
 };
-use ket_daemon::workspace::{
-    land_human_lens_with_options, prepare_dry_check_human_lens, CandidateScopeMode,
-    LensCheckOptions, LensLandOptions, PreparedLensDryCheck,
+use ket_daemon::workspace::land_human_lens_with_options;
+use ket_workspace::workspace::{
+    prepare_dry_check_human_lens,
+    CandidateScopeMode,
+    LensCheckOptions,
+    LensLandOptions,
+    PreparedLensDryCheck,
 };
-use ket_daemon::{
-    capture_lens_projection_snapshot, clear_pending_lens_submission,
-    enrich_causal_conflicts_from_symbols, export_with_options_typed,
-    init_ket_workspace_with_options, open_human_lens, register_lens, release_upload_lease,
-    verify_and_sign_clean_resolution, CommitRetryPolicy, DaemonCleanResolutionRequest,
-    DaemonLandPatchRequest, DaemonLandPrepareRequest, DaemonLandReconcileRequest, GitExportOptions,
-    InitKeyMode, KetHttpDaemon, KetWorkspaceServer, LensLandReport, LensLandStatus, LensLock,
-    LensPatchOutcome, LensRegistryEntry, LocalLensManifest, McpProfile, SuperpositionDetail,
-    TracksConfig, VerificationFailureDetail, OPERATION_ID_METADATA_KEY,
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{
+    capture_lens_projection_snapshot,
+    clear_pending_lens_submission,
+    enrich_causal_conflicts_from_symbols,
+    export_with_options_typed,
+    init_ket_workspace_with_options,
+    open_human_lens,
+    register_lens,
+    release_upload_lease,
+    verify_and_sign_clean_resolution,
+    CommitRetryPolicy,
+    DaemonCleanResolutionRequest,
+    DaemonLandPatchRequest,
+    DaemonLandPrepareRequest,
+    DaemonLandReconcileRequest,
+    GitExportOptions,
+    InitKeyMode,
+    KetWorkspaceServer,
+    LensLandReport,
+    LensLandStatus,
+    LensLock,
+    LensPatchOutcome,
+    LensRegistryEntry,
+    LocalLensManifest,
+    McpProfile,
+    SuperpositionDetail,
+    TracksConfig,
+    VerificationFailureDetail,
+    OPERATION_ID_METADATA_KEY,
 };
 use ket_lang::{create_default_language_registry, SandboxPolicy};
 use serde_json::json;
@@ -219,7 +244,7 @@ struct SyncArgs {
     #[arg(long = "trusted-ca")]
     trusted_cas: Vec<PathBuf>,
     /// Maximum CAS retry attempts when racing concurrent remote pushes
-    #[arg(long, default_value_t = ket_daemon::remote::DEFAULT_SYNC_MAX_RETRIES)]
+    #[arg(long, default_value_t = ket_workspace::remote::DEFAULT_SYNC_MAX_RETRIES)]
     max_retries: usize,
     /// Explicitly reconcile diverged mixed v1/v2 history while preserving original signatures, dependencies, and atomic groups
     #[arg(long)]
@@ -956,7 +981,7 @@ fn land_via_user_service(
         ));
     }
 
-    let local_trust = ket_daemon::LocalLensLandTrust::load(
+    let local_trust = ket_workspace::LocalLensLandTrust::load(
         &store.canonical_store_root,
         Some(&store.workspace_id),
         effective_work_dir,
@@ -1012,7 +1037,7 @@ fn land_via_user_service(
     };
 
     if let Some(ref pre_cs) = prepared.pre_reconciled_change_set {
-        ket_daemon::verify_pre_reconciled_lens_change_set(
+        ket_workspace::verify_pre_reconciled_lens_change_set(
             pre_cs,
             &prepared,
             &local_trust,
@@ -1075,7 +1100,7 @@ fn land_via_user_service(
     }
 
     if let Some(ref cs_cand) = prepared.unsigned_change_set {
-        let (signed_cs, binding) = ket_daemon::verify_and_sign_prepared_lens_change_set(
+        let (signed_cs, binding) = ket_workspace::verify_and_sign_prepared_lens_change_set(
             cs_cand,
             &prepared,
             &local_trust,
@@ -1123,7 +1148,7 @@ fn land_via_user_service(
                     .map_err(cli_contract::map_workspace_err)?;
                 if let Some(candidate) = clean_resp.candidate {
                     if let Some((signed_req, resolved_patch_id)) =
-                        ket_daemon::verify_and_sign_clean_resolution_with_trust(
+                        ket_workspace::verify_and_sign_clean_resolution_with_trust(
                             &candidate,
                             &signer_key,
                             &local_trust,
@@ -1285,7 +1310,7 @@ fn land_via_user_service(
                 .clone()
                 .or_else(|| patch.metadata.get(OPERATION_ID_METADATA_KEY).cloned())
                 .unwrap_or_else(|| {
-                    ket_daemon::generate_operation_id("land").unwrap_or_else(|_| "land-op".into())
+                    ket_workspace::generate_operation_id("land").unwrap_or_else(|_| "land-op".into())
                 });
             match service::submit_land_with_recovery(
                 client,
@@ -1593,7 +1618,7 @@ fn land_via_active_daemon(
         ));
     }
 
-    let local_trust = ket_daemon::LocalLensLandTrust::load(
+    let local_trust = ket_workspace::LocalLensLandTrust::load(
         local_store_root,
         None,
         effective_work_dir,
@@ -1642,7 +1667,7 @@ fn land_via_active_daemon(
     };
 
     if let Some(ref pre_cs) = prepared.pre_reconciled_change_set {
-        ket_daemon::verify_pre_reconciled_lens_change_set(
+        ket_workspace::verify_pre_reconciled_lens_change_set(
             pre_cs,
             &prepared,
             &local_trust,
@@ -1700,7 +1725,7 @@ fn land_via_active_daemon(
     }
 
     if let Some(ref cs_cand) = prepared.unsigned_change_set {
-        let (signed_cs, binding) = ket_daemon::verify_and_sign_prepared_lens_change_set(
+        let (signed_cs, binding) = ket_workspace::verify_and_sign_prepared_lens_change_set(
             cs_cand,
             &prepared,
             &local_trust,
@@ -1736,7 +1761,7 @@ fn land_via_active_daemon(
                     .map_err(cli_contract::map_workspace_err)?;
                 if let Some(candidate) = clean_resp.candidate {
                     if let Some((signed_req, resolved_patch_id)) =
-                        ket_daemon::verify_and_sign_clean_resolution_with_trust(
+                        ket_workspace::verify_and_sign_clean_resolution_with_trust(
                             &candidate,
                             &signer_key,
                             &local_trust,
@@ -2060,9 +2085,9 @@ fn land_via_active_daemon(
 }
 
 fn prepare_warm_remote_sync_credentials(
-    trust_ctx: &ket_daemon::remote::RemoteSyncTrustContext,
+    trust_ctx: &ket_workspace::remote::RemoteSyncTrustContext,
     resolved_remote: &str,
-    raw_auth: Option<ket_daemon::remote::RemoteAuth>,
+    raw_auth: Option<ket_workspace::remote::RemoteAuth>,
 ) -> Result<(Option<DaemonRemoteAuth>, Option<ket_crypto::ActorKeyPair>), String> {
     let Some(raw) = raw_auth else {
         let signer = if std::env::var_os("KET_SIGNING_KEY").is_some() {
@@ -2092,7 +2117,7 @@ fn prepare_warm_remote_sync_credentials(
                 );
             }
             Some(cert_key)
-        } else if ket_daemon::remote::is_http_remote(resolved_remote) {
+        } else if ket_workspace::remote::is_http_remote(resolved_remote) {
             match trust_ctx.local_signer() {
                 Ok(local) if local.public_key_b64 == cert.subject_public_key_b64 => Some(local),
                 _ => {
@@ -2131,7 +2156,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             .as_ref()
             .and_then(|p| p.to_str())
             .filter(|s| {
-                ket_daemon::remote::is_http_remote(s)
+                ket_workspace::remote::is_http_remote(s)
                     || (work_dir.is_none()
                         && PathBuf::from(s).join("HEAD").is_file()
                         && !PathBuf::from(s).join(".ket").exists())
@@ -2246,7 +2271,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
             let clock = ket_daemon::SystemClock::new();
             let (parsed_keys, parsed_cas) =
                 bridge::parse_trusted_keys_and_cas(&trusted_keys, &trusted_cas)?;
-            let trust_ctx = ket_daemon::remote::RemoteSyncTrustContext::load_readonly(
+            let trust_ctx = ket_workspace::remote::RemoteSyncTrustContext::load_readonly(
                 store_root,
                 &parsed_keys,
                 &parsed_cas,
@@ -2321,7 +2346,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
         if let Some(ref client) = client {
             let (parsed_keys, parsed_cas) =
                 bridge::parse_trusted_keys_and_cas(&trusted_keys, &trusted_cas)?;
-            let trust_ctx = ket_daemon::remote::RemoteSyncTrustContext::load_readonly(
+            let trust_ctx = ket_workspace::remote::RemoteSyncTrustContext::load_readonly(
                 store_root,
                 &parsed_keys,
                 &parsed_cas,
@@ -2394,11 +2419,11 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 .map_or(remote_target, |configured| configured.url.clone());
             let auth = auth.resolve_for(&remote_target)?;
             let reconcile_mode = if reconcile {
-                ket_daemon::remote::MixedReconcileMode::Explicit
+                ket_workspace::remote::MixedReconcileMode::Explicit
             } else {
-                ket_daemon::remote::MixedReconcileMode::FailClosed
+                ket_workspace::remote::MixedReconcileMode::FailClosed
             };
-            let stats = ket_daemon::remote::sync_target_with_reconcile(
+            let stats = ket_workspace::remote::sync_target_with_reconcile(
                 &mut ws,
                 &remote_target,
                 auth.as_ref(),
@@ -2612,13 +2637,13 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
             | Commands::GenesisWorker { .. }
             | Commands::Scan { .. }
     ) {
-        ket_daemon::workspace::use_probe_process()?;
+        ket_workspace::workspace::use_probe_process()?;
     }
     ket_core::startup_profile_span("cli.startup", startup_start, "");
     let _total_guard = ket_core::startup_profile_guard("cli.total", String::new);
     match cli.command {
         Commands::Scan { directory, rev } => {
-            let report = ket_daemon::range::inventory::scan::scan(&directory, rev.as_deref());
+            let report = ket_workspace::range::inventory::scan::scan(&directory, rev.as_deref());
             println!(
                 "{}",
                 serde_json::to_string(&report).map_err(|e| e.to_string())?
@@ -2639,10 +2664,10 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 .set_superposition_policy(policy);
         }
         Commands::ProbeWorker { source, store } => {
-            return ket_daemon::workspace::run_probe_worker(&source, &store)
+            return ket_workspace::workspace::run_probe_worker(&source, &store)
         }
         Commands::GenesisWorker { source, store } => {
-            return ket_daemon::workspace::run_genesis_worker_for_exit(&source, &store)
+            return ket_workspace::workspace::run_genesis_worker_for_exit(&source, &store)
         }
         Commands::Access(command) => access::run(*command)?,
         Commands::Bridge(command) => bridge::run(*command)?,
@@ -2733,7 +2758,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
             };
             let pins =
                 plugin::init(&src_dir, store_root, auto_install_plugins, interactive, offline)?;
-            let (cfg, key, kp) = ket_daemon::workspace::init_with_plugins(
+            let (cfg, key, kp) = ket_workspace::workspace::init_with_plugins(
                 store_root,
                 actor.as_deref(),
                 None,
@@ -2743,7 +2768,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
             )?;
             if store.is_none() {
                 let mut ws = KetWorkspaceServer::new(&src_dir, None, McpProfile::Full)?;
-                let _lens_lock = ket_daemon::LensLock::acquire(&src_dir)?;
+                let _lens_lock = ket_workspace::LensLock::acquire(&src_dir)?;
                 ws.with_snapshot(|_| Ok(()))?;
                 daily::initialize(&ws)?;
             }
@@ -2834,7 +2859,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
             manifest.store_root = Some(store_root);
             manifest.source_dir = Some(source_dir);
             {
-                let _lens_lock = ket_daemon::LensLock::acquire(&work_dir)?;
+                let _lens_lock = ket_workspace::LensLock::acquire(&work_dir)?;
                 manifest.save(&work_dir)?;
             }
             let now = std::time::SystemTime::now()
@@ -2887,7 +2912,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 unsafe_unsandboxed_witnesses,
             } = *args;
             let as_json = cli_contract::is_json();
-            let land_result = (|| -> Result<ket_daemon::LensLandReport, String> {
+            let land_result = (|| -> Result<ket_workspace::LensLandReport, String> {
                 let (
                     effective_work_dir,
                     effective_src,
@@ -3336,7 +3361,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                         .map(|l| l.manifest.clone())
                         .or_else(|| {
                             has_lens
-                                .then(|| ket_daemon::LocalLensManifest::load(lens_dir).ok())
+                                .then(|| ket_workspace::LocalLensManifest::load(lens_dir).ok())
                                 .flatten()
                         });
                     let (effective_actor, effective_cert) = daily::resolve_check_identity(
@@ -3529,7 +3554,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 &project.graph,
                 registry.resource_registry().map(AsRef::as_ref),
             )?;
-            let policy = ket_daemon::apply_sandbox_config(
+            let policy = ket_workspace::apply_sandbox_config(
                 SandboxPolicy::default().with_unsafe_allow_unsandboxed(allow_unsandboxed),
                 &resolved_check_cfg,
             ).with_bypass_verification_cache(fresh);

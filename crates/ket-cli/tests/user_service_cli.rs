@@ -7,7 +7,7 @@
 //! `ket serve` MCP routing with agent credentials using an isolated native-manager test double.
 
 use ket_crypto::{sign_cert, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert};
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;

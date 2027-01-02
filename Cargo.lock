@@ -1553,6 +1553,7 @@ dependencies = [
  "ket-daemon",
  "ket-lang",
  "ket-server",
+ "ket-workspace",
  "serde",
  "serde_json",
  "sha2 0.10.9",

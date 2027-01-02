@@ -39,11 +39,19 @@ use ket_daemon::user_service::{
     RevertSubmitRequest, SuperpositionInspectRequest, UserServiceClient, WorkspaceCheckoutRequest,
     WorkspaceLogRequest, WorkspacePlanStateRequest, MAX_REVERT_EVIDENCE_ENTRIES,
 };
-use ket_daemon::{
-    generate_operation_id, LensDriftReport, LocalLensManifest, RemoteFreshnessReport,
-    RevertSelection, SystemClock, OPERATION_ID_METADATA_KEY, REVERT_DIGEST_METADATA_KEY,
-    REVERT_OF_METADATA_KEY, REVERT_ORIGIN_CHANGE_SET_METADATA_KEY,
-    REVERT_ORIGIN_ROOT_METADATA_KEY, REVERT_SCOPE_METADATA_KEY,
+use ket_daemon::SystemClock;
+use ket_workspace::{
+    generate_operation_id,
+    LensDriftReport,
+    LocalLensManifest,
+    RemoteFreshnessReport,
+    RevertSelection,
+    OPERATION_ID_METADATA_KEY,
+    REVERT_DIGEST_METADATA_KEY,
+    REVERT_OF_METADATA_KEY,
+    REVERT_ORIGIN_CHANGE_SET_METADATA_KEY,
+    REVERT_ORIGIN_ROOT_METADATA_KEY,
+    REVERT_SCOPE_METADATA_KEY,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1073,7 +1081,7 @@ fn run_excise_service(
         ),
     )?;
     if preview["ok"] != true {
-        if let Some(ws_err) = ket_daemon::WorkspaceError::from_tool_payload(&preview) {
+        if let Some(ws_err) = ket_workspace::WorkspaceError::from_tool_payload(&preview) {
             return Err(cli_contract::map_workspace_err(ws_err));
         }
         return Err(preview["reason"]
@@ -1198,7 +1206,7 @@ fn run_excise_service(
             .with_details(result)
             .into_tagged_string());
         }
-        if let Some(ws_err) = ket_daemon::WorkspaceError::from_tool_payload(&result) {
+        if let Some(ws_err) = ket_workspace::WorkspaceError::from_tool_payload(&result) {
             return Err(cli_contract::map_workspace_err(ws_err));
         }
         return Err(result["reason"]
@@ -1336,7 +1344,7 @@ fn run_proposal_service(
             let url = resp["url"].as_str().unwrap_or("");
             let bundle = resp["bundle"].as_str().unwrap_or("");
             let auth = args.auth.resolve_for(url)?.ok_or("Authentication required")?;
-            ket_daemon::remote::submit_proposal(url, &auth, &args.target, bundle).map(Some)
+            ket_workspace::remote::submit_proposal(url, &auth, &args.target, bundle).map(Some)
         }
         track::Proposal::Export(args) => default_client
             .proposal_bundle(
@@ -4976,9 +4984,8 @@ mod tests {
         connect_or_select_user_service, UserServiceBackend, UserServiceConfig, UserServiceServer,
         OP_LENS_LAND_SUBMIT, OP_MCP_TOOL_CALL, OP_REVERT_PREPARE, OP_SUPERPOSITION_INSPECT,
     };
-    use ket_daemon::{
-        KetWorkspaceServer, LifecycleClock, McpProfile, WorkspaceError, WorkspaceResult,
-    };
+    use ket_daemon::LifecycleClock;
+    use ket_workspace::{KetWorkspaceServer, McpProfile, WorkspaceError, WorkspaceResult};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -6500,7 +6507,7 @@ mod tests {
             ChangeSetBuildParams, ChangeSetWriteGate, FormatActivationPayload, MemberPatchPayload,
             MIN_WRITE_PROTOCOL_VERSION_V2, PROTOCOL_VERSION,
         };
-        use ket_daemon::{ChangeSetPublicationOptions, KetWorkspaceServer, McpProfile};
+        use ket_workspace::{ChangeSetPublicationOptions, KetWorkspaceServer, McpProfile};
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_dir = tmp.path().join("repo");
@@ -6873,7 +6880,7 @@ mod tests {
             ChangeSetBuildParams, ChangeSetWriteGate, FormatActivationPayload, MemberPatchPayload,
             MIN_WRITE_PROTOCOL_VERSION_V2, PROTOCOL_VERSION,
         };
-        use ket_daemon::{ChangeSetPublicationOptions, KetWorkspaceServer, McpProfile};
+        use ket_workspace::{ChangeSetPublicationOptions, KetWorkspaceServer, McpProfile};
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_dir = tmp.path().join("repo");

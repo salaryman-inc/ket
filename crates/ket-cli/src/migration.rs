@@ -1,6 +1,6 @@
 use clap::Subcommand;
 use ket_core::BilingualNode;
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use ket_lang::unsafe_unsandboxed_env_enabled;
 use serde_json::json;
 use std::path::PathBuf;

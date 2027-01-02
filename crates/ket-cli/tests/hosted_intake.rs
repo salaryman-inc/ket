@@ -4,7 +4,7 @@ use ket_crypto::{
     verification::{Checks, Statement},
     ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, RepoCapabilityOverride,
 };
-use ket_daemon::{
+use ket_workspace::{
     remote::{self, RemoteAuth},
     KetWorkspaceServer, McpProfile,
 };
@@ -233,7 +233,7 @@ fn hosted_intake() {
     admit(slug, 1);
     let old = call(&worker, "verifier/v1/claim", json!({}));
     let proof = |lease: &Value| {
-        let job: ket_daemon::verifier::Job = serde_json::from_value(lease["job"].clone()).unwrap();
+        let job: ket_workspace::verifier::Job = serde_json::from_value(lease["job"].clone()).unwrap();
         let proof = Statement {
             subject: job.subject,
             verifier: "runner".into(),
@@ -760,7 +760,7 @@ fn hosted_intake_signed_pilot_latency_and_idle_overhead() {
                     assert!(out.status.success(), "{out:?}");
                 } else {
                     let lease = call(&worker, "verifier/v1/claim", json!({}));
-                    let job: ket_daemon::verifier::Job =
+                    let job: ket_workspace::verifier::Job =
                         serde_json::from_value(lease["job"].clone()).unwrap();
                     let pass = job
                         .graph

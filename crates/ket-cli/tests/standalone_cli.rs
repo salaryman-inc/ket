@@ -1,5 +1,6 @@
 use ket_daemon::server::DaemonClient;
-use ket_daemon::{KetHttpDaemon, KetWorkspaceServer, LocalLensManifest, McpProfile};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{KetWorkspaceServer, LocalLensManifest, McpProfile};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};

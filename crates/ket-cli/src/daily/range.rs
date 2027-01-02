@@ -1,6 +1,6 @@
 use super::{resolve::DiffFormat, tree};
 use ket_core::diff::{DiffQuery, Surface};
-use ket_daemon::KetWorkspaceServer;
+use ket_workspace::KetWorkspaceServer;
 use std::path::Path;
 
 #[derive(clap::Args)]

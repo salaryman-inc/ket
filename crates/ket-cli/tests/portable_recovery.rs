@@ -1,9 +1,9 @@
 use ket_core::CausalPatch;
 use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy, PatchLogStore};
-use ket_daemon::workspace::maintenance::{
+use ket_workspace::workspace::maintenance::{
     classify_ket_rel_path, StoreEntryClass, BACKUP_MANIFEST_FILE,
 };
-use ket_daemon::{write_atomic, KetWorkspaceServer, McpProfile};
+use ket_workspace::{write_atomic, KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use std::collections::BTreeMap;

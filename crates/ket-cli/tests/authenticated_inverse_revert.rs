@@ -32,21 +32,29 @@ use ket_crypto::change_set::{
     PROTOCOL_VERSION,
 };
 use ket_crypto::{sign_cert, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert};
-use ket_daemon::gc::{run_local_gc, GcOptions};
-use ket_daemon::log_pack::log_pack_path;
+use ket_workspace::gc::{run_local_gc, GcOptions};
+use ket_workspace::log_pack::log_pack_path;
 use ket_daemon::service_ipc::CanonicalStoreIdentity;
 use ket_daemon::user_service::{
     connect_or_select_user_service, resolve_local_store_identity, CallerSigner,
     RevertPrepareRequest, RevertPreviewIpcRequest, RevertSubmitRequest, UserServiceClient,
     UserServiceConfig, UserServiceServer,
 };
-use ket_daemon::workspace::ActorRole;
-use ket_daemon::workspace::maintenance::fsck;
-use ket_daemon::{
-    ChangeSetPublicationOptions, KetWorkspaceServer, ManualClock, McpProfile,
-    PreparedRevertPayload, RevertPrepareOptions, RevertSelection,
-    REVERT_DIGEST_METADATA_KEY, REVERT_OF_METADATA_KEY, REVERT_ORIGIN_CHANGE_SET_METADATA_KEY,
-    REVERT_ORIGIN_ROOT_METADATA_KEY, REVERT_PREVIEW_ID_METADATA_KEY,
+use ket_workspace::workspace::ActorRole;
+use ket_workspace::workspace::maintenance::fsck;
+use ket_daemon::ManualClock;
+use ket_workspace::{
+    ChangeSetPublicationOptions,
+    KetWorkspaceServer,
+    McpProfile,
+    PreparedRevertPayload,
+    RevertPrepareOptions,
+    RevertSelection,
+    REVERT_DIGEST_METADATA_KEY,
+    REVERT_OF_METADATA_KEY,
+    REVERT_ORIGIN_CHANGE_SET_METADATA_KEY,
+    REVERT_ORIGIN_ROOT_METADATA_KEY,
+    REVERT_PREVIEW_ID_METADATA_KEY,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -252,7 +260,7 @@ fn sign_and_land_v2(
         .land_signed_change_set_for_publication(&signed, &opts)
         .expect("land v2 change set");
     assert!(
-        matches!(outcome, ket_daemon::ChangeSetPublicationOutcome::Landed { .. }),
+        matches!(outcome, ket_workspace::ChangeSetPublicationOutcome::Landed { .. }),
         "expected Landed outcome, got {outcome:?}"
     );
     signed

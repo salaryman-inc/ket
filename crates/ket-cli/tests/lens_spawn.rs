@@ -1,4 +1,5 @@
-use ket_daemon::{KetHttpDaemon, KetWorkspaceServer, LocalLensManifest, McpProfile};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{KetWorkspaceServer, LocalLensManifest, McpProfile};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};

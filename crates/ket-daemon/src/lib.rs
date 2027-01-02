@@ -139,7 +139,7 @@ pub use ket_workspace::{
 pub use ket_workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
 pub use server::{
     list_stored_drafts, remove_stored_draft, sanitize_draft_arguments, serve_stdio,
-    DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth, DaemonRemoteSyncRequest,
+    serve_stdio_hosted, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth, DaemonRemoteSyncRequest,
     DaemonRemoteSyncResponse, DaemonSignerCallback, DaemonSyncWorktreeRequest,
     DaemonSyncWorktreeResponse, DaemonWorkspaceContext, ForegroundMcpSession, KetHttpDaemon,
     LifecycleClock, LifecycleEvaluation, ManualClock, McpDraftRecord, McpDraftStatus, McpDraftView,

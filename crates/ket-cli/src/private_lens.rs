@@ -1,6 +1,6 @@
 use crate::bridge::RemoteAuthArgs;
 use ket_crypto::{schema, ActorEncryptionKeyPair};
-use ket_daemon::{remote, KetWorkspaceServer, McpProfile};
+use ket_workspace::{remote, KetWorkspaceServer, McpProfile};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -136,7 +136,7 @@ pub(super) fn run(args: Args) -> Result<(), String> {
         }
         Action::Checkpoint { scope, dir } => {
             let mut lens = get(&scope)?;
-            let manifest = ket_daemon::LocalLensManifest::load(&dir)?;
+            let manifest = ket_workspace::LocalLensManifest::load(&dir)?;
             if manifest.metadata.get("privateRevision").map(String::as_str) != Some(lens.tip()?) {
                 return Err("Stale or unrelated private checkout".into());
             }

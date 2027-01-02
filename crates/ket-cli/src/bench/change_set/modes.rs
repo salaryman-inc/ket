@@ -8,9 +8,9 @@ use super::spec::{
 };
 use ket_core::CausalPatch;
 use ket_crypto::{sign_patch, ActorKeyPair, PatchLogStore};
-use ket_daemon::log_pack::read_combined_log_entries_readonly;
-use ket_daemon::workspace::maintenance::fsck;
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::log_pack::read_combined_log_entries_readonly;
+use ket_workspace::workspace::maintenance::fsck;
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

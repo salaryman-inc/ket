@@ -30,9 +30,15 @@ use ket_daemon::user_service::{
     SERVICE_LIFECYCLE_LOCK_FILE, SERVICE_LOG_FILE, SERVICE_REGISTRY_FILE,
 };
 use ket_daemon::service_ipc::{MutationReceiptStatus, ReconciliationOutcome};
-use ket_daemon::{
-    generate_operation_id, resolve_local_signer, validate_external_key_path, LensPatchOutcome,
-    LocalLensManifest, SystemClock, WorkspaceError, WorkspaceErrorCode,
+use ket_daemon::SystemClock;
+use ket_workspace::{
+    generate_operation_id,
+    resolve_local_signer,
+    validate_external_key_path,
+    LensPatchOutcome,
+    LocalLensManifest,
+    WorkspaceError,
+    WorkspaceErrorCode,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -593,7 +599,7 @@ pub(crate) fn effective_service_mode(
     }
 }
 
-/// Fail closed when a CLI command that still opens [`ket_daemon::KetWorkspaceServer`] directly
+/// Fail closed when a CLI command that still opens [`ket_workspace::KetWorkspaceServer`] directly
 /// is invoked while per-user service mode (`service.mode = "service"`) is enabled.
 ///
 /// Guarantees zero silent fallback to embedded workspace execution for unsupported commands.
@@ -668,7 +674,7 @@ pub(crate) fn notify_clone_if_enabled(dest: &Path) -> Result<(), String> {
 }
 
 /// Read lightweight public-key/keyId metadata from `<store_root>/.ket/config.json` without
-/// opening a [`ket_daemon::KetWorkspaceServer`], and resolve the caller's client-side ML-DSA-87
+/// opening a [`ket_workspace::KetWorkspaceServer`], and resolve the caller's client-side ML-DSA-87
 /// signing identity. Private keys remain strictly inside the CLI process.
 pub(crate) fn resolve_caller_signer_for_store(
     store_root: &Path,
@@ -1641,8 +1647,8 @@ fn run_start(flags: &LaunchFlags, foreground: bool) -> Result<(), String> {
 
 fn run_foreground_server(state_dir: PathBuf, flags: &LaunchFlags) -> Result<(), String> {
     let cfg = build_server_config(state_dir, flags)?;
-    ket_daemon::workspace::use_genesis_worker_process()?;
-    ket_daemon::workspace::set_genesis_worker_unsafe_unsandboxed(
+    ket_workspace::workspace::use_genesis_worker_process()?;
+    ket_workspace::workspace::set_genesis_worker_unsafe_unsandboxed(
         cfg.open_options.unsafe_unsandboxed_witnesses,
     );
     let server = UserServiceServer::start(cfg).map_err(cli_contract::map_workspace_err)?;
@@ -1717,7 +1723,7 @@ fn build_server_config(
         .filter(|&c| c > 0)
         .unwrap_or(ket_core::DEFAULT_EVENT_REPLAY_CAPACITY);
 
-    let mut open_options = LocalOpenOptions::default().with_profile(ket_daemon::McpProfile::Full);
+    let mut open_options = LocalOpenOptions::default().with_profile(ket_workspace::McpProfile::Full);
     open_options.unsafe_unsandboxed_witnesses = effective_unsandboxed;
 
     let mut cfg = UserServiceConfig::new(state_dir);
@@ -4525,7 +4531,7 @@ mod tests {
     use ket_daemon::user_service::{
         connect_or_select_user_service, UserServiceConfig, UserServiceHandler, UserServiceServer,
     };
-    use ket_daemon::{KetWorkspaceServer, WorkspaceResult};
+    use ket_workspace::{KetWorkspaceServer, WorkspaceResult};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -5223,7 +5229,7 @@ mod tests {
         let mut ws = KetWorkspaceServer::new_with_key_home(
             &repo,
             None,
-            ket_daemon::McpProfile::Full,
+            ket_workspace::McpProfile::Full,
             Some(key_home),
         )
         .expect("init repo");
@@ -5296,7 +5302,7 @@ mod tests {
         let mut ws = KetWorkspaceServer::new_with_key_home(
             &repo,
             None,
-            ket_daemon::McpProfile::Full,
+            ket_workspace::McpProfile::Full,
             Some(key_home),
         )
         .expect("init repo");
@@ -5459,7 +5465,7 @@ mod tests {
         let mut ws = KetWorkspaceServer::new_with_key_home(
             &repo,
             None,
-            ket_daemon::McpProfile::Full,
+            ket_workspace::McpProfile::Full,
             Some(key_home),
         )
         .expect("init repo");
@@ -5496,14 +5502,14 @@ mod tests {
         let op_id = generate_operation_id("landtest").expect("op id");
         let mut correlation = ket_core::PatchCorrelation::default();
         correlation.metadata.insert(
-            ket_daemon::OPERATION_ID_METADATA_KEY.to_owned(),
+            ket_workspace::OPERATION_ID_METADATA_KEY.to_owned(),
             op_id.clone(),
         );
         let prep = client1
             .prepare_lens_land(
                 &store,
                 &caller_signer,
-                &ket_daemon::DaemonLandPrepareRequest {
+                &ket_workspace::DaemonLandPrepareRequest {
                     work_dir: repo,
                     actor_id: actor_id.clone(),
                     intent: "update value to 42".to_owned(),
@@ -5521,7 +5527,7 @@ mod tests {
             .build_next_lens_patch(
                 &store,
                 &caller_signer,
-                &ket_daemon::DaemonLandPatchRequest {
+                &ket_workspace::DaemonLandPatchRequest {
                     actor_id: actor_id.clone(),
                     intent: "update value to 42".to_owned(),
                     correlation,

@@ -22,7 +22,8 @@ use ket_daemon::user_service::{
     resolve_local_store_identity, CallerSigner, SubscriberCancelSignal, UserServiceClient,
 };
 use ket_daemon::server::LifecycleClock;
-use ket_daemon::{SystemClock, WorkspaceErrorCode};
+use ket_daemon::SystemClock;
+use ket_workspace::WorkspaceErrorCode;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -590,9 +591,9 @@ fn open_foreground_workspace(
         .value("sandbox.allowUnsandboxed")
         .and_then(ket_core::ConfigValue::as_bool)
         .unwrap_or(false);
-    ket_daemon::workspace::use_genesis_worker_process()?;
-    ket_daemon::workspace::set_genesis_worker_unsafe_unsandboxed(effective_unsandboxed);
-    let mut ws = KetWorkspaceServer::new(src, store, parse_profile(effective_profile))?
+    ket_workspace::workspace::use_genesis_worker_process()?;
+    ket_workspace::workspace::set_genesis_worker_unsafe_unsandboxed(effective_unsandboxed);
+    let mut ws = KetWorkspaceServer::open_hosted(src, store, parse_profile(effective_profile))?
         .with_unsafe_unsandboxed_witnesses(effective_unsandboxed);
     ws.set_config_flag_overrides(flag_overrides);
     if let Some(setting) = resolved_cfg.get("cache.totalBudgetBytes") {
@@ -1250,7 +1251,7 @@ impl UserServiceMcpTransport {
             .map(str::to_owned);
         let safe_read = is_safe_reconnect_mcp_request(msg);
         let max_attempts = if safe_read { 2 } else { 1 };
-        let mut last_err: Option<ket_daemon::WorkspaceError> = None;
+        let mut last_err: Option<ket_workspace::WorkspaceError> = None;
 
         for _attempt in 0..max_attempts {
             let result = {
@@ -1290,7 +1291,7 @@ impl UserServiceMcpTransport {
         }
         Err(crate::cli_contract::map_workspace_err(
             last_err.unwrap_or_else(|| {
-                ket_daemon::WorkspaceError::service_unavailable("Per-user service unavailable")
+                ket_workspace::WorkspaceError::service_unavailable("Per-user service unavailable")
             }),
         ))
     }
@@ -1565,7 +1566,7 @@ impl Options {
         }
         if service_policy == ServiceModePolicy::Enabled && self.daemon.is_some() {
             return Err(crate::cli_contract::map_workspace_err(
-                ket_daemon::WorkspaceError::conflict(
+                ket_workspace::WorkspaceError::conflict(
                     "`--daemon` cannot be used with `ket agent-proxy` while per-user service mode is enabled",
                 )
                 .with_next_step("Omit `--daemon` to route through the per-user service, or run `ket service disable` first."),
@@ -1573,7 +1574,7 @@ impl Options {
         }
         if service_policy == ServiceModePolicy::Enabled && backend != McpBackend::Service {
             return Err(crate::cli_contract::map_workspace_err(
-                ket_daemon::WorkspaceError::service_unavailable(
+                ket_workspace::WorkspaceError::service_unavailable(
                     "Per-user service mode is enabled; refusing embedded/auto fallback for `ket agent-proxy`",
                 )
                 .with_next_step("Use `--backend service` or run `ket service disable` to restore standalone mode."),
@@ -1687,7 +1688,7 @@ impl ServeOptions {
         }
         if service_policy == ServiceModePolicy::Enabled && self.daemon.is_some() {
             return Err(crate::cli_contract::map_workspace_err(
-                ket_daemon::WorkspaceError::conflict(
+                ket_workspace::WorkspaceError::conflict(
                     "`--daemon` cannot be used with `ket serve` while per-user service mode is enabled",
                 )
                 .with_next_step("Omit `--daemon` to route through the per-user service, or run `ket service disable` first."),
@@ -1695,7 +1696,7 @@ impl ServeOptions {
         }
         if service_policy == ServiceModePolicy::Enabled && backend != McpBackend::Service {
             return Err(crate::cli_contract::map_workspace_err(
-                ket_daemon::WorkspaceError::service_unavailable(
+                ket_workspace::WorkspaceError::service_unavailable(
                     "Per-user service mode is enabled; refusing embedded/auto fallback for `ket serve`",
                 )
                 .with_next_step("Pass `--cert` and `--key` with `--backend service`, or run `ket service disable` to restore standalone mode."),
@@ -1802,7 +1803,7 @@ mod tests {
         connect_or_select_user_service, UserServiceBackend, UserServiceConfig, UserServiceHandler,
         UserServiceServer,
     };
-    use ket_daemon::{WorkspaceError, WorkspaceResult};
+    use ket_workspace::{WorkspaceError, WorkspaceResult};
     use std::sync::atomic::AtomicUsize;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1964,7 +1965,7 @@ mod tests {
         let mut ws = KetWorkspaceServer::new_with_key_home(
             &repo,
             None,
-            ket_daemon::McpProfile::Full,
+            ket_workspace::McpProfile::Full,
             Some(key_home.clone()),
         )
         .expect("init repo");
@@ -2139,7 +2140,7 @@ mod tests {
         let ws_after = KetWorkspaceServer::new_with_key_home(
             &repo,
             None,
-            ket_daemon::McpProfile::Full,
+            ket_workspace::McpProfile::Full,
             Some(key_home),
         )
         .expect("reopen");
@@ -2186,7 +2187,7 @@ mod tests {
         let mut ws = KetWorkspaceServer::new_with_key_home(
             &repo,
             None,
-            ket_daemon::McpProfile::Full,
+            ket_workspace::McpProfile::Full,
             Some(key_home),
         )
         .expect("init repo");
