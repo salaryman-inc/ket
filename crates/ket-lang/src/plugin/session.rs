@@ -710,6 +710,42 @@ impl Session {
         self.exchange(adapter, method, params, policy, None)
     }
 
+    /// Serialize borrowed nodes directly into the wire request. Continuations
+    /// must use the same checked-out worker and aggregate response bounds.
+    pub(super) fn project_sources<P: Serialize>(
+        self: &Arc<Self>,
+        adapter: &ExternalPluginAdapter,
+        params: &P,
+        targets: &[String],
+    ) -> Result<Value, String> {
+        let policy = &adapter.sandbox_policy;
+        let mut checked = self.checkout(adapter, policy)?;
+        let worker = checked.worker_mut();
+        worker.sequence += 1;
+        let method = "plugin/project_files";
+        let start = Instant::now();
+        let mut line = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"plugin/project_files","params":"#,
+            worker.sequence
+        )
+        .into_bytes();
+        serde_json::to_writer(&mut line, params).map_err(|e| e.to_string())?;
+        line.push(b'}');
+        let line = String::from_utf8(line).map_err(|e| e.to_string())?;
+        let response = worker
+            .exchange_raw_line(line, policy, start)
+            .map_err(|e| annotate_project_error(e, targets))?;
+        let mut result = decode_typed_envelope::<Value>(&response, worker.sequence, method, policy)
+            .map_err(|e| annotate_project_error(e, targets))?;
+        if needs_project_reassembly(&result) {
+            let files =
+                collect_project_pages(worker, result, response.len(), targets, policy, start)?;
+            result = json!({"files": files});
+        }
+        checked.finish(!policy.bypass_verification_cache && !policy.has_redactions());
+        Ok(result)
+    }
+
     pub(super) fn invoke_typed<P: Serialize, T: DeserializeOwned>(
         self: &Arc<Self>,
         adapter: &ExternalPluginAdapter,

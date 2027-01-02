@@ -1060,6 +1060,7 @@ fn project(
         let _decl_guard = ket_core::startup_profile_guard("lens.project", || {
             format!("part=declarations lang={lang} modules={}", modules.len())
         });
+        let mut pending = Vec::new();
         let mut projected_count_by_module: BTreeMap<String, usize> = BTreeMap::new();
         for module in &modules {
             *projected_count_by_module
@@ -1117,12 +1118,10 @@ fn project(
             };
             manifest.base_file_nodes.insert(rel.clone(), nodes);
             manifest.base_node_names.insert(rel.clone(), names);
-            let decl_hashes = match reused_hashes {
-                Some(hashes) => Some(hashes),
-                None => merge::hashes(registry, lang, &module.code),
-            };
-            if let Some(hashes) = decl_hashes {
+            if let Some(hashes) = reused_hashes {
                 manifest.base_declarations.insert(rel.clone(), hashes);
+            } else {
+                pending.push(rel.clone());
             }
             if blob_assets.contains_key(&rel)
                 || manifest.lazy_assets.contains_key(&rel)
@@ -1133,6 +1132,42 @@ fn project(
                 return Err(format!("Conflicting projections for {rel}"));
             }
             manifest.file_hashes.insert(rel, raw_hash);
+        }
+        let compute = |paths: &[String]| {
+            paths
+                .iter()
+                .filter_map(|rel| {
+                    let code = std::str::from_utf8(&files[rel]).ok()?;
+                    merge::hashes(registry, lang, code).map(|hashes| (rel.clone(), hashes))
+                })
+                .collect::<Vec<_>>()
+        };
+        let policy = ket_lang::worker_pool_policy();
+        let parallel = pending.len() >= 32
+            && matches!(lang, "rs" | "ts")
+            && portable.is_none()
+            && !registry.is_external_adapter(lang)
+            && policy.max_workers_per_scope >= 2
+            && policy.max_live_workers >= 2;
+        if parallel {
+            let isolation = ket_lang::worker_pool::current_worker_scope_checked()?;
+            let (left, right) = pending.split_at(pending.len() / 2);
+            std::thread::scope(|scope| {
+                let compute = &compute;
+                let helper = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = ket_lang::worker_pool::enter_worker_scope(isolation);
+                    compute(right)
+                });
+                manifest.base_declarations.extend(compute(left));
+                let rest = match helper {
+                    Ok(handle) => handle.join().map_err(|_| "Declaration worker panicked")?,
+                    Err(_) => compute(right),
+                };
+                manifest.base_declarations.extend(rest);
+                Ok::<_, String>(())
+            })?;
+        } else {
+            manifest.base_declarations.extend(compute(&pending));
         }
     }
     if let Some(redacted_env) = ket_lang::render_redacted_env_projection(graph) {
