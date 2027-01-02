@@ -1565,7 +1565,7 @@ pub(crate) fn build_and_write_object_pack_streaming_from_spool(
     })
 }
 
-/// Stream `.kpack` blocks in bounded parallel waves of up to `max_workers` compressed blocks,
+/// Stream `.kpack` blocks with at most one outstanding block per worker,
 /// invoking `process_block` in parallel on each decoded block and delivering results in exact
 /// deterministic block order to `on_wave_output` without retaining full pack contents in RAM.
 pub(crate) fn stream_kpack_blocks_wave_parallel<T, F, M>(
@@ -1590,73 +1590,65 @@ where
     for entry in &layout.entries {
         per_block[entry.block_idx as usize].push((entry.offset_in_block, entry.raw_len));
     }
-    let mut file = File::open(pack_path).map_err(|e| format!("{}: {e}", pack_path.display()))?;
-    let workers = max_workers.clamp(1, 8);
-    let flags = layout.flags;
-    let process_ref = &process_block;
-
-    for wave_start in (0..block_count).step_by(workers) {
+    let file = crate::graph_store::PositionalFile::open(pack_path)?;
+    let workers = max_workers.clamp(1, 8).min(block_count);
+    let decode = |idx: usize, decoder: &mut ket_lang::ZstdBlockDecompressor| {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err("Ingestion cancelled while streaming object pack".into());
         }
-        let wave_end = (wave_start + workers).min(block_count);
-        let mut wave_inputs = Vec::with_capacity(wave_end - wave_start);
-        for b_idx in wave_start..wave_end {
-            let meta = layout.blocks[b_idx];
-            file.seek(SeekFrom::Start(meta.file_offset))
-                .map_err(|e| format!("{}: {e}", pack_path.display()))?;
-            let mut comp_buf = vec![0u8; meta.compressed_len as usize];
-            file.read_exact(&mut comp_buf)
-                .map_err(|e| format!("{}: {e}", pack_path.display()))?;
-            wave_inputs.push((comp_buf, meta.uncompressed_len, per_block[b_idx].as_slice()));
+        let meta = layout.blocks[idx];
+        let comp = file.read_vec_at(meta.file_offset, meta.compressed_len as usize)?;
+        let mut raw = Vec::with_capacity(meta.uncompressed_len as usize);
+        decompress_block_into(layout.flags, &comp, meta.uncompressed_len, decoder, &mut raw)?;
+        let mut nodes = Vec::with_capacity(per_block[idx].len());
+        for &(off, len) in &per_block[idx] {
+            let start = off as usize;
+            let bytes = raw.get(start..start + len as usize)
+                .ok_or_else(|| format!("Invalid packed node range in {}", pack_path.display()))?;
+            nodes.push(serde_json::from_slice(bytes).map_err(|err| {
+                format!("Corrupt packed node in {}: {err}", pack_path.display())
+            })?);
         }
+        process_block(&nodes)
+    };
 
-        let decode_and_process =
-            |(comp_buf, uncomp_len, ranges): (Vec<u8>, u32, &[(u32, u32)])| -> Result<T, String> {
-                let mut decompressor = ket_lang::ZstdBlockDecompressor::new()?;
-                let mut raw_buf = Vec::with_capacity(uncomp_len as usize);
-                decompress_block_into(flags, &comp_buf, uncomp_len, &mut decompressor, &mut raw_buf)?;
-                let mut nodes = Vec::with_capacity(ranges.len());
-                for &(off, len) in ranges {
-                    let s = off as usize;
-                    let e = s + len as usize;
-                    let node: SemanticNode = serde_json::from_slice(&raw_buf[s..e]).map_err(|err| {
-                        format!("Corrupt packed node in {}: {err}", pack_path.display())
-                    })?;
-                    nodes.push(node);
-                }
-                process_ref(&nodes)
-            };
-
-        let wave_results: Vec<T> = if workers == 1 || wave_inputs.len() == 1 {
-            let mut out = Vec::with_capacity(wave_inputs.len());
-            for inp in wave_inputs {
-                out.push(decode_and_process(inp)?);
-            }
-            out
-        } else {
-            let fn_ref = &decode_and_process;
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = wave_inputs
-                    .into_iter()
-                    .map(|inp| scope.spawn(move || fn_ref(inp)))
-                    .collect();
-                let mut out = Vec::with_capacity(handles.len());
-                for h in handles {
-                    out.push(
-                        h.join()
-                            .map_err(|_| "Wave kpack reader worker panicked".to_string())??,
-                    );
-                }
-                Ok::<_, String>(out)
-            })?
-        };
-
-        for item in wave_results {
-            on_wave_output(item)?;
+    if workers == 1 {
+        let mut decoder = ket_lang::ZstdBlockDecompressor::new()?;
+        for idx in 0..block_count {
+            on_wave_output(decode(idx, &mut decoder)?)?;
         }
+        return Ok(());
     }
-    Ok(())
+
+    std::thread::scope(|scope| {
+        let mut receivers = Vec::with_capacity(workers);
+        let mut handles = Vec::with_capacity(workers);
+        for lane in 0..workers {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            receivers.push(rx);
+            let decode = &decode;
+            handles.push(scope.spawn(move || {
+                let mut decoder = ket_lang::ZstdBlockDecompressor::new()?;
+                for idx in (lane..block_count).step_by(workers) {
+                    let result = decode(idx, &mut decoder)?;
+                    if tx.send(result).is_err() {
+                        break;
+                    }
+                }
+                Ok::<_, String>(())
+            }));
+        }
+        let output = (0..block_count).try_for_each(|idx| {
+            let item = receivers[idx % workers].recv()
+                .map_err(|_| "Object pack reader stopped early".to_string())?;
+            on_wave_output(item)
+        });
+        drop(receivers);
+        for handle in handles {
+            handle.join().map_err(|_| "Object pack reader panicked".to_string())??;
+        }
+        output
+    })
 }
 
 /// Sequentially stream and decode every [`SemanticNode`] from a verified `.kpack` archive one
@@ -2183,4 +2175,63 @@ pub(crate) fn verify_pack_exhaustive(
     }
 
     Ok(entry_count)
+}
+
+#[cfg(test)]
+mod ordered_reader_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_block_order_and_unblocks_workers_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes: Vec<SemanticNode> = (0..9)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("n{i}"), "name": format!("item{i}"), "module": "m",
+                    "kind": ket_core::NodeKind::Function, "body": "x".repeat(TARGET_BLOCK_BYTES)
+                }))
+                .unwrap()
+            })
+            .collect();
+        let pack = build_and_write_object_pack(
+            dir.path(),
+            &nodes.iter().collect::<Vec<_>>(),
+            PackHeaderMode::None,
+        )
+        .unwrap();
+        let path = dir.path().join(format!("{}.kpack", pack.pack_id));
+        for workers in [1, 3, 8] {
+            let mut ids = Vec::new();
+            stream_kpack_blocks_wave_parallel(
+                &path,
+                &pack.pack_id,
+                workers,
+                None,
+                |block| Ok(block[0].id.clone()),
+                |id| {
+                    ids.push(id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(ids, nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>());
+        }
+        for fail_in_worker in [false, true] {
+            let err = stream_kpack_blocks_wave_parallel(
+                &path,
+                &pack.pack_id,
+                3,
+                None,
+                |block| {
+                    if fail_in_worker && block[0].id == "n1" {
+                        return Err("worker error".into());
+                    }
+                    Ok(())
+                },
+                |()| if fail_in_worker { Ok(()) } else { Err("sink error".into()) },
+            )
+            .unwrap_err();
+            assert_eq!(err, if fail_in_worker { "worker error" } else { "sink error" });
+        }
+    }
 }
