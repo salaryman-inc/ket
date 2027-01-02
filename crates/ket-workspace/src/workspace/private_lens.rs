@@ -415,8 +415,16 @@ impl KetWorkspaceServer {
                 return Err("Private checkout must be outside the public workspace".into());
             }
         }
-        let mut manifest =
-            super::lens::open_agent_lens(&self.registry, &graph, dir, &state.frontier)?;
+        let mut opts = super::lens::LensMaterializeOptions::private_lens();
+        opts.redaction = Some(self.redaction_snapshot());
+        let (mut manifest, _) = super::lens::open_agent_lens_with_options(
+            &self.registry,
+            &graph,
+            dir,
+            &state.frontier,
+            &super::lens::LensMaterializationMode::Eager,
+            &opts,
+        )?;
         manifest
             .metadata
             .insert("privateRevision".into(), lens.tip()?.into());

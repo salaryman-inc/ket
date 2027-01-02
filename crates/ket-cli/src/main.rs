@@ -319,6 +319,12 @@ struct OpenArgs {
     work_dir: PathBuf,
     #[arg(long)]
     store: Option<PathBuf>,
+    /// Leave binary `BlobRef` assets dehydrated until hydrated on demand (source files remain materialized)
+    #[arg(long)]
+    lazy_assets: bool,
+    /// Comma-separated binary `BlobRef` asset paths to hydrate eagerly while leaving other binary assets lazy
+    #[arg(long, value_delimiter = ',')]
+    hydrate_assets: Vec<String>,
 }
 
 #[derive(clap::Args)]
@@ -2552,7 +2558,8 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
         )?;
         let work_guard =
             ket_core::startup_profile_guard("cli.command_work", || "cmd=sync mode=local".to_owned());
-        let (frontier, updated, preserved) = if let service::SelectedStoreBackend::PerUserService {
+        let filesystem_policy = ket_lang::MaterializerConfig::from_env().policy;
+        let (frontier, updated, preserved, materialization) = if let service::SelectedStoreBackend::PerUserService {
             client: svc_client,
             store: canonical_store,
             signer: caller_signer,
@@ -2568,11 +2575,12 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                         only_if_behind: false,
                         refresh_conflicts: false,
                         ensure_in_place: true,
+                        filesystem_policy,
                     },
                     &ket_daemon::SystemClock::new(),
                 )
                 .map_err(cli_contract::map_workspace_err)?;
-            (resp.frontier, resp.updated, resp.preserved)
+            (resp.frontier, resp.updated, resp.preserved, resp.materialization)
         } else {
         let client = match prechecked_client {
             Some((ref prev_root, client)) if prev_root == store_root => client,
@@ -2585,8 +2593,9 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 only_if_behind: false,
                 refresh_conflicts: false,
                 ensure_in_place: true,
+                filesystem_policy,
             }).map_err(cli_contract::map_workspace_err)?;
-            (resp.frontier, resp.updated, resp.preserved)
+            (resp.frontier, resp.updated, resp.preserved, resp.materialization)
         } else {
             let mut ws = match standalone_ws {
                 Some(ws) => ws,
@@ -2602,8 +2611,11 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 "Workspace advanced during sync. Retry ket sync.",
             )?;
             snapshot.ensure_in_place_lens(&resolved_work)?;
-            let (updated, preserved) = snapshot.sync_human_lens(&resolved_work)?;
-            (snapshot.frontier, updated, preserved)
+            let mat_opts =
+                ket_workspace::LensMaterializeOptions::from_env().with_policy(filesystem_policy);
+            let (updated, preserved, summary) =
+                snapshot.sync_human_lens_with_options(&resolved_work, &mat_opts)?;
+            (snapshot.frontier, updated, preserved, Some(summary))
         }
         };
         drop(work_guard);
@@ -2617,6 +2629,7 @@ fn run_sync(args: SyncArgs) -> Result<(), String> {
                 "preservedLocalCount": preserved.len(),
                 "updatedFiles": updated,
                 "preservedLocalFiles": preserved,
+                "materialization": materialization,
             }))?;
         } else if !cli_contract::is_quiet() {
             println!(
@@ -2802,7 +2815,20 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 src_dir,
                 work_dir,
                 store,
+                lazy_assets,
+                hydrate_assets,
             } = *args;
+            let materialization_mode = if !hydrate_assets.is_empty() {
+                ket_workspace::LensMaterializationMode::Selective {
+                    hydrate_node_ids: std::collections::BTreeSet::new(),
+                    hydrate_paths: hydrate_assets.into_iter().collect(),
+                }
+            } else if lazy_assets {
+                ket_workspace::LensMaterializationMode::Lazy
+            } else {
+                ket_workspace::LensMaterializationMode::Eager
+            };
+            let filesystem_policy = ket_lang::MaterializerConfig::from_env().policy;
             let open_store_root = store.as_deref().unwrap_or(&src_dir);
             if let service::SelectedStoreBackend::PerUserService {
                 client: svc_client,
@@ -2826,7 +2852,11 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     .open_lens(
                         &canonical_store,
                         &caller_signer,
-                        &ket_daemon::user_service::LensOpenRequest { work_dir: abs_work },
+                        &ket_daemon::user_service::LensOpenRequest {
+                            work_dir: abs_work,
+                            materialization_mode,
+                            filesystem_policy,
+                        },
                         &ket_daemon::SystemClock::new(),
                     )
                     .map_err(cli_contract::map_workspace_err)?;
@@ -2847,26 +2877,20 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 return Ok(());
             }
             let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
-            let (registry, graph, frontier, store_root, source_dir) = ws.with_snapshot(|ws| {
-                Ok((
-                    std::sync::Arc::clone(&ws.registry),
-                    ws.repo.graph.clone(),
-                    ws.repo.frontier_id(),
-                    ws.store_root
-                        .canonicalize()
-                        .unwrap_or_else(|_| ws.store_root.clone()),
-                    ws.source_dir
-                        .canonicalize()
-                        .unwrap_or_else(|_| ws.source_dir.clone()),
-                ))
-            })?;
-            let mut manifest = open_human_lens(&registry, &graph, &work_dir, &frontier)?;
-            manifest.store_root = Some(store_root);
-            manifest.source_dir = Some(source_dir);
-            {
-                let _lens_lock = ket_workspace::LensLock::acquire(&work_dir)?;
-                manifest.save(&work_dir)?;
-            }
+            let snapshot = capture_lens_projection_snapshot(&mut ws, None, "")?;
+            let mat_opts =
+                ket_workspace::LensMaterializeOptions::from_env().with_policy(filesystem_policy);
+            let binding = ket_workspace::LensBinding {
+                store_root: Some(snapshot.store_root.clone()),
+                source_dir: Some(snapshot.source_dir.clone()),
+                ..ket_workspace::LensBinding::default()
+            };
+            let (manifest, summary) = snapshot.materialize_lens_with_options(
+                &work_dir,
+                Some(binding),
+                &materialization_mode,
+                &mat_opts,
+            )?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -2890,6 +2914,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     "path": work_dir,
                     "files": manifest.file_hashes.len(),
                     "baseFrontier": manifest.base_frontier,
+                    "materialization": summary,
                 }))?;
             } else if !cli_contract::is_quiet() {
                 println!(

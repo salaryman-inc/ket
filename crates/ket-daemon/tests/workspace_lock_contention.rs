@@ -415,6 +415,7 @@ fn active_daemon_sync_worktree_and_spawn_lens_validate_stale_revision_and_projec
             only_if_behind: false,
             refresh_conflicts: false,
             ensure_in_place: false,
+            filesystem_policy: ket_lang::MaterializerPolicy::default(),
         })
         .unwrap_err();
     assert!(
@@ -431,6 +432,7 @@ fn active_daemon_sync_worktree_and_spawn_lens_validate_stale_revision_and_projec
             only_if_behind: false,
             refresh_conflicts: false,
             ensure_in_place: false,
+            filesystem_policy: ket_lang::MaterializerPolicy::default(),
         })
         .unwrap();
     assert_eq!(sync_resp.frontier, "F1");
@@ -484,6 +486,8 @@ fn active_daemon_sync_worktree_and_spawn_lens_validate_stale_revision_and_projec
                 key_file: None,
                 cert_file: None,
             },
+            materialization_mode: ket_daemon::LensMaterializationMode::default(),
+            filesystem_policy: ket_lang::MaterializerPolicy::default(),
         })
         .unwrap();
     assert_eq!(spawn_resp.base_frontier, "F1");

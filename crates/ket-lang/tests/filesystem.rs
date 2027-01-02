@@ -5,16 +5,18 @@
 use ket_core::RedactionRegistry;
 use ket_lang::filesystem::{
     classify_apfs_errno, classify_io_error, classify_linux_ficlone_errno,
-    classify_windows_refs_error, compute_target_unix_mode, native_clone_backend,
-    probe_filesystem_capabilities, probe_filesystem_capabilities_with, sweep_interrupted_staging,
-    ApfsCloneBackend, CapabilityCache, CapabilityCacheConfig, CapabilityStatus, CloneAttemptResult,
-    CloneBackend, CloneBackendChain, CloneFailure, CloneFailureKind, CloneOutcome, DataClass,
-    FallbackReason, FileConfidentiality, FileMaterializeRequest, FilesystemMaterializer,
-    ForcedFallbackCloneBackend, ImmutabilityMechanism, LinuxFicloneBackend,
-    MaterializationErrorKind, MaterializationStrategy, MaterializerConfig, MaterializerPolicy,
-    OsVolumeDetector, PathAccessStatus, PermissionPolicy, ProbeOptions, RecordingCloneBackend,
-    SourceImmutabilityProof, StreamMaterializeRequest, ToolLinkSemantics, UnsupportedCloneBackend,
-    VolumeDetector, VolumeRelationship, WindowsRefsCloneBackend, APFS_BACKEND_ID,
+    classify_windows_refs_error, compute_target_unix_mode, is_generated_transient_ket_fs_file,
+    native_clone_backend, parse_transient_ket_fs_file, probe_filesystem_capabilities,
+    probe_filesystem_capabilities_with, sweep_interrupted_staging,
+    sweep_stale_interrupted_staging_in_dirs, ApfsCloneBackend, CapabilityCache,
+    CapabilityCacheConfig, CapabilityStatus, CloneAttemptResult, CloneBackend, CloneBackendChain,
+    CloneFailure, CloneFailureKind, CloneOutcome, DataClass, FallbackReason, FileConfidentiality,
+    FileMaterializeRequest, FilesystemMaterializer, ForcedFallbackCloneBackend,
+    ImmutabilityMechanism, LinuxFicloneBackend, MaterializationErrorKind, MaterializationStrategy,
+    MaterializerConfig, MaterializerPolicy, OsVolumeDetector, PathAccessStatus, PermissionPolicy,
+    ProbeOptions, RecordingCloneBackend, SourceImmutabilityProof, StreamMaterializeRequest,
+    ToolLinkSemantics, TransientKetFsKind, UnsupportedCloneBackend, VolumeDetector,
+    VolumeRelationship, WindowsRefsCloneBackend, APFS_BACKEND_ID, DEFAULT_TRANSIENT_STALE_AFTER,
     FILESYSTEM_REPORT_SCHEMA_VERSION, LINUX_FICLONE_BACKEND_ID, PROBE_FILE_PREFIX,
     STAGING_FILE_PREFIX, WINDOWS_REFS_BACKEND_ID,
 };
@@ -2116,5 +2118,220 @@ fn forced_copy_policy_overrides_native_backend_with_zero_native_calls() {
     assert!(
         recorder.records().is_empty(),
         "ForceCopy policy must never invoke the underlying native clone backend"
+    );
+}
+
+#[test]
+fn generated_transient_matcher_preserves_user_lookalikes_and_protects_live_and_unscoped_files() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::SystemTime;
+
+    struct BlockingReader {
+        started_tx: Option<mpsc::Sender<()>>,
+        release_rx: mpsc::Receiver<()>,
+        payload: Vec<u8>,
+        offset: usize,
+    }
+
+    impl Read for BlockingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(tx) = self.started_tx.take() {
+                let _ = tx.send(());
+                let _ = self.release_rx.recv();
+            }
+            if self.offset >= self.payload.len() {
+                return Ok(0);
+            }
+            let n = (self.payload.len() - self.offset).min(buf.len());
+            buf[..n].copy_from_slice(&self.payload[self.offset..self.offset + n]);
+            self.offset += n;
+            Ok(n)
+        }
+    }
+
+    assert!(is_generated_transient_ket_fs_file(
+        ".ket-fs-stage-12345-1-0123456789abcdef.tmp"
+    ));
+    assert!(is_generated_transient_ket_fs_file(
+        ".ket-fs-probe-access-12345-2-0123456789ab.tmp"
+    ));
+    assert!(is_generated_transient_ket_fs_file(
+        ".ket-fs-probe-sym-target-12345-3-0123456789ab.tmp"
+    ));
+    assert_eq!(
+        parse_transient_ket_fs_file(".ket-fs-stage-42-7-deadbeef01020304.tmp").map(|a| (
+            a.kind, a.pid, a.seq
+        )),
+        Some((TransientKetFsKind::Staging, 42, 7))
+    );
+    assert_eq!(
+        parse_transient_ket_fs_file(".ket-fs-probe-clone-42-9-abcdef012345.tmp").map(|a| (
+            a.kind, a.pid, a.seq
+        )),
+        Some((TransientKetFsKind::Probe, 42, 9))
+    );
+
+    for lookalike in [
+        ".ket-fs-stage-notes.tmp",
+        ".ket-fs-probe-notes.tmp",
+        ".ket-fs-stage-backup-2027.tmp",
+        ".ket-fs-probe-custom-42-1-deadbeef.tmp",
+        ".ket-fs-stage-0-1-deadbeef.tmp",
+        ".ket-fs-stage-42-1-short.tmp",
+        ".ket-fs-stage-42-1-DEADBEEF.tmp",
+        ".ket-fs-stage-42-1-deadbeef.TMP",
+        ".ket-fs-stage-42-1-deadbeef-extra.tmp",
+    ] {
+        assert!(
+            !is_generated_transient_ket_fs_file(lookalike),
+            "user lookalike '{lookalike}' must never match generated transient grammar"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("lens");
+    let tracked_sub = root.join("src");
+    let private_sub = root.join("private_untracked");
+    fs::create_dir_all(&tracked_sub).unwrap();
+    fs::create_dir_all(&private_sub).unwrap();
+
+    let backdate = |path: &Path, age: Duration| {
+        let f = OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() - age).unwrap();
+    };
+
+    let lookalike_stage = root.join(".ket-fs-stage-notes.tmp");
+    let lookalike_probe = tracked_sub.join(".ket-fs-probe-report.tmp");
+    fs::write(&lookalike_stage, b"user-stage-notes").unwrap();
+    fs::write(&lookalike_probe, b"user-probe-report").unwrap();
+    backdate(&lookalike_stage, Duration::from_hours(2));
+    backdate(&lookalike_probe, Duration::from_hours(2));
+
+    let my_pid = std::process::id();
+    let fresh_own_stage = root.join(format!(
+        "{STAGING_FILE_PREFIX}{my_pid}-1-0123456789abcdef.tmp"
+    ));
+    let twenty_min_own_probe = root.join(format!(
+        "{PROBE_FILE_PREFIX}access-{my_pid}-2-0123456789ab.tmp"
+    ));
+    fs::write(&fresh_own_stage, b"live-own-stage").unwrap();
+    fs::write(&twenty_min_own_probe, b"live-own-probe").unwrap();
+    backdate(&twenty_min_own_probe, Duration::from_mins(20));
+
+    let dead_pid = {
+        #[cfg(unix)]
+        {
+            (2_097_000u32..2_097_150u32)
+                .find(|&p| {
+                    matches!(
+                        nix::sys::signal::kill(nix::unistd::Pid::from_raw(p as i32), None),
+                        Err(nix::errno::Errno::ESRCH)
+                    )
+                })
+                .unwrap_or(2_097_143)
+        }
+        #[cfg(not(unix))]
+        {
+            2_097_143u32
+        }
+    };
+
+    let fresh_dead_stage = tracked_sub.join(format!(
+        "{STAGING_FILE_PREFIX}{dead_pid}-3-deadbeefcafebabe.tmp"
+    ));
+    fs::write(&fresh_dead_stage, b"too-recent-to-sweep").unwrap();
+
+    let stale_dead_stage = tracked_sub.join(format!(
+        "{STAGING_FILE_PREFIX}{dead_pid}-4-deadbeefcafebabe.tmp"
+    ));
+    let stale_dead_probe = root.join(format!(
+        "{PROBE_FILE_PREFIX}clone-{dead_pid}-5-cafebabe1234.tmp"
+    ));
+    let unscoped_stale_stage = private_sub.join(format!(
+        "{STAGING_FILE_PREFIX}{dead_pid}-6-deadbeefcafebabe.tmp"
+    ));
+    fs::write(&stale_dead_stage, b"genuine-stale-stage").unwrap();
+    fs::write(&stale_dead_probe, b"genuine-stale-probe").unwrap();
+    fs::write(&unscoped_stale_stage, b"unscoped-private-subtree").unwrap();
+    backdate(&stale_dead_stage, Duration::from_mins(20));
+    backdate(&stale_dead_probe, Duration::from_mins(20));
+    backdate(&unscoped_stale_stage, Duration::from_mins(20));
+
+    #[cfg(unix)]
+    let live_parent_stale = {
+        let ppid = std::os::unix::process::parent_id();
+        let p = root.join(format!(
+            "{STAGING_FILE_PREFIX}{ppid}-7-0123456789abcdef.tmp"
+        ));
+        fs::write(&p, b"live-parent-process-file").unwrap();
+        backdate(&p, Duration::from_mins(20));
+        p
+    };
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mat_thread = FilesystemMaterializer::default();
+    let root_thread = root.clone();
+    let worker = thread::spawn(move || {
+        mat_thread
+            .materialize_reader(
+                &StreamMaterializeRequest::editable(&root_thread, "src/live_out.txt"),
+                BlockingReader {
+                    started_tx: Some(started_tx),
+                    release_rx,
+                    payload: b"live-materialized-content".to_vec(),
+                    offset: 0,
+                },
+            )
+            .unwrap()
+    });
+
+    started_rx.recv().unwrap();
+
+    let scoped = sweep_stale_interrupted_staging_in_dirs(
+        &root,
+        &[root.clone(), tracked_sub],
+        DEFAULT_TRANSIENT_STALE_AFTER,
+    )
+    .unwrap();
+    assert_eq!(
+        scoped.removed_files, 2,
+        "scoped stale sweep must remove only the 2 genuine stale dead-PID files: {scoped:?}"
+    );
+    assert!(!stale_dead_stage.exists());
+    assert!(!stale_dead_probe.exists());
+
+    assert_eq!(fs::read(&lookalike_stage).unwrap(), b"user-stage-notes");
+    assert_eq!(fs::read(&lookalike_probe).unwrap(), b"user-probe-report");
+    assert!(fresh_own_stage.exists());
+    assert!(twenty_min_own_probe.exists());
+    assert!(fresh_dead_stage.exists());
+    assert!(unscoped_stale_stage.exists());
+    #[cfg(unix)]
+    assert!(live_parent_stale.exists());
+
+    let explicit_while_live = sweep_interrupted_staging(&root).unwrap();
+    assert!(explicit_while_live.removed_files >= 1);
+    assert_eq!(fs::read(&lookalike_stage).unwrap(), b"user-stage-notes");
+    assert_eq!(fs::read(&lookalike_probe).unwrap(), b"user-probe-report");
+
+    let _ = release_tx.send(());
+    let outcome = worker.join().unwrap();
+    assert_eq!(
+        fs::read(&outcome.destination).unwrap(),
+        b"live-materialized-content"
+    );
+
+    let scanned = ket_lang::project_files(&root).unwrap();
+    assert!(
+        scanned.iter().any(|p| p.ends_with(".ket-fs-stage-notes.tmp")),
+        "project_files must keep user lookalike .ket-fs-stage-notes.tmp visible: {scanned:?}"
+    );
+    assert!(
+        scanned
+            .iter()
+            .any(|p| p.ends_with(".ket-fs-probe-report.tmp")),
+        "project_files must keep user lookalike .ket-fs-probe-report.tmp visible: {scanned:?}"
     );
 }

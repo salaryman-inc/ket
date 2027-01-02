@@ -241,6 +241,8 @@ fn scoped_filters_symbol_dependency_verification_proposal_and_lens_drift_events(
             &signer,
             &LensOpenRequest {
                 work_dir: detached_lens.clone(),
+                materialization_mode: ket_daemon::LensMaterializationMode::default(),
+                filesystem_policy: ket_lang::MaterializerPolicy::default(),
             },
             &*clock,
         )
@@ -443,6 +445,7 @@ fn scoped_filters_symbol_dependency_verification_proposal_and_lens_drift_events(
                 only_if_behind: false,
                 refresh_conflicts: false,
                 expected_revision: None,
+                filesystem_policy: ket_lang::MaterializerPolicy::default(),
             },
             &*clock,
         )
@@ -1873,6 +1876,8 @@ fn mcp_compatibility_shares_durable_stream_epoch_seq_and_surfaces_new_semantic_e
             &signer,
             &LensOpenRequest {
                 work_dir: detached_lens,
+                materialization_mode: ket_daemon::LensMaterializationMode::default(),
+                filesystem_policy: ket_lang::MaterializerPolicy::default(),
             },
             &*clock,
         )

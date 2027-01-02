@@ -14,9 +14,13 @@ use std::thread;
 mod check_edit;
 mod drift;
 mod land;
+mod materialize;
 mod merge;
 mod reads;
 mod registry;
+
+pub use materialize::{LensMaterializationSummary, LensMaterializeOptions, LENS_BACKING_CACHE_REL};
+use materialize::{is_file_confidential, LensMaterializationSession};
 
 pub use check_edit::{
     capture_conflicts_sidecar_snapshot_locked, check_lens_edit_offline, compute_node_provenance,
@@ -476,36 +480,6 @@ fn read_file(work_dir: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
     match fs::read(&path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
-}
-
-fn write_file(work_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
-    ket_lang::write_output_file(work_dir, rel, bytes)?;
-    Ok(())
-}
-
-fn write_blob_file(
-    work_dir: &Path,
-    rel: &str,
-    blob_ref: &BlobRef,
-    chunk_store: &ChunkStore,
-) -> Result<(), String> {
-    let dest = ket_lang::output_path(work_dir, rel)?;
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    ket_lang::verify_canonical_parent_within_root(work_dir, &dest)?;
-    chunk_store.write_blob_to_file(blob_ref, &dest, &StorageCodecRegistry::default())?;
-    Ok(())
-}
-
-fn remove_file(work_dir: &Path, rel: &str) -> Result<(), String> {
-    let path = ket_lang::resolve_output_file(work_dir, rel)?;
-    ket_lang::verify_canonical_parent_within_root(work_dir, &path)?;
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
@@ -1180,22 +1154,63 @@ pub fn open_agent_lens(
     work_dir: &Path,
     frontier: &str,
 ) -> Result<LocalLensManifest, String> {
-    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
-    if work_dir
-        .join(".ket-lens/manifest.json")
-        .try_exists()
-        .map_err(|e| e.to_string())?
-    {
-        LocalLensManifest::load(work_dir)?;
-    }
-    let (mut manifest, mut files, blob_assets) = project(
+    let (manifest, _) = open_agent_lens_with_options(
         registry,
         graph,
         work_dir,
         frontier,
         &LensMaterializationMode::Eager,
-        None,
+        &LensMaterializeOptions::from_env(),
     )?;
+    Ok(manifest)
+}
+
+/// Open a safe schema-only agent lens with explicit [`LensMaterializationMode`].
+pub fn open_agent_lens_with_mode(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+    mode: &LensMaterializationMode,
+) -> Result<(LocalLensManifest, LensMaterializationSummary), String> {
+    open_agent_lens_with_options(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        mode,
+        &LensMaterializeOptions::from_env(),
+    )
+}
+
+/// Open a safe schema-only agent lens with explicit [`LensMaterializationMode`] and
+/// [`LensMaterializeOptions`], returning both the persisted manifest and materialization summary.
+pub fn open_agent_lens_with_options(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+    mode: &LensMaterializationMode,
+    options: &LensMaterializeOptions,
+) -> Result<(LocalLensManifest, LensMaterializationSummary), String> {
+    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
+    let old = work_dir
+        .join(".ket-lens/manifest.json")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+        .then(|| LocalLensManifest::load(work_dir))
+        .transpose()?;
+    let (mut manifest, mut files, blob_assets) = project(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        mode,
+        old.as_ref().map(|m| (m, false)),
+    )?;
+    if let Some(ref previous) = old {
+        manifest.projection_mode = previous.projection_mode;
+    }
     if let Some(redacted_env) = ket_lang::render_redacted_env_projection(graph) {
         let bytes = redacted_env.into_bytes();
         files.insert(".env.example".to_string(), bytes.clone());
@@ -1204,32 +1219,89 @@ pub fn open_agent_lens(
             manifest.file_hashes.insert(rel.clone(), digest(b));
         }
     }
-    {
+    let mut effective_options = options.clone();
+    if effective_options.projection_mode == LensProjectionMode::Preserved {
+        effective_options.projection_mode = manifest.projection_mode;
+    }
+    let source_dir = effective_options
+        .source_dir
+        .as_deref()
+        .or_else(|| graph.project_root())
+        .or_else(|| old.as_ref().and_then(|m| m.source_dir.as_deref()));
+    let store_root = effective_options
+        .store_root
+        .as_deref()
+        .or_else(|| graph.store_root())
+        .or_else(|| old.as_ref().and_then(|m| m.store_root.as_deref()));
+
+    let summary = {
         let _write_guard = ket_core::startup_profile_guard("lens.materialize", || {
             format!("part=write_files files={} blobs={}", files.len(), blob_assets.len())
         });
+        let mut session =
+            LensMaterializationSession::open(work_dir, source_dir, store_root, &effective_options)?;
+        session.sweep_stale_for_rel_paths(
+            files
+                .keys()
+                .chain(blob_assets.keys())
+                .chain(manifest.file_hashes.keys())
+                .map(String::as_str),
+        )?;
+        for blob_ref in manifest.lazy_assets.values() {
+            session.record_dehydrated_asset(blob_ref.byte_len);
+        }
         for (rel, bytes) in files {
-            write_file(work_dir, &rel, &bytes)?;
+            let expected_hash = manifest
+                .file_hashes
+                .get(&rel)
+                .cloned()
+                .unwrap_or_else(|| digest(&bytes));
+            let confidential = is_file_confidential(&rel, &manifest, &effective_options);
+            if old.is_some()
+                && session.work_dir_file_matches_exact(
+                    &rel,
+                    bytes.len() as u64,
+                    &expected_hash,
+                    confidential,
+                )
+            {
+                session.record_skipped_unchanged(bytes.len() as u64);
+                continue;
+            }
+            session.materialize_source_file(&rel, &bytes, &expected_hash, confidential)?;
         }
         if !blob_assets.is_empty() {
-            let store_root = graph.store_root().ok_or_else(|| {
+            let cs_root = store_root.ok_or_else(|| {
                 "Cannot materialize BlobRef binary assets in lens without a graph store_root"
                     .to_string()
             })?;
-            let chunk_store = ChunkStore::open_readonly(store_root);
+            let chunk_store = ChunkStore::open_readonly(cs_root);
             for (rel, (_, blob_ref)) in blob_assets {
-                write_blob_file(work_dir, &rel, &blob_ref, &chunk_store)?;
+                let confidential = is_file_confidential(&rel, &manifest, &effective_options);
+                if old.is_some()
+                    && session.work_dir_file_matches_exact(
+                        &rel,
+                        blob_ref.byte_len,
+                        &blob_ref.sha512,
+                        confidential,
+                    )
+                {
+                    session.record_skipped_unchanged(blob_ref.byte_len);
+                    continue;
+                }
+                session.materialize_blob_asset(&rel, &blob_ref, &chunk_store, confidential)?;
             }
         }
         manifest.record_clean_stats_for_all(work_dir);
-    }
+        session.into_summary()
+    };
     {
         let _save_guard = ket_core::startup_profile_guard("lens.materialize", || {
             "part=manifest".to_owned()
         });
         manifest.save(work_dir)?;
     }
-    Ok(manifest)
+    Ok((manifest, summary))
 }
 
 /// Compare raw projections before formatting. A formatted disk hash alone would
@@ -1318,14 +1390,16 @@ pub fn open_raw_lens(
     frontier: &str,
 ) -> Result<LocalLensManifest, String> {
     let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
-    materialize_lens(
+    let (manifest, _) = materialize_lens_with_options(
         registry,
         graph,
         work_dir,
         frontier,
         &LensMaterializationMode::Eager,
         false,
-    )
+        &LensMaterializeOptions::from_env(),
+    )?;
+    Ok(manifest)
 }
 
 pub fn open_human_lens(
@@ -1352,25 +1426,48 @@ pub fn open_human_lens_with_mode(
     frontier: &str,
     mode: &LensMaterializationMode,
 ) -> Result<LocalLensManifest, String> {
+    let (manifest, _) = open_human_lens_with_options(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        mode,
+        &LensMaterializeOptions::from_env(),
+    )?;
+    Ok(manifest)
+}
+
+/// Open a human lens working directory with explicit [`LensMaterializationMode`] and
+/// [`LensMaterializeOptions`], returning both the persisted manifest and materialization summary.
+pub fn open_human_lens_with_options(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+    mode: &LensMaterializationMode,
+    options: &LensMaterializeOptions,
+) -> Result<(LocalLensManifest, LensMaterializationSummary), String> {
     let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
-    let manifest = materialize_lens(registry, graph, work_dir, frontier, mode, true)?;
+    let (manifest, summary) =
+        materialize_lens_with_options(registry, graph, work_dir, frontier, mode, true, options)?;
     {
         let _cache_guard = ket_core::startup_profile_guard("lens.materialize", || {
             "part=cache_sources".to_owned()
         });
         merge::cache_sources(work_dir, graph, &manifest)?;
     }
-    Ok(manifest)
+    Ok((manifest, summary))
 }
 
-fn materialize_lens(
+fn materialize_lens_with_options(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
     work_dir: &Path,
     frontier: &str,
     mode: &LensMaterializationMode,
     format: bool,
-) -> Result<LocalLensManifest, String> {
+    options: &LensMaterializeOptions,
+) -> Result<(LocalLensManifest, LensMaterializationSummary), String> {
     let old = work_dir
         .join(".ket-lens/manifest.json")
         .try_exists()
@@ -1385,6 +1482,9 @@ fn materialize_lens(
         mode,
         old.as_ref().map(|m| (m, false)),
     )?;
+    if let Some(ref previous) = old {
+        manifest.projection_mode = previous.projection_mode;
+    }
     let unchanged = if format {
         prepare_projection(
             registry,
@@ -1398,40 +1498,91 @@ fn materialize_lens(
     } else {
         BTreeSet::new()
     };
-    {
+    let mut effective_options = options.clone();
+    if effective_options.projection_mode == LensProjectionMode::Preserved {
+        effective_options.projection_mode = manifest.projection_mode;
+    }
+    let source_dir = effective_options
+        .source_dir
+        .as_deref()
+        .or_else(|| graph.project_root())
+        .or_else(|| old.as_ref().and_then(|m| m.source_dir.as_deref()));
+    let store_root = effective_options
+        .store_root
+        .as_deref()
+        .or_else(|| graph.store_root())
+        .or_else(|| old.as_ref().and_then(|m| m.store_root.as_deref()));
+    let summary = {
         let _write_guard = ket_core::startup_profile_guard("lens.materialize", || {
             format!("part=write_files files={} blobs={}", files.len(), blob_assets.len())
         });
+        let mut session =
+            LensMaterializationSession::open(work_dir, source_dir, store_root, &effective_options)?;
+        session.sweep_stale_for_rel_paths(
+            files
+                .keys()
+                .chain(blob_assets.keys())
+                .chain(manifest.file_hashes.keys())
+                .map(String::as_str),
+        )?;
+        for blob_ref in manifest.lazy_assets.values() {
+            session.record_dehydrated_asset(blob_ref.byte_len);
+        }
         for (rel, bytes) in files {
-            if !unchanged.contains(&rel)
-                && (registry.formatters.is_none()
-                    || file_sha512_streaming(work_dir, &rel)?.as_ref()
-                        != manifest.file_hashes.get(&rel))
-            {
-                write_file(work_dir, &rel, &bytes)?;
+            let expected_hash = manifest
+                .file_hashes
+                .get(&rel)
+                .cloned()
+                .unwrap_or_else(|| digest(&bytes));
+            let confidential = is_file_confidential(&rel, &manifest, &effective_options);
+            let can_skip = unchanged.contains(&rel)
+                || ((old.is_some() || registry.formatters.is_some())
+                    && session.work_dir_file_matches_exact(
+                        &rel,
+                        bytes.len() as u64,
+                        &expected_hash,
+                        confidential,
+                    ));
+            if can_skip {
+                session.record_skipped_unchanged(bytes.len() as u64);
+                continue;
             }
+            session.materialize_source_file(&rel, &bytes, &expected_hash, confidential)?;
         }
         if !blob_assets.is_empty() {
-            let store_root = graph.store_root().ok_or_else(|| {
+            let cs_root = store_root.ok_or_else(|| {
                 "Cannot materialize BlobRef binary assets in lens without a graph store_root"
                     .to_string()
             })?;
-            let chunk_store = ChunkStore::open_readonly(store_root);
+            let chunk_store = ChunkStore::open_readonly(cs_root);
             for (rel, (_, blob_ref)) in blob_assets {
-                write_blob_file(work_dir, &rel, &blob_ref, &chunk_store)?;
+                let confidential = is_file_confidential(&rel, &manifest, &effective_options);
+                if old.is_some()
+                    && session.work_dir_file_matches_exact(
+                        &rel,
+                        blob_ref.byte_len,
+                        &blob_ref.sha512,
+                        confidential,
+                    )
+                {
+                    session.record_skipped_unchanged(blob_ref.byte_len);
+                    continue;
+                }
+                session.materialize_blob_asset(&rel, &blob_ref, &chunk_store, confidential)?;
             }
         }
         if format {
             manifest.record_clean_stats_for_all(work_dir);
         }
-    }
+        session.into_summary()
+    };
     {
         let _save_guard = ket_core::startup_profile_guard("lens.materialize", || {
             "part=manifest".to_owned()
         });
         manifest.save(work_dir)?;
     }
-    Ok(manifest)
+    Ok((manifest, summary))
 }
 
 /// Immutable, revision-consistent workspace snapshot for detached lens projection.
@@ -1448,7 +1599,9 @@ pub struct LensProjectionSnapshot {
     pub source_dir: PathBuf,
     pub store_root: PathBuf,
     pub decrypted_confidential: bool,
+    pub decrypted_node_ids: BTreeSet<NodeId>,
     pub eager_human: bool,
+    pub redaction: ket_core::RedactionRegistry,
 }
 
 impl std::fmt::Debug for LensProjectionSnapshot {
@@ -1459,6 +1612,7 @@ impl std::fmt::Debug for LensProjectionSnapshot {
             .field("source_dir", &self.source_dir)
             .field("store_root", &self.store_root)
             .field("decrypted_confidential", &self.decrypted_confidential)
+            .field("decrypted_node_ids", &self.decrypted_node_ids.len())
             .field("eager_human", &self.eager_human)
             .finish_non_exhaustive()
     }
@@ -1481,7 +1635,9 @@ impl LensProjectionSnapshot {
                 .canonicalize()
                 .unwrap_or_else(|_| ws.store_root.clone()),
             decrypted_confidential: false,
+            decrypted_node_ids: BTreeSet::new(),
             eager_human: true,
+            redaction: ws.redaction_snapshot(),
         })
     }
 
@@ -1507,7 +1663,9 @@ impl LensProjectionSnapshot {
                 .canonicalize()
                 .unwrap_or_else(|_| ws.store_root.clone()),
             decrypted_confidential: view.decrypted_confidential,
+            decrypted_node_ids: view.decrypted_node_ids,
             eager_human: enc_kp.is_some(),
+            redaction: ws.redaction_snapshot(),
         })
     }
 
@@ -1524,6 +1682,23 @@ impl LensProjectionSnapshot {
         Self::capture_for_actor_locked(ws, &policy, enc_kp)
     }
 
+    fn effective_options(&self, base: &LensMaterializeOptions) -> LensMaterializeOptions {
+        let mut opts = base.clone();
+        if opts.source_dir.is_none() {
+            opts.source_dir = Some(self.source_dir.clone());
+        }
+        if opts.store_root.is_none() {
+            opts.store_root = Some(self.store_root.clone());
+        }
+        opts.decrypted_confidential |= self.decrypted_confidential;
+        opts.decrypted_node_ids
+            .extend(self.decrypted_node_ids.iter().cloned());
+        if opts.redaction.is_none() {
+            opts.redaction = Some(self.redaction.clone());
+        }
+        opts
+    }
+
     /// Materialize this snapshot into `work_dir` completely outside `.ket/lock`, acquiring
     /// only Level 1 `<lens>/.ket-lens/lock`.
     pub fn materialize_lens(
@@ -1531,27 +1706,77 @@ impl LensProjectionSnapshot {
         work_dir: &Path,
         binding: Option<LensBinding>,
     ) -> Result<LocalLensManifest, String> {
-        let mut manifest = if self.decrypted_confidential {
+        let (manifest, _) = self.materialize_lens_with_options(
+            work_dir,
+            binding,
+            &LensMaterializationMode::Eager,
+            &LensMaterializeOptions::from_env(),
+        )?;
+        Ok(manifest)
+    }
+
+    /// Materialize this snapshot into `work_dir` with explicit [`LensMaterializationMode`]
+    /// and default environment filesystem policy.
+    pub fn materialize_lens_with_mode(
+        &self,
+        work_dir: &Path,
+        binding: Option<LensBinding>,
+        mode: &LensMaterializationMode,
+    ) -> Result<(LocalLensManifest, LensMaterializationSummary), String> {
+        self.materialize_lens_with_options(
+            work_dir,
+            binding,
+            mode,
+            &LensMaterializeOptions::from_env(),
+        )
+    }
+
+    /// Materialize this snapshot into `work_dir` with explicit [`LensMaterializationMode`]
+    /// and [`LensMaterializeOptions`], returning both the manifest and materialization telemetry.
+    pub fn materialize_lens_with_options(
+        &self,
+        work_dir: &Path,
+        binding: Option<LensBinding>,
+        mode: &LensMaterializationMode,
+        options: &LensMaterializeOptions,
+    ) -> Result<(LocalLensManifest, LensMaterializationSummary), String> {
+        let effective = self.effective_options(options);
+        let (mut manifest, summary) = if self.decrypted_confidential {
             let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
-            materialize_lens(
+            materialize_lens_with_options(
                 &self.registry,
                 &self.graph,
                 work_dir,
                 &self.frontier,
-                &LensMaterializationMode::Eager,
+                mode,
                 true,
+                &effective,
             )?
         } else if self.eager_human {
-            open_human_lens(&self.registry, &self.graph, work_dir, &self.frontier)?
+            open_human_lens_with_options(
+                &self.registry,
+                &self.graph,
+                work_dir,
+                &self.frontier,
+                mode,
+                &effective,
+            )?
         } else {
-            open_agent_lens(&self.registry, &self.graph, work_dir, &self.frontier)?
+            open_agent_lens_with_options(
+                &self.registry,
+                &self.graph,
+                work_dir,
+                &self.frontier,
+                mode,
+                &effective,
+            )?
         };
         if let Some(binding) = binding {
             manifest.apply_binding(binding);
             let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
             manifest.save(work_dir)?;
         }
-        Ok(manifest)
+        Ok((manifest, summary))
     }
 
     /// Ensure an in-place workspace root has a `.ket-lens/manifest.json` baseline using
@@ -1572,7 +1797,33 @@ impl LensProjectionSnapshot {
     /// Reconcile an existing human lens working directory against this captured snapshot
     /// completely outside `.ket/lock`.
     pub fn sync_human_lens(&self, work_dir: &Path) -> Result<(Vec<String>, Vec<String>), String> {
-        sync_human_lens(&self.registry, &self.graph, work_dir, &self.frontier)
+        let (updated, preserved, _) =
+            self.sync_human_lens_with_options(work_dir, &LensMaterializeOptions::from_env())?;
+        Ok((updated, preserved))
+    }
+
+    /// Reconcile an existing human lens working directory against this captured snapshot with
+    /// explicit [`LensMaterializeOptions`], returning `(updated, preserved, summary)`.
+    pub fn sync_human_lens_with_options(
+        &self,
+        work_dir: &Path,
+        options: &LensMaterializeOptions,
+    ) -> Result<(Vec<String>, Vec<String>, LensMaterializationSummary), String> {
+        let effective = self.effective_options(options);
+        let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
+        let old = LocalLensManifest::load(work_dir)?;
+        let mode = preserve_existing_lazy_mode(&old);
+        reconcile_with_options(
+            &self.registry,
+            &self.graph,
+            work_dir,
+            &self.frontier,
+            &old,
+            &Hashes::new(),
+            &BTreeSet::new(),
+            &mode,
+            &effective,
+        )
     }
 }
 
@@ -1617,41 +1868,106 @@ pub fn open_lens_for_actor(
     policy: &ket_crypto::CapabilityPolicy,
     enc_kp: Option<&ket_crypto::ActorEncryptionKeyPair>,
 ) -> Result<LocalLensManifest, String> {
+    let (manifest, _) = open_lens_for_actor_with_options(
+        ws,
+        work_dir,
+        policy,
+        enc_kp,
+        &LensMaterializationMode::Eager,
+        &LensMaterializeOptions::from_env(),
+    )?;
+    Ok(manifest)
+}
+
+/// Open a capability- and confidentiality-scoped lens with explicit [`LensMaterializationMode`]
+/// and [`LensMaterializeOptions`].
+pub fn open_lens_for_actor_with_options(
+    ws: &KetWorkspaceServer,
+    work_dir: &Path,
+    policy: &ket_crypto::CapabilityPolicy,
+    enc_kp: Option<&ket_crypto::ActorEncryptionKeyPair>,
+    mode: &LensMaterializationMode,
+    options: &LensMaterializeOptions,
+) -> Result<(LocalLensManifest, LensMaterializationSummary), String> {
     let view = ws.decrypt_graph_for_actor(policy, enc_kp)?;
     let frontier = ws.repo.frontier_id();
+    let mut effective = options.clone();
+    if effective.source_dir.is_none() {
+        effective.source_dir = Some(ws.source_dir.clone());
+    }
+    if effective.store_root.is_none() {
+        effective.store_root = Some(ws.store_root.clone());
+    }
+    effective.decrypted_confidential |= view.decrypted_confidential;
+    effective
+        .decrypted_node_ids
+        .extend(view.decrypted_node_ids.iter().cloned());
+    if effective.redaction.is_none() {
+        effective.redaction = Some(ws.redaction_snapshot());
+    }
     if view.decrypted_confidential {
         let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
-        materialize_lens(
+        materialize_lens_with_options(
             &ws.registry,
             &view.graph,
             work_dir,
             &frontier,
-            &LensMaterializationMode::Eager,
+            mode,
             true,
+            &effective,
         )
     } else if enc_kp.is_some() {
-        open_human_lens(&ws.registry, &view.graph, work_dir, &frontier)
+        open_human_lens_with_options(&ws.registry, &view.graph, work_dir, &frontier, mode, &effective)
     } else {
-        open_agent_lens(&ws.registry, &view.graph, work_dir, &frontier)
+        open_agent_lens_with_options(&ws.registry, &view.graph, work_dir, &frontier, mode, &effective)
     }
 }
 
-/// Hydrate a single lazy binary [`BlobRef`] asset in `work_dir` on demand by streaming
-/// directly from `store_root`'s chunk store.
+/// Hydrate a single lazy binary [`BlobRef`] asset in `work_dir` on demand using verified `CoW`
+/// backing copies or bounded-memory streaming from `store_root`'s chunk store.
 pub fn hydrate_lens_asset(
     work_dir: &Path,
     store_root: &Path,
     rel_path: &str,
 ) -> Result<bool, String> {
+    let (hydrated, _) = hydrate_lens_asset_with_options(
+        work_dir,
+        store_root,
+        rel_path,
+        &LensMaterializeOptions::from_env(),
+    )?;
+    Ok(hydrated)
+}
+
+/// Hydrate a single lazy binary [`BlobRef`] asset in `work_dir` with explicit
+/// [`LensMaterializeOptions`], returning `(hydrated, summary)`.
+pub fn hydrate_lens_asset_with_options(
+    work_dir: &Path,
+    store_root: &Path,
+    rel_path: &str,
+    options: &LensMaterializeOptions,
+) -> Result<(bool, LensMaterializationSummary), String> {
     ket_core::validate_relative_path(rel_path)
         .map_err(|e| format!("Unsafe lens path {rel_path}: {e}"))?;
     let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let mut manifest = LocalLensManifest::load(work_dir)?;
     let Some(blob_ref) = manifest.lazy_assets.remove(rel_path) else {
-        return Ok(false);
+        return Ok((false, LensMaterializationSummary::default()));
     };
+    let mut effective = options.clone();
+    if effective.projection_mode == LensProjectionMode::Preserved {
+        effective.projection_mode = manifest.projection_mode;
+    }
+    let source_dir = effective
+        .source_dir
+        .as_deref()
+        .or(manifest.source_dir.as_deref());
+    let mut session =
+        LensMaterializationSession::open(work_dir, source_dir, Some(store_root), &effective)?;
+    session.sweep_stale_for_rel_paths([rel_path])?;
     let chunk_store = ChunkStore::open_readonly(store_root);
-    write_blob_file(work_dir, rel_path, &blob_ref, &chunk_store)?;
+    let confidential = is_file_confidential(rel_path, &manifest, &effective);
+    session.materialize_blob_asset(rel_path, &blob_ref, &chunk_store, confidential)?;
     if let Ok(meta) = fs::symlink_metadata(work_dir.join(rel_path)) {
         manifest.record_file_stat(rel_path, &meta, &blob_ref.sha512);
     } else {
@@ -1662,7 +1978,7 @@ pub fn hydrate_lens_asset(
         .insert(rel_path.to_string(), blob_ref.sha512);
     manifest.finalize_file_stats(work_dir);
     manifest.save(work_dir)?;
-    Ok(true)
+    Ok((true, session.into_summary()))
 }
 
 /// Selectively hydrate ONLY lazy binary [`BlobRef`] assets whose `NodeId`s fall within
@@ -1673,11 +1989,47 @@ pub fn hydrate_lens_cone(
     store_root: &Path,
     dirty_cone_node_ids: &BTreeSet<NodeId>,
 ) -> Result<Vec<String>, String> {
+    let (hydrated, _) = hydrate_lens_cone_with_options(
+        graph,
+        work_dir,
+        store_root,
+        dirty_cone_node_ids,
+        &LensMaterializeOptions::from_env(),
+    )?;
+    Ok(hydrated)
+}
+
+/// Selectively hydrate ONLY lazy binary [`BlobRef`] assets whose `NodeId`s fall within
+/// `dirty_cone_node_ids`, returning `(hydrated_paths, summary)`.
+pub fn hydrate_lens_cone_with_options(
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    store_root: &Path,
+    dirty_cone_node_ids: &BTreeSet<NodeId>,
+    options: &LensMaterializeOptions,
+) -> Result<(Vec<String>, LensMaterializationSummary), String> {
     let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let mut manifest = LocalLensManifest::load(work_dir)?;
     if manifest.lazy_assets.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), LensMaterializationSummary::default()));
     }
+    let mut effective = options.clone();
+    if effective.projection_mode == LensProjectionMode::Preserved {
+        effective.projection_mode = manifest.projection_mode;
+    }
+    let source_dir = effective
+        .source_dir
+        .as_deref()
+        .or_else(|| graph.project_root())
+        .or(manifest.source_dir.as_deref());
+    let mut session =
+        LensMaterializationSession::open(work_dir, source_dir, Some(store_root), &effective)?;
+    let target_rels: Vec<&str> = dirty_cone_node_ids
+        .iter()
+        .filter_map(|id| graph.get_node(id).filter(|n| n.kind == NodeKind::Asset))
+        .map(|node| node.file_path.as_deref().unwrap_or(&node.name))
+        .collect();
+    session.sweep_stale_for_rel_paths(target_rels)?;
     let chunk_store = ChunkStore::open_readonly(store_root);
     let mut hydrated = Vec::new();
     for id in dirty_cone_node_ids {
@@ -1686,7 +2038,8 @@ pub fn hydrate_lens_cone(
         };
         let rel = node.file_path.as_deref().unwrap_or(&node.name);
         if let Some(blob_ref) = manifest.lazy_assets.remove(rel) {
-            write_blob_file(work_dir, rel, &blob_ref, &chunk_store)?;
+            let confidential = is_file_confidential(rel, &manifest, &effective);
+            session.materialize_blob_asset(rel, &blob_ref, &chunk_store, confidential)?;
             if let Ok(meta) = fs::symlink_metadata(work_dir.join(rel)) {
                 manifest.record_file_stat(rel, &meta, &blob_ref.sha512);
             } else {
@@ -1702,7 +2055,7 @@ pub fn hydrate_lens_cone(
         manifest.finalize_file_stats(work_dir);
         manifest.save(work_dir)?;
     }
-    Ok(hydrated)
+    Ok((hydrated, session.into_summary()))
 }
 
 /// Ensure an in-place workspace root has a `.ket-lens/manifest.json` baseline
@@ -1721,15 +2074,8 @@ pub fn ensure_in_place_lens(ws: &KetWorkspaceServer, dir: &Path) -> Result<(), S
     Ok(())
 }
 
-pub fn sync_human_lens(
-    registry: &LanguageRegistry,
-    graph: &SemanticGraph,
-    work_dir: &Path,
-    frontier: &str,
-) -> Result<(Vec<String>, Vec<String>), String> {
-    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
-    let old = LocalLensManifest::load(work_dir)?;
-    let mode = if old.lazy_assets.is_empty() {
+fn preserve_existing_lazy_mode(old: &LocalLensManifest) -> LensMaterializationMode {
+    if old.lazy_assets.is_empty() {
         LensMaterializationMode::Eager
     } else {
         let mut hydrate_paths = BTreeSet::new();
@@ -1742,8 +2088,19 @@ pub fn sync_human_lens(
             hydrate_node_ids: BTreeSet::new(),
             hydrate_paths,
         }
-    };
-    reconcile(
+    }
+}
+
+pub fn sync_human_lens(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
+    let old = LocalLensManifest::load(work_dir)?;
+    let mode = preserve_existing_lazy_mode(&old);
+    let (updated, preserved, _) = reconcile_with_options(
         registry,
         graph,
         work_dir,
@@ -1752,7 +2109,9 @@ pub fn sync_human_lens(
         &Hashes::new(),
         &BTreeSet::new(),
         &mode,
-    )
+        &LensMaterializeOptions::from_env(),
+    )?;
+    Ok((updated, preserved))
 }
 
 /// Sync a human lens working directory with an explicit [`LensMaterializationMode`].
@@ -1763,9 +2122,30 @@ pub fn sync_human_lens_with_mode(
     frontier: &str,
     mode: &LensMaterializationMode,
 ) -> Result<(Vec<String>, Vec<String>), String> {
+    let (updated, preserved, _) = sync_human_lens_with_options(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        mode,
+        &LensMaterializeOptions::from_env(),
+    )?;
+    Ok((updated, preserved))
+}
+
+/// Sync a human lens working directory with explicit [`LensMaterializationMode`] and
+/// [`LensMaterializeOptions`], returning `(updated, preserved, summary)`.
+pub fn sync_human_lens_with_options(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+    mode: &LensMaterializationMode,
+    options: &LensMaterializeOptions,
+) -> Result<(Vec<String>, Vec<String>, LensMaterializationSummary), String> {
     let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let old = LocalLensManifest::load(work_dir)?;
-    reconcile(
+    reconcile_with_options(
         registry,
         graph,
         work_dir,
@@ -1774,6 +2154,7 @@ pub fn sync_human_lens_with_mode(
         &Hashes::new(),
         &BTreeSet::new(),
         mode,
+        options,
     )
 }
 
@@ -1788,20 +2169,7 @@ pub fn refresh_lens_after_resolve(
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let _lens_lock = super::commit::LensLock::acquire(work_dir)?;
     let old = LocalLensManifest::load(work_dir)?;
-    let mode = if old.lazy_assets.is_empty() {
-        LensMaterializationMode::Eager
-    } else {
-        let mut hydrate_paths = BTreeSet::new();
-        for rel in old.file_hashes.keys() {
-            if !old.lazy_assets.contains_key(rel) {
-                hydrate_paths.insert(rel.clone());
-            }
-        }
-        LensMaterializationMode::Selective {
-            hydrate_node_ids: BTreeSet::new(),
-            hydrate_paths,
-        }
-    };
+    let mode = preserve_existing_lazy_mode(&old);
     let mut landed_nodes = BTreeSet::new();
     landed_nodes.insert(resolved_node_id.to_owned());
     let mut accepted = Hashes::new();
@@ -1829,7 +2197,7 @@ pub fn refresh_lens_after_resolve(
             }
         }
     }
-    reconcile(
+    let (updated, preserved, _) = reconcile_with_options(
         registry,
         graph,
         work_dir,
@@ -1838,7 +2206,9 @@ pub fn refresh_lens_after_resolve(
         &accepted,
         &landed_nodes,
         &mode,
-    )
+        &LensMaterializeOptions::from_env(),
+    )?;
+    Ok((updated, preserved))
 }
 
 fn collect_file_node_ids(
@@ -1991,6 +2361,32 @@ fn reconcile(
     landed_nodes: &BTreeSet<NodeId>,
     mode: &LensMaterializationMode,
 ) -> Result<(Vec<String>, Vec<String>), String> {
+    let (updated, preserved, _) = reconcile_with_options(
+        registry,
+        graph,
+        work_dir,
+        frontier,
+        old,
+        accepted,
+        landed_nodes,
+        mode,
+        &LensMaterializeOptions::from_env(),
+    )?;
+    Ok((updated, preserved))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_with_options(
+    registry: &LanguageRegistry,
+    graph: &SemanticGraph,
+    work_dir: &Path,
+    frontier: &str,
+    old: &LocalLensManifest,
+    accepted: &Hashes,
+    landed_nodes: &BTreeSet<NodeId>,
+    mode: &LensMaterializationMode,
+    options: &LensMaterializeOptions,
+) -> Result<(Vec<String>, Vec<String>, LensMaterializationSummary), String> {
     let (mut next, mut files, blob_assets) =
         project(registry, graph, work_dir, frontier, mode, Some((old, true)))?;
     let unchanged = prepare_projection(
@@ -2002,7 +2398,26 @@ fn reconcile(
         Some(accepted),
         graph.project_root(),
     )?;
-    let chunk_store = graph.store_root().map(ChunkStore::open_readonly);
+    let mut effective_options = options.clone();
+    if effective_options.projection_mode == LensProjectionMode::Preserved {
+        effective_options.projection_mode = old.projection_mode;
+    }
+    let source_dir = effective_options
+        .source_dir
+        .as_deref()
+        .or_else(|| graph.project_root())
+        .or(old.source_dir.as_deref());
+    let store_root = effective_options
+        .store_root
+        .as_deref()
+        .or_else(|| graph.store_root())
+        .or(old.store_root.as_deref());
+    let chunk_store = store_root.map(ChunkStore::open_readonly);
+    let mut session =
+        LensMaterializationSession::open(work_dir, source_dir, store_root, &effective_options)?;
+    for blob_ref in next.lazy_assets.values() {
+        session.record_dehydrated_asset(blob_ref.byte_len);
+    }
     let mut updated = Vec::new();
     let mut preserved = Vec::new();
     let mut clean_paths = BTreeSet::new();
@@ -2020,6 +2435,7 @@ fn reconcile(
         .chain(next.lazy_assets.keys())
         .cloned()
         .collect();
+    session.sweep_stale_for_rel_paths(paths.iter().map(String::as_str))?;
     let reconcile_guard = ket_core::startup_profile_guard("lens.materialize", || {
         format!("part=reconcile_files paths={}", paths.len())
     });
@@ -2042,8 +2458,10 @@ fn reconcile(
             }
             DiskFileChange::Changed(h) => h,
         };
+        let confidential = is_file_confidential(rel, &next, &effective_options);
         if let Some((_, blob_ref)) = blob_assets.get(rel) {
             if local_hash.as_deref() == Some(blob_ref.sha512.as_str()) {
+                session.record_skipped_unchanged(blob_ref.byte_len);
                 clean_paths.insert(rel.clone());
                 continue;
             }
@@ -2060,7 +2478,7 @@ fn reconcile(
                         "Cannot materialize BlobRef asset '{rel}' without a graph store_root"
                     )
                 })?;
-                write_blob_file(work_dir, rel, blob_ref, cs)?;
+                session.materialize_blob_asset(rel, blob_ref, cs, confidential)?;
                 updated.push(rel.clone());
                 clean_paths.insert(rel.clone());
             } else {
@@ -2075,7 +2493,7 @@ fn reconcile(
             }
             let base = old.effective_file_hash(rel);
             if local_hash.as_deref() == base {
-                remove_file(work_dir, rel)?;
+                session.remove_file(rel)?;
                 updated.push(rel.clone());
             } else {
                 preserved.push(rel.clone());
@@ -2106,6 +2524,9 @@ fn reconcile(
         }
         if unchanged.contains(rel) && next.projection_hashes.contains_key(rel) {
             if local_hash.as_ref() == next.file_hashes.get(rel) {
+                if let Some(bytes) = remote {
+                    session.record_skipped_unchanged(bytes.len() as u64);
+                }
                 clean_paths.insert(rel.clone());
                 continue;
             }
@@ -2138,6 +2559,9 @@ fn reconcile(
             && !next.projection_hashes.contains_key(rel)
             && local_hash.as_ref() == next.file_hashes.get(rel)
         {
+            if let Some(bytes) = remote {
+                session.record_skipped_unchanged(bytes.len() as u64);
+            }
             clean_paths.insert(rel.clone());
             continue;
         }
@@ -2150,10 +2574,15 @@ fn reconcile(
                 || (local_hash.is_none() && old.lazy_assets.contains_key(rel)))
         {
             if let Some(bytes) = remote {
-                write_file(work_dir, rel, bytes)?;
+                let expected_hash = next
+                    .file_hashes
+                    .get(rel)
+                    .cloned()
+                    .unwrap_or_else(|| digest(bytes));
+                session.materialize_source_file(rel, bytes, &expected_hash, confidential)?;
                 clean_paths.insert(rel.clone());
             } else {
-                remove_file(work_dir, rel)?;
+                session.remove_file(rel)?;
             }
             updated.push(rel.clone());
             continue;
@@ -2164,7 +2593,8 @@ fn reconcile(
             None
         };
         if local.as_ref() == remote {
-            if remote.is_some() {
+            if let Some(bytes) = remote {
+                session.record_skipped_unchanged(bytes.len() as u64);
                 clean_paths.insert(rel.clone());
             }
             continue;
@@ -2174,7 +2604,12 @@ fn reconcile(
                 && (next.projection_hashes.contains_key(rel)
                     || graph.find_asset_by_path(rel).is_some())
             {
-                write_file(work_dir, rel, remote)?;
+                let expected_hash = next
+                    .file_hashes
+                    .get(rel)
+                    .cloned()
+                    .unwrap_or_else(|| digest(remote));
+                session.materialize_source_file(rel, remote, &expected_hash, confidential)?;
                 updated.push(rel.clone());
                 clean_paths.insert(rel.clone());
                 continue;
@@ -2188,6 +2623,7 @@ fn reconcile(
                         .filter(|s| !s.is_empty()))
             {
                 next.file_hashes.insert(rel.clone(), hash.clone());
+                session.record_skipped_unchanged(local.len() as u64);
                 clean_paths.insert(rel.clone());
                 continue;
             }
@@ -2195,10 +2631,15 @@ fn reconcile(
         if local_hash.as_deref() == base || (local_hash.is_none() && old.lazy_assets.contains_key(rel))
         {
             if let Some(bytes) = remote {
-                write_file(work_dir, rel, bytes)?;
+                let expected_hash = next
+                    .file_hashes
+                    .get(rel)
+                    .cloned()
+                    .unwrap_or_else(|| digest(bytes));
+                session.materialize_source_file(rel, bytes, &expected_hash, confidential)?;
                 clean_paths.insert(rel.clone());
             } else {
-                remove_file(work_dir, rel)?;
+                session.remove_file(rel)?;
             }
             updated.push(rel.clone());
             continue;
@@ -2233,10 +2674,20 @@ fn reconcile(
                         &landed_names,
                     ) {
                         if let Some(bytes) = remote {
-                            write_file(work_dir, rel, bytes)?;
+                            let expected_hash = next
+                                .file_hashes
+                                .get(rel)
+                                .cloned()
+                                .unwrap_or_else(|| digest(bytes));
+                            session.materialize_source_file(
+                                rel,
+                                bytes,
+                                &expected_hash,
+                                confidential,
+                            )?;
                             clean_paths.insert(rel.clone());
                         } else {
-                            remove_file(work_dir, rel)?;
+                            session.remove_file(rel)?;
                         }
                         updated.push(rel.clone());
                         continue;
@@ -2272,7 +2723,8 @@ fn reconcile(
                     &landed_names,
                 ) {
                     if merged != local_bytes {
-                        write_file(work_dir, rel, &merged)?;
+                        let merged_hash = digest(&merged);
+                        session.materialize_local_bytes(rel, &merged, &merged_hash, confidential)?;
                         updated.push(rel.clone());
                     }
                     merged
@@ -2308,6 +2760,7 @@ fn reconcile(
     }
     next.copy_bindings_from(old);
     next.record_clean_stats_for_paths(work_dir, &clean_paths);
+    let summary = session.into_summary();
     drop(reconcile_guard);
     {
         let _cache_guard = ket_core::startup_profile_guard("lens.materialize", || {
@@ -2321,7 +2774,7 @@ fn reconcile(
         });
         next.save(work_dir)?;
     }
-    Ok((updated, preserved))
+    Ok((updated, preserved, summary))
 }
 
 /// Advance the local lens after a byte-preserving migration without rewriting any source.
@@ -2387,9 +2840,21 @@ pub(super) fn advance_schema(
         manifest.lazy_assets.remove(path);
         manifest.file_stats.remove(path);
     }
+    let mut schema_opts = LensMaterializeOptions::from_env();
+    schema_opts.redaction = Some(server.redaction_snapshot());
+    let mut session = LensMaterializationSession::open(
+        root,
+        Some(&server.source_dir),
+        Some(&server.store_root),
+        &schema_opts,
+    )?;
+    session.sweep_stale_for_rel_paths([file])?;
     match files.get(file) {
-        Some(bytes) => write_file(root, file, bytes)?,
-        None if reviewed.is_some() => remove_file(root, file)?,
+        Some(bytes) => {
+            let expected_hash = digest(bytes);
+            session.materialize_local_bytes(file, bytes, &expected_hash, false)?;
+        }
+        None if reviewed.is_some() => session.remove_file(file)?,
         None => {}
     }
     for path in receipt.content.keys().map(String::as_str).chain([file]) {
