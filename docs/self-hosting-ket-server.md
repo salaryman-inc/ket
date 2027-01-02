@@ -119,7 +119,7 @@ SQLite WAL and PostgreSQL execute metadata table updates and outbox writes insid
 
 #### Backlog & Delivery Metrics (`/v1/metrics`)
 
-Admin `GET /v1/metrics` (JSON `eventOutbox` and `intakeStreams` objects) and `GET /v1/metrics?format=prometheus` expose:
+Admin `GET /v1/metrics` (JSON `eventOutbox`, `intakeStreams`, `caches`, and `workspaceHost` objects) and `GET /v1/metrics?format=prometheus` expose aggregate, tenant-redacted operational telemetry (never waking cold repositories or emitting tenant/repo/actor names or source content):
 
 | Prometheus Metric | Type | Meaning |
 | --- | --- | --- |
@@ -135,6 +135,25 @@ Admin `GET /v1/metrics` (JSON `eventOutbox` and `intakeStreams` objects) and `GE
 | `ket_event_outbox_oldest_event_age_secs` | Gauge | Age in seconds of the oldest retained outbox event |
 | `ket_intake_active_streams` | Gauge | Active live intake SSE streams attached to this replica (aggregate only, no tenant/slug/actor identifiers) |
 | `ket_intake_stream_reads_total` | Counter | Total read-only intake snapshots performed by live intake SSE streams |
+| `ket_server_workspace_host_registered_repos` | Gauge | Repositories tracked in this replica's in-memory `HostedWorkspaceRegistry` |
+| `ket_server_workspace_host_resident_repos` | Gauge | Repositories currently resident in memory (active tip caches/scopes) |
+| `ket_server_workspace_host_cold_repos` | Gauge | Registered repositories currently cold/dormant (`0 B` attributed live memory) |
+| `ket_server_workspace_host_active_leases` | Gauge | Active RAII operation and SSE stream leases protecting resident repositories |
+| `ket_server_workspace_host_attributed_live_bytes` | Gauge | Attributed live memory bytes across resident hosted repositories |
+| `ket_server_workspace_host_opens_total` | Counter | Total hosted repository activations across this replica |
+| `ket_server_workspace_host_unloads_total` | Counter | Total idle or capacity unloads across this replica |
+
+#### Hosted Workspace Residency Configuration
+
+`ket-server` adopts `ket-workspace-host` (`HostedWorkspaceRegistry`) for per-repository in-process residency, single-flight activation, RAII lease protection, and idle tip-cache reclamation without any `ket-daemon`, per-user IPC, or local `.ket/` workspace dependency. Optional tuning uses `KET_SERVER_WORKSPACE_*` environment variables (local `KET_DAEMON_*` variables are ignored):
+
+- `KET_SERVER_WORKSPACE_UNLOAD_SECS` (default `60`, `0` disables idle unload): idle window before reclaiming an unprotected repository's in-memory tip cache and scoped metadata.
+- `KET_SERVER_WORKSPACE_PRESSURE_IDLE_SECS` (default `10`): accelerated idle unload window under per-tenant `#349` cache pressure.
+- `KET_SERVER_MAX_RESIDENT_REPOS` (optional): soft (or strict with `KET_SERVER_WORKSPACE_STRICT_RESIDENT_CAP=1`) cap on simultaneously resident hosted repositories.
+- `KET_SERVER_WORKSPACE_MAX_LIVE_BYTES` (optional): aggregate attributed live-byte cap triggering LRU cache reclamation/eviction.
+- `KET_SERVER_WORKSPACE_SWEEP_INTERVAL_SECS` (default `5`, clamped to `1..=300`): periodic background idle-sweep interval.
+
+See [Multi-Repository Workspace Host (`docs/workspace-host.md`)](workspace-host.md#hosted-server-adoption-ket-server-421--retained-differences) for the full shared vs. server-specific architecture boundary and retained differences.
 
 #### Recovery Procedures
 

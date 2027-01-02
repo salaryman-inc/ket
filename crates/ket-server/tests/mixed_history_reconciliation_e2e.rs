@@ -17,11 +17,11 @@ use ket_crypto::change_set::{
     ReplayPolicy, SignedChangeSet, MIN_WRITE_PROTOCOL_VERSION_V2, PROTOCOL_VERSION,
 };
 use ket_crypto::{ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy};
-use ket_daemon::remote::{
+use ket_workspace::remote::{
     self, apply_background_refs_fast_forward, fetch_sync_refs_classified, BackgroundPullOutcome,
     MixedReconcileMode, RemoteAuth, DEFAULT_REMOTE_CONNECT_TIMEOUT, DEFAULT_REMOTE_REQUEST_TIMEOUT,
 };
-use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
+use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 use ket_server::{KetServerConfig, KetServerHandle};
 use ket_workspace::WorkspaceChangeSetPublishOptions;
 use serde_json::{json, Value};
