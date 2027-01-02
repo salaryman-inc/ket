@@ -53,13 +53,13 @@ pub(crate) struct Signing {
 
 type Signer = Box<dyn FnOnce(ket_crypto::ReleaseManifest) -> Result<LmsReleaseAttestation, String>>;
 
-fn open_release_workspace(repo: &Path) -> Result<KetWorkspaceServer, String> {
+fn open_release_workspace(repo: &Path) -> Result<Box<KetWorkspaceServer>, String> {
     crate::service::fail_closed_if_service_enabled("release", Some(repo), None)?;
-    KetWorkspaceServer::new(repo, None, McpProfile::Full)
+    KetWorkspaceServer::new(repo, None, McpProfile::Full).map(Box::new)
 }
 
 impl Signing {
-    fn open(self) -> Result<(KetWorkspaceServer, LmsReleasePublicKey, Signer), String> {
+    fn open(self) -> Result<(Box<KetWorkspaceServer>, LmsReleasePublicKey, Signer), String> {
         let ws = open_release_workspace(&self.repo)?;
         if let Some(path) = self.external_pubkey {
             let public: LmsReleasePublicKey =
