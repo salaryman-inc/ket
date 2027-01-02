@@ -1,6 +1,6 @@
 # Running and interpreting ket benchmarks
 
-See the [locked v1 resource budgets and measurement protocol](benchmarks/resources/README.md) and [reference report](benchmarks/resources/BASELINE.md).
+See the [locked v1 resource budgets and measurement protocol](benchmarks/resources/README.md), [reference report](benchmarks/resources/BASELINE.md), [fresh streaming ingestion benchmark & report (#382)](docs/fresh-ingestion-streaming.md) ([runner](benchmarks/fresh-streaming/README.md)), [proposed per-user service resource budgets (#423)](benchmarks/service-budgets/README.md) ([contract](benchmarks/service-budgets/service-v1.json), [local observational report](benchmarks/service-budgets/BASELINE.md)), and [CLI startup, workspace open & process lifetime baseline (#397)](benchmarks/startup-baseline/README.md) ([current](benchmarks/startup-baseline/BASELINE.md), [pre-change](benchmarks/startup-baseline/PRE-CHANGE-c57dd8f.md)).
 
 Use a release build, Git 2.38+ and a working Rust toolchain with a linker on PATH. Fixtures live in disposable directories. No project sources or existing branches are used.
 
@@ -105,6 +105,26 @@ CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
 target/release/ket bench --suite history --edits 20,100,1000 --out target/history-bench --check-regressions
 ```
 
+## Suite Change-Set Signing (`#388`)
+
+[Change-set signing savings study and `#387` alignment notes](docs/change-set-signing-benchmark.md) and [change-set signing harness docs](benchmarks/change-set-signing/README.md) compare identical retained histories under current per-patch `ML-DSA-87` signing vs `#387` (`ket-change-set-v1`, `d6848f3`) single-author signed change sets — accounting for Base64 wire/JSONL vs compacted raw-signature `KETL2` storage — across `1, 5, 10, 20, 100` patch landings, five separate agent workflows (`pure-mcp-batched`, `pure-mcp-fine-grained`, `filesystem-lens`, `mixed-agent-handoff`, `review-correction`), and `standalone`/`foreground_mcp`/`service` execution modes with `#402` evidence reuse isolated independently and `benchmarks/resources/v1.json` preserved untouched:
+
+```sh
+# Fast deterministic PR CI accounting and invariant checks
+python3 -B -m unittest discover -s benchmarks/change-set-signing
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 TMPDIR=/var/tmp \
+  cargo test --locked -p ket-cli --test bench_change_set_signing
+
+# Manual / nightly isolated release run (idle host, pinned workers)
+python3 -B benchmarks/change-set-signing/run.py \
+  --ket-bin target/release/ket \
+  --patch-counts 1,5,10,20,100 \
+  --landings 10 \
+  --workflow-rounds 5 \
+  --require-release-pinned \
+  --out target/bench-388-release
+```
+
 ## Suite Cache Memory (Bounded Workspace Caches & Concurrent Churn, `#349`)
 
 [Workspace cache bounds and concurrent memory benchmark study](docs/cache-bounds-and-memory-benchmark.md) and [cache-memory runner docs](benchmarks/cache-memory/README.md) measure baseline-vs-evictable cache attribution, separate main-process vs language-worker RSS, peak/idle RSS vs live attributed allocations, warm search latency (`< 1 ms` median goal), and multi-workspace concurrent hot/cold churn plateaus across configurable byte budgets (`KET_WORKSPACE_CACHE_BUDGET_BYTES` / `--cache-budget-bytes`) on pinned release workers (`rust-lang/rust`, `elastic/kibana`, `rs0`, `ts0`):
@@ -128,6 +148,106 @@ python3 benchmarks/cache-memory/run.py \
   --out target/bench-349/after-sweep.json
 ```
 
+## Suite Asset Context (Bounded Asset Context Reads, `#379`)
+
+[Bounded asset context read study](docs/asset-context-benchmark.md) and [asset-context runner docs](benchmarks/asset-context/README.md) repeat the `rustdoc.md` (`rust-lang/rust`) and `button_links.md` (`elastic/kibana`) `ket_read` probes at default workspace cache budgets across plain reads, cold context reads, and 100-sample warm context reads while comparing returned relationships, peak RSS, and `graph_meta_blocks` cache evictions:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-core asset_context
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-lang --test asset_context_plugins
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test asset_context_bounds
+
+# Manual / nightly before/after probes on pinned Rust and Kibana workspaces
+python3 benchmarks/asset-context/run.py \
+  --before-bin /path/to/before/ket \
+  --after-bin target/release/ket \
+  --rust-ws /path/to/rust-workspace \
+  --kibana-ws /path/to/kibana-workspace \
+  --samples 100 \
+  --out target/bench-379/results.json
+```
+
+## Suite Search Partition (Partitioned File & Module Search Indexes, `#380`)
+
+[Partitioned file and module search index study](docs/search-partition-benchmark.md) and [search-partition runner docs](benchmarks/search-partition/README.md) compare cold and 100-sample warm file-filtered, module-filtered, and unfiltered `ket_search` latencies, nearest-rank `p95`, peak RSS, `search_buckets` cache metrics, `searchIndexTelemetry` block/byte/reload/bypass counters, and `.ket/search/` on-disk sizes across `8 MiB`, `16 MiB`, `32 MiB` `KET_CACHE_SEARCH_BUCKET_BYTES` budgets and the default total workspace cache budget on disposable copies of pinned `rust-lang/rust` and `elastic/kibana` corpora:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib search_index
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test search_partition_bounds
+
+# Manual / nightly before/after budget sweep on pinned Rust and Kibana workspaces
+python3 -B benchmarks/search-partition/run.py \
+  --before-bin /path/to/before/ket \
+  --after-bin target/release/ket \
+  --before-rust-ws /path/to/before-rust-ws \
+  --after-rust-ws /path/to/after-rust-ws \
+  --before-kibana-ws /path/to/before-kibana-ws \
+  --after-kibana-ws /path/to/after-kibana-ws \
+  --budgets default,8MiB,16MiB,32MiB \
+  --samples 100 \
+  --out target/bench-380/results.json
+```
+
+## Suite Cache Sharing (Shared Workspace Cache Capacity & Adaptive Borrowing, `#381`)
+
+[Shared workspace cache capacity study](docs/shared-workspace-cache-benchmark.md) and [cache-sharing runner docs](benchmarks/cache-sharing/README.md) compare `KET_WORKSPACE_CACHE_MODE=static` against `KET_WORKSPACE_CACHE_MODE=adaptive` on top of the compacted `#380`/`#383` derived indexes across standalone budgets (`4 MiB`, `16 MiB`, `64 MiB`, `80 MiB`, and locked host-tier defaults `48/80/128 MiB`), pooled per-user `ket service` execution (`128 MiB` aggregate cap), and tight multi-workspace pressure (`32 MiB` aggregate cap), verifying exact result parity while reporting reloads, reload time, evictions, bypasses, borrowed/lent bytes, retained overhead, pressure levels, RSS/PSS, and nearest-rank `p95` latency:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-core --lib cache
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test workspace_cache_sharing
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace-host --test aggregate_scheduler_invariants --test workspace_host_invariants
+python3 -B -m unittest discover -s benchmarks/cache-sharing
+
+# Manual / nightly static-vs-adaptive sweep on disposable Rust & Kibana stores
+python3 -B benchmarks/cache-sharing/run.py \
+  --ket-bin target/release/ket \
+  --rust-src /path/to/rust-archive \
+  --rust-store /path/to/disposable-rust-store \
+  --kibana-src /path/to/kibana-archive \
+  --kibana-store /path/to/disposable-kibana-store \
+  --budgets 4MiB,16MiB,64MiB,80MiB,default \
+  --samples 100 --read-samples 24 --repeats 3 \
+  --pooled-aggregate-caps 128MiB,32MiB --pooled-samples 30 \
+  --out target/bench-381/results.json
+```
+
+## Suite Index Compaction (Derived Graph, Search & Witness Index Compaction, `#383`)
+
+[Derived index compaction study and component benchmarks](docs/index-compaction-benchmark.md) and [index-compaction runner docs](benchmarks/index-compaction/README.md) compare before/after logical and allocated bytes total, authoritative (`.ket/objects/`, `.ket/checkpoints/`, `.ket/log*` vs matching single-snapshot packed Git), and derived (`.kgraph` v3 -> v4, search `seg-*.v4.bin` -> `seg-*.v5.bin`, `witness-index.bin` v3 -> v4) alongside per-section breakdowns, independent rebuild time and peak RSS, reopen latency, and 100-sample cold/warm reads with strict result parity on disposable copies of pinned `rust-lang/rust` and `elastic/kibana` corpora:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-lang --lib suites::index
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib graph_store
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib search_index
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-daemon --test derived_index_compaction
+python3 -B -m unittest discover -s benchmarks/index-compaction
+
+# Manual / nightly before/after component benchmark on pinned Rust and Kibana workspaces
+python3 -B benchmarks/index-compaction/run.py \
+  --before-bin /path/to/before/ket \
+  --after-bin target/release/ket \
+  --rust-ws /path/to/disposable-rust-ws \
+  --kibana-ws /path/to/disposable-kibana-ws \
+  --samples 100 \
+  --out target/bench-383/results.json
+```
+
 ## Suite Managed Lifecycle (Managed Daemon Idle Release & On-Demand Wake, `#351`)
 
 [Managed workspace idle release and wake study](docs/managed-workspace-lifecycle.md) and [managed-lifecycle runner docs](benchmarks/managed-lifecycle/README.md) evaluate exit/restart vs in-process workspace unloading behind a lightweight listener and measure actual managed-daemon (`ket daemon start`) idle release, `#349` memory-pressure acceleration, language-worker retirement (`ket-lang-rust`), first-response wake latency, warm search median (`< 1 ms` goal) and p95, and concurrent multi-repository behavior on disposable APFS clones of `rust-lang/rust`, `elastic/kibana`, `rs0`, and `ts0`:
@@ -149,6 +269,27 @@ python3 benchmarks/managed-lifecycle/run.py \
   --ts0-ws target/bench-351/ts0-ws \
   --idle-secs 15 \
   --out target/bench-351/results.json
+```
+
+## Suite Fresh Retention (Foreground MCP & Persistent Host Fresh Ingestion Isolation, `#378`)
+
+[Fresh ingestion memory release study](docs/fresh-ingestion-retention.md) and [fresh-retention runner docs](benchmarks/fresh-retention/README.md) measure fresh vs. reopened foreground MCP (`ket serve`) retention after 15 s idle (main RSS, Linux PSS/Private_Dirty/Anonymous, live attributed allocations, process-tree peak) alongside standalone CLI natural exit (`ket ingest`) on disposable disk-backed copies of pinned `rust-lang/rust` and `elastic/kibana` archives:
+
+```sh
+# Fast deterministic PR CI tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-workspace --lib workspace::genesis_worker::tests
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo test --locked -p ket-cli --test fresh_ingestion_isolation
+
+# Manual / nightly fresh vs. reopened foreground MCP benchmark
+python3 benchmarks/fresh-retention/run.py \
+  --binary target/release/ket \
+  --scratch-dir target/scratch-378 \
+  --rust-src /path/to/rust-archive \
+  --kibana-src /path/to/kibana-archive \
+  --profile full --idle-secs 15 \
+  --out target/fresh-retention-after.json
 ```
 
 ## Suite A

@@ -86,25 +86,25 @@ test("acceptance oracle validates exact authorized outcomes and rejects regressi
 test("loopback latency relay binds strictly to 127.0.0.1 and injects symmetric delay", async () => {
   const upstream = http.createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ ok: true, host: req.headers.host }));
+    res.end(JSON.stringify({ ok: true, host: req.headers.host, receivedAt: performance.now() }));
   });
   await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
   const upPort = upstream.address().port;
   const relay = await startLoopbackRelay(`http://127.0.0.1:${upPort}`, 0);
   try {
     assert(relay.origin.startsWith("http://127.0.0.1:"));
-    const t0 = performance.now();
     const r0 = await fetch(relay.origin).then((r) => r.json());
-    const d0 = performance.now() - t0;
     assert.equal(r0.ok, true);
     assert.equal(r0.host, `127.0.0.1:${upPort}`);
 
     relay.setRttMs(40);
     const t1 = performance.now();
     const r1 = await fetch(relay.origin).then((r) => r.json());
-    const d1 = performance.now() - t1;
+    const inbound = r1.receivedAt - t1;
+    const outbound = performance.now() - r1.receivedAt;
     assert.equal(r1.ok, true);
-    assert(d1 >= 30 && d1 > d0 + 20, `Expected ~40ms delay, observed d0=${d0} d1=${d1}`);
+    assert(inbound >= 15, `Expected ~20ms request delay, observed ${inbound}ms`);
+    assert(outbound >= 15, `Expected ~20ms response delay, observed ${outbound}ms`);
     assert.equal(relay.counters().httpRequests, 2);
   } finally {
     await relay.close();

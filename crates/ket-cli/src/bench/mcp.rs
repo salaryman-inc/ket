@@ -15,7 +15,8 @@ use ket_core::{
     PHASE_TIMINGS_HEADER,
 };
 use ket_crypto::{sign_cert, ActorKeyPair, CertScope, ShortLivedCert};
-use ket_daemon::{KetHttpDaemon, KetWorkspaceServer, McpProfile};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

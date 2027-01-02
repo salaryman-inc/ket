@@ -1,4 +1,4 @@
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs;
@@ -76,8 +76,12 @@ fn land_and_sync_use_the_active_daemon_and_fail_closed_on_bad_credentials() {
     descriptor["token"] = json!("wrong");
     fs::write(&path, descriptor.to_string()).unwrap();
     fs::write(root.join("b.py"), "def tax():\n    return 7\n").unwrap();
-    assert!(fails(root, &["land"]).contains("401"));
-    assert!(fails(root, &["sync"]).contains("401"));
+    for command in ["land", "sync"] {
+        let output = invoke(root, &[command, "--json"]);
+        assert_eq!(output.status.code(), Some(6), "{command}: {output:?}");
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "E_PERMISSION_DENIED", "{command}");
+    }
     assert!(server(root).log.entries.is_empty());
     fs::write(&path, original).unwrap();
     assert!(!root.join(".ket/human-key.json").exists());
@@ -250,9 +254,29 @@ fn tracks_approval_and_excision_persist() {
     .contains("prod@F1"));
     assert_eq!(server(root).tracks.tracks["prod"].frontier_index, 1);
     assert!(fails(root, &["excise", "alice"]).contains("cannot excise self"));
+    let preview: serde_json::Value = serde_json::from_str(&ket(
+        root,
+        &[
+            "excise",
+            "alice",
+            "--key-file",
+            ".ket/reviewer.json",
+            "--dry-run",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let plan_id = preview["planId"].as_str().unwrap();
     assert!(ket(
         root,
-        &["excise", "alice", "--key-file", ".ket/reviewer.json"]
+        &[
+            "excise",
+            "alice",
+            "--key-file",
+            ".ket/reviewer.json",
+            "--plan",
+            plan_id,
+        ]
     )
     .contains("Excised alice"));
     assert!(!ket(root, &["track"]).contains("p_1_alice"));
@@ -393,7 +417,12 @@ fn interactive_selection_lands_the_chosen_variant() {
         .unwrap();
     child.stdin.take().unwrap().write_all(b"2\n").unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("E_INTERACTIVE_REQUIRED"),
+        "{output:?}"
+    );
+    ket(root, &["resolve", "tax", "--take", "2"]);
     let ws = server(root);
     assert!(ws.repo.graph.find_by_name("tax")[0]
         .body
@@ -790,7 +819,8 @@ fn proposal_combine_auto_rebase_and_verified_promotion_gate() {
 
 #[test]
 fn watch_sync_subscribes_to_daemon_sse_preserves_dirty_bases_and_falls_back_to_polling() {
-    use ket_daemon::{open_human_lens, KetHttpDaemon, LocalLensManifest};
+    use ket_daemon::KetHttpDaemon;
+    use ket_workspace::{open_human_lens, LocalLensManifest};
     use std::process::Stdio;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -1014,7 +1044,8 @@ fn snapshot_ket_dir(ket_dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u
 
 #[test]
 fn cli_full_conflict_loop_check_land_diff_and_resolve_from_lens_direct_and_daemon() {
-    use ket_daemon::{open_human_lens, KetHttpDaemon, LocalLensManifest};
+    use ket_daemon::KetHttpDaemon;
+    use ket_workspace::{open_human_lens, LocalLensManifest};
     use std::sync::{Arc, Mutex};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1253,7 +1284,7 @@ fn cli_full_conflict_loop_check_land_diff_and_resolve_from_lens_direct_and_daemo
 
 #[test]
 fn cli_check_and_land_report_causal_conflicts_without_mutating_store() {
-    use ket_daemon::open_human_lens;
+    use ket_workspace::open_human_lens;
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("project");
@@ -1434,7 +1465,7 @@ fn unsupported_asset_diff_and_numbered_hunk_choices() {
     ket(root, &["land"]);
     let lens = tempfile::tempdir().unwrap();
     let ws = server(root);
-    ket_daemon::open_human_lens(
+    ket_workspace::open_human_lens(
         &ws.registry,
         &ws.repo.graph,
         lens.path(),
@@ -1502,7 +1533,7 @@ fn disjoint_text_lands_on_two_tracks() {
     ket(root, &["track", "create", "topic", "--from", "dev"]);
     let lens = tempfile::tempdir().unwrap();
     let ws = server(root);
-    ket_daemon::open_human_lens(
+    ket_workspace::open_human_lens(
         &ws.registry,
         &ws.repo.graph,
         lens.path(),
@@ -2016,9 +2047,13 @@ fn goal_switch_completion_and_atomic_discard() {
     fs::write(root.join("b.py"), "def tax():\n    return 5\n").unwrap();
     ket(root, &["land", "-m", "Late change"]);
     assert_eq!(view()["status"], "open");
-    assert!(ket(root, &["excise", "--goal", "rates", "--dry-run"]).contains("malicious"));
+    let abort_preview: serde_json::Value =
+        serde_json::from_str(&ket(root, &["excise", "--goal", "rates", "--dry-run", "--json"]))
+            .unwrap();
+    assert!(abort_preview.to_string().contains("malicious"));
+    let plan_id = abort_preview["planId"].as_str().unwrap();
     assert_eq!(view()["status"], "open");
-    ket(root, &["goal", "abort", "rates"]);
+    ket(root, &["goal", "abort", "rates", "--plan", plan_id]);
     assert_eq!(view()["status"], "aborted");
     assert_eq!(server(root).excised_patch_ids.len(), 2);
 }

@@ -180,6 +180,7 @@ fn is_parallel_safe_read(request: &Value, method: &str) -> bool {
             | "ket_track_show"
             | "ket_releases"
             | "ket_metrics"
+            | "ket_config"
     ) {
         return true;
     }
@@ -700,7 +701,7 @@ impl OutboundHub {
             .closed
     }
 
-    fn finish(&self) {
+    pub(super) fn finish(&self) {
         let mut guard = self
             .state
             .lock()

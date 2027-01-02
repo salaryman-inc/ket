@@ -1,7 +1,12 @@
 use ket_daemon::server::DaemonClient;
-use ket_daemon::{
-    load_lens_conflicts_sidecar, KetHttpDaemon, KetWorkspaceServer, LensCheckEditRequest,
-    LocalLensManifest, McpProfile, WorkspaceDirFingerprint,
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{
+    load_lens_conflicts_sidecar,
+    KetWorkspaceServer,
+    LensCheckEditRequest,
+    LocalLensManifest,
+    McpProfile,
+    WorkspaceDirFingerprint,
 };
 use serde_json::{json, Value};
 use std::fs;

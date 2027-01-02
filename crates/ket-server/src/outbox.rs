@@ -14,6 +14,50 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Default maximum events fetched per bounded replay page from the durable outbox.
 pub const DEFAULT_OUTBOX_REPLAY_BATCH_SIZE: usize = 128;
 
+/// Maximum per-repository intake wake entries retained in the SQL intake wake table.
+pub const MAX_INTAKE_WAKE_ENTRIES_PER_REPO: usize = 1024;
+
+/// Scoped intake wake batch read from durable storage strictly after a replica's cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IntakeWakeBatch {
+    pub latest_seq: u64,
+    pub slugs: Vec<String>,
+    pub overflowed: bool,
+}
+
+/// Aggregate live intake SSE stream telemetry without private tenant, slug, or actor identifiers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntakeStreamMetricsSnapshot {
+    pub active_streams: u64,
+    pub stream_reads_total: u64,
+}
+
+impl IntakeStreamMetricsSnapshot {
+    /// Render intake stream gauges and counters in Prometheus text exposition format.
+    pub fn render_prometheus(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "# HELP ket_intake_active_streams Current number of active live intake SSE streams attached to this replica."
+        );
+        let _ = writeln!(out, "# TYPE ket_intake_active_streams gauge");
+        let _ = writeln!(out, "ket_intake_active_streams {}", self.active_streams);
+
+        let _ = writeln!(
+            out,
+            "# HELP ket_intake_stream_reads_total Total read-only intake snapshots performed by live intake SSE streams."
+        );
+        let _ = writeln!(out, "# TYPE ket_intake_stream_reads_total counter");
+        let _ = writeln!(
+            out,
+            "ket_intake_stream_reads_total {}",
+            self.stream_reads_total
+        );
+        out
+    }
+}
+
 pub(crate) fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

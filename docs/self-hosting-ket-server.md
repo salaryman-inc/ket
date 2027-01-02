@@ -113,12 +113,13 @@ SQLite WAL and PostgreSQL execute metadata table updates and outbox writes insid
 #### Schema & JSON-to-SQL Migration
 
 - Schema migration `v2` runs automatically at startup via `ket_schema_migrations` (advisory-locked on PostgreSQL, `BEGIN IMMEDIATE` on SQLite) and creates `ket_event_heads`, `ket_event_outbox`, and `ket_event_outbox_ns_created_idx`.
+- Schema migration `v3` creates `ket_intake_wake_heads`, `ket_intake_wakes`, and `ket_intake_wakes_ns_seq_idx` so external proposal intake updates (`submit`, `admit`, `reject`, `request_changes`, expiry, verification, approval, integration, and track updates) wake remote SQL replicas transactionally without consuming slots in the bounded repository outbox.
 - Upgrading PostgreSQL from `v1` automatically copies retained rows from legacy `ket_events` into `ket_event_outbox` (`ON CONFLICT DO NOTHING`) while keeping existing `ket_event_heads` cursors continuous.
 - Running `--migrate-from-json` copies retained outbox entries and `latest_seq` heads from `<data-dir>/meta` into SQL (`eventOutboxEntries` in the migration summary) so existing SSE cursors remain valid after cutover.
 
 #### Backlog & Delivery Metrics (`/v1/metrics`)
 
-Admin `GET /v1/metrics` (JSON `eventOutbox` object) and `GET /v1/metrics?format=prometheus` expose:
+Admin `GET /v1/metrics` (JSON `eventOutbox`, `intakeStreams`, `caches`, and `workspaceHost` objects) and `GET /v1/metrics?format=prometheus` expose aggregate, tenant-redacted operational telemetry (never waking cold repositories or emitting tenant/repo/actor names or source content):
 
 | Prometheus Metric | Type | Meaning |
 | --- | --- | --- |
@@ -132,6 +133,27 @@ Admin `GET /v1/metrics` (JSON `eventOutbox` object) and `GET /v1/metrics?format=
 | `ket_event_outbox_subscriber_lags_total` | Counter | Live subscribers that fell behind the 128-slot live ring and recovered via outbox replay |
 | `ket_event_outbox_active_subscribers` | Gauge | Active live SSE subscribers attached to this replica |
 | `ket_event_outbox_oldest_event_age_secs` | Gauge | Age in seconds of the oldest retained outbox event |
+| `ket_intake_active_streams` | Gauge | Active live intake SSE streams attached to this replica (aggregate only, no tenant/slug/actor identifiers) |
+| `ket_intake_stream_reads_total` | Counter | Total read-only intake snapshots performed by live intake SSE streams |
+| `ket_server_workspace_host_registered_repos` | Gauge | Repositories tracked in this replica's in-memory `HostedWorkspaceRegistry` |
+| `ket_server_workspace_host_resident_repos` | Gauge | Repositories currently resident in memory (active tip caches/scopes) |
+| `ket_server_workspace_host_cold_repos` | Gauge | Registered repositories currently cold/dormant (`0 B` attributed live memory) |
+| `ket_server_workspace_host_active_leases` | Gauge | Active RAII operation and SSE stream leases protecting resident repositories |
+| `ket_server_workspace_host_attributed_live_bytes` | Gauge | Attributed live memory bytes across resident hosted repositories |
+| `ket_server_workspace_host_opens_total` | Counter | Total hosted repository activations across this replica |
+| `ket_server_workspace_host_unloads_total` | Counter | Total idle or capacity unloads across this replica |
+
+#### Hosted Workspace Residency Configuration
+
+`ket-server` adopts `ket-workspace-host` (`HostedWorkspaceRegistry`) for per-repository in-process residency, single-flight activation, RAII lease protection, and idle tip-cache reclamation without any `ket-daemon`, per-user IPC, or local `.ket/` workspace dependency. Optional tuning uses `KET_SERVER_WORKSPACE_*` environment variables (local `KET_DAEMON_*` variables are ignored):
+
+- `KET_SERVER_WORKSPACE_UNLOAD_SECS` (default `60`, `0` disables idle unload): idle window before reclaiming an unprotected repository's in-memory tip cache and scoped metadata.
+- `KET_SERVER_WORKSPACE_PRESSURE_IDLE_SECS` (default `10`): accelerated idle unload window under per-tenant `#349` cache pressure.
+- `KET_SERVER_MAX_RESIDENT_REPOS` (optional): soft (or strict with `KET_SERVER_WORKSPACE_STRICT_RESIDENT_CAP=1`) cap on simultaneously resident hosted repositories.
+- `KET_SERVER_WORKSPACE_MAX_LIVE_BYTES` (optional): aggregate attributed live-byte cap triggering LRU cache reclamation/eviction.
+- `KET_SERVER_WORKSPACE_SWEEP_INTERVAL_SECS` (default `5`, clamped to `1..=300`): periodic background idle-sweep interval.
+
+See [Multi-Repository Workspace Host (`docs/workspace-host.md`)](workspace-host.md#hosted-server-adoption-ket-server-421--retained-differences) for the full shared vs. server-specific architecture boundary and retained differences.
 
 #### Recovery Procedures
 
@@ -214,13 +236,20 @@ ket server actor enroll acme payments --key-file ~/.ket/keys/<key-id>.json --all
 # 4. Issue a scoped repo write token (24h default TTL)
 ket server token issue acme payments --actor alice --write --ttl-secs 86400
 
-# 5. Pin or revoke an RFC 8554 LMS/HSS release trust root
+# 5. Pin or revoke an RFC 8554 LMS/HSS release trust root (supports --dry-run / --plan <planId>)
 ket server release-root pin acme payments --root-file release-root.json
-ket server release-root revoke acme payments <key-id>
+ket server release-root revoke acme payments <key-id> --dry-run
+ket server release-root revoke acme payments <key-id> --plan <planId>
 
-# 6. Revoke a token or actor immediately
-ket server token revoke acme payments --token-id <token-id>
-ket server actor revoke acme payments alice
+# 6. Revoke a token or actor immediately (supports --dry-run / --plan <planId>, rejects stale plans with HTTP 409 / E_STALE_PLAN)
+ket server token revoke acme payments --token-id <token-id> --dry-run
+ket server token revoke acme payments --token-id <token-id> --plan <planId>
+ket server actor revoke acme payments alice --dry-run
+ket server actor revoke acme payments alice --plan <planId>
+
+# 7. Preview and authorize irreversible scope crypto-shredding during hosted GC
+ket server gc acme payments --grace-secs 0 --shred-scope secrets/retired --dry-run
+ket server gc acme payments --grace-secs 0 --shred-scope secrets/retired --plan <planId>
 ```
 
 ---

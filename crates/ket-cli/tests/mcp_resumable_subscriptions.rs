@@ -14,8 +14,9 @@ use ket_core::{ConfidentialityMode, FinalityState};
 use ket_crypto::{
     sign_cert, ActorEncryptionKeyPair, ActorKeyPair, CapabilityPolicy, CertScope, ShortLivedCert,
 };
-use ket_daemon::workspace::ActorRole;
-use ket_daemon::{init_ket_workspace_in, KetHttpDaemon, KetWorkspaceServer, McpProfile};
+use ket_workspace::workspace::ActorRole;
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -982,7 +983,7 @@ fn parity_after_concurrent_edits_excision_duplicates_scope_changes_and_revocatio
         });
         let prep = locked.call_tool("ket_excise_actor", &req_args).unwrap();
         assert_eq!(prep["ok"], true, "{prep}");
-        let sig = ket_daemon::workspace::sign_rpc_action(
+        let sig = ket_workspace::workspace::sign_rpc_action(
             "ket_excise_actor",
             prep["workspaceId"].as_str().unwrap(),
             prep["frontier"].as_str().unwrap(),
@@ -1049,7 +1050,9 @@ fn parity_after_concurrent_edits_excision_duplicates_scope_changes_and_revocatio
             })
             .unwrap();
         locked
-            .issue_agent_cert(
+            .issue_cert_by(
+                &owner,
+                None,
                 &alice,
                 3600,
                 vec!["*".into()],
