@@ -3491,6 +3491,18 @@ pub(crate) struct SearchIndex {
     overlay: DeltaOverlay,
     /// `O(1)` structurally-shared handle to the indexed `SemanticGraph` for fast incremental diffing.
     indexed_graph: Option<SemanticGraph>,
+    /// One sparse posting per immutable snapshot, populated only from unrestricted
+    /// literal scans. Recheck candidates and merge overlay matches on every request.
+    short_posting: RwLock<Option<ShortPosting>>,
+}
+
+const MAX_SHORT_HITS: usize = 4096;
+
+#[derive(Debug)]
+struct ShortPosting {
+    literal: String,
+    case_sensitive: bool,
+    docs: Vec<u32>,
 }
 
 impl SearchIndex {
@@ -3500,6 +3512,7 @@ impl SearchIndex {
         Self {
             base,
             overlay,
+            short_posting: RwLock::default(),
             indexed_graph: Some(graph.clone()),
         }
     }
@@ -3592,6 +3605,7 @@ impl SearchIndex {
             Self {
                 base: Arc::clone(&self.base),
                 overlay: next_overlay,
+                short_posting: RwLock::default(),
                 indexed_graph: Some(new_graph.clone()),
             },
             false,
@@ -3850,6 +3864,7 @@ impl SearchIndexCache {
                     let loaded = Arc::new(SearchIndex {
                         overlay: DeltaOverlay::empty(&base_arc),
                         base: base_arc,
+                        short_posting: RwLock::default(),
                         indexed_graph: Some(graph.clone()),
                     });
                     guard.current = Some(Arc::clone(&loaded));
@@ -3860,6 +3875,7 @@ impl SearchIndexCache {
                         let loaded = Arc::new(SearchIndex {
                             base: base_arc,
                             overlay: delta,
+                            short_posting: RwLock::default(),
                             indexed_graph: Some(graph.clone()),
                         });
                         guard.current = Some(Arc::clone(&loaded));
@@ -3869,6 +3885,7 @@ impl SearchIndexCache {
                         let base_loaded = SearchIndex {
                             base: base_arc,
                             overlay: delta,
+                            short_posting: RwLock::default(),
                             indexed_graph: Some(snap_graph.clone()),
                         };
                         let (updated, compacted) = base_loaded.update_incremental(snap_graph, graph);
@@ -3886,6 +3903,7 @@ impl SearchIndexCache {
                     let base_loaded = SearchIndex {
                         overlay: DeltaOverlay::empty(&base_arc),
                         base: base_arc,
+                        short_posting: RwLock::default(),
                         indexed_graph: Some(snap_graph.clone()),
                     };
                     let (updated, compacted) = base_loaded.update_incremental(snap_graph, graph);
@@ -4582,6 +4600,7 @@ impl SearchIndexCache {
                 let updated = Arc::new(SearchIndex {
                     base: Arc::clone(&current.base),
                     overlay: current.overlay.clone(),
+                    short_posting: RwLock::default(),
                     indexed_graph: Some(graph.clone()),
                 });
                 guard.current = Some(updated);
@@ -5319,18 +5338,44 @@ pub(crate) fn execute_indexed_search(
         ));
     }
 
-    let (base_candidates, all_trigrams_applied) = plan_base_candidates(
-        base,
-        legacy_modules.as_ref(),
-        legacy_files.as_ref(),
-        mod_partitioned_plan.as_ref(),
-        file_partitioned_plan.as_ref(),
-        &mod_filter,
-        &file_filter,
-        kind_mask,
-        required_trigrams.as_deref(),
-    )
-    .map_err(SearchExecError::IndexCorrupt)?;
+    let cacheable = !params.use_regex
+        && params.query.is_some_and(|q| q.len() < 3)
+        && params.module_filter.is_none()
+        && params.file_filter.is_none()
+        && params.kind_filter.is_none()
+        && !need_acl_modules
+        && base.opaque_doc_count == 0
+        && base.secret_scope_indices.is_empty();
+    let cached = if cacheable {
+        index.short_posting.read().ok().and_then(|slot| {
+            slot.as_ref()
+                .filter(|p| {
+                    Some(p.literal.as_str()) == params.query
+                        && p.case_sensitive == params.case_sensitive
+                })
+                .map(|p| p.docs.clone())
+        })
+    } else {
+        None
+    };
+    let mut collect_short = cacheable && cached.is_none();
+    let mut short_hits = Vec::new();
+    let (base_candidates, all_trigrams_applied) = if let Some(docs) = cached {
+        (BaseCandidateSet::SortedVec(docs), false)
+    } else {
+        plan_base_candidates(
+            base,
+            legacy_modules.as_ref(),
+            legacy_files.as_ref(),
+            mod_partitioned_plan.as_ref(),
+            file_partitioned_plan.as_ref(),
+            &mod_filter,
+            &file_filter,
+            kind_mask,
+            required_trigrams.as_deref(),
+        )
+        .map_err(SearchExecError::IndexCorrupt)?
+    };
 
     let overlay_candidates: Vec<&OverlayDoc> = if overlay.docs.is_empty() {
         Vec::new()
@@ -5478,6 +5523,13 @@ pub(crate) fn execute_indexed_search(
                 }
             }
         }
+        if collect_short {
+            if short_hits.len() == MAX_SHORT_HITS {
+                collect_short = false;
+            } else {
+                short_hits.push(doc_id);
+            }
+        }
         let match_idx = *total_matching;
         *total_matching += 1;
         if match_idx >= params.offset && page_matches.len() < params.limit {
@@ -5590,6 +5642,15 @@ pub(crate) fn execute_indexed_search(
         }
     }
 
+    if collect_short {
+        if let Ok(mut slot) = index.short_posting.write() {
+            *slot = Some(ShortPosting {
+                literal: params.query.unwrap().to_owned(),
+                case_sensitive: params.case_sensitive,
+                docs: short_hits,
+            });
+        }
+    }
     Ok(build_search_response(
         params,
         filtered_by_acl,
@@ -7033,6 +7094,89 @@ mod tests {
             ],
             &empty,
         );
+    }
+
+    #[test]
+    fn short_postings_preserve_pagination_visibility_and_snapshot_boundaries() {
+        let node = |i: usize| {
+            make_node(
+                &format!("n{i}"),
+                if i.is_multiple_of(2) { "left" } else { "right" },
+                &format!("f0_{i}"),
+                NodeKind::Function,
+                "rs",
+                None,
+                "fn demo()",
+                "fn demo() {}",
+            )
+        };
+        let mut graph = SemanticGraph::new((0..8).map(node));
+        let cache = SearchIndexCache::new(None);
+        let restricted = CapabilityPolicy {
+            allowed_read_modules: vec!["left".into()],
+            ..CapabilityPolicy::default()
+        };
+        let queries = [json!({"query":"f0","limit":3})];
+        let snapshots = BTreeMap::new();
+        assert_parity_suite(
+            &graph,
+            "F0",
+            &cache,
+            &[Some(&restricted)],
+            &queries,
+            &snapshots,
+        );
+        let index = cache.get_or_update(&graph, |_| None);
+        assert!(index.short_posting.read().unwrap().is_none());
+        assert_parity_suite(
+            &graph,
+            "F0",
+            &cache,
+            &[None, Some(&restricted)],
+            &queries,
+            &snapshots,
+        );
+        assert_eq!(
+            index
+                .short_posting
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .docs
+                .len(),
+            8
+        );
+        graph.upsert_node(node(8));
+        assert_parity_suite(&graph, "F1", &cache, &[None], &queries, &snapshots);
+        assert_parity_suite(
+            &graph,
+            "F1",
+            &cache,
+            &[None],
+            &[
+                json!({"query":"F0","caseSensitive":true}),
+                json!({"query":"F0","limit":2}),
+                json!({"query":"f0","module":"right"}),
+            ],
+            &snapshots,
+        );
+
+        let dense = SemanticGraph::new((0..=MAX_SHORT_HITS).map(node));
+        let cache = SearchIndexCache::new(None);
+        let result = crate::workspace::discovery::execute_search_with_index(
+            &dense,
+            "F2",
+            None,
+            &queries[0],
+            Some(&cache),
+            |_| None,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(result["totalMatching"], MAX_SHORT_HITS + 1);
+        let index = cache.get_or_update(&dense, |_| None);
+        assert!(index.short_posting.read().unwrap().is_none());
     }
 
     #[test]
