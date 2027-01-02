@@ -703,3 +703,64 @@ fn old_loose_object_workspace_remains_compatible_with_open_search_read_and_fsck(
     assert_eq!(reopened.repo.graph.merkle_root_hex(), expected_root);
     let _ = StorageCodecRegistry::default();
 }
+
+#[test]
+fn checkpoint_reuses_oversized_indexes_only_within_each_batch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ContentObjectStore::open(tmp.path()).unwrap();
+    store.set_pack_catalog_budget_bytes(1);
+    let mut graph = SemanticGraph::default();
+    for node in synthetic_public_nodes(2048) {
+        graph.upsert_node(node);
+    }
+    store.write_checkpoint("F0", 0, 0, &graph).unwrap();
+    let before = store.pack_catalog_cache_metrics().misses;
+    let stats = store.write_checkpoint("F1", 1, 1, &graph).unwrap();
+    assert_eq!(stats.deduplicated_blobs, 2048);
+    let metrics = store.pack_catalog_cache_metrics();
+    assert_eq!(metrics.misses - before, 1);
+    assert_eq!(metrics.resident_bytes, 0);
+
+    let cp = store.load_raw_checkpoint("F1").unwrap().unwrap();
+    let ids: Vec<_> = cp.node_headers.keys().take(32).cloned().collect();
+    let subset = store.hydrate_subset(&cp, &ids).unwrap();
+    assert_eq!(subset.nodes.len(), 32);
+    for id in ids {
+        assert_eq!(subset.get_node(&id).unwrap().body, graph.get_node(&id).unwrap().body);
+    }
+    let after = store.pack_catalog_cache_metrics();
+    assert_eq!(after.misses - metrics.misses, 1);
+    assert_eq!(after.resident_bytes, 0);
+}
+
+#[test]
+fn oversized_pack_batches_span_multiple_packs_and_loose_nodes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ContentObjectStore::open(tmp.path()).unwrap();
+    store.set_pack_catalog_budget_bytes(0);
+    let mut graph = SemanticGraph::default();
+    let mut ids = Vec::new();
+    for (i, node) in synthetic_public_nodes(4097).into_iter().enumerate() {
+        if i % 1024 == 0 {
+            ids.push(node.id.clone());
+        }
+        graph.upsert_node(node);
+        if i == 2047 || i == 4095 {
+            store.write_checkpoint(&format!("F{i}"), i, i, &graph).unwrap();
+        }
+    }
+    assert_eq!(find_kpacks(tmp.path()).len(), 2);
+    let before = store.pack_catalog_cache_metrics().misses;
+    let stats = store.write_checkpoint("F4096", 4096, 4096, &graph).unwrap();
+    assert_eq!(stats.deduplicated_blobs, 4096);
+    assert_eq!(store.pack_catalog_cache_metrics().misses - before, 2);
+
+    let cp = store.load_raw_checkpoint("F4096").unwrap().unwrap();
+    let before = store.pack_catalog_cache_metrics().misses;
+    let subset = store.hydrate_subset(&cp, &ids).unwrap();
+    assert_eq!(store.pack_catalog_cache_metrics().misses - before, 2);
+    assert_eq!(subset.nodes.len(), ids.len());
+    for id in ids {
+        assert_eq!(subset.get_node(&id).unwrap().body, graph.get_node(&id).unwrap().body);
+    }
+}

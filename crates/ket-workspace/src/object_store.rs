@@ -1771,16 +1771,24 @@ impl ContentObjectStore {
                     .pack_catalog
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for (idx, sha_bytes, header, maybe_secret_bytes) in computed {
+                let mut pending: Vec<_> = computed.iter().enumerate()
+                    .filter_map(|(i, (_, _, _, secret))| secret.is_none().then_some(i))
+                    .collect();
+                let mut packed = vec![false; computed.len()];
+                catalog.visit_matches(&mut pending, |i| computed[i].1, |pack, indices| {
+                    covering_packs.insert(pack.pack_id.clone());
+                    for &i in indices {
+                        packed[i] = true;
+                    }
+                    Ok(())
+                })?;
+                for ((idx, _, header, maybe_secret_bytes), in_pack) in computed.into_iter().zip(packed) {
                     let node = nodes[idx];
                     let is_secret = node.is_confidential() || node.kind.is_secret();
-                    if !is_secret {
-                        if let Some(pack) = catalog.find_pack_for_hash(&sha_bytes)? {
-                            covering_packs.insert(pack.pack_id.clone());
-                            deduplicated_blobs += 1;
-                            headers.push(header);
-                            continue;
-                        }
+                    if in_pack {
+                        deduplicated_blobs += 1;
+                        headers.push(header);
+                        continue;
                     }
                     let json_path = self.blob_path(&header.blob_hash);
                     if queued_loose.contains(&json_path)
@@ -1876,24 +1884,32 @@ impl ContentObjectStore {
         let mut deduplicated_blobs = 0usize;
         let mut bytes_written = bin_bytes_written;
 
-        let catalog_guard = has_packs.then(|| {
-            self.pack_catalog
+        let mut candidates = Vec::with_capacity(nodes.len());
+        let mut pending = Vec::new();
+        for (i, &node) in nodes.iter().enumerate() {
+            let bytes = Self::serialize_stored_node(node)?;
+            let hash: [u8; 48] = Sha384::digest(&bytes).into();
+            candidates.push((node, bytes, hash));
+            if has_packs && !node.is_confidential() && !node.kind.is_secret() {
+                pending.push(i);
+            }
+        }
+        let mut packed = vec![false; candidates.len()];
+        if !pending.is_empty() {
+            let catalog = self
+                .pack_catalog
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-
-        for &node in nodes {
-            let json_bytes = Self::serialize_stored_node(node)?;
-            let sha_bytes: [u8; 48] = Sha384::digest(&json_bytes).into();
-            let blob_hash = hex::encode(sha_bytes);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            catalog.visit_matches(&mut pending, |i| candidates[i].2, |_, indices| {
+                for &i in indices {
+                    packed[i] = true;
+                }
+                Ok(())
+            })?;
+        }
+        for ((node, json_bytes, hash), exists_in_pack) in candidates.into_iter().zip(packed) {
+            let blob_hash = hex::encode(hash);
             let json_path = self.blob_path(&blob_hash);
-            let exists_in_pack = !(node.is_confidential() || node.kind.is_secret())
-                && catalog_guard
-                    .as_ref()
-                    .map(|c| c.find_pack_for_hash(&sha_bytes))
-                    .transpose()?
-                    .flatten()
-                    .is_some();
             let needs_write = !exists_in_pack
                 && !queued_paths.contains(&json_path)
                 && !loose_exists_on_disk(&blob_hash, &json_path);
@@ -1928,7 +1944,6 @@ impl ContentObjectStore {
                 blob_hash,
             });
         }
-        drop(catalog_guard);
 
         let mut batch: Vec<(&Path, &[u8])> = Vec::with_capacity(
             pending_bins.len() + pending_node_indices.len() + pending_json_owned.len(),
@@ -2067,16 +2082,20 @@ impl ContentObjectStore {
             return Ok(None);
         }
         let mut packs = BTreeSet::new();
-        let mut extra_nodes = Vec::new();
-        for (id, header) in &checkpoint.node_headers {
-            let hash_bytes = decode_sha384_hex(&header.blob_hash)?;
-            if let Some(pack) = catalog.find_pack_for_hash(&hash_bytes)? {
-                packs.insert(pack.pack_id.clone());
-            } else if let Some(node) = graph.get_node(id) {
-                extra_nodes.push(Self::stored_node(node));
-            } else {
+        let entries = checkpoint.node_headers.iter()
+            .map(|(id, header)| Ok((id, decode_sha384_hex(&header.blob_hash)?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut pending: Vec<_> = (0..entries.len()).collect();
+        catalog.visit_matches(&mut pending, |i| entries[i].1, |pack, _| {
+            packs.insert(pack.pack_id.clone());
+            Ok(())
+        })?;
+        let mut extra_nodes = Vec::with_capacity(pending.len());
+        for i in pending {
+            let Some(node) = graph.get_node(entries[i].0) else {
                 return Ok(None);
-            }
+            };
+            extra_nodes.push(Self::stored_node(node));
         }
         if packs.is_empty() {
             return Ok(None);
@@ -3573,26 +3592,24 @@ impl ContentObjectStore {
             .iter()
             .map(String::as_str)
             .collect();
-        let mut unresolved = Vec::new();
+        let mut selected = BTreeMap::new();
+        let mut resolved = None;
         for id in node_ids {
             if removed.contains(id.as_str()) {
                 continue;
             }
-            if let Some(header) = checkpoint.node_headers.get(id) {
-                let node = self.get_node_blob(&header.blob_hash)?;
-                graph.upsert_node(node);
-            } else if checkpoint.base_checkpoint.is_some() {
-                unresolved.push(id);
+            if checkpoint.base_checkpoint.is_some()
+                && !checkpoint.node_headers.contains_key(id)
+                && resolved.is_none()
+            {
+                resolved = Some(self.resolve_headers(checkpoint)?);
+            }
+            if let Some(header) = resolved.as_ref().unwrap_or(&checkpoint.node_headers).get(id) {
+                selected.insert(id.clone(), header.clone());
             }
         }
-        if !unresolved.is_empty() {
-            let headers = self.resolve_headers(checkpoint)?;
-            for id in unresolved {
-                if let Some(header) = headers.get(id) {
-                    let node = self.get_node_blob(&header.blob_hash)?;
-                    graph.upsert_node(node);
-                }
-            }
+        for (_, node) in self.load_nodes_for_headers(&selected)? {
+            graph.upsert_node(node);
         }
         Ok(graph)
     }

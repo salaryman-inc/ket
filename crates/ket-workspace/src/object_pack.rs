@@ -293,6 +293,36 @@ impl PackCatalog {
         Ok(None)
     }
 
+    /// Visit indexes in catalog order, once per batch even if they exceed the
+    /// cache budget. Only the current index needs to stay live during a scan.
+    pub(crate) fn visit_matches(
+        &self,
+        pending: &mut Vec<usize>,
+        hash: impl Fn(usize) -> [u8; 48],
+        mut visit: impl FnMut(&ObjectPackIndex, &[usize]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut matched = Vec::new();
+        for (id, path) in &self.known_packs {
+            if pending.is_empty() {
+                break;
+            }
+            let pack = self.load_pack(id, path)?;
+            matched.clear();
+            pending.retain(|&i| {
+                if pack.find_entry(&hash(i)).is_some() {
+                    matched.push(i);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !matched.is_empty() {
+                visit(&pack, &matched)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn load_many_blobs(
         &mut self,
         packs_dir: &Path,
@@ -304,35 +334,17 @@ impl PackCatalog {
         if !self.initialized {
             self.refresh(packs_dir)?;
         }
-        let mut by_pack: HashMap<String, (Arc<ObjectPackIndex>, Vec<[u8; 48]>)> = HashMap::new();
-        let mut missing = Vec::new();
-        for &h in hashes {
-            if let Some(pack) = self.find_pack_for_hash(&h)? {
-                by_pack
-                    .entry(pack.pack_id.clone())
-                    .or_insert_with(|| (Arc::clone(&pack), Vec::new()))
-                    .1
-                    .push(h);
-            } else {
-                missing.push(h);
-            }
-        }
-        if !missing.is_empty() {
-            self.refresh(packs_dir)?;
-            for h in missing {
-                if let Some(pack) = self.find_pack_for_hash(&h)? {
-                    by_pack
-                        .entry(pack.pack_id.clone())
-                        .or_insert_with(|| (Arc::clone(&pack), Vec::new()))
-                        .1
-                        .push(h);
-                }
-            }
-        }
+        let mut pending: Vec<_> = (0..hashes.len()).collect();
         let mut out = HashMap::with_capacity(hashes.len());
-        for (_, (pack, pack_hashes)) in by_pack {
-            let loaded = pack.read_blobs_batched(&pack_hashes)?;
-            out.extend(loaded);
+        let mut read = |pack: &ObjectPackIndex, indices: &[usize]| {
+            let batch: Vec<_> = indices.iter().map(|&i| hashes[i]).collect();
+            out.extend(pack.read_blobs_batched(&batch)?);
+            Ok(())
+        };
+        self.visit_matches(&mut pending, |i| hashes[i], &mut read)?;
+        if !pending.is_empty() {
+            self.refresh(packs_dir)?;
+            self.visit_matches(&mut pending, |i| hashes[i], read)?;
         }
         Ok(out)
     }
