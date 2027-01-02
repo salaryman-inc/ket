@@ -946,9 +946,7 @@ impl KetWorkspaceServer {
         let patch_id = if is_check {
             "__ket_check_dry_run__".to_string()
         } else {
-            correlation
-                .operation_patch_id(&actor_id)
-                .unwrap_or_else(|| format!("p_{}_{}", self.patch_counter + 1, actor_id))
+            self.mcp_edit_patch_id(&actor_id, &correlation)
         };
         let read_deps: Vec<NodeId> = actor_reads.into_keys().collect();
         let removed_witnesses: Vec<String> =

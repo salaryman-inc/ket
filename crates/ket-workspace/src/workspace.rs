@@ -5507,6 +5507,13 @@ impl KetWorkspaceServer {
         )))
     }
 
+    // Both verification and publication must reconstruct the same signed identity.
+    fn mcp_edit_patch_id(&self, actor: &str, correlation: &ket_core::PatchCorrelation) -> String {
+        correlation
+            .operation_patch_id(actor)
+            .unwrap_or_else(|| format!("p_{}_{}", self.patch_counter + 1, actor))
+    }
+
     /// Build a speculative solve job for slow verification tools (`ket_land`, `ket_edit`,
     /// `ket_solve`, `ket_resolve`, `ket_resolve_superposition`) so compiler/witness checks run
     /// outside both `Mutex<KetWorkspaceServer>` and `.ket/lock`. Returns `None` when the
@@ -5611,7 +5618,6 @@ impl KetWorkspaceServer {
                 {
                     return None;
                 }
-                let patch_id = format!("p_{}_{}", self.patch_counter + 1, actor_id);
                 let read_deps: Vec<NodeId> = actor_reads.into_keys().collect();
                 let removed_witnesses: Vec<String> =
                     if let Some(arr) = args["removedWitnesses"].as_array() {
@@ -5623,6 +5629,7 @@ impl KetWorkspaceServer {
                     };
                 let witnesses = parse_witnesses_arg(args).ok()?;
                 let correlation = ket_core::PatchCorrelation::from_args(args).ok()?;
+                let patch_id = self.mcp_edit_patch_id(&actor_id, &correlation);
                 let mut patch = CausalPatch {
                     metadata: correlation.metadata,
                     id: patch_id.clone(),
