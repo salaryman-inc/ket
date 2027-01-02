@@ -279,8 +279,8 @@ impl WorkspaceHistoryApi for KetWorkspaceServer {
         if let Some(graph) = self.repo.frontier_snapshots.get(frontier) {
             return Ok(Some(graph.clone()));
         }
-        let entries = self.committed_log_entries()?;
-        crate::workspace::replay_frontier_graph_readonly(
+        let entries = self.authenticated_audit_entries()?;
+        crate::workspace::replay_frontier_graph_from_audit_readonly(
             &self.registry,
             &self.genesis_graph,
             &self.store_root,
@@ -349,20 +349,39 @@ impl WorkspaceAuthorizationApi for KetWorkspaceServer {
 
 impl WorkspaceReconciliationApi for KetWorkspaceServer {
     fn check_lens_edit(&self, req: &LensCheckEditRequest) -> Result<LensCheckEditReport, String> {
-        let provenance = crate::workspace::compute_node_provenance(
-            &self.committed_log_entries()?,
+        let audit_entries = self.authenticated_audit_entries()?;
+        let provenance = crate::workspace::compute_node_provenance_from_audit(
+            &audit_entries,
             &self.excised_patch_ids,
             &self.repo.frontier_tips,
         );
+        let live_frontier = self.repo.frontier_id();
         evaluate_lens_check_edit(
             &self.registry,
-            &self.repo.frontier_id(),
+            &live_frontier,
             &self.repo.graph,
             &self.repo.active_superpositions,
             &provenance,
             false,
             req,
-            |fid| self.replay_frontier_graph(fid),
+            |fid| {
+                if fid == live_frontier {
+                    return Ok(Some(self.repo.graph.clone()));
+                }
+                if let Some(graph) = self.repo.frontier_snapshots.get(fid) {
+                    return Ok(Some(graph.clone()));
+                }
+                crate::workspace::replay_frontier_graph_from_audit_readonly(
+                    &self.registry,
+                    &self.genesis_graph,
+                    &self.store_root,
+                    &audit_entries,
+                    &self.excised_patch_ids,
+                    &self.repo.frontier_tips,
+                    self.repo.frontier_index,
+                    fid,
+                )
+            },
         )
     }
 

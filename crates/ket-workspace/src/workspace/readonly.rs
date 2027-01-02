@@ -123,12 +123,16 @@ pub struct ReadOnlyWorkspaceSnapshot {
     pub config: Option<PersistedKetConfig>,
     pub trust_anchors_valid: bool,
     pub fingerprint: WorkspaceDirFingerprint,
+    pub(crate) state_format_activation: Option<ket_crypto::change_set::FormatActivationRecord>,
+    pub(crate) state_log_tip: Option<String>,
+    pub(crate) state_log_entry_count: usize,
+    pub(crate) has_state: bool,
 }
 
 /// Replay a historical frontier graph strictly read-only from `genesis_graph` and mixed
 /// v1/v2 `audit_entries`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn replay_frontier_graph_from_audit_readonly(
+pub fn replay_frontier_graph_from_audit_readonly(
     registry: &LanguageRegistry,
     genesis_graph: &SemanticGraph,
     store_root: &Path,
@@ -235,6 +239,60 @@ impl ReadOnlyWorkspaceSnapshot {
     /// Deterministic workspace identifier derived from the genesis Merkle root.
     pub fn workspace_id(&self) -> String {
         format!("ket-ws-v1:{}", self.genesis_graph.merkle_root_hex())
+    }
+
+    /// Return all committed audit log entries after verifying hash-chain, signature,
+    /// repository-binding, certificate, downgrade-guard, and `state.json` tip integrity.
+    pub fn authenticated_audit_entries(&self) -> Result<&[AuditLogEntry], String> {
+        let config_act = self
+            .config
+            .as_ref()
+            .and_then(|c| c.format_activation.as_ref());
+        let state_act = self.state_format_activation.as_ref();
+        if let (Some(c_act), Some(s_act)) = (config_act, state_act) {
+            if c_act != s_act {
+                return Err("config.json and state.json formatActivation disagree".into());
+            }
+        }
+        let format_activation = config_act.or(state_act);
+        if self.has_state {
+            let tip_hash = ket_crypto::change_set::mixed_log_tip_hash(&self.audit_entries);
+            if self
+                .state_log_tip
+                .as_ref()
+                .is_some_and(|tip| {
+                    tip != &tip_hash || self.state_log_entry_count != self.audit_entries.len()
+                })
+                || (self.state_log_tip.is_none() && self.state_log_entry_count != 0)
+            {
+                return Err("state.json log tip or entry count mismatch".into());
+            }
+        }
+        let mut keys = ket_crypto::KeyRegistry::default();
+        if let Some(ref cfg) = self.config {
+            for (aid, pk) in &cfg.public_keys {
+                keys.register_public_key(aid, pk);
+            }
+        }
+        let issued_certs = self.config.as_ref().map(|c| &c.access.issued_certs);
+        let expected_repo = ket_crypto::change_set::RepositoryBinding::from_genesis_root(
+            self.genesis_graph.merkle_root_hex(),
+        )
+        .map_err(|e| e.to_string())?;
+        let integrity = ket_crypto::change_set::verify_mixed_audit_log_integrity(
+            &self.audit_entries,
+            Some(&expected_repo),
+            Some(&keys),
+            issued_certs,
+            format_activation,
+        );
+        if !integrity.ok {
+            return Err(format!(
+                "Audit verification failed: {}",
+                integrity.errors.join(", ")
+            ));
+        }
+        Ok(&self.audit_entries)
     }
 
     /// Reconstruct a read-only [`TrackManager`] hydrated from persisted track state and
@@ -378,9 +436,16 @@ impl ReadOnlyWorkspaceSnapshot {
         let mut repo = KetRepo::new(genesis_graph.clone(), vec![]);
         let mut excised_patch_ids = BTreeSet::new();
         let mut track_state = None;
+        let mut state_format_activation = None;
+        let mut state_log_tip = None;
+        let mut state_log_entry_count = 0usize;
+        let has_state = parsed_state.is_some();
         if let Some(st) = parsed_state {
             excised_patch_ids.clone_from(&st.track.excised_patch_ids);
             track_state = Some(st.track);
+            state_format_activation = st.format_activation;
+            state_log_tip = st.log_tip;
+            state_log_entry_count = st.log_entry_count;
             repo.frontier_tips.extend(st.frontier_tips);
             repo.pending_patches = st.pending;
             repo.active_superpositions = st.superpositions;
@@ -462,6 +527,10 @@ impl ReadOnlyWorkspaceSnapshot {
             config: parsed_config,
             trust_anchors_valid,
             fingerprint,
+            state_format_activation,
+            state_log_tip,
+            state_log_entry_count,
+            has_state,
         })
     }
 }
