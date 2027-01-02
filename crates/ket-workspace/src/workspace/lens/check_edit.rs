@@ -10,6 +10,7 @@ use ket_core::{
     extract_contract_refs, extract_span_refs, hash_contract, ActorId, Assumption, FrontierId,
     GraphOp, NodeId, PatchId, SemanticGraph, SemanticNode, SuperpositionNode,
 };
+use ket_crypto::change_set::AuditLogEntry;
 use ket_crypto::LogEntry;
 use ket_lang::{LanguageRegistry, StorageCodecRegistry, BINARY_INLINE_THRESHOLD};
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,48 @@ const fn graph_op_kind_label(op: &GraphOp) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_patch_provenance<'a>(
+    provenance: &mut BTreeMap<NodeId, NodeChangeProvenance>,
+    patch_to_frontier: &BTreeMap<&'a str, &'a str>,
+    excised_patch_ids: &BTreeSet<String>,
+    patch_id: &str,
+    author: &str,
+    intent: &str,
+    goal_id: Option<&str>,
+    session_id: Option<&str>,
+    metadata: &BTreeMap<String, String>,
+    mutates: &[GraphOp],
+) {
+    if excised_patch_ids.contains(patch_id) {
+        return;
+    }
+    let frontier = patch_to_frontier.get(patch_id).map(|s| (*s).to_owned());
+    let mut by_node: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for op in mutates {
+        let kinds = by_node.entry(op.target_node_id()).or_default();
+        let label = graph_op_kind_label(op);
+        if !kinds.iter().any(|k| k == label) {
+            kinds.push(label.to_owned());
+        }
+    }
+    for (node_id, op_kinds) in by_node {
+        provenance.insert(
+            node_id.to_owned(),
+            NodeChangeProvenance {
+                patch_id: patch_id.to_owned(),
+                author: author.to_owned(),
+                intent: intent.to_owned(),
+                goal_id: goal_id.map(str::to_owned),
+                session_id: session_id.map(str::to_owned),
+                metadata: metadata.clone(),
+                frontier: frontier.clone(),
+                op_kinds,
+            },
+        );
+    }
+}
+
 /// Build a map from each mutated `NodeId` to its most recent non-excised patch provenance.
 pub fn compute_node_provenance(
     entries: &[LogEntry],
@@ -75,34 +118,91 @@ pub fn compute_node_provenance(
     let mut provenance: BTreeMap<NodeId, NodeChangeProvenance> = BTreeMap::new();
     for entry in entries {
         let patch = &entry.patch;
-        if excised_patch_ids.contains(&patch.id) {
-            continue;
+        record_patch_provenance(
+            &mut provenance,
+            &patch_to_frontier,
+            excised_patch_ids,
+            &patch.id,
+            &patch.author,
+            &patch.intent,
+            patch.goal_id.as_deref(),
+            patch.session_id(),
+            &patch.metadata,
+            &patch.mutates,
+        );
+    }
+    provenance
+}
+
+/// Build a map from each mutated `NodeId` to its most recent non-excised patch provenance
+/// across mixed v1 and v2 audit log entries, preserving per-member v2 authorship.
+pub fn compute_node_provenance_from_audit(
+    entries: &[AuditLogEntry],
+    excised_patch_ids: &BTreeSet<String>,
+    frontier_tips: &BTreeMap<FrontierId, Vec<PatchId>>,
+) -> BTreeMap<NodeId, NodeChangeProvenance> {
+    let mut patch_to_frontier: BTreeMap<&str, &str> = BTreeMap::new();
+    for (fid, patch_ids) in frontier_tips {
+        for pid in patch_ids {
+            patch_to_frontier.insert(pid.as_str(), fid.as_str());
         }
-        let frontier = patch_to_frontier
-            .get(patch.id.as_str())
-            .map(|s| (*s).to_owned());
-        let mut by_node: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for op in &patch.mutates {
-            let kinds = by_node.entry(op.target_node_id()).or_default();
-            let label = graph_op_kind_label(op);
-            if !kinds.iter().any(|k| k == label) {
-                kinds.push(label.to_owned());
+    }
+    let mut provenance: BTreeMap<NodeId, NodeChangeProvenance> = BTreeMap::new();
+    for entry in entries {
+        match entry {
+            AuditLogEntry::V1(v1) => {
+                let patch = &v1.patch;
+                record_patch_provenance(
+                    &mut provenance,
+                    &patch_to_frontier,
+                    excised_patch_ids,
+                    &patch.id,
+                    &patch.author,
+                    &patch.intent,
+                    patch.goal_id.as_deref(),
+                    patch.session_id(),
+                    &patch.metadata,
+                    &patch.mutates,
+                );
             }
-        }
-        for (node_id, op_kinds) in by_node {
-            provenance.insert(
-                node_id.to_owned(),
-                NodeChangeProvenance {
-                    patch_id: patch.id.clone(),
-                    author: patch.author.clone(),
-                    intent: patch.intent.clone(),
-                    goal_id: patch.goal_id.clone(),
-                    session_id: patch.session_id().map(str::to_owned),
-                    metadata: patch.metadata.clone(),
-                    frontier: frontier.clone(),
-                    op_kinds,
-                },
-            );
+            AuditLogEntry::V2(v2) => {
+                for member in &v2.members {
+                    record_patch_provenance(
+                        &mut provenance,
+                        &patch_to_frontier,
+                        excised_patch_ids,
+                        &member.patch_id,
+                        &member.author,
+                        &member.intent,
+                        member.goal_id.as_deref(),
+                        member
+                            .principal
+                            .as_ref()
+                            .and_then(|p| p.session_id.as_deref()),
+                        &member.metadata,
+                        &member.mutates,
+                    );
+                }
+            }
+            AuditLogEntry::V2Shredded(shredded) => {
+                for (_, member) in &shredded.retained_members {
+                    record_patch_provenance(
+                        &mut provenance,
+                        &patch_to_frontier,
+                        excised_patch_ids,
+                        &member.patch_id,
+                        &member.author,
+                        &member.intent,
+                        member.goal_id.as_deref(),
+                        member
+                            .principal
+                            .as_ref()
+                            .and_then(|p| p.session_id.as_deref()),
+                        &member.metadata,
+                        &member.mutates,
+                    );
+                }
+            }
         }
     }
     provenance
@@ -590,7 +690,7 @@ pub struct ConflictsSidecarSnapshot {
     pub frontier_snapshots: BTreeMap<FrontierId, SemanticGraph>,
     pub genesis_graph: SemanticGraph,
     pub store_root: std::path::PathBuf,
-    pub log_entries: Vec<LogEntry>,
+    pub audit_entries: Vec<AuditLogEntry>,
     pub excised_patch_ids: BTreeSet<String>,
     pub frontier_tips: BTreeMap<FrontierId, Vec<PatchId>>,
     pub frontier_index: usize,
@@ -610,9 +710,9 @@ impl std::fmt::Debug for ConflictsSidecarSnapshot {
 pub fn capture_conflicts_sidecar_snapshot_locked(
     server: &KetWorkspaceServer,
 ) -> Result<ConflictsSidecarSnapshot, String> {
-    let entries = server.log.entries.try_as_slice()?;
-    let provenance = compute_node_provenance(
-        entries,
+    let audit_entries = server.authenticated_audit_entries()?;
+    let provenance = compute_node_provenance_from_audit(
+        &audit_entries,
         &server.excised_patch_ids,
         &server.repo.frontier_tips,
     );
@@ -625,7 +725,7 @@ pub fn capture_conflicts_sidecar_snapshot_locked(
         frontier_snapshots: server.repo.frontier_snapshots.clone(),
         genesis_graph: server.genesis_graph.clone(),
         store_root: server.store_root.clone(),
-        log_entries: entries.to_vec(),
+        audit_entries,
         excised_patch_ids: server.excised_patch_ids.clone(),
         frontier_tips: server.repo.frontier_tips.clone(),
         frontier_index: server.repo.frontier_index,
@@ -679,11 +779,11 @@ pub fn refresh_lens_conflicts_sidecar_from_snapshot(
                 if let Some(graph) = snapshot.frontier_snapshots.get(fid) {
                     return Ok(Some(graph.clone()));
                 }
-                crate::workspace::replay_frontier_graph_readonly(
+                crate::workspace::replay_frontier_graph_from_audit_readonly(
                     &snapshot.registry,
                     &snapshot.genesis_graph,
                     &snapshot.store_root,
-                    &snapshot.log_entries,
+                    &snapshot.audit_entries,
                     &snapshot.excised_patch_ids,
                     &snapshot.frontier_tips,
                     snapshot.frontier_index,
@@ -740,9 +840,9 @@ pub fn refresh_lens_conflicts_sidecar(
     }
 
     let live_frontier = server.repo.frontier_id();
-    let entries = server.log.entries.try_as_slice()?;
-    let provenance = compute_node_provenance(
-        entries,
+    let audit_entries = server.authenticated_audit_entries()?;
+    let provenance = compute_node_provenance_from_audit(
+        &audit_entries,
         &server.excised_patch_ids,
         &server.repo.frontier_tips,
     );
@@ -759,7 +859,24 @@ pub fn refresh_lens_conflicts_sidecar(
             &provenance,
             false,
             &req,
-            |fid| server.load_frontier_snapshot_readonly(fid),
+            |fid| {
+                if let Some(graph) = server.repo.graph_at_frontier(fid) {
+                    return Ok(Some(graph.clone()));
+                }
+                if fid == live_frontier {
+                    return Ok(Some(server.repo.graph.clone()));
+                }
+                crate::workspace::replay_frontier_graph_from_audit_readonly(
+                    &server.registry,
+                    &server.genesis_graph,
+                    &server.store_root,
+                    &audit_entries,
+                    &server.excised_patch_ids,
+                    &server.repo.frontier_tips,
+                    server.repo.frontier_index,
+                    fid,
+                )
+            },
         )?;
         if report.has_warnings() {
             files.insert(rel, LensFileConflicts::from_report(&report, now));
@@ -1399,8 +1516,9 @@ pub fn check_lens_edit_offline(
         Some(registry) => registry,
         None => super::offline_registry(store_root)?,
     };
-    let provenance = compute_node_provenance(
-        &snapshot.log_entries,
+    let audit_entries = snapshot.authenticated_audit_entries()?;
+    let provenance = compute_node_provenance_from_audit(
+        audit_entries,
         &snapshot.excised_patch_ids,
         &snapshot.frontier_tips,
     );
@@ -1414,4 +1532,449 @@ pub fn check_lens_edit_offline(
         req,
         |fid| snapshot.load_frontier_graph(&registry, fid),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::lens::open_human_lens;
+    use ket_core::{ActorType, Principal};
+    use ket_crypto::change_set::{
+        sign_change_set, sign_format_activation, ApplicationConstraints, AuthorizationContext,
+        ChangeSetBuildParams, ChangeSetReplayGuard, ChangeSetWriteGate, ExcisedLeafTombstone,
+        FormatActivationPayload, MemberPatchPayload, ShreddedLogEntryV2,
+        AUDIT_LOG_SCHEMA_VERSION_V2, MIN_WRITE_PROTOCOL_VERSION_V2, PROTOCOL_VERSION,
+    };
+    use ket_crypto::{sign_patch, ActorKeyPair, CapabilityPolicy, PatchLogStore};
+
+    #[test]
+    fn provenance_from_audit_preserves_v2_member_authors_excludes_excised_and_handles_shredded() {
+        let kp_envelope = ActorKeyPair::generate("envelope_signer").unwrap();
+        let kp_legacy = ActorKeyPair::generate("legacy_alice").unwrap();
+        let repo = ket_crypto::change_set::RepositoryBinding::from_genesis_root("0".repeat(128))
+            .unwrap();
+
+        let mut legacy_patch = ket_core::CausalPatch {
+            id: "p_v1_1".into(),
+            author: "legacy_alice".into(),
+            intent: "legacy alpha and beta".into(),
+            goal_id: Some("goal-v1".into()),
+            base_frontier: "F0".into(),
+            parents: vec![],
+            assumes: vec![],
+            mutates: vec![
+                GraphOp::MutateBody {
+                    node_id: "fn_alpha".into(),
+                    new_body: "def alpha(): return 1".into(),
+                    new_edges: vec![],
+                    new_symbol_spans: None,
+                    new_blob_ref: None,
+                },
+                GraphOp::MutateBody {
+                    node_id: "fn_beta".into(),
+                    new_body: "def beta(): return 2".into(),
+                    new_edges: vec![],
+                    new_symbol_spans: None,
+                    new_blob_ref: None,
+                },
+            ],
+            witnesses: vec![],
+            principal: Some(Principal {
+                actor_id: "legacy_alice".into(),
+                actor_type: ActorType::Human,
+                delegated_by: "legacy_alice".into(),
+                session_id: Some("sess-v1".into()),
+            }),
+            signature: None,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+            metadata: BTreeMap::from([("origin".into(), "v1".into())]),
+        };
+        sign_patch(&mut legacy_patch, &kp_legacy).unwrap();
+        let v1_entry = LogEntry {
+            index: 0,
+            prev_hash: PatchLogStore::genesis_hash(),
+            entry_hash: "a".repeat(128),
+            patch: legacy_patch,
+        };
+
+        let make_member = |patch_id: &str,
+                           author: &str,
+                           node_id: &str,
+                           intent: &str,
+                           session: &str| MemberPatchPayload {
+            assumes: vec![],
+            author: author.into(),
+            base_frontier: "F1".into(),
+            co_signed: false,
+            goal_id: Some(format!("goal-{patch_id}")),
+            intent: intent.into(),
+            metadata: BTreeMap::from([("memberKey".into(), patch_id.into())]),
+            mutates: vec![GraphOp::MutateBody {
+                node_id: node_id.into(),
+                new_body: format!("def {node_id}(): return 9"),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+            parents: vec![],
+            patch_id: patch_id.into(),
+            principal: Some(Principal {
+                actor_id: author.into(),
+                actor_type: ActorType::Human,
+                delegated_by: author.into(),
+                session_id: Some(session.into()),
+            }),
+            protocol_version: PROTOCOL_VERSION,
+            read_deps: vec![],
+            removed_witnesses: vec![],
+            witnesses: vec![],
+        };
+
+        let params = ChangeSetBuildParams {
+            repository: repo,
+            author: kp_envelope.actor_id.clone(),
+            principal: Some(Principal {
+                actor_id: kp_envelope.actor_id.clone(),
+                actor_type: ActorType::Human,
+                delegated_by: kp_envelope.actor_id.clone(),
+                session_id: Some("sess-env".into()),
+            }),
+            base_frontier: "F1".into(),
+            parents: vec![],
+            intent: "envelope summary".into(),
+            goal_id: None,
+            metadata: BTreeMap::new(),
+            authorization_context: AuthorizationContext {
+                cert_digest_sha256: None,
+                cert_id: None,
+                policy_context_digest_sha512: None,
+                solve_mode: "immediate".into(),
+                target_track: "dev".into(),
+            },
+            application_constraints: ApplicationConstraints::atomic_default(false),
+        };
+        let signed = sign_change_set(
+            &kp_envelope,
+            &params,
+            vec![
+                make_member(
+                    "p_v2_alpha",
+                    "envelope_signer",
+                    "fn_alpha",
+                    "v2 alpha intent",
+                    "sess-env",
+                ),
+                make_member(
+                    "p_v2_beta_excised",
+                    "envelope_signer",
+                    "fn_beta",
+                    "v2 excised beta",
+                    "sess-env",
+                ),
+            ],
+        )
+        .unwrap();
+
+        let mut v2_entry = match AuditLogEntry::from_signed_change_set(
+            1,
+            v1_entry.entry_hash.clone(),
+            signed.clone(),
+        )
+        .unwrap()
+        {
+            AuditLogEntry::V2(e) => e,
+            other => panic!("expected V2 entry, got {other:?}"),
+        };
+        v2_entry.members[0].author = "distinct_member_bob".into();
+        v2_entry.members[0].principal = Some(Principal {
+            actor_id: "distinct_member_bob".into(),
+            actor_type: ActorType::Human,
+            delegated_by: "distinct_member_bob".into(),
+            session_id: Some("sess-bob".into()),
+        });
+
+        let shredded_entry = AuditLogEntry::V2Shredded(ShreddedLogEntryV2 {
+            schema_version: AUDIT_LOG_SCHEMA_VERSION_V2,
+            index: 2,
+            prev_hash: v2_entry.entry_hash.clone(),
+            entry_hash: "b".repeat(128),
+            envelope: signed.envelope,
+            retained_members: vec![
+                (
+                    0,
+                    make_member(
+                        "p_v2_gamma",
+                        "retained_carol",
+                        "fn_gamma",
+                        "retained gamma intent",
+                        "sess-carol",
+                    ),
+                ),
+                (
+                    2,
+                    make_member(
+                        "p_v2_delta_excised",
+                        "excised_dave",
+                        "fn_delta",
+                        "excised delta intent",
+                        "sess-dave",
+                    ),
+                ),
+            ],
+            tombstones: vec![ExcisedLeafTombstone {
+                index: 1,
+                leaf_hash_sha512: "c".repeat(128),
+                reason: Some("crypto_shredded".into()),
+                shredded_scope_id: Some("scope:secret".into()),
+            }],
+        });
+
+        let audit_entries = vec![
+            AuditLogEntry::V1(v1_entry),
+            AuditLogEntry::V2(v2_entry),
+            shredded_entry,
+        ];
+        let excised = BTreeSet::from([
+            "p_v2_beta_excised".to_owned(),
+            "p_v2_delta_excised".to_owned(),
+        ]);
+        let frontier_tips = BTreeMap::from([
+            ("F1".to_owned(), vec!["p_v1_1".to_owned()]),
+            ("F2".to_owned(), vec!["p_v2_alpha".to_owned()]),
+            ("F3".to_owned(), vec!["p_v2_gamma".to_owned()]),
+        ]);
+
+        let prov = compute_node_provenance_from_audit(&audit_entries, &excised, &frontier_tips);
+
+        let alpha = prov.get("fn_alpha").expect("alpha provenance");
+        assert_eq!(alpha.patch_id, "p_v2_alpha");
+        assert_eq!(alpha.author, "distinct_member_bob");
+        assert_eq!(alpha.intent, "v2 alpha intent");
+        assert_eq!(alpha.goal_id.as_deref(), Some("goal-p_v2_alpha"));
+        assert_eq!(alpha.session_id.as_deref(), Some("sess-bob"));
+        assert_eq!(
+            alpha.metadata.get("memberKey").map(String::as_str),
+            Some("p_v2_alpha")
+        );
+        assert_eq!(alpha.frontier.as_deref(), Some("F2"));
+        assert_eq!(alpha.op_kinds, vec!["MutateBody"]);
+
+        let beta = prov.get("fn_beta").expect("beta falls back to legacy v1");
+        assert_eq!(beta.patch_id, "p_v1_1");
+        assert_eq!(beta.author, "legacy_alice");
+        assert_eq!(beta.frontier.as_deref(), Some("F1"));
+
+        let gamma = prov.get("fn_gamma").expect("retained shredded member");
+        assert_eq!(gamma.patch_id, "p_v2_gamma");
+        assert_eq!(gamma.author, "retained_carol");
+        assert_eq!(gamma.session_id.as_deref(), Some("sess-carol"));
+        assert_eq!(gamma.frontier.as_deref(), Some("F3"));
+
+        assert!(
+            !prov.contains_key("fn_delta"),
+            "excised retained member must be excluded from provenance"
+        );
+    }
+
+    #[test]
+    fn mixed_audit_tampering_fails_closed_without_falling_back_to_legacy_log_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let store = dir.path().join("store");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("mod_a.py"), "def alpha():\n    return 1\n").unwrap();
+
+        let mut ws =
+            KetWorkspaceServer::new(&src, Some(store), crate::workspace::McpProfile::Full).unwrap();
+        let alice = ActorKeyPair::generate("alice").unwrap();
+        let bob = ActorKeyPair::generate("bob").unwrap();
+        ws.keys.register_public_key("alice", &alice.public_key_b64);
+        ws.keys.register_public_key("bob", &bob.public_key_b64);
+        ws.policies
+            .insert("alice".into(), CapabilityPolicy::operator_full());
+        ws.policies
+            .insert("bob".into(), CapabilityPolicy::operator_full());
+        ws.human_actors.insert("alice".into());
+        ws.human_actors.insert("bob".into());
+        ws.persist_all().unwrap();
+
+        let lens_dir = dir.path().join("lens");
+        open_human_lens(
+            &ws.registry,
+            &ws.repo.graph,
+            &lens_dir,
+            &ws.repo.frontier_id(),
+        )
+        .unwrap();
+        fs::write(lens_dir.join("mod_a.py"), "def alpha():\n    return 999\n").unwrap();
+
+        let node_id = ws
+            .repo
+            .graph
+            .nodes
+            .values()
+            .find(|n| n.module == "mod_a" && n.name == "alpha")
+            .unwrap()
+            .id
+            .clone();
+
+        let mut v1_patch = ket_core::CausalPatch {
+            id: "p_v1_alpha".into(),
+            author: "alice".into(),
+            intent: "v1 edit".into(),
+            goal_id: None,
+            base_frontier: "F0".into(),
+            parents: vec![],
+            assumes: vec![],
+            mutates: vec![GraphOp::MutateBody {
+                node_id: node_id.clone(),
+                new_body: "def alpha():\n    return 10\n".into(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+            witnesses: vec![],
+            principal: Some(Principal {
+                actor_id: "alice".into(),
+                actor_type: ActorType::Human,
+                delegated_by: "alice".into(),
+                session_id: None,
+            }),
+            signature: None,
+            read_deps: vec![node_id.clone()],
+            removed_witnesses: vec![],
+            co_signed: false,
+            authorization: None,
+            metadata: BTreeMap::new(),
+        };
+        sign_patch(&mut v1_patch, &alice).unwrap();
+        let default_track = ws.default_landing_track();
+        ws.tracks
+            .land_in_track_with(&default_track, v1_patch.clone(), |_, _| Ok(()))
+            .unwrap();
+        ket_lang::replay_frontier_batch_on_repo(
+            &ws.registry,
+            &mut ws.repo,
+            std::slice::from_ref(&v1_patch),
+        )
+        .unwrap();
+        ws.log.stage(v1_patch).unwrap();
+        ws.persist_all().unwrap();
+
+        let activation = sign_format_activation(
+            &alice,
+            FormatActivationPayload {
+                activation_log_index: ws.audit_entry_count() as u64,
+                authorized_by: "alice".into(),
+                min_write_protocol_version: MIN_WRITE_PROTOCOL_VERSION_V2,
+                prev_tip_hash_sha512: ws.audit_tip_hash(),
+                protocol_version: PROTOCOL_VERSION,
+                repository_workspace_id: ws.workspace_id(),
+                timestamp: 1_767_225_600,
+            },
+        )
+        .unwrap();
+        ws.activate_change_set_format_with_gate(
+            ChangeSetWriteGate::with_writes_enabled(true),
+            activation,
+            Some(1_767_225_600),
+        )
+        .unwrap();
+
+        let member = MemberPatchPayload {
+            assumes: vec![],
+            author: "bob".into(),
+            base_frontier: "F1".into(),
+            co_signed: false,
+            goal_id: None,
+            intent: "v2 bob edit".into(),
+            metadata: BTreeMap::new(),
+            mutates: vec![GraphOp::MutateBody {
+                node_id: node_id.clone(),
+                new_body: "def alpha():\n    return 20\n".into(),
+                new_edges: vec![],
+                new_symbol_spans: None,
+                new_blob_ref: None,
+            }],
+            parents: vec!["p_v1_alpha".into()],
+            patch_id: "p_v2_alpha".into(),
+            principal: Some(Principal {
+                actor_id: "bob".into(),
+                actor_type: ActorType::Human,
+                delegated_by: "bob".into(),
+                session_id: None,
+            }),
+            protocol_version: PROTOCOL_VERSION,
+            read_deps: vec![node_id],
+            removed_witnesses: vec![],
+            witnesses: vec![],
+        };
+        let params = ChangeSetBuildParams {
+            repository: ws.repository_binding().unwrap(),
+            author: "bob".into(),
+            principal: Some(Principal {
+                actor_id: "bob".into(),
+                actor_type: ActorType::Human,
+                delegated_by: "bob".into(),
+                session_id: None,
+            }),
+            base_frontier: "F1".into(),
+            parents: vec!["p_v1_alpha".into()],
+            intent: "v2 change set".into(),
+            goal_id: None,
+            metadata: BTreeMap::new(),
+            authorization_context: AuthorizationContext {
+                cert_digest_sha256: None,
+                cert_id: None,
+                policy_context_digest_sha512: None,
+                solve_mode: "immediate".into(),
+                target_track: default_track.clone(),
+            },
+            application_constraints: ApplicationConstraints::atomic_default(false),
+        };
+        let signed = sign_change_set(&bob, &params, vec![member]).unwrap();
+        let cosigner_certs = BTreeMap::new();
+        let mut opts = crate::workspace::WorkspaceChangeSetPublishOptions::new(&cosigner_certs);
+        opts.verify.expected_target_track = Some(&default_track);
+        opts.verify.expected_base_frontier = Some("F1");
+        let replay_guard = ChangeSetReplayGuard::default();
+        ws.publish_signed_change_set_with_gate(
+            ChangeSetWriteGate::with_writes_enabled(true),
+            &signed,
+            &opts,
+            &replay_guard,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            !ws.log.entries.is_empty(),
+            "in-session mixed workspace still holds the legacy v1 prefix in ws.log.entries"
+        );
+        match ws.mixed_audit_entries.last_mut().unwrap() {
+            AuditLogEntry::V2(v2) => {
+                v2.members[0].intent = "tampered intent".into();
+            }
+            other => panic!("expected V2 tail entry, got {other:?}"),
+        }
+
+        let snap_err = capture_conflicts_sidecar_snapshot_locked(&ws).unwrap_err();
+        assert!(
+            snap_err.contains("Audit verification failed"),
+            "snapshot path must reject tampered mixed history: {snap_err}"
+        );
+
+        let direct_err = refresh_lens_conflicts_sidecar(&ws, &lens_dir).unwrap_err();
+        assert!(
+            direct_err.contains("Audit verification failed"),
+            "direct path must reject tampered mixed history: {direct_err}"
+        );
+        assert!(
+            load_lens_conflicts_sidecar(&lens_dir).unwrap().is_none(),
+            "failed direct refresh must not write a fallback sidecar"
+        );
+    }
 }

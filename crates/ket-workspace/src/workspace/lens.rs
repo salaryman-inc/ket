@@ -20,11 +20,11 @@ mod registry;
 
 pub use check_edit::{
     capture_conflicts_sidecar_snapshot_locked, check_lens_edit_offline, compute_node_provenance,
-    evaluate_lens_check_edit, load_lens_conflicts_sidecar, refresh_lens_conflicts_sidecar,
-    refresh_lens_conflicts_sidecar_from_snapshot, update_lens_conflicts_sidecar,
-    ConcurrentChangeKind, ConcurrentModificationWarning, ConflictsSidecarSnapshot,
-    ContractDriftWarning, LensCheckEditReport, LensCheckEditRequest, LensConflictsSidecar,
-    LensFileConflicts, NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
+    compute_node_provenance_from_audit, evaluate_lens_check_edit, load_lens_conflicts_sidecar,
+    refresh_lens_conflicts_sidecar, refresh_lens_conflicts_sidecar_from_snapshot,
+    update_lens_conflicts_sidecar, ConcurrentChangeKind, ConcurrentModificationWarning,
+    ConflictsSidecarSnapshot, ContractDriftWarning, LensCheckEditReport, LensCheckEditRequest,
+    LensConflictsSidecar, LensFileConflicts, NodeChangeProvenance, LENS_CONFLICTS_SCHEMA_VERSION,
 };
 pub use drift::{
     compute_lens_drift, compute_remote_freshness, compute_remote_freshness_multi, LensDriftReport,

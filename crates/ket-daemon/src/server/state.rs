@@ -15,17 +15,17 @@ use crate::workspace::{
     add_goals_bounded, bound_tracks_response, build_explore_direct, build_explore_unfiltered,
     build_list_nodes_response, build_next_lens_patch, build_status_response,
     capture_conflicts_sidecar_snapshot_locked, check_lens_edit_offline, check_tool_profile,
-    compute_node_provenance, compute_remote_freshness, derive_snapshot_index,
+    compute_node_provenance_from_audit, compute_remote_freshness, derive_snapshot_index,
     evaluate_lens_check_edit, execute_search_with_index, has_explore_options, has_status_options,
     human_lens_status, prepare_clean_resolution, prepare_lens_land, reconcile_lens_land_snapshot,
     refresh_lens_conflicts_sidecar_from_snapshot, reject_read, render_safe_node_code,
-    replay_frontier_graph_readonly, unix_now_secs, DaemonCleanResolutionRequest,
-    DaemonCleanResolutionResponse, DaemonLandPatchRequest, DaemonLandPrepareRequest,
-    DaemonLandPrepareResponse, DaemonLandReconcileRequest, DaemonLandReconcileResponse,
-    DirectExploreInput, DirectStatusInput, DiscoveredWitnessIndex, KetWorkspaceServer,
-    LensCheckEditReport, LensCheckEditRequest, LensPatchOutcome, LensProjectionSnapshot,
-    McpProfile, NodeChangeProvenance, ObservedUpstreamFrontier, PreparedCheck,
-    ReadAuthoritySnapshot, ReadContextData, ReadTracking, RegisteredWitnesses, SearchIndexCache,
+    replay_frontier_graph_from_audit_readonly, unix_now_secs, DaemonCleanResolutionRequest, DaemonCleanResolutionResponse,
+    DaemonLandPatchRequest, DaemonLandPrepareRequest, DaemonLandPrepareResponse,
+    DaemonLandReconcileRequest, DaemonLandReconcileResponse, DirectExploreInput, DirectStatusInput,
+    DiscoveredWitnessIndex, KetWorkspaceServer, LensCheckEditReport, LensCheckEditRequest,
+    LensPatchOutcome, LensProjectionSnapshot, McpProfile, NodeChangeProvenance,
+    ObservedUpstreamFrontier, PreparedCheck, ReadAuthoritySnapshot, ReadContextData,
+    ReadOnlyWorkspaceSnapshot, ReadTracking, RegisteredWitnesses, SearchIndexCache,
     WorkspaceDirFingerprint, WorkspaceOpenSpec, DEFAULT_STATUS_INLINE_NODE_THRESHOLD,
 };
 use ket_core::{
@@ -709,8 +709,7 @@ impl Snapshot {
         let frontier = ws.repo.frontier_id();
         let tips = ws.repo.tip_patch_ids_at(&frontier);
         let read_context = ws.build_read_context_data();
-        let entries = ws.log.entries.try_as_slice()?;
-        let mixed_entries = ws.audit_entries()?;
+        let mixed_entries = ws.authenticated_audit_entries()?;
         let mut patch_meta = BTreeMap::new();
         let mut patch_targets: BTreeMap<PatchId, BTreeSet<NodeId>> = BTreeMap::new();
         for audit_entry in &mixed_entries {
@@ -738,11 +737,13 @@ impl Snapshot {
         }
         let latest_patch_id = mixed_entries
             .last()
-            .and_then(|e| e.patch_ids().into_iter().last())
-            .or_else(|| entries.last().map(|e| e.patch.id.clone()));
+            .and_then(|e| e.patch_ids().into_iter().last());
         let log_entry_count = mixed_entries.len();
-        let node_provenance =
-            compute_node_provenance(entries, &ws.excised_patch_ids, &ws.repo.frontier_tips);
+        let node_provenance = compute_node_provenance_from_audit(
+            &mixed_entries,
+            &ws.excised_patch_ids,
+            &ws.repo.frontier_tips,
+        );
         let mut frontier_snapshots = ws.repo.frontier_snapshots.clone();
         frontier_snapshots
             .entry("F0".to_string())
@@ -3152,6 +3153,8 @@ impl Dispatcher {
                 report.via_daemon = true;
                 return Ok(report);
             }
+            let cached_ro: std::cell::RefCell<Option<ReadOnlyWorkspaceSnapshot>> =
+                std::cell::RefCell::new(None);
             evaluate_lens_check_edit(
                 &registry,
                 &view.frontier,
@@ -3167,14 +3170,21 @@ impl Dispatcher {
                     let Some(genesis) = view.frontier_snapshots.get("F0") else {
                         return Ok(None);
                     };
-                    let log_entries = crate::log_pack::read_combined_log_entries_readonly(
-                        &view.store_root.join(".ket"),
-                    )?;
-                    replay_frontier_graph_readonly(
+                    let mut ro_slot = cached_ro.borrow_mut();
+                    if ro_slot.is_none() {
+                        let ro = ReadOnlyWorkspaceSnapshot::load(&view.store_root)?;
+                        let _ = ro.authenticated_audit_entries()?;
+                        *ro_slot = Some(ro);
+                    }
+                    let audit_entries = &ro_slot
+                        .as_ref()
+                        .expect("readonly snapshot initialized")
+                        .audit_entries;
+                    replay_frontier_graph_from_audit_readonly(
                         &registry,
                         genesis,
                         &view.store_root,
-                        &log_entries,
+                        audit_entries,
                         &view.excised,
                         &view.frontier_tips,
                         view.frontier_index,
