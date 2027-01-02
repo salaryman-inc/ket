@@ -100,20 +100,36 @@ const LEGACY_KEY_FILE: &str = "human-key.json";
 const TRUST_ANCHOR_KEY_FILE: &str = "trust-anchor.key";
 
 fn read_trust_anchor_key_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.is_symlink() || !meta.is_file() {
-                return Err(format!(
-                    "Unsafe trust-anchor key file at {}",
-                    path.display()
-                ));
-            }
+    use std::io::Read as _;
+    const MAX_TRUST_KEY_BYTES: u64 = 1024;
+    let (file, meta) = match ket_lang::filesystem::open_regular_file_nonblocking_nofollow(path) {
+        Ok(pair) => pair,
+        Err(err) if err.kind == ket_lang::MaterializationErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "Unsafe or unreadable trust-anchor key file at {}: {err}",
+                path.display()
+            ));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("Stat trust-anchor key {}: {e}", path.display())),
+    };
+    if meta.len() > MAX_TRUST_KEY_BYTES {
+        return Err(format!(
+            "Trust-anchor key file exceeds maximum allowed size ({MAX_TRUST_KEY_BYTES} B) at {}",
+            path.display()
+        ));
     }
-    let raw = fs::read_to_string(path)
+    let mut buf = Vec::new();
+    file.take(MAX_TRUST_KEY_BYTES + 1)
+        .read_to_end(&mut buf)
         .map_err(|e| format!("Read trust-anchor key {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_TRUST_KEY_BYTES {
+        return Err(format!(
+            "Trust-anchor key file exceeds maximum allowed size ({MAX_TRUST_KEY_BYTES} B) at {}",
+            path.display()
+        ));
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|e| format!("Invalid UTF-8 in trust-anchor key {}: {e}", path.display()))?;
     let bytes = hex::decode(raw.trim())
         .map_err(|e| format!("Invalid trust-anchor key encoding at {}: {e}", path.display()))?;
     if bytes.len() != 32 {

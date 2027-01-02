@@ -30,6 +30,96 @@ pub struct DependencyConfig {
     timeout_seconds: u64,
 }
 
+impl DependencyConfig {
+    /// Configured per-ecosystem installer commands.
+    pub const fn commands(&self) -> &BTreeMap<String, Vec<String>> {
+        &self.commands
+    }
+
+    /// Whether checks automatically run dependency updates when manifests drift.
+    pub const fn auto_update_on_check(&self) -> bool {
+        self.auto_update_on_check
+    }
+
+    /// Configured dependency installer timeout in seconds.
+    pub const fn timeout_seconds(&self) -> u64 {
+        self.timeout_seconds
+    }
+}
+
+/// Strictly non-mutating snapshot of persisted `.ket/deps-state.json` and installed caches.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DepsPersistedSnapshot {
+    pub(super) installations: BTreeMap<String, String>,
+    pub(super) last_synced: BTreeMap<String, String>,
+}
+
+/// Inspect `.ket/deps-state.json` strictly read-only without creating locks or directories,
+/// rejecting symlinks/reparse points/FIFOs and enforcing a hard byte cap.
+pub(super) fn read_deps_state_readonly(ket_dir: &Path) -> Result<DepsPersistedSnapshot, String> {
+    use std::io::Read as _;
+    const MAX_DEPS_STATE_BYTES: u64 = 2 * 1024 * 1024;
+    let state_path = ket_dir.join("deps-state.json");
+    let deps_dir = ket_dir.join("deps");
+    if let Ok(meta) = fs::symlink_metadata(&deps_dir) {
+        if ket_lang::filesystem::is_meta_link_or_reparse(&meta) || !meta.is_dir() {
+            return Err("Unsafe dependency state symlink or non-directory at .ket/deps".into());
+        }
+    }
+    let (file, meta) =
+        match ket_lang::filesystem::open_regular_file_nonblocking_nofollow(&state_path) {
+            Ok(pair) => pair,
+            Err(err) if err.kind == ket_lang::MaterializationErrorKind::NotFound => {
+                return Ok(DepsPersistedSnapshot::default());
+            }
+            Err(err) if err.kind == ket_lang::MaterializationErrorKind::ContainmentViolation => {
+                return Err(format!("Unsafe dependency state symlink or non-regular file: {err}"));
+            }
+            Err(err) if err.kind == ket_lang::MaterializationErrorKind::PermissionDenied => {
+                return Err(format!("Permission denied reading deps-state.json: {err}"));
+            }
+            Err(err) => return Err(err.to_string()),
+        };
+    if meta.len() > MAX_DEPS_STATE_BYTES {
+        return Err(format!(
+            "Size limit exceeded reading deps-state.json (max {MAX_DEPS_STATE_BYTES} B)"
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_DEPS_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_DEPS_STATE_BYTES {
+        return Err(format!(
+            "Size limit exceeded reading deps-state.json (max {MAX_DEPS_STATE_BYTES} B)"
+        ));
+    }
+    let parsed: State = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("Invalid deps-state.json: {e}"))?;
+    Ok(DepsPersistedSnapshot {
+        installations: parsed.installations,
+        last_synced: parsed.last_synced,
+    })
+}
+
+/// Check whether `hash` has a valid non-symlink installation directory under `.ket/deps/`.
+pub(super) fn is_dep_hash_installed(
+    ket_dir: &Path,
+    snapshot: &DepsPersistedSnapshot,
+    hash: &str,
+) -> bool {
+    let Some(name) = snapshot.installations.get(hash) else {
+        return false;
+    };
+    if !name.starts_with(&format!("{hash}-"))
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return false;
+    }
+    let dir = ket_dir.join("deps").join(name);
+    dir.is_dir() && !dir.is_symlink()
+}
+
 type Fingerprints = BTreeMap<String, String>;
 
 pub(super) fn ecosystem(path: &str) -> Option<&'static str> {
@@ -161,7 +251,7 @@ impl Dependencies {
         }
     }
 
-    fn host_fingerprints(&self) -> &Fingerprints {
+    pub(super) fn host_fingerprints(&self) -> &Fingerprints {
         self.host.get_or_init(|| fingerprints(&self.genesis))
     }
 

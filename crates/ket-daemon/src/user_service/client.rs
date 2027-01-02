@@ -28,8 +28,8 @@ use super::operations::{
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_FILESYSTEM_MATERIALIZE,
     OP_WORKSPACE_FILESYSTEM_PROBE, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
-    OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
-    OP_WORKSPACE_STATUS, OP_WARMUP_DISABLE, OP_WARMUP_ENABLE, OP_WARMUP_NOTIFY_CHANGE,
+    OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_READINESS,
+    OP_WORKSPACE_REMOTES, OP_WORKSPACE_STATUS, OP_WARMUP_DISABLE, OP_WARMUP_ENABLE, OP_WARMUP_NOTIFY_CHANGE,
     OP_WARMUP_STATUS, OP_WARMUP_TRIGGER, WarmupControlPolicyRequest, WarmupDisableRequest,
     WarmupEnableRequest, WarmupNotifyChangeRequest, WarmupNotifyChangeResponse,
     WarmupStatusResponse, WarmupTriggerRequest,
@@ -62,6 +62,7 @@ use crate::workspace::{
     DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
     DaemonLandReconcileResponse, LensCheckEditReport, LensCheckEditRequest, LensCheckReport,
     LensPatchOutcome, WorkspaceFilesystemMaterializeRequest, WorkspaceFilesystemProbeRequest,
+    WorkspaceReadinessReport, WorkspaceReadinessRequest,
 };
 use crate::{
     generate_operation_id, WorkspaceError, WorkspaceErrorCode, WorkspaceResult,
@@ -1297,6 +1298,33 @@ impl UserServiceClient {
         )?;
         serde_json::from_value(val).map_err(|e| {
             WorkspaceError::service_unavailable(format!("Decode materialization outcome: {e}"))
+        })
+    }
+
+    /// Run bounded, non-mutating workspace readiness and environment preflight checks (`#417`)
+    /// through the authenticated per-user service.
+    pub fn workspace_readiness(
+        &self,
+        store: &CanonicalStoreIdentity,
+        signer: &CallerSigner,
+        req: &WorkspaceReadinessRequest,
+        clock: &dyn LifecycleClock,
+    ) -> WorkspaceResult<WorkspaceReadinessReport> {
+        let payload = serde_json::to_value(req).map_err(|e| {
+            WorkspaceError::general(format!("Encode workspace.readiness: {e}"))
+        })?;
+        let val = self.dispatch_operation(
+            store,
+            signer,
+            None,
+            OP_WORKSPACE_READINESS,
+            payload,
+            clock,
+        )?;
+        serde_json::from_value(val).map_err(|e| {
+            WorkspaceError::service_unavailable(format!(
+                "Decode workspace readiness report: {e}"
+            ))
         })
     }
 

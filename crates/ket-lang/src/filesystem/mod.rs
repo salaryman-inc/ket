@@ -31,9 +31,11 @@ pub use native::{
 pub use containment::{
     apply_staged_file_permissions, apply_staged_path_permissions, canonicalize_safe_root,
     capture_dir_identity, compute_target_unix_mode, is_meta_link_or_reparse, is_same_file,
-    is_symlink_or_reparse_point, open_source_nofollow, reverify_destination_before_publish,
-    validate_and_prepare_destination, validate_source_file, verify_source_protected_immutable,
-    DirIdentity, OsVolumeDetector, ValidatedDestination, ValidatedSource, VolumeDetector,
+    is_symlink_or_reparse_point, open_regular_file_nonblocking_nofollow,
+    open_regular_file_rw_nonblocking_nofollow, open_source_nofollow, probe_filesystem_space,
+    reverify_destination_before_publish, validate_and_prepare_destination, validate_source_file,
+    verify_source_protected_immutable, DirIdentity, FilesystemSpaceInfo, OsVolumeDetector,
+    ValidatedDestination, ValidatedSource, VolumeDetector,
 };
 pub use materialize::{
     sweep_interrupted_staging, FilesystemMaterializer, MaterializerConfig,

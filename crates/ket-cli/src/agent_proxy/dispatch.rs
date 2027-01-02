@@ -181,6 +181,7 @@ fn is_parallel_safe_read(request: &Value, method: &str) -> bool {
             | "ket_releases"
             | "ket_metrics"
             | "ket_config"
+            | "ket_readiness"
     ) {
         return true;
     }

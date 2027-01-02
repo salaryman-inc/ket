@@ -1055,6 +1055,25 @@ pub(super) fn tool_definitions(profile: McpProfile) -> Vec<Value> {
             }
         }),
         json!({
+            "name": "ket_readiness",
+            "description": "Run bounded, non-mutating workspace readiness and environment preflight checks before allocating an agent (toolchains, dependencies, runners, scoped rights, sync freshness, disk, memory, and optional #354 filesystem probe hook)",
+            "inputSchema": attach_diagnostic_schema_props(json!({
+                "type": "object",
+                "properties": {
+                    "actorId": { "type": "string", "description": "Optional actor ID to evaluate scoped rights for (bound to the authenticated caller in service mode)" },
+                    "cert": cert_prop("Optional short-lived ML-DSA-87 actor certificate"),
+                    "certRef": cert_ref_prop(),
+                    "lensDir": { "type": "string", "description": "Optional local lens directory path to inspect for frontier drift" },
+                    "targetTrack": { "type": "string", "description": "Optional target track for behavioral probe readiness" },
+                    "offline": { "type": "boolean", "description": "When true, evaluate explicitly in offline mode without expecting network reachability" },
+                    "requireFreshRemote": { "type": "boolean", "description": "When true, treat unverified remote freshness as a blocking prerequisite" },
+                    "includeFilesystemProbe": { "type": "boolean", "description": "When true, opt in to an explicit #353 disposable-file copy-on-write probe via the reusable #354 hook (defaults to false so readiness is strictly non-mutating)" },
+                    "cacheDir": { "type": "string", "description": "Optional cache directory for filesystem capability evaluation" },
+                    "projectionDir": { "type": "string", "description": "Optional projection destination directory for filesystem capability evaluation" }
+                }
+            }))
+        }),
+        json!({
             "name": "ket_migration_register",
             "description": "Register a node or module bilingual migration pair (old -> new)",
             "inputSchema": {

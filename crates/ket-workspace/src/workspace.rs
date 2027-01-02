@@ -67,6 +67,20 @@ pub use excision::{
 mod mcp_tools;
 mod probes;
 mod read;
+mod readiness;
+pub use readiness::{
+    inspect_workspace_readiness_readonly, inspect_workspace_readiness_with_env,
+    readiness_request_from_mcp_args, CallerReadinessContext, CertificateReadinessSummary, DefaultFilesystemReadinessProvider,
+    DependenciesReadinessSection, DependencyEcosystemReadiness, DiskReadinessSummary,
+    ExternalPluginReadiness, FilesystemReadinessInput, FilesystemReadinessProvider,
+    FilesystemReadinessSection, HostResourceProbe, MemoryReadinessSummary, MemoryTelemetry,
+    OsHostResourceProbe, PrerequisiteStatus, ReadinessDiagnostic, ReadinessEnvironment,
+    ResourceProbeOutcome, ResourceThresholds, ResourcesReadinessSection, RunnerCommandReadiness,
+    RunnersReadinessSection, ScopedRightsReadinessSection, SynchronizationReadinessSection,
+    ToolchainEntry, ToolchainsReadinessSection, TrustReadinessSection,
+    WorkspaceProvisioningSection, WorkspaceReadinessReport, WorkspaceReadinessRequest,
+    READINESS_REPORT_SCHEMA_VERSION,
+};
 mod readonly;
 mod response;
 pub(crate) mod revert;
@@ -258,6 +272,7 @@ impl McpProfile {
                     | "ket_excise_actor"
                     | "ket_metrics"
                     | "ket_config"
+                    | "ket_readiness"
                     | "ket_migration_register"
                     | "ket_migration_verify"
                     | "ket_migration_status"
@@ -10996,6 +11011,12 @@ impl KetWorkspaceServer {
                 let _lock = self.lock_current()?;
                 self.call_tool_locked(name, args)
             }
+            "ket_readiness" => {
+                {
+                    let _lock = self.lock_current()?;
+                }
+                self.tool_readiness(args)
+            }
             "ket_edit"
             | "ket_land"
             | "ket_solve"
@@ -15202,6 +15223,7 @@ impl KetWorkspaceServer {
                 let scope_filter = args.get("scope").and_then(Value::as_str);
                 self.inspect_config(action, key, scope_filter, None)
             }
+            "ket_readiness" => self.tool_readiness(args),
             "ket_migration_register" => self.tool_migration_register(args),
             "ket_migration_verify" => self.tool_migration_verify(args),
             "ket_migration_status" => self.tool_migration_status(args),

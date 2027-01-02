@@ -40,8 +40,8 @@ use super::operations::{
     OP_WORKSPACE_CHECKOUT, OP_WORKSPACE_CHECK_EDIT, OP_WORKSPACE_CONTEXT, OP_WORKSPACE_DEPS,
     OP_WORKSPACE_DIAGNOSTICS, OP_WORKSPACE_DRY_CHECK, OP_WORKSPACE_FILESYSTEM_MATERIALIZE,
     OP_WORKSPACE_FILESYSTEM_PROBE, OP_WORKSPACE_GOALS, OP_WORKSPACE_INVENTORY,
-    OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_REMOTES,
-    OP_WORKSPACE_STATUS, OP_WARMUP_DISABLE, OP_WARMUP_ENABLE, OP_WARMUP_NOTIFY_CHANGE,
+    OP_WORKSPACE_LOG, OP_WORKSPACE_METRICS, OP_WORKSPACE_PLAN_STATE, OP_WORKSPACE_READINESS,
+    OP_WORKSPACE_REMOTES, OP_WORKSPACE_STATUS, OP_WARMUP_DISABLE, OP_WARMUP_ENABLE, OP_WARMUP_NOTIFY_CHANGE,
     OP_WARMUP_STATUS, OP_WARMUP_TRIGGER, WarmupDisableRequest, WarmupEnableRequest,
     WarmupNotifyChangeRequest, WarmupNotifyChangeResponse, WarmupTriggerRequest,
 };
@@ -87,6 +87,7 @@ use crate::workspace::{
     probe_workspace_filesystem_paths, PreparedChangeSetLanding, SharedVerificationConfig,
     SharedVerificationCoordinator, SharedVerificationError, VerificationSubscriberContext,
     WorkspaceFilesystemMaterializeRequest, WorkspaceFilesystemProbeRequest,
+    CallerReadinessContext, ReadinessEnvironment, WorkspaceReadinessRequest,
 };
 use crate::{WorkspaceError, WorkspaceErrorCode, WorkspaceResult};
 use ket_core::DEFAULT_EVENT_REPLAY_CAPACITY;
@@ -288,6 +289,14 @@ impl UserServiceHandler {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or_else(Vec::new, |mgr| mgr.observed_upstreams_for_store(store))
+    }
+
+    fn background_sync_offline(&self) -> Option<bool> {
+        self.background_sync
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|mgr| mgr.is_offline())
     }
 
     /// Publish a background synchronization semantic event (`sync.*`) into the store's durable
@@ -1343,6 +1352,55 @@ impl UserServiceHandler {
                     .map_err(|e| map_materialization_err(&e))?;
                 let val = serde_json::to_value(report).map_err(|e| {
                     WorkspaceError::general(format!("Encode filesystem capability report: {e}"))
+                })?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_READINESS => {
+                let req: WorkspaceReadinessRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.readiness request: {e}"
+                        ))
+                    })?;
+                if let Some(ref requested_actor) = req.actor_id {
+                    if requested_actor != ctx.verified_caller.actor_id() {
+                        return Err(WorkspaceError::permission_denied(format!(
+                            "Caller relabeling blocked: authenticated as '{}' but requested readiness for '{requested_actor}'",
+                            ctx.verified_caller.actor_id()
+                        )));
+                    }
+                }
+                let observed = self.observed_upstreams_for_store(&ctx.store);
+                let service_offline = self.background_sync_offline();
+                let caller = match &ctx.verified_caller {
+                    VerifiedCallerAuthority::Human(human) => CallerReadinessContext {
+                        actor_id: &human.actor_id,
+                        policy: &human.policy,
+                        cert: None,
+                        principal_kind: "human",
+                    },
+                    VerifiedCallerAuthority::Agent(agent) => CallerReadinessContext {
+                        actor_id: &agent.actor_id,
+                        policy: &agent.effective_policy.policy,
+                        cert: agent.effective_policy.cert.as_ref(),
+                        principal_kind: "agent",
+                    },
+                };
+                let report = leased
+                    .runtime()
+                    .with_workspace(|ws| {
+                        Ok(ws.workspace_readiness_with_context(
+                            &req,
+                            &ReadinessEnvironment::default(),
+                            Some(caller.clone()),
+                            &observed,
+                            service_offline,
+                            "per_user_service",
+                        ))
+                    })
+                    .map_err(WorkspaceError::from_legacy_message)?;
+                let val = serde_json::to_value(report).map_err(|e| {
+                    WorkspaceError::general(format!("Encode workspace readiness report: {e}"))
                 })?;
                 Ok((val, None, None))
             }
@@ -2985,6 +3043,42 @@ impl UserServiceHandler {
                 let diag_start = (!diag_opts.is_disabled()).then(std::time::Instant::now);
                 let mut out = if req.name == "ket_changes" {
                     self.execute_changes_with_stream(&ctx.store, ws, &req.arguments)?
+                } else if req.name == "ket_readiness" {
+                    let observed = self.observed_upstreams_for_store(&ctx.store);
+                    let service_offline = self.background_sync_offline();
+                    let caller = match &ctx.verified_caller {
+                        VerifiedCallerAuthority::Human(human) => CallerReadinessContext {
+                            actor_id: &human.actor_id,
+                            policy: &human.policy,
+                            cert: None,
+                            principal_kind: "human",
+                        },
+                        VerifiedCallerAuthority::Agent(agent) => CallerReadinessContext {
+                            actor_id: &agent.actor_id,
+                            policy: &agent.effective_policy.policy,
+                            cert: agent.effective_policy.cert.as_ref(),
+                            principal_kind: "agent",
+                        },
+                    };
+                    let readiness_req = ket_workspace::workspace::readiness_request_from_mcp_args(
+                        &req.arguments,
+                    )
+                    .map_err(WorkspaceError::invalid_invocation)?;
+                    let report = ws.workspace_readiness_with_context(
+                        &readiness_req,
+                        &ReadinessEnvironment::default(),
+                        Some(caller),
+                        &observed,
+                        service_offline,
+                        "per_user_service",
+                    );
+                    let mut val = serde_json::to_value(&report).map_err(|e| {
+                        WorkspaceError::general(format!("Encode workspace readiness report: {e}"))
+                    })?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".to_owned(), json!(true));
+                    }
+                    val
                 } else {
                     ws.call_tool(&req.name, &req.arguments)
                         .map_err(WorkspaceError::from_legacy_message)?
@@ -3310,6 +3404,50 @@ impl UserServiceHandler {
                     .map_err(|e| map_materialization_err(&e))?;
                 let val = serde_json::to_value(report).map_err(|e| {
                     WorkspaceError::general(format!("Encode filesystem capability report: {e}"))
+                })?;
+                Ok((val, None, None))
+            }
+            OP_WORKSPACE_READINESS => {
+                let req: WorkspaceReadinessRequest =
+                    serde_json::from_value(request.payload.clone()).map_err(|e| {
+                        WorkspaceError::invalid_invocation(format!(
+                            "Invalid workspace.readiness request: {e}"
+                        ))
+                    })?;
+                if let Some(ref requested_actor) = req.actor_id {
+                    if requested_actor != ctx.verified_caller.actor_id() {
+                        return Err(WorkspaceError::permission_denied(format!(
+                            "Caller relabeling blocked: authenticated as '{}' but requested readiness for '{requested_actor}'",
+                            ctx.verified_caller.actor_id()
+                        )));
+                    }
+                }
+                let observed = self.observed_upstreams_for_store(&ctx.store);
+                let service_offline = self.background_sync_offline();
+                let caller = match &ctx.verified_caller {
+                    VerifiedCallerAuthority::Human(human) => CallerReadinessContext {
+                        actor_id: &human.actor_id,
+                        policy: &human.policy,
+                        cert: None,
+                        principal_kind: "human",
+                    },
+                    VerifiedCallerAuthority::Agent(agent) => CallerReadinessContext {
+                        actor_id: &agent.actor_id,
+                        policy: &agent.effective_policy.policy,
+                        cert: agent.effective_policy.cert.as_ref(),
+                        principal_kind: "agent",
+                    },
+                };
+                let report = ws.workspace_readiness_with_context(
+                    &req,
+                    &ReadinessEnvironment::default(),
+                    Some(caller),
+                    &observed,
+                    service_offline,
+                    "per_user_service",
+                );
+                let val = serde_json::to_value(report).map_err(|e| {
+                    WorkspaceError::general(format!("Encode workspace readiness report: {e}"))
                 })?;
                 Ok((val, None, None))
             }

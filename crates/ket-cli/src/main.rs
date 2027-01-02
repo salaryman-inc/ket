@@ -14,6 +14,7 @@ mod onboarding;
 mod plugin;
 mod private_lens;
 mod provenance;
+mod readiness;
 mod release;
 mod remote_signer;
 mod remotes;
@@ -422,6 +423,9 @@ enum Commands {
     Sign(Box<SignArgs>),
     /// Inspect or edit layered configuration settings and policy constraints
     Config(Box<config::Options>),
+    /// Run bounded, non-mutating workspace readiness and environment preflight checks
+    #[command(visible_alias = "preflight")]
+    Readiness(Box<readiness::ReadinessArgs>),
     /// Start, stop, or inspect the optional shared local workspace daemon
     ///
     /// Ordinary CLI commands run standalone by default without starting a
@@ -529,7 +533,7 @@ fn parse_cli() -> Result<Cli, Option<CliError>> {
 
 fn supports_jsonl(command: &Commands) -> bool {
     match command {
-        Commands::Watch(_) => true,
+        Commands::Watch(_) | Commands::Readiness(_) => true,
         Commands::Daily(daily) => matches!(**daily, daily::Command::Log),
         Commands::Daemon(opts) => opts.is_logs(),
         Commands::Service(opts) => opts.is_logs(),
@@ -579,6 +583,7 @@ fn command_label(command: &Commands) -> &'static str {
         Commands::AgentProxy(_) => "agent-proxy",
         Commands::Sign(_) => "sign",
         Commands::Config(_) => "config",
+        Commands::Readiness(_) => "readiness",
         Commands::Daemon(_) => "daemon",
         Commands::Service(_) => "service",
         Commands::Remote(_) => "remote",
@@ -3881,6 +3886,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
         Commands::Secret { action } => return secret::run(*action),
         Commands::Serve(options) => return options.run(),
         Commands::Config(options) => return options.run(),
+        Commands::Readiness(args) => return readiness::run(*args),
         Commands::Daemon(options) => return options.run(),
         Commands::Service(options) => return options.run(),
         Commands::Lease(options) => return options.run(),
