@@ -1,17 +1,30 @@
-mod changes;
+pub(crate) mod changes;
 mod descriptor;
+mod drafts;
 mod freshness;
 mod http;
 mod lifecycle;
 mod mcp;
 mod prompts;
 mod resource_review;
-mod resources;
+pub(crate) mod resources;
 mod state;
+mod stdio;
 mod ui;
 mod upstream;
 
-pub use descriptor::DaemonClient;
+pub(crate) use state::{EventHub, EventRecord, EventScopeMetadata, Snapshot};
+
+pub use descriptor::{
+    DaemonClient, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth,
+    DaemonRemoteSyncRequest, DaemonRemoteSyncResponse, DaemonSignerCallback,
+    DaemonSyncWorktreeRequest, DaemonSyncWorktreeResponse, DaemonWorkspaceContext,
+    RemoteSignRequest, RemoteSignResponse,
+};
+pub use drafts::{
+    list_stored_drafts, remove_stored_draft, sanitize_draft_arguments, McpDraftRecord,
+    McpDraftStatus, McpDraftView, MCP_DRAFTS_SCHEMA_VERSION,
+};
 pub use http::KetHttpDaemon;
 pub use lifecycle::{
     LifecycleClock, LifecycleEvaluation, ManualClock, MemoryPressureSignal, SystemClock,
@@ -21,6 +34,8 @@ pub use lifecycle::{
     DEFAULT_MCP_SESSION_GRACE_SECS, DEFAULT_MIN_RESIDENCY_SECS,
     DEFAULT_PRESSURE_UTILIZATION_THRESHOLD, DEFAULT_THRASH_WINDOW_SECS,
 };
+pub use stdio::ForegroundMcpSession;
+pub(crate) use state::CallbackRemoteSyncSigner;
 
 /// Toggle opt-in `x-ket-phase-timings` response header emission for in-process benchmarks.
 pub fn set_bench_timings_enabled(enabled: bool) {
@@ -28,12 +43,12 @@ pub fn set_bench_timings_enabled(enabled: bool) {
 }
 
 use crate::workspace::KetWorkspaceServer;
+use crate::{HostedWorkspaceEngine, WorkspaceError};
 use freshness::{
     attach_frontier_notice, format_frontier_notice, is_prepare_only_tool_call,
     response_allows_notice, SessionWatermark,
 };
 use serde_json::{json, Value};
-use state::Snapshot;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -41,7 +56,7 @@ use std::time::{Duration, Instant};
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-fn handle_json_rpc(
+pub(crate) fn handle_json_rpc(
     req: &Value,
     tools: &[Value],
     call: impl FnOnce(&str, &Value) -> Result<Value, String>,
@@ -85,11 +100,14 @@ fn handle_json_rpc(
                 "id": id,
                 "result": result
             }),
-            Err((code, message)) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": code, "message": message }
-            }),
+            Err((code, message)) => {
+                let typed = WorkspaceError::invalid_invocation(message);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": typed.to_json_rpc_error(i64::from(code))
+                })
+            }
         },
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
@@ -106,23 +124,36 @@ fn handle_json_rpc(
                         "isError": val.get("ok").and_then(Value::as_bool) == Some(false)
                     }
                 }),
-                Err(err) => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": err }
-                }),
+                Err(err) => {
+                    let typed = WorkspaceError::from_legacy_message(err);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": typed.to_json_rpc_error(-32000)
+                    })
+                }
             }
         }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") }
-        }),
+        _ => {
+            let typed = WorkspaceError::invalid_invocation(format!("Method not found: {method}"));
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": typed.to_json_rpc_error(-32601)
+            })
+        }
     }
 }
 
-/// Line-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
+/// Line-delimited JSON-RPC 2.0 MCP server over stdin/stdout running in hosted mode.
+///
+/// Enforces hosted workspace isolation on entry so caller private signing keys are never
+/// retained or read by the stdio server.
 pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
+    server.enter_hosted_mode();
+    if server.has_caller_signing_keys() {
+        return Err("Hosted stdio MCP server must not hold caller signing keys".into());
+    }
     let (sender, receiver) = mpsc::sync_channel(16);
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -131,13 +162,30 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
             }
         }
     });
+    let stdout = io::stdout().lock();
+    serve_stdio_with_channel(server, &receiver, stdout)
+}
+
+/// Run the line-delimited JSON-RPC 2.0 MCP stdio server backed by a [`HostedWorkspaceEngine`].
+pub fn serve_stdio_hosted(engine: &mut HostedWorkspaceEngine) -> Result<(), String> {
+    serve_stdio(engine.workspace_mut())
+}
+
+pub(crate) fn serve_stdio_with_channel<W: Write>(
+    server: &mut KetWorkspaceServer,
+    receiver: &mpsc::Receiver<io::Result<String>>,
+    mut stdout: W,
+) -> Result<(), String> {
+    server.enter_hosted_mode();
+    if server.has_caller_signing_keys() {
+        return Err("Hosted stdio MCP server must not hold caller signing keys".into());
+    }
     let mut subscriptions = resources::Subscriptions::new();
     let events = state::EventHub::new("local", ket_core::DEFAULT_EVENT_REPLAY_CAPACITY);
     let mut changes = events.subscribe_live();
     let mut previous = None;
     let mut last_watermark = SessionWatermark::from_workspace(server);
     let mut saw_tool_call = false;
-    let mut stdout = io::stdout().lock();
     let timings_log = std::env::var_os("KET_BENCH_STDIO_TIMINGS_LOG").map(PathBuf::from);
     let mut emit = |value: &Value| {
         writeln!(stdout, "{value}")
@@ -312,5 +360,176 @@ pub fn serve_stdio(server: &mut KetWorkspaceServer) -> Result<(), String> {
                 emit(&resources::updated(uri))?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{init_ket_workspace_in, sign_read_args, McpProfile};
+    use ket_core::CausalPatch;
+    use ket_crypto::{sign_patch, ActorKeyPair};
+    use std::fs;
+    use std::sync::Arc;
+
+    #[test]
+    fn serve_stdio_enforces_hosted_mode_and_isolates_signing_keys() {
+        let repo = tempfile::tempdir().unwrap();
+        let key_home = tempfile::tempdir().unwrap();
+        fs::write(
+            repo.path().join("m.ts"),
+            "export function add(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+
+        let (_, key_path, owner_key) =
+            init_ket_workspace_in(repo.path(), "owner", Some(key_home.path())).unwrap();
+        let leaked_ca = ActorKeyPair::generate("stdio-ca").unwrap();
+
+        let mut ws = KetWorkspaceServer::new_with_key_home(
+            repo.path(),
+            None,
+            McpProfile::Full,
+            Some(key_home.path().to_path_buf()),
+        )
+        .unwrap();
+        ws.set_custom_verifier(Some(Arc::new(|graph, witnesses| {
+            ket_lang::verify_ts_syntax_and_witnesses(graph, witnesses).unwrap()
+        })));
+        let (enc_path, _) = ws.ensure_local_encryption_key(&owner_key).unwrap();
+        ws.keys.keys.insert("owner".into(), owner_key.clone());
+        ws.trusted_cas
+            .insert(leaked_ca.actor_id.clone(), leaked_ca);
+        assert!(!ws.is_hosted_mode());
+        assert!(ws.has_caller_signing_keys());
+        assert!(ws.local_signer().is_ok());
+
+        let (tx, rx) = mpsc::sync_channel(16);
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18" }
+        });
+        let unsigned_land = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "ket_land",
+                "arguments": {
+                    "actorId": "owner",
+                    "symbol": "m::add",
+                    "code": "export function add(x: number): number { return x + 2; }"
+                }
+            }
+        });
+        let prepare_land = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "ket_land",
+                "arguments": {
+                    "actorId": "owner",
+                    "symbol": "m::add",
+                    "code": "export function add(x: number): number { return x + 3; }",
+                    "prepareOnly": true
+                }
+            }
+        });
+        tx.send(Ok(init_req.to_string())).unwrap();
+        tx.send(Ok(unsigned_land.to_string())).unwrap();
+        tx.send(Ok(prepare_land.to_string())).unwrap();
+        drop(tx);
+
+        let mut output = Vec::new();
+        serve_stdio_with_channel(&mut ws, &rx, &mut output).unwrap();
+
+        assert!(ws.is_hosted_mode());
+        assert!(!ws.has_caller_signing_keys());
+        assert!(ws
+            .local_signer()
+            .unwrap_err()
+            .contains("hosted workspace mode"));
+        assert!(ws
+            .signer_at(&key_path)
+            .unwrap_err()
+            .contains("hosted workspace mode"));
+        assert!(ws
+            .local_encryption_key()
+            .unwrap_err()
+            .contains("hosted workspace mode"));
+        assert!(ws
+            .encryption_key_at(&enc_path)
+            .unwrap_err()
+            .contains("hosted workspace mode"));
+
+        let responses: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 3, "{responses:?}");
+        assert_eq!(responses[0]["id"], 1);
+        let unsigned_payload: Value =
+            serde_json::from_str(responses[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(unsigned_payload["ok"], false, "{unsigned_payload}");
+
+        let prep_payload: Value =
+            serde_json::from_str(responses[2]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(prep_payload["ok"], true, "{prep_payload}");
+        let mut patch: CausalPatch =
+            serde_json::from_value(prep_payload["unsignedPatch"].clone()).unwrap();
+        let sig = sign_patch(&mut patch, &owner_key).unwrap();
+
+        let (tx2, rx2) = mpsc::sync_channel(16);
+        let signed_land = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "ket_land",
+                "arguments": {
+                    "actorId": "owner",
+                    "symbol": "m::add",
+                    "code": "export function add(x: number): number { return x + 3; }",
+                    "prepareOnly": false,
+                    "clientSignature": sig
+                }
+            }
+        });
+        let signed_read = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "ket_read",
+                "arguments": sign_read_args(&owner_key, json!({ "symbol": "m::add" }), None).unwrap()
+            }
+        });
+        tx2.send(Ok(signed_land.to_string())).unwrap();
+        tx2.send(Ok(signed_read.to_string())).unwrap();
+        drop(tx2);
+
+        let mut output2 = Vec::new();
+        serve_stdio_with_channel(&mut ws, &rx2, &mut output2).unwrap();
+        let responses2: Vec<Value> = String::from_utf8(output2)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(responses2.len(), 2, "{responses2:?}");
+        let land_payload: Value =
+            serde_json::from_str(responses2[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(land_payload["ok"], true, "{land_payload}");
+        let read_payload: Value =
+            serde_json::from_str(responses2[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(read_payload["ok"], true, "{read_payload}");
+        assert!(read_payload["code"].as_str().unwrap().contains("x + 3"));
     }
 }

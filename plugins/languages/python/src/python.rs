@@ -415,6 +415,7 @@ impl crate::Adapter for PythonLanguageAdapter {
         &self,
         graph: &SemanticGraph,
         input: &LanguageBindRequest,
+        file_path: Option<&str>,
     ) -> Result<LanguageBindResult, String> {
         let mut ops = Vec::new();
         let mut assumes = Vec::new();
@@ -428,9 +429,7 @@ impl crate::Adapter for PythonLanguageAdapter {
                 .as_deref()
                 .and_then(|id| graph.get_node(id))
                 .or_else(|| {
-                    graph
-                        .find_by_module_and_name(&input.module, &item.name)
-                        .filter(|n| n.language == "py")
+                    ket_lang::find_bind_target(graph, "py", &input.module, &item.name, file_path)
                 });
             let node_id = if let Some(ex) = existing {
                 ex.id.clone()
@@ -451,10 +450,20 @@ impl crate::Adapter for PythonLanguageAdapter {
                 item.allow_self_bind,
                 |ident| {
                     let candidates = graph.find_by_name(ident);
-                    let chosen = candidates
-                        .iter()
-                        .copied()
-                        .find(|n| n.language == "py" && n.module == input.module)
+                    let chosen = file_path
+                        .and_then(|fp| {
+                            candidates.iter().copied().find(|n| {
+                                n.language == "py"
+                                    && n.module == input.module
+                                    && n.file_path.as_deref() == Some(fp)
+                            })
+                        })
+                        .or_else(|| {
+                            candidates
+                                .iter()
+                                .copied()
+                                .find(|n| n.language == "py" && n.module == input.module)
+                        })
                         .or_else(|| candidates.into_iter().find(|n| n.language == "py"));
                     chosen.map(|t| (t.id.clone(), t.module.to_string(), t.kind.clone()))
                 },
@@ -585,8 +594,9 @@ impl crate::Adapter for PythonLanguageAdapter {
                         kind: item.kind,
                         name: item.name,
                         language: ket_core::SharedStr::new("py"),
-                        file_path: sibling
-                            .and_then(|s| s.file_path.clone())
+                        file_path: file_path
+                            .map(ket_core::SharedStr::new)
+                            .or_else(|| sibling.and_then(|s| s.file_path.clone()))
                             .or_else(|| {
                                 Some(ket_core::SharedStr::from(format!(
                                     "{}.py",
@@ -628,7 +638,7 @@ impl crate::Adapter for PythonLanguageAdapter {
     ) -> Result<Vec<ProjectedModule>, String> {
         let mut out = Vec::new();
         for module in modules {
-            let mut py_nodes: Vec<&SemanticNode> = graph
+            let py_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
                 .into_iter()
                 .filter(|n| n.language == "py" && !n.is_opaque_scope())
@@ -636,100 +646,107 @@ impl crate::Adapter for PythonLanguageAdapter {
             if py_nodes.is_empty() {
                 continue;
             }
-            if py_nodes.iter().all(|n| n.is_body_only()) {
-                if let Some(stub_mod) =
-                    ket_lang::stubs::project_contract_stub_module(graph, module, "py")?
-                {
-                    out.push(stub_mod);
-                }
-                continue;
-            }
-            py_nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
-            let exact_path = py_nodes
-                .iter()
-                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
-                .unwrap_or_else(|| format!("{}.py", module.replace("__", "/")));
-
-            let mut generated_imports = Vec::new();
-            let mut by_from_mod: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            let mut ext_seen = BTreeSet::new();
-
-            for n in &py_nodes {
-                for ei in &n.external_imports {
-                    let line = if ei.clause.is_empty() {
-                        format!("import {}", ei.specifier)
-                    } else {
-                        format!("from {} import {}", ei.specifier, ei.clause)
-                    };
-                    if ext_seen.insert(line.clone()) {
-                        generated_imports.push(line);
+            for (exact_path, mut file_nodes) in ket_lang::group_module_nodes_by_path(&py_nodes, || {
+                format!("{}.py", module.replace("__", "/"))
+            }) {
+                if file_nodes.iter().all(|n| n.is_body_only()) {
+                    if let Some(stub_mod) =
+                        ket_lang::stubs::project_contract_stub_module_for_nodes(
+                            graph,
+                            module,
+                            "py",
+                            &exact_path,
+                            &file_nodes,
+                        )?
+                    {
+                        out.push(stub_mod);
                     }
+                    continue;
                 }
-                for edge in &n.edges {
-                    if let Some(target) = graph.get_node(&edge.to) {
-                        if target.language == "py"
-                            && target.module != *module
-                            && !target.is_opaque_scope()
-                        {
-                            let py_mod = if exact_path.ends_with("__init__.py") {
-                                let pkg_prefix =
-                                    module.strip_suffix("____init__").unwrap_or(module.as_str());
-                                if let Some(sub) =
-                                    target.module.strip_prefix(&format!("{pkg_prefix}__"))
-                                {
-                                    format!(".{}", sub.replace("__", "."))
+                file_nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
+
+                let mut generated_imports = Vec::new();
+                let mut by_from_mod: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                let mut ext_seen = BTreeSet::new();
+
+                for n in &file_nodes {
+                    for ei in &n.external_imports {
+                        let line = if ei.clause.is_empty() {
+                            format!("import {}", ei.specifier)
+                        } else {
+                            format!("from {} import {}", ei.specifier, ei.clause)
+                        };
+                        if ext_seen.insert(line.clone()) {
+                            generated_imports.push(line);
+                        }
+                    }
+                    for edge in &n.edges {
+                        if let Some(target) = graph.get_node(&edge.to) {
+                            if target.language == "py"
+                                && target.module != *module
+                                && !target.is_opaque_scope()
+                            {
+                                let py_mod = if exact_path.ends_with("__init__.py") {
+                                    let pkg_prefix = module
+                                        .strip_suffix("____init__")
+                                        .unwrap_or(module.as_str());
+                                    if let Some(sub) =
+                                        target.module.strip_prefix(&format!("{pkg_prefix}__"))
+                                    {
+                                        format!(".{}", sub.replace("__", "."))
+                                    } else {
+                                        target.module.replace("__", ".")
+                                    }
                                 } else {
                                     target.module.replace("__", ".")
-                                }
-                            } else {
-                                target.module.replace("__", ".")
-                            };
-                            by_from_mod
-                                .entry(py_mod)
-                                .or_default()
-                                .insert(target.name.clone());
+                                };
+                                by_from_mod
+                                    .entry(py_mod)
+                                    .or_default()
+                                    .insert(target.name.clone());
+                            }
                         }
                     }
                 }
-            }
-            for (py_mod, names) in by_from_mod {
-                let list = names.into_iter().collect::<Vec<_>>().join(", ");
-                generated_imports.push(format!("from {py_mod} import {list}"));
-            }
-
-            let mut blocks = Vec::new();
-            if !generated_imports.is_empty() {
-                blocks.push(generated_imports.join("\n"));
-            }
-            for n in &py_nodes {
-                let rendered = if n.is_body_only() {
-                    ket_lang::stubs::render_node_contract_stub(n, graph)?
-                } else {
-                    render_py_node_capture_safe(n, graph)?
-                };
-                let trimmed = rendered.trim();
-                if let Some(trivia) = n
-                    .leading_trivia
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if trimmed.is_empty() {
-                        blocks.push(trivia.to_string());
-                    } else {
-                        blocks.push(format!("{trivia}\n{trimmed}"));
-                    }
-                } else if !trimmed.is_empty() {
-                    blocks.push(trimmed.to_string());
+                for (py_mod, names) in by_from_mod {
+                    let list = names.into_iter().collect::<Vec<_>>().join(", ");
+                    generated_imports.push(format!("from {py_mod} import {list}"));
                 }
+
+                let mut blocks = Vec::new();
+                if !generated_imports.is_empty() {
+                    blocks.push(generated_imports.join("\n"));
+                }
+                for n in &file_nodes {
+                    let rendered = if n.is_body_only() {
+                        ket_lang::stubs::render_node_contract_stub(n, graph)?
+                    } else {
+                        render_py_node_capture_safe(n, graph)?
+                    };
+                    let trimmed = rendered.trim();
+                    if let Some(trivia) = n
+                        .leading_trivia
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if trimmed.is_empty() {
+                            blocks.push(trivia.to_string());
+                        } else {
+                            blocks.push(format!("{trivia}\n{trimmed}"));
+                        }
+                    } else if !trimmed.is_empty() {
+                        blocks.push(trimmed.to_string());
+                    }
+                }
+                out.push(ProjectedModule {
+                    module_name: module.clone(),
+                    file_name: format!("{module}.py"),
+                    file_path: Some(exact_path),
+                    generated_imports,
+                    code: format!("{}\n", blocks.join("\n\n")),
+                });
             }
-            out.push(ProjectedModule {
-                module_name: module.clone(),
-                file_name: format!("{module}.py"),
-                file_path: Some(exact_path),
-                generated_imports,
-                code: format!("{}\n", blocks.join("\n\n")),
-            });
         }
         Ok(out)
     }

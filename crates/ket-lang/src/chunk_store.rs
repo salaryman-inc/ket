@@ -344,21 +344,38 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ChunkWriteBatchState {
     pending_chunks: HashMap<String, (PathBuf, Vec<u8>)>,
     pending_manifests: HashMap<String, (PathBuf, Vec<u8>)>,
     buffered_bytes: usize,
+    max_batch_bytes: usize,
     swept_stale: bool,
 }
 
+impl Default for ChunkWriteBatchState {
+    fn default() -> Self {
+        Self::with_max_bytes(CHUNK_BATCH_MAX_BYTES)
+    }
+}
+
 impl ChunkWriteBatchState {
+    fn with_max_bytes(max_batch_bytes: usize) -> Self {
+        Self {
+            pending_chunks: HashMap::new(),
+            pending_manifests: HashMap::new(),
+            buffered_bytes: 0,
+            max_batch_bytes: max_batch_bytes.max(64 * 1024),
+            swept_stale: false,
+        }
+    }
+
     fn total_files(&self) -> usize {
         self.pending_chunks.len() + self.pending_manifests.len()
     }
 
     fn should_flush(&self) -> bool {
-        self.buffered_bytes >= CHUNK_BATCH_MAX_BYTES || self.total_files() >= CHUNK_BATCH_MAX_FILES
+        self.buffered_bytes >= self.max_batch_bytes || self.total_files() >= CHUNK_BATCH_MAX_FILES
     }
 }
 
@@ -425,12 +442,19 @@ impl ChunkStore {
     ///
     /// Callers must call [`Self::flush_batch`] before treating ingested assets as durable.
     pub fn with_write_batch(&self) -> Self {
+        self.with_write_batch_budget(CHUNK_BATCH_MAX_BYTES)
+    }
+
+    /// Return a handle sharing this store's paths with an explicitly byte-bounded durable write batch.
+    pub fn with_write_batch_budget(&self, max_batch_bytes: usize) -> Self {
         Self {
             backing: self.backing.clone(),
             chunks_dir: self.chunks_dir.clone(),
             manifests_dir: self.manifests_dir.clone(),
             packs_dir: self.packs_dir.clone(),
-            batch: Some(Arc::new(Mutex::new(ChunkWriteBatchState::default()))),
+            batch: Some(Arc::new(Mutex::new(ChunkWriteBatchState::with_max_bytes(
+                max_batch_bytes,
+            )))),
             pack_catalog: Arc::clone(&self.pack_catalog),
         }
     }
@@ -446,6 +470,16 @@ impl ChunkStore {
             }
         }
         self.chunks_dir.parent().unwrap_or(&self.chunks_dir)
+    }
+
+    /// Return the workspace/store root when this chunk store lives under `<root>/.ket/objects/chunks`.
+    pub fn store_root(&self) -> Option<&Path> {
+        let ket_dir = self.staging_parent();
+        if ket_dir.file_name().is_some_and(|n| n == ".ket") {
+            ket_dir.parent()
+        } else {
+            None
+        }
     }
 
     /// Durably flush all buffered chunks (first) and manifests (second) to disk.
@@ -1041,6 +1075,68 @@ impl ChunkStore {
         }
     }
 
+    /// Open a bounded-memory streaming [`Read`]er over `blob_ref`, verifying every chunk and the
+    /// full-blob `SHA-512` digest and byte length before yielding EOF.
+    pub fn open_blob_reader<'a>(
+        &'a self,
+        blob_ref: &BlobRef,
+        registry: &StorageCodecRegistry,
+    ) -> Result<ChunkBlobReader<'a>, String> {
+        blob_ref.validate()?;
+        let manifest_hash = blob_ref
+            .chunk_manifest
+            .as_deref()
+            .ok_or_else(|| format!("BlobRef {} missing chunk_manifest", blob_ref.sha512))?;
+        let manifest = self.get_manifest_verified(manifest_hash)?;
+        manifest.verify_matches_blob_ref(manifest_hash, blob_ref)?;
+
+        let state = match manifest.recipe {
+            StorageRecipe::FastCdc { chunks, .. } => ChunkBlobReaderState::FastCdc {
+                store: self,
+                chunks,
+                next_idx: 0,
+                current: Vec::new(),
+                offset: 0,
+                hasher: Box::new(Sha512::new()),
+                total_read: 0,
+                verified_eof: false,
+            },
+            StorageRecipe::Raw {
+                chunk_sha512,
+                byte_len,
+            } => {
+                let chunk = self.get_chunk_verified(&chunk_sha512)?;
+                if chunk.len() as u64 != byte_len || sha512_hex(&chunk) != blob_ref.sha512 {
+                    return Err(format!(
+                        "Raw blob {} failed SHA-512 verification",
+                        blob_ref.sha512
+                    ));
+                }
+                ChunkBlobReaderState::Buffered {
+                    bytes: chunk,
+                    offset: 0,
+                }
+            }
+            StorageRecipe::ZstdCausalDelta { .. } | StorageRecipe::Custom { .. } => {
+                let bytes = registry.reconstruct_from_manifest(&manifest, self)?;
+                if bytes.len() as u64 != blob_ref.byte_len || sha512_hex(&bytes) != blob_ref.sha512
+                {
+                    return Err(format!(
+                        "Reconstructed blob {} failed SHA-512 verification",
+                        blob_ref.sha512
+                    ));
+                }
+                ChunkBlobReaderState::Buffered { bytes, offset: 0 }
+            }
+        };
+
+        Ok(ChunkBlobReader {
+            expected_sha512: blob_ref.sha512.clone(),
+            expected_len: blob_ref.byte_len,
+            state,
+        })
+    }
+
     /// Stream `blob_ref` into a temp file beside `dest`, verify exact `SHA-512`, and atomically rename.
     pub fn write_blob_to_file(
         &self,
@@ -1232,5 +1328,115 @@ impl ChunkResolver for ChunkStore {
 
     fn reconstruct_blob(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, String> {
         self.reconstruct_blob_with_registry(blob_ref, &StorageCodecRegistry::default())
+    }
+}
+
+enum ChunkBlobReaderState<'a> {
+    FastCdc {
+        store: &'a ChunkStore,
+        chunks: Vec<ChunkLeaf>,
+        next_idx: usize,
+        current: Vec<u8>,
+        offset: usize,
+        hasher: Box<Sha512>,
+        total_read: u64,
+        verified_eof: bool,
+    },
+    Buffered {
+        bytes: Vec<u8>,
+        offset: usize,
+    },
+}
+
+/// Bounded-memory streaming [`Read`] adapter over a verified [`BlobRef`] in [`ChunkStore`].
+///
+/// For `FastCdc` recipes, loads and verifies one chunk at a time and checks the full-blob
+/// `SHA-512` digest and byte length before reporting EOF.
+pub struct ChunkBlobReader<'a> {
+    expected_sha512: String,
+    expected_len: u64,
+    state: ChunkBlobReaderState<'a>,
+}
+
+impl std::fmt::Debug for ChunkBlobReader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChunkBlobReader")
+            .field("expected_sha512", &self.expected_sha512)
+            .field("expected_len", &self.expected_len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Read for ChunkBlobReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match &mut self.state {
+            ChunkBlobReaderState::Buffered { bytes, offset } => {
+                if *offset >= bytes.len() {
+                    return Ok(0);
+                }
+                let avail = &bytes[*offset..];
+                let n = avail.len().min(buf.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                *offset += n;
+                Ok(n)
+            }
+            ChunkBlobReaderState::FastCdc {
+                store,
+                chunks,
+                next_idx,
+                current,
+                offset,
+                hasher,
+                total_read,
+                verified_eof,
+            } => loop {
+                if *offset < current.len() {
+                    let avail = &current[*offset..];
+                    let n = avail.len().min(buf.len());
+                    buf[..n].copy_from_slice(&avail[..n]);
+                    *offset += n;
+                    return Ok(n);
+                }
+                if *next_idx >= chunks.len() {
+                    if !*verified_eof {
+                        let actual = hex::encode((**hasher).clone().finalize());
+                        if actual != self.expected_sha512 || *total_read != self.expected_len {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "Streamed blob {} failed SHA-512 verification (got {actual}, len {total_read}/{})",
+                                    self.expected_sha512, self.expected_len
+                                ),
+                            ));
+                        }
+                        *verified_eof = true;
+                    }
+                    return Ok(0);
+                }
+                let leaf = &chunks[*next_idx];
+                let chunk = store
+                    .get_chunk_verified(&leaf.sha512)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if chunk.len() as u64 != leaf.byte_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "Chunk {} byte length mismatch: expected {}, got {}",
+                            leaf.sha512,
+                            leaf.byte_len,
+                            chunk.len()
+                        ),
+                    ));
+                }
+                hasher.update(&chunk);
+                *total_read = total_read.saturating_add(chunk.len() as u64);
+                *current = chunk;
+                *offset = 0;
+                *next_idx += 1;
+            },
+        }
     }
 }

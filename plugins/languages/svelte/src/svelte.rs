@@ -533,6 +533,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
         &self,
         graph: &SemanticGraph,
         input: &LanguageBindRequest,
+        file_path: Option<&str>,
     ) -> Result<LanguageBindResult, String> {
         let script;
         let code = if input.code.trim_start().starts_with("<script") {
@@ -552,9 +553,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
                 .as_deref()
                 .and_then(|id| graph.get_node(id))
                 .or_else(|| {
-                    graph
-                        .find_by_module_and_name(&input.module, &d.name)
-                        .filter(|n| n.language == "svelte")
+                    ket_lang::find_bind_target(graph, "svelte", &input.module, &d.name, file_path)
                 });
 
             let node_id = if let Some(ex) = existing {
@@ -572,13 +571,21 @@ impl crate::Adapter for SvelteLanguageAdapter {
             let (symbol_spans, mut edges, bound) =
                 bind_ts_body(&d.text, &node_id, &d.name, |ident| {
                     let candidates = graph.find_by_name(ident);
-                    let chosen = candidates
-                        .iter()
-                        .copied()
-                        .find(|n| {
-                            (n.language == "svelte" || n.language == "ts")
-                                && n.kind != NodeKind::Statement
-                                && n.module == input.module
+                    let chosen = file_path
+                        .and_then(|fp| {
+                            candidates.iter().copied().find(|n| {
+                                (n.language == "svelte" || n.language == "ts")
+                                    && n.kind != NodeKind::Statement
+                                    && n.module == input.module
+                                    && n.file_path.as_deref() == Some(fp)
+                            })
+                        })
+                        .or_else(|| {
+                            candidates.iter().copied().find(|n| {
+                                (n.language == "svelte" || n.language == "ts")
+                                    && n.kind != NodeKind::Statement
+                                    && n.module == input.module
+                            })
                         })
                         .or_else(|| {
                             candidates.into_iter().find(|n| {
@@ -717,10 +724,19 @@ impl crate::Adapter for SvelteLanguageAdapter {
                     });
                 }
             } else {
-                let sibling = graph
-                    .get_nodes_by_module(&input.module)
-                    .into_iter()
-                    .find(|n| n.language == "svelte");
+                let sibling = file_path
+                    .and_then(|fp| {
+                        graph
+                            .get_nodes_by_module(&input.module)
+                            .into_iter()
+                            .find(|n| n.language == "svelte" && n.file_path.as_deref() == Some(fp))
+                    })
+                    .or_else(|| {
+                        graph
+                            .get_nodes_by_module(&input.module)
+                            .into_iter()
+                            .find(|n| n.language == "svelte")
+                    });
                 ops.push(GraphOp::AddNode {
                     node: SemanticNode {
                         id: node_id,
@@ -728,7 +744,9 @@ impl crate::Adapter for SvelteLanguageAdapter {
                         kind: d.kind,
                         name: d.name,
                         language: ket_core::SharedStr::new("svelte"),
-                        file_path: sibling.and_then(|s| s.file_path.clone()),
+                        file_path: file_path
+                            .map(ket_core::SharedStr::new)
+                            .or_else(|| sibling.and_then(|s| s.file_path.clone())),
                         directive: sibling
                             .and_then(|s| s.directive.clone())
                             .or_else(|| Some(ket_core::SharedStr::new("<script lang=\"ts\">"))),
@@ -767,7 +785,7 @@ impl crate::Adapter for SvelteLanguageAdapter {
     ) -> Result<Vec<ProjectedModule>, String> {
         let mut out = Vec::new();
         for module in modules {
-            let mut sv_nodes: Vec<&SemanticNode> = graph
+            let sv_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
                 .into_iter()
                 .filter(|n| n.language == "svelte" && !n.is_opaque_scope())
@@ -775,106 +793,112 @@ impl crate::Adapter for SvelteLanguageAdapter {
             if sv_nodes.is_empty() {
                 continue;
             }
-            if sv_nodes.iter().all(|n| n.is_body_only()) {
-                if let Some(stub_mod) =
-                    ket_lang::stubs::project_contract_stub_module(graph, module, "svelte")?
-                {
-                    out.push(stub_mod);
+            for (exact_path, mut file_nodes) in
+                ket_lang::group_module_nodes_by_path(&sv_nodes, || format!("{module}.svelte"))
+            {
+                if file_nodes.iter().all(|n| n.is_body_only()) {
+                    if let Some(stub_mod) =
+                        ket_lang::stubs::project_contract_stub_module_for_nodes(
+                            graph,
+                            module,
+                            "svelte",
+                            &exact_path,
+                            &file_nodes,
+                        )?
+                    {
+                        out.push(stub_mod);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            sv_nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
+                file_nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
 
-            let script_nodes: Vec<&SemanticNode> = sv_nodes
-                .iter()
-                .copied()
-                .filter(|n| {
-                    !matches!(
-                        n.name.as_str(),
-                        "__svelte_imports__" | "__svelte_markup__" | "__svelte_style__"
-                    )
-                })
-                .collect();
-            let markup_node = sv_nodes
-                .iter()
-                .copied()
-                .find(|n| n.name == "__svelte_markup__" && !n.is_body_only());
-            let style_node = sv_nodes
-                .iter()
-                .copied()
-                .find(|n| n.name == "__svelte_style__" && !n.is_body_only());
-            let open_tag = sv_nodes
-                .iter()
-                .find_map(|n| n.directive.as_deref())
-                .unwrap_or("<script lang=\"ts\">");
-            let exact_path = sv_nodes
-                .iter()
-                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
-                .unwrap_or_else(|| format!("{module}.svelte"));
+                let script_nodes: Vec<&SemanticNode> = file_nodes
+                    .iter()
+                    .copied()
+                    .filter(|n| {
+                        !matches!(
+                            n.name.as_str(),
+                            "__svelte_imports__" | "__svelte_markup__" | "__svelte_style__"
+                        )
+                    })
+                    .collect();
+                let markup_node = file_nodes
+                    .iter()
+                    .copied()
+                    .find(|n| n.name == "__svelte_markup__" && !n.is_body_only());
+                let style_node = file_nodes
+                    .iter()
+                    .copied()
+                    .find(|n| n.name == "__svelte_style__" && !n.is_body_only());
+                let open_tag = file_nodes
+                    .iter()
+                    .find_map(|n| n.directive.as_deref())
+                    .unwrap_or("<script lang=\"ts\">");
 
-            let mut generated_imports = Vec::new();
-            let mut import_seen = BTreeSet::new();
-            for n in &sv_nodes {
-                for ei in &n.external_imports {
-                    let line = if ei.is_type_only {
-                        format!("import type {} from \"{}\";", ei.clause, ei.specifier)
+                let mut generated_imports = Vec::new();
+                let mut import_seen = BTreeSet::new();
+                for n in &file_nodes {
+                    for ei in &n.external_imports {
+                        let line = if ei.is_type_only {
+                            format!("import type {} from \"{}\";", ei.clause, ei.specifier)
+                        } else {
+                            format!("import {} from \"{}\";", ei.clause, ei.specifier)
+                        };
+                        if import_seen.insert(line.clone()) {
+                            generated_imports.push(line);
+                        }
+                    }
+                }
+
+                let mut script_lines = Vec::new();
+                if !generated_imports.is_empty() {
+                    script_lines.push(generated_imports.join("\n"));
+                }
+                for n in &script_nodes {
+                    let rendered = if n.is_body_only() {
+                        ket_lang::stubs::render_node_contract_stub(n, graph)?
                     } else {
-                        format!("import {} from \"{}\";", ei.clause, ei.specifier)
+                        render_ts_node_capture_safe(n, graph)?
                     };
-                    if import_seen.insert(line.clone()) {
-                        generated_imports.push(line);
+                    let trimmed = rendered.trim();
+                    if let Some(trivia) = n
+                        .leading_trivia
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if trimmed.is_empty() {
+                            script_lines.push(trivia.to_string());
+                        } else {
+                            script_lines.push(format!("{trivia}\n{trimmed}"));
+                        }
+                    } else if !trimmed.is_empty() {
+                        script_lines.push(trimmed.to_string());
                     }
                 }
-            }
 
-            let mut script_lines = Vec::new();
-            if !generated_imports.is_empty() {
-                script_lines.push(generated_imports.join("\n"));
-            }
-            for n in &script_nodes {
-                let rendered = if n.is_body_only() {
-                    ket_lang::stubs::render_node_contract_stub(n, graph)?
-                } else {
-                    render_ts_node_capture_safe(n, graph)?
-                };
-                let trimmed = rendered.trim();
-                if let Some(trivia) = n
-                    .leading_trivia
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if trimmed.is_empty() {
-                        script_lines.push(trivia.to_string());
-                    } else {
-                        script_lines.push(format!("{trivia}\n{trimmed}"));
-                    }
-                } else if !trimmed.is_empty() {
-                    script_lines.push(trimmed.to_string());
+                let mut sections = Vec::new();
+                if !script_lines.is_empty() {
+                    sections.push(format!(
+                        "{open_tag}\n{}\n</script>",
+                        script_lines.join("\n\n")
+                    ));
                 }
-            }
+                if let Some(mn) = markup_node {
+                    sections.push(render_node_body(mn, graph)?.trim().to_string());
+                }
+                if let Some(sn) = style_node {
+                    sections.push(render_node_body(sn, graph)?.trim().to_string());
+                }
 
-            let mut sections = Vec::new();
-            if !script_lines.is_empty() {
-                sections.push(format!(
-                    "{open_tag}\n{}\n</script>",
-                    script_lines.join("\n\n")
-                ));
+                out.push(ProjectedModule {
+                    module_name: module.clone(),
+                    file_name: format!("{module}.svelte"),
+                    file_path: Some(exact_path),
+                    generated_imports,
+                    code: format!("{}\n", sections.join("\n\n")),
+                });
             }
-            if let Some(mn) = markup_node {
-                sections.push(render_node_body(mn, graph)?.trim().to_string());
-            }
-            if let Some(sn) = style_node {
-                sections.push(render_node_body(sn, graph)?.trim().to_string());
-            }
-
-            out.push(ProjectedModule {
-                module_name: module.clone(),
-                file_name: format!("{module}.svelte"),
-                file_path: Some(exact_path),
-                generated_imports,
-                code: format!("{}\n", sections.join("\n\n")),
-            });
         }
         Ok(out)
     }

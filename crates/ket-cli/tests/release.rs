@@ -656,7 +656,7 @@ fn release_rotate_supports_dual_signed_capability_recovery_when_key_missing() {
         approver_signature_b64: approver_kp.sign_bytes(&canonical).unwrap(),
     };
     let mut ws =
-        ket_daemon::KetWorkspaceServer::new(&root, None, ket_daemon::McpProfile::Full).unwrap();
+        ket_workspace::KetWorkspaceServer::new(&root, None, ket_workspace::McpProfile::Full).unwrap();
     let parsed_pub: ket_crypto::LmsReleasePublicKey = serde_json::from_value(new_pub_json).unwrap();
     let recovered = ws
         .recover_release_trust_root(&parsed_pub, &recovery_auth)
