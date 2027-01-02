@@ -145,6 +145,9 @@ fn workflows_satisfy_security_audit_and_required_ruleset_checks() {
                 .strip_prefix("uses:")
                 .or_else(|| trimmed.strip_prefix("- uses:"))
             {
+                if rel == "release.yml" && rest.trim() == "./.github/workflows/nightly.yml" {
+                    continue;
+                }
                 let spec = rest.trim().split('#').next().unwrap().trim();
                 let (_, pinned_ref) = spec
                     .split_once('@')
@@ -215,6 +218,14 @@ fn workflows_satisfy_security_audit_and_required_ruleset_checks() {
     }
 
     let release = fs::read_to_string(workflows_dir.join("release.yml")).unwrap();
+    assert!(release.contains("uses: ./.github/workflows/nightly.yml"));
+    assert!(release.contains("needs: [build, exhaustive]"));
+    assert!(nightly.contains("workflow_call:"));
+    assert!(workflow_security.contains("git show \"HEAD^1:.github/$file\""));
+    let (_, bundle) = ci.split_once("  language-bundle:").unwrap();
+    assert!(bundle.contains("target/debug/bundle-test --exact signed_language_bundle_round_trip"));
+    assert!(bundle.contains("bash packaging/test-language-bundle.sh"));
+    assert!(!bundle.contains("cargo test"));
     for target in [
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",

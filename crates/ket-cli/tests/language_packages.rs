@@ -142,8 +142,16 @@ fn signed_language_bundle_round_trip() {
         "namespace demo\nfn answer() -> u64 { 42 }\n",
     )
     .unwrap();
+    let cli = env::var_os("KET_LANGUAGE_ARTIFACTS").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_ket")),
+        |dir| {
+            PathBuf::from(dir)
+                .join(format!("{}-{}", env::consts::OS, env::consts::ARCH))
+                .join(format!("ket{}", env::consts::EXE_SUFFIX))
+        },
+    );
     fs::copy(
-        env!("CARGO_BIN_EXE_ket"),
+        cli,
         base.join(format!("minimal{}", env::consts::EXE_SUFFIX)),
     )
     .unwrap();

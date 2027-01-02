@@ -19,8 +19,10 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     outputs:
       code_changed: ${{ steps.changes.outputs.code_changed }}
+      plan: ${{ steps.changes.outputs.plan }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,6 +48,41 @@ jobs:
           fi
           echo "Workflow security checks passed."
 
+      # Before running any candidate code, load only policy from the first
+      # parent of the tested merge. The introducing PR has no base policy.
+      - name: Plan verification using trusted policy
+        id: changes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KET_VERIFY_STAGE: ${{ vars.KET_VERIFY_STAGE }}
+          KET_VERIFY_FULL: ${{ vars.KET_VERIFY_FULL }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]] || ! git cat-file -e HEAD^1:.github/verify.py; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            echo "Full verification (main or no trusted planner)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # A failed coverage comparison latches selection off. A maintainer
+          # clears the marker after correcting policy and replaying the miss.
+          if [[ "$KET_VERIFY_STAGE" == isolated || "$KET_VERIFY_STAGE" == packages ]]; then
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=verification-miss" --jq .total_count) || count=unknown
+            if [[ "$count" != 0 ]]; then
+              echo "Coverage alarm or unavailable alarm history. Using full verification." >> "$GITHUB_STEP_SUMMARY"
+              export KET_VERIFY_FULL=1
+            fi
+          fi
+          unset GH_TOKEN
+          policy=$(mktemp -d)
+          for file in verify.py impact.py; do
+            git show "HEAD^1:.github/$file" > "$policy/$file"
+          done
+          python3 -EBs "$policy/verify.py" plan --ci
+
+      - name: Validate verification policy
+        run: python3 -B -m unittest discover -s .github -p 'test_*.py'
+
       - name: Validate resource budgets, report fixtures, and change-set vectors
         run: |
           python3 -B -m unittest discover -s benchmarks/resources
@@ -53,34 +90,6 @@ jobs:
           python3 -B -m unittest discover -s benchmarks/startup-baseline
           python3 -B -m unittest discover -s benchmarks/change-set-signing
           python3 -B -m unittest discover -s docs/change-sets/vectors/v1
-
-      - name: Detect whether non-documentation files changed
-        id: changes
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            echo "code_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-            CHANGED=$(git diff --name-only HEAD^1 HEAD)
-          else
-            echo "code_changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ -z "$CHANGED" ]; then
-            echo "code_changed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if grep -qvE '^(docs/|site/|[^/]+\.md$|\.gitignore$)' <<< "$CHANGED"; then
-            echo "code_changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Docs-only PR detected; skipping Rust/Lean build and test jobs."
-            echo "code_changed=false" >> "$GITHUB_OUTPUT"
-          fi
 
   linux-ci:
     name: Linux CI (Full Suite & Lean 4)
@@ -90,6 +99,7 @@ jobs:
     permissions:
       contents: read
     env:
+      KET_VERIFY_PLAN: ${{ needs.workflow-security.outputs.plan }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-D warnings"
@@ -105,6 +115,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Ensure Lean 4 spec contains zero sorry placeholders
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -127,7 +138,7 @@ jobs:
           lint: "false"
           lake-check: "false"
           use-mathlib-cache: "false"
-          use-github-cache: "true"
+          use-github-cache: ${{ github.event_name == 'push' }}
 
       - name: Install Rust toolchain with clippy
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -145,6 +156,7 @@ jobs:
         if: needs.workflow-security.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          save-if: ${{ github.event_name == 'push' }}
           shared-key: linux-ci
 
       - name: Setup Node.js 24
@@ -177,6 +189,11 @@ jobs:
           fi
           bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc -- /bin/true
 
+      - name: Run Clippy across workspace
+        if: needs.workflow-security.outputs.code_changed == 'true'
+        shell: bash
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
       - name: Build standalone language workers and check the CLI dependency tree
         if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
@@ -191,8 +208,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p ket-cli --test language_packages signed_language_bundle_round_trip
           mkdir -p native
+          cargo test --locked -p ket-cli --test language_packages --no-run --message-format=json-render-diagnostics |
+            jq -ers '[.[] | select(.reason == "compiler-artifact" and .target.name == "language_packages" and .profile.test) | .executable] |
+              if length == 1 then .[0] else error("missing or ambiguous language_packages binary") end' > test-path
+          cp "$(cat test-path)" native/bundle-test
+          "$(cat test-path)" --exact signed_language_bundle_round_trip | tee smoke.log
+          grep -Fq 'test result: ok. 1 passed' smoke.log
           for exe in ket ket-lang-ts ket-lang-python ket-lang-rust ket-lang-svelte ket-lang-blood; do
             if test -f "target/debug/$exe.exe"; then exe="$exe.exe"; fi
             cp "target/debug/$exe" native/
@@ -206,18 +228,13 @@ jobs:
           path: native/
           if-no-files-found: error
 
-      - name: Run Clippy across workspace
-        if: needs.workflow-security.outputs.code_changed == 'true'
-        shell: bash
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
       - name: Verify signed resource packages, offline bundles, migrations and worker-free replay
         if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
         run: bash plugins/resources/check.sh
 
       - name: Run Rust correctness suite, comment lint, and Lean 4 oracle
-        if: needs.workflow-security.outputs.code_changed == 'true'
+        if: needs.workflow-security.outputs.code_changed == 'true' && env.KET_VERIFY_PLAN == ''
         shell: bash
         env:
           KET_CI_DIAGNOSTICS: "1"
@@ -226,10 +243,47 @@ jobs:
           cargo nextest run --profile ci --locked --workspace --no-fail-fast
           cargo test --doc --workspace --locked
 
-      - name: Collect test timings and outcomes
-        if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
+      - &selected
+        name: Execute and reconcile selected nextest inventory
+        if: env.KET_VERIFY_PLAN != '' && needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
-        run: python3 .github/test_history.py
+        env:
+          KET_CI_DIAGNOSTICS: "1"
+        run: |
+          set -euo pipefail
+          policy=$(mktemp -d)
+          for file in verify.py impact.py; do
+            git show "HEAD^1:.github/$file" > "$policy/$file"
+          done
+          python3 -EBs "$policy/verify.py" ci-run
+          if [[ "$RUNNER_OS" == Linux ]]; then cargo test --doc --workspace --locked; fi
+
+      - &history
+        name: Collect test timings and outcomes
+        id: history
+        if: always() && needs.workflow-security.outputs.code_changed == 'true' && (success() || hashFiles('target/nextest/ci/junit.xml') != '')
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$KET_VERIFY_PLAN" ]]; then
+            git show HEAD^1:.github/test_history.py > "$RUNNER_TEMP/history.py"
+            python3 -EBs "$RUNNER_TEMP/history.py" || {
+              printf '%s\n' "$KET_VERIFY_PLAN" > "$RUNNER_TEMP/verification-miss.json"
+              exit 1
+            }
+          else
+            python3 .github/test_history.py
+          fi
+
+      - &alarm
+        name: Disable selective verification on a comparison error
+        if: always() && steps.history.outcome == 'failure' && env.KET_VERIFY_PLAN != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verification-miss
+          overwrite: true
+          path: ${{ runner.temp }}/verification-miss.json
+          if-no-files-found: error
 
       - name: Save test history
         if: always() && hashFiles('target/nextest/ci/test-history.json') != ''
@@ -267,6 +321,7 @@ jobs:
     permissions:
       contents: read
     env:
+      KET_VERIFY_PLAN: ${{ needs.workflow-security.outputs.plan }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-D warnings"
@@ -281,6 +336,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Install Rust toolchain with clippy
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -298,6 +354,7 @@ jobs:
         if: needs.workflow-security.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          save-if: ${{ github.event_name == 'push' }}
           shared-key: macos-ci
 
       - name: Setup Node.js 24
@@ -316,6 +373,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Run Clippy across workspace
+        if: needs.workflow-security.outputs.code_changed == 'true'
+        shell: bash
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Build standalone language workers and check the CLI dependency tree
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -346,13 +408,8 @@ jobs:
           path: native/
           if-no-files-found: error
 
-      - name: Run Clippy across workspace
-        if: needs.workflow-security.outputs.code_changed == 'true'
-        shell: bash
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
       - name: Run macOS OS-specific tests (Seatbelt sandbox, permissions, persistence, packaging)
-        if: needs.workflow-security.outputs.code_changed == 'true'
+        if: needs.workflow-security.outputs.code_changed == 'true' && env.KET_VERIFY_PLAN == ''
         shell: bash
         env:
           KET_CI_DIAGNOSTICS: "1"
@@ -364,10 +421,11 @@ jobs:
             -p ket-daemon --test http --test sandbox_policy --test file_backed_storage_invariants --test service_ipc --test user_service_runtime --test service_idle_and_worker_retirement --test native_service_adapters --test native_clone_parity \
             -p ket-cli --test persistence --test cross_process_commits_and_recovery --test ci_standalone_contract --test access --test maintenance --test packaging_and_ci --test user_service_cli --test native_service_lifecycle
 
-      - name: Collect test timings and outcomes
-        if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
-        shell: bash
-        run: python3 .github/test_history.py
+      - *selected
+
+      - *history
+
+      - *alarm
 
       - name: Save test history
         if: always() && hashFiles('target/nextest/ci/test-history.json') != ''
@@ -385,6 +443,7 @@ jobs:
     permissions:
       contents: read
     env:
+      KET_VERIFY_PLAN: ${{ needs.workflow-security.outputs.plan }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-D warnings"
@@ -405,6 +464,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Install Rust toolchain with clippy
         if: needs.workflow-security.outputs.code_changed == 'true'
@@ -422,6 +482,7 @@ jobs:
         if: needs.workflow-security.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          save-if: ${{ github.event_name == 'push' }}
           shared-key: windows-ci
 
       - name: Setup Node.js 24
@@ -582,6 +643,11 @@ jobs:
           }
           foreach ($p in $procs) { $p.WaitForExit() }
 
+      - name: Run Clippy across workspace
+        if: needs.workflow-security.outputs.code_changed == 'true'
+        shell: pwsh
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
       - name: Build standalone language workers and check the CLI dependency tree
         if: needs.workflow-security.outputs.code_changed == 'true'
         shell: bash
@@ -611,13 +677,8 @@ jobs:
           path: native/
           if-no-files-found: error
 
-      - name: Run Clippy across workspace
-        if: needs.workflow-security.outputs.code_changed == 'true'
-        shell: pwsh
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
       - name: Run Windows OS-specific tests (AppContainer sandbox, NTFS paths, DACLs, persistence, install.ps1)
-        if: needs.workflow-security.outputs.code_changed == 'true'
+        if: needs.workflow-security.outputs.code_changed == 'true' && env.KET_VERIFY_PLAN == ''
         shell: pwsh
         env:
           KET_CI_DIAGNOSTICS: "1"
@@ -630,10 +691,11 @@ jobs:
             -p ket-cli --test persistence --test cross_process_commits_and_recovery --test ci_standalone_contract --test access --test maintenance --test packaging_and_ci --test user_service_cli --test native_service_lifecycle
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Collect test timings and outcomes
-        if: always() && hashFiles('target/nextest/ci/junit.xml') != ''
-        shell: bash
-        run: python3 .github/test_history.py
+      - *selected
+
+      - *history
+
+      - *alarm
 
       - name: Save test history
         if: always() && hashFiles('target/nextest/ci/test-history.json') != ''
@@ -655,7 +717,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: language-native-*
@@ -692,8 +753,11 @@ jobs:
           platform_dirs=(platforms/*/)
           test "${#platform_dirs[@]}" -eq 3
           cp platforms/linux-x86_64/ket-lang-* target/debug/
-          chmod +x target/debug/ket-lang-*
-          cargo test --locked -p ket-cli --test language_packages signed_language_bundle_round_trip
+          # Use only this run's Linux artifacts. Always rerun against the complete matrix.
+          mv platforms/linux-x86_64/bundle-test target/debug/bundle-test
+          chmod +x target/debug/ket-lang-* target/debug/bundle-test platforms/linux-x86_64/ket
+          target/debug/bundle-test --exact signed_language_bundle_round_trip | tee bundle.log
+          grep -Fq 'test result: ok. 1 passed' bundle.log
           cp docs/language-plugins.md ket-full/
           tar czf ket-full-test.tar.gz ket-full
           bash packaging/test-language-bundle.sh ket-full-test.tar.gz linux-x86_64
