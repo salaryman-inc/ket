@@ -19,7 +19,7 @@ def archive(word, bomb=0, member="word/document.xml"):
                    f"<p>{word}</p>", compress_type=zipfile.ZIP_DEFLATED)
         z.writestr(zipfile.ZipInfo("assets/photo"), pixels)
         if bomb:
-            z.writestr("bomb", bytes(bomb), compress_type=zipfile.ZIP_DEFLATED)
+            z.writestr(zipfile.ZipInfo("bomb"), bytes(bomb), compress_type=zipfile.ZIP_DEFLATED)
     return buf.getvalue()
 
 
