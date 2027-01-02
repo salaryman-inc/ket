@@ -9,7 +9,6 @@ use ket_core::{NodeKind, SemanticGraph};
 use ket_lang::SandboxPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha384};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -51,13 +50,13 @@ use leases::{
     reap_stale_leases,
 };
 use state::{
-    failures_path, is_valid_published_dir_name, journal_dir, now_unix_secs, read_failures_readonly,
-    runtime_dir, staging_dir, State, SwitchJournalEntry, ENV_META_FILENAME,
+    failures_path, journal_dir, now_unix_secs, read_failures_readonly, runtime_dir, staging_dir,
+    validate_install_dir, verify_published_generation_dir, State, SwitchJournalEntry,
+    ENV_META_FILENAME,
 };
 
 const CHANGED: &str =
     "deps_changed: Dependency manifest changed; run ket deps sync or enable deps.autoUpdateOnCheck";
-const STAGING_INCOMPLETE_MARKER: &str = ".ket-staging-incomplete";
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -122,208 +121,12 @@ fn project_inputs(graph: &SemanticGraph, key: &str, dir: &Path) -> Result<(), St
     Ok(())
 }
 
-fn validate_staged_containment_and_digest(staging_root: &Path) -> Result<String, String> {
-    const MAX_VALIDATED_ENTRIES: usize = 50_000;
-    let canon_root = staging_root
-        .canonicalize()
-        .map_err(|e| format!("Canonicalize staging root: {e}"))?;
-    let mut stack = vec![staging_root.to_path_buf()];
-    let mut entries: Vec<(String, u8, u64)> = Vec::new();
-
-    while let Some(dir) = stack.pop() {
-        let rd = fs::read_dir(&dir)
-            .map_err(|e| format!("Read staged directory {}: {e}", dir.display()))?;
-        for item in rd {
-            let item = item.map_err(|e| e.to_string())?;
-            let path = item.path();
-            let meta = fs::symlink_metadata(&path)
-                .map_err(|e| format!("Stat staged path {}: {e}", path.display()))?;
-            let rel = path
-                .strip_prefix(staging_root)
-                .map_err(|e| e.to_string())?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if rel == STAGING_INCOMPLETE_MARKER
-                || rel.ends_with(&format!("/{STAGING_INCOMPLETE_MARKER}"))
-            {
-                return Err(format!(
-                    "staged installation left incomplete marker '{rel}'"
-                ));
-            }
-            if meta.file_type().is_symlink() {
-                let target = path.canonicalize().map_err(|e| {
-                    format!("broken or unreadable symlink in staged install at '{rel}': {e}")
-                })?;
-                if !target.starts_with(&canon_root) {
-                    let allowed_venv_python = (rel.starts_with(".venv/bin/")
-                        || rel.starts_with("venv/bin/")
-                        || rel.starts_with(".venv/Scripts/")
-                        || rel.starts_with("venv/Scripts/"))
-                        && target.is_file()
-                        && target
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| {
-                                n.to_ascii_lowercase().starts_with("python")
-                            });
-                    if !allowed_venv_python {
-                        return Err(format!(
-                            "symlink escape in staged install at '{rel}' pointing outside staging root"
-                        ));
-                    }
-                }
-                entries.push((rel, 2, 0));
-                continue;
-            }
-            if meta.is_dir() {
-                entries.push((rel, 1, 0));
-                if entries.len() < MAX_VALIDATED_ENTRIES {
-                    stack.push(path);
-                }
-            } else if meta.is_file() {
-                entries.push((rel, 0, meta.len()));
-            } else {
-                return Err(format!(
-                    "unsafe non-regular filesystem entry in staged install at '{rel}'"
-                ));
-            }
-            if entries.len() >= MAX_VALIDATED_ENTRIES {
-                break;
-            }
-        }
-    }
-
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut h = Sha384::new();
-    h.update(b"ket-dep-artifact-v2:");
-    for (rel, kind, len) in entries {
-        h.update((rel.len() as u64).to_be_bytes());
-        h.update(rel.as_bytes());
-        h.update([kind]);
-        h.update(len.to_be_bytes());
-    }
-    Ok(hex::encode(h.finalize()))
-}
-
-fn package_json_declares_dependencies(staging_root: &Path) -> bool {
-    let pkg_path = staging_root.join("package.json");
-    let Ok(bytes) = fs::read(&pkg_path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return false;
-    };
-    for field in [
-        "dependencies",
-        "devDependencies",
-        "optionalDependencies",
-        "peerDependencies",
-    ] {
-        if val
-            .get(field)
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn cargo_manifest_declares_external_dependencies(staging_root: &Path) -> bool {
-    if let Ok(lock) = fs::read_to_string(staging_root.join("Cargo.lock")) {
-        let pkg_count = lock
-            .lines()
-            .filter(|l| l.trim() == "[[package]]")
-            .count();
-        if pkg_count > 1 {
-            return true;
-        }
-    }
-    let Ok(toml_text) = fs::read_to_string(staging_root.join("Cargo.toml")) else {
-        return false;
-    };
-    let Ok(parsed) = toml_text.parse::<toml::Value>() else {
-        return false;
-    };
-    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        if parsed
-            .get(section)
-            .and_then(toml::Value::as_table)
-            .is_some_and(|t| !t.is_empty())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn dir_exists_non_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-}
-
-fn dir_has_entries(path: &Path) -> bool {
-    fs::read_dir(path)
-        .ok()
-        .and_then(|mut rd| rd.next())
-        .is_some()
-}
-
-fn validate_staged_install(
-    ecosystem_key: &str,
-    staging_root: &Path,
-    is_empty_env: bool,
-) -> Result<String, String> {
-    let artifact_digest = validate_staged_containment_and_digest(staging_root)?;
-    if is_empty_env {
-        return Ok(artifact_digest);
-    }
-    match ecosystem_key {
-        "npm" => {
-            let nm = staging_root.join("node_modules");
-            let pnp = staging_root.join(".pnp.cjs").is_file()
-                || staging_root.join(".pnp.mjs").is_file();
-            if !dir_exists_non_symlink(&nm) && !pnp {
-                return Err(
-                    "incomplete npm installation: expected node_modules directory or PnP manifest"
-                        .into(),
-                );
-            }
-            if !pnp && package_json_declares_dependencies(staging_root) && !dir_has_entries(&nm) {
-                return Err(
-                    "incomplete npm installation: package.json declares dependencies but node_modules is empty"
-                        .into(),
-                );
-            }
-        }
-        "python" => {
-            let has_env = dir_exists_non_symlink(&staging_root.join(".venv"))
-                || dir_exists_non_symlink(&staging_root.join("venv"))
-                || dir_exists_non_symlink(&staging_root.join(".uv-cache"))
-                || dir_exists_non_symlink(&staging_root.join("site-packages"));
-            if !has_env {
-                return Err(
-                    "incomplete python installation: expected .venv, venv, .uv-cache, or site-packages directory"
-                        .into(),
-                );
-            }
-        }
-        "cargo" if cargo_manifest_declares_external_dependencies(staging_root) => {
-            let cargo_home = staging_root.join(".cargo-home");
-            let target_dir = staging_root.join("target");
-            let has_artifacts = (dir_exists_non_symlink(&cargo_home)
-                && dir_has_entries(&cargo_home))
-                || (dir_exists_non_symlink(&target_dir) && dir_has_entries(&target_dir));
-            if !has_artifacts {
-                return Err(
-                    "incomplete cargo installation: external dependencies declared without populated .cargo-home or target"
-                        .into(),
-                );
-            }
-        }
-        _ => {}
-    }
-    Ok(artifact_digest)
+fn write_state_atomic(ket_dir: &Path, state: &mut State) -> Result<(), String> {
+    state.upgrade_legacy_schema_before_write(ket_dir);
+    crate::write_atomic(
+        &ket_dir.join("deps-state.json"),
+        &serde_json::to_vec(state).map_err(|e| e.to_string())?,
+    )
 }
 
 fn parse_staging_creator_pid(name: &str) -> Option<u32> {
@@ -351,6 +154,9 @@ fn recover_from_crash_locked(ket_dir: &Path, state: &State) -> CrashRecoveryRepo
         }
     }
 
+    let live_leases = active_leases_readonly(ket_dir, now);
+    let leased_dirs: BTreeSet<&str> = live_leases.iter().map(|l| l.dir_name.as_str()).collect();
+
     let j_root = journal_dir(ket_dir);
     if let Ok(rd) = fs::read_dir(&j_root) {
         for entry in rd.flatten() {
@@ -371,7 +177,10 @@ fn recover_from_crash_locked(ket_dir: &Path, state: &State) -> CrashRecoveryRepo
                         .get(&j.target_fingerprint)
                         .is_some_and(|d| d == &j.target_dir_name)
                         || state.environments.contains_key(&j.target_generation);
-                    if !is_committed && !is_generation_leased(ket_dir, &j.target_generation, now) {
+                    if !is_committed
+                        && !is_generation_leased(ket_dir, &j.target_generation, now)
+                        && !leased_dirs.contains(j.target_dir_name.as_str())
+                    {
                         let candidate = ket_dir.join("deps").join(&j.target_dir_name);
                         if candidate.is_dir() && !candidate.is_symlink() {
                             let _ = fs::remove_dir_all(&candidate);
@@ -388,8 +197,6 @@ fn recover_from_crash_locked(ket_dir: &Path, state: &State) -> CrashRecoveryRepo
 
     let deps_root = ket_dir.join("deps");
     if let Ok(rd) = fs::read_dir(&deps_root) {
-        let live_leases = active_leases_readonly(ket_dir, now);
-        let leased_dirs: BTreeSet<&str> = live_leases.iter().map(|l| l.dir_name.as_str()).collect();
         let known_dirs: BTreeSet<&str> = state
             .installations
             .values()
@@ -627,6 +434,7 @@ impl Dependencies {
             &self.platform,
             self.trust_scope_override.as_deref(),
             &self.extra_secrets,
+            self.effective_offline(),
         )
     }
 
@@ -648,6 +456,7 @@ impl Dependencies {
         graph: &SemanticGraph,
     ) -> BTreeMap<String, ComputedEnvironmentFingerprint> {
         let mut computed = self.computed_for_graph(graph);
+        let offline = self.effective_offline();
         for key in self.host_fingerprints().keys() {
             computed.entry(key.clone()).or_insert_with(|| {
                 compute_empty_ecosystem_fingerprint(
@@ -656,6 +465,7 @@ impl Dependencies {
                     &self.platform,
                     self.trust_scope_override.as_deref(),
                     &self.extra_secrets,
+                    offline,
                 )
             });
         }
@@ -690,30 +500,15 @@ impl Dependencies {
     }
 
     fn installed(&self, state: &State, hash: &str) -> Option<(PathBuf, String, String)> {
-        let name = state.installations.get(hash)?;
-        if !is_valid_published_dir_name(hash, name) {
-            return None;
-        }
-        let dir = self.dir.join("deps").join(name);
-        if !dir.is_dir() || dir.is_symlink() {
-            return None;
-        }
-        let meta_path = dir.join(ENV_META_FILENAME);
-        if let Ok(meta) = fs::symlink_metadata(&meta_path) {
-            if meta.is_symlink() || !meta.is_file() {
-                return None;
-            }
-            let raw = fs::read(&meta_path).ok()?;
-            let rec: EnvironmentRecord = serde_json::from_slice(&raw).ok()?;
-            if !rec.validated || rec.env_fingerprint != hash || rec.dir_name != *name {
-                return None;
-            }
-            return Some((dir, rec.generation_id, name.clone()));
-        }
-        let gen_id = state
-            .generation_id_for_fingerprint(hash)
-            .unwrap_or_else(|| name.clone());
-        Some((dir, gen_id, name.clone()))
+        verify_published_generation_dir(
+            &self.dir,
+            state.schema_version,
+            &state.installations,
+            &state.fingerprint_to_generation,
+            &state.environments,
+            &state.legacy_installations,
+            hash,
+        )
     }
 
     fn is_host_fallback_allowed_for(&self, state: &State, eco: &str, hash: &str) -> bool {
@@ -864,7 +659,7 @@ impl Dependencies {
             }
 
             let artifact_digest =
-                match validate_staged_install(key, staging.path(), computed.is_empty) {
+                match validate_install_dir(key, staging.path(), computed.is_empty) {
                     Ok(digest) => digest,
                     Err(err) => {
                         let msg = format!("deps_changed: {key} validation failed: {err}");
@@ -960,7 +755,13 @@ impl Dependencies {
                 .ok()
                 .and_then(|b| serde_json::from_slice::<EnvironmentRecord>(&b).ok())
                 .is_some_and(|r| {
-                    r.validated && r.env_fingerprint == *hash && r.dir_name == dir_name
+                    r.validated
+                        && r.certified
+                        && r.env_fingerprint == *hash
+                        && r.dir_name == dir_name
+                        && !r.artifact_digest_sha384.is_empty()
+                        && validate_install_dir(key, &final_dir, computed.is_empty)
+                            .is_ok_and(|d| d == r.artifact_digest_sha384)
                 });
             if !published_meta_ok {
                 let _ = fs::remove_dir_all(&final_dir);
@@ -981,15 +782,13 @@ impl Dependencies {
                 return Err(msg);
             }
 
+            state.legacy_installations.remove(hash);
             state.installations.insert(hash.clone(), dir_name.clone());
             state
                 .fingerprint_to_generation
                 .insert(hash.clone(), gen_id.clone());
             state.environments.insert(gen_id, record);
-            if let Err(err) = crate::write_atomic(
-                &self.dir.join("deps-state.json"),
-                &serde_json::to_vec(&state).map_err(|e| e.to_string())?,
-            ) {
+            if let Err(err) = write_state_atomic(&self.dir, &mut state) {
                 let _ = fs::remove_dir_all(&final_dir);
                 let _ = fs::remove_file(&j_path);
                 let msg = format!("deps_changed: {key} state commit failed: {err}");
@@ -1011,19 +810,22 @@ impl Dependencies {
 
         let dir_name = dir_name_result?;
         let state = self.state()?;
-        let gen_id = state
-            .generation_id_for_fingerprint(hash)
-            .unwrap_or_else(|| dir_name.clone());
+        let (_, verified_gen, verified_dir) =
+            self.installed(&state, hash).ok_or_else(|| {
+                format!(
+                    "deps_changed: {key} published environment '{dir_name}' failed integrity verification"
+                )
+            })?;
         let record = state
             .environments
-            .get(&gen_id)
+            .get(&verified_gen)
             .cloned()
             .unwrap_or_else(|| EnvironmentRecord {
-                generation_id: gen_id,
+                generation_id: verified_gen,
                 env_fingerprint: hash.clone(),
                 manifest_fingerprint: computed.manifest_fingerprint.clone(),
                 ecosystem: key.to_owned(),
-                dir_name,
+                dir_name: verified_dir,
                 origin: if computed.is_empty {
                     EnvironmentOrigin::EmptyVerified
                 } else {
@@ -1219,10 +1021,7 @@ impl Dependencies {
                     true,
                 );
                 if changed || lens_changed {
-                    crate::write_atomic(
-                        &self.dir.join("deps-state.json"),
-                        &serde_json::to_vec(&state).map_err(|e| e.to_string())?,
-                    )?;
+                    write_state_atomic(&self.dir, &mut state)?;
                 }
                 for key in wanted.keys() {
                     clear_provisioning_failure(&self.dir, &lens_id, key);
@@ -1304,10 +1103,7 @@ impl Dependencies {
                 false,
             );
         }
-        crate::write_atomic(
-            &self.dir.join("deps-state.json"),
-            &serde_json::to_vec(&state).map_err(|e| e.to_string())?,
-        )?;
+        write_state_atomic(&self.dir, &mut state)?;
         for key in &keys_to_install {
             clear_provisioning_failure(&self.dir, &lens_id, key);
         }
@@ -1375,10 +1171,7 @@ impl Dependencies {
                             &wanted_detailed,
                             true,
                         ) {
-                            let _ = crate::write_atomic(
-                                &self.dir.join("deps-state.json"),
-                                &serde_json::to_vec(&locked_state).map_err(|e| e.to_string())?,
-                            );
+                            let _ = write_state_atomic(&self.dir, &mut locked_state);
                             state = locked_state;
                         }
                     }
@@ -1500,10 +1293,7 @@ impl Dependencies {
         }
 
         if !removed_generations.is_empty() && self.dir.join("deps-state.json").is_file() {
-            crate::write_atomic(
-                &self.dir.join("deps-state.json"),
-                &serde_json::to_vec(&state).map_err(|e| e.to_string())?,
-            )?;
+            write_state_atomic(&self.dir, &mut state)?;
         }
 
         Ok(PruneGenerationsReport {
@@ -1542,11 +1332,16 @@ impl Dependencies {
         let rec = state.environments.get(&gen_id).ok_or_else(|| {
             format!("Dependency generation '{gen_id}' metadata not found for '{ecosystem_key}'")
         })?;
-        let dir = self.dir.join("deps").join(&rec.dir_name);
-        if !dir.is_dir() || dir.is_symlink() {
+        let Some((_, verified_gen, verified_dir)) = self.installed(&state, &rec.env_fingerprint)
+        else {
             return Err(format!(
-                "Dependency generation '{gen_id}' directory '{}' is missing",
+                "Dependency generation '{gen_id}' at '{}' failed integrity verification",
                 rec.dir_name
+            ));
+        };
+        if verified_gen != rec.generation_id || verified_dir != rec.dir_name {
+            return Err(format!(
+                "Dependency generation '{gen_id}' does not match active verified generation '{verified_gen}'"
             ));
         }
         acquire_generation_lease(
@@ -1846,10 +1641,7 @@ impl DependenciesSnapshot {
                             &local_detailed,
                             true,
                         ) {
-                            let _ = crate::write_atomic(
-                                &deps.dir.join("deps-state.json"),
-                                &serde_json::to_vec(&locked).map_err(|e| e.to_string())?,
-                            );
+                            let _ = write_state_atomic(&deps.dir, &mut locked);
                         }
                     }
                 }
@@ -1913,12 +1705,26 @@ impl DependenciesSnapshot {
                     )
                 } else {
                     all_certified = false;
-                    let prev_active = stored_binding.and_then(|b| b.active_fingerprint.clone());
-                    let prev_gen = stored_binding.and_then(|b| b.active_generation.clone());
-                    let prev_origin =
-                        stored_binding.map_or(EnvironmentOrigin::Unprovisioned, |b| b.origin);
+                    let raw_prev_active = stored_binding.and_then(|b| b.active_fingerprint.clone());
+                    let raw_prev_gen = stored_binding.and_then(|b| b.active_generation.clone());
+                    let prev_still_valid = raw_prev_active
+                        .as_deref()
+                        .is_some_and(|fp| deps.installed(&state, fp).is_some());
+                    let (prev_active, prev_gen, prev_origin) = if prev_still_valid {
+                        (
+                            raw_prev_active.clone(),
+                            raw_prev_gen,
+                            stored_binding.map_or(EnvironmentOrigin::Unprovisioned, |b| b.origin),
+                        )
+                    } else {
+                        (None, None, EnvironmentOrigin::Unprovisioned)
+                    };
+                    let had_invalid_entry = state.installations.contains_key(desired)
+                        || (raw_prev_active.is_some() && !prev_still_valid);
                     let reason = if last_error.is_some() {
                         "provisioning_failed"
+                    } else if had_invalid_entry {
+                        "active_generation_invalid"
                     } else if prev_active.is_some() {
                         "active_differs_from_desired"
                     } else if current.get(eco) != local.get(eco) {
@@ -2052,8 +1858,10 @@ mod tests {
             toolchain_version_overrides: BTreeMap::from([("npm".to_owned(), "v24.0.0".to_owned())]),
         };
 
-        let base = compute_graph_environment_fingerprints(&g1, None, &platform_linux, None, &[]);
-        let norm = compute_graph_environment_fingerprints(&g_norm, None, &platform_linux, None, &[]);
+        let base =
+            compute_graph_environment_fingerprints(&g1, None, &platform_linux, None, &[], false);
+        let norm =
+            compute_graph_environment_fingerprints(&g_norm, None, &platform_linux, None, &[], false);
         assert_eq!(base["npm"].env_fingerprint, norm["npm"].env_fingerprint);
         assert_eq!(base["npm"].env_fingerprint.len(), 96);
 
@@ -2062,34 +1870,54 @@ mod tests {
             ("package-lock.json", r#"{"lockfileVersion":3}"#),
             ("pnpm-workspace.yaml", "packages:\n  - packages/*\n"),
         ]);
-        let layout_fp =
-            compute_graph_environment_fingerprints(&g_layout, None, &platform_linux, None, &[]);
+        let layout_fp = compute_graph_environment_fingerprints(
+            &g_layout,
+            None,
+            &platform_linux,
+            None,
+            &[],
+            false,
+        );
         assert_ne!(base["npm"].env_fingerprint, layout_fp["npm"].env_fingerprint);
 
         let mut platform_arm = platform_linux.clone();
         platform_arm.arch = "aarch64".to_owned();
-        let arm_fp = compute_graph_environment_fingerprints(&g1, None, &platform_arm, None, &[]);
+        let arm_fp =
+            compute_graph_environment_fingerprints(&g1, None, &platform_arm, None, &[], false);
         assert_ne!(base["npm"].env_fingerprint, arm_fp["npm"].env_fingerprint);
 
         let mut platform_musl = platform_linux.clone();
         platform_musl.abi = "musl".to_owned();
-        let musl_fp = compute_graph_environment_fingerprints(&g1, None, &platform_musl, None, &[]);
+        let musl_fp =
+            compute_graph_environment_fingerprints(&g1, None, &platform_musl, None, &[], false);
         assert_ne!(base["npm"].env_fingerprint, musl_fp["npm"].env_fingerprint);
 
         let mut platform_node22 = platform_linux.clone();
         platform_node22
             .toolchain_version_overrides
             .insert("npm".to_owned(), "v22.0.0".to_owned());
-        let node22_fp =
-            compute_graph_environment_fingerprints(&g1, None, &platform_node22, None, &[]);
+        let node22_fp = compute_graph_environment_fingerprints(
+            &g1,
+            None,
+            &platform_node22,
+            None,
+            &[],
+            false,
+        );
         assert_ne!(base["npm"].env_fingerprint, node22_fp["npm"].env_fingerprint);
 
         let mut platform_npm11 = platform_linux.clone();
         platform_npm11
             .provider_version_overrides
             .insert("npm".to_owned(), "11.0.0".to_owned());
-        let npm11_fp =
-            compute_graph_environment_fingerprints(&g1, None, &platform_npm11, None, &[]);
+        let npm11_fp = compute_graph_environment_fingerprints(
+            &g1,
+            None,
+            &platform_npm11,
+            None,
+            &[],
+            false,
+        );
         assert_ne!(base["npm"].env_fingerprint, npm11_fp["npm"].env_fingerprint);
 
         let mut cfg_flags: DependencyConfig = serde_json::from_value(json!({
@@ -2104,6 +1932,7 @@ mod tests {
             &platform_linux,
             None,
             &[],
+            false,
         );
         assert_ne!(base["npm"].env_fingerprint, cfg_fp["npm"].env_fingerprint);
         let serialized_inputs = serde_json::to_string(&cfg_fp["npm"].inputs).unwrap();
@@ -2116,6 +1945,7 @@ mod tests {
             &platform_linux,
             None,
             &[],
+            false,
         );
         assert_ne!(cfg_fp["npm"].env_fingerprint, beta_fp["npm"].env_fingerprint);
     }
@@ -2132,8 +1962,8 @@ mod tests {
             (".npmrc", "//registry.example.com/:_authToken=npm_DifferentToken1122334455\n"),
         ]);
         let platform = FingerprintPlatformContext::host();
-        let f1 = compute_graph_environment_fingerprints(&g1, None, &platform, None, &[]);
-        let f2 = compute_graph_environment_fingerprints(&g2, None, &platform, None, &[]);
+        let f1 = compute_graph_environment_fingerprints(&g1, None, &platform, None, &[], false);
+        let f2 = compute_graph_environment_fingerprints(&g2, None, &platform, None, &[], false);
         assert_ne!(f1["npm"].env_fingerprint, f2["npm"].env_fingerprint);
         let dumped = serde_json::to_string(&f1["npm"].inputs).unwrap();
         assert!(!dumped.contains(secret));
@@ -2149,5 +1979,188 @@ mod tests {
         assert!(!clean.contains("abc1234567890"));
         assert!(!clean.contains("TOPSECRET_VALUE"));
         assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn version_and_override_fields_are_sanitized_independently_of_identity_digest() {
+        let g = graph_with_assets(&[("package.json", r#"{"name":"demo"}"#)]);
+        let secret_a = "npm_OverrideSecretAlpha111111";
+        let secret_b = "npm_OverrideSecretBeta222222";
+        let extra = vec!["CUSTOM_SECRET_VAL".to_owned()];
+
+        let cfg_a: DependencyConfig = serde_json::from_value(json!({
+            "providers": { "npm": format!("custom-https://u:{secret_a}@reg.test") },
+            "toolchainOverrides": { "npm": format!("v24.0.0 token={secret_a} CUSTOM_SECRET_VAL") }
+        }))
+        .unwrap();
+        let cfg_b: DependencyConfig = serde_json::from_value(json!({
+            "providers": { "npm": format!("custom-https://u:{secret_b}@reg.test") },
+            "toolchainOverrides": { "npm": format!("v24.0.0 token={secret_b} CUSTOM_SECRET_VAL") }
+        }))
+        .unwrap();
+
+        let mut plat_a = FingerprintPlatformContext::host();
+        plat_a
+            .provider_version_overrides
+            .insert("npm".to_owned(), format!("10.9.0 Bearer {secret_a}"));
+        let mut plat_b = FingerprintPlatformContext::host();
+        plat_b
+            .provider_version_overrides
+            .insert("npm".to_owned(), format!("10.9.0 Bearer {secret_b}"));
+
+        let res_a =
+            compute_graph_environment_fingerprints(&g, Some(&cfg_a), &plat_a, None, &extra, false);
+        let res_b =
+            compute_graph_environment_fingerprints(&g, Some(&cfg_b), &plat_b, None, &extra, false);
+
+        assert_ne!(res_a["npm"].env_fingerprint, res_b["npm"].env_fingerprint);
+        let dumped_a = serde_json::to_string(&res_a["npm"].inputs).unwrap();
+        let dumped_b = serde_json::to_string(&res_b["npm"].inputs).unwrap();
+        assert!(!dumped_a.contains(secret_a));
+        assert!(!dumped_a.contains("CUSTOM_SECRET_VAL"));
+        assert!(!dumped_b.contains(secret_b));
+        assert!(!dumped_b.contains("CUSTOM_SECRET_VAL"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::literal_string_with_formatting_args)]
+    fn tool_version_probe_detects_same_process_upgrade_and_isolates_env_cwd_time_and_output() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let node_path = bin_dir.join("node");
+
+        assert!(
+            fingerprint::resolve_tool_executable("node", Some(OsStr::new("."))).is_none(),
+            "relative PATH entries must never be resolved"
+        );
+        assert!(
+            fingerprint::resolve_tool_executable("node", Some(OsStr::new("./bin"))).is_none(),
+            "relative subdirs in PATH must never be resolved"
+        );
+
+        let write_script = |script: &str| {
+            fs::write(&node_path, script).unwrap();
+            fs::set_permissions(&node_path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        write_script("#!/bin/sh\necho v20.1.0\n");
+        let path_val = bin_dir.as_os_str();
+        let v1 = fingerprint::probe_tool_version_cached_in_path("node", Some(path_val), false);
+        assert_eq!(v1, "v20.1.0");
+
+        write_script("#!/bin/sh\necho v22.9.0\n");
+        let v2 = fingerprint::probe_tool_version_cached_in_path("node", Some(path_val), false);
+        assert_eq!(
+            v2, "v22.9.0",
+            "same-process tool upgrade with identical byte length must invalidate cache"
+        );
+
+        let v2_offline =
+            fingerprint::probe_tool_version_cached_in_path("node", Some(path_val), true);
+        assert_eq!(v2_offline, "v22.9.0");
+
+        std::env::set_var("NPM_TOKEN", "npm_ShouldNeverLeakToVersionProbe999");
+        std::env::set_var("KET_SIGNING_KEY", "super_secret_signing_key_leak_check");
+        write_script(
+            "#!/bin/sh\necho \"cwd=$(pwd)|npm=${NPM_TOKEN:-none}|key=${KET_SIGNING_KEY:-none}|off=${CARGO_NET_OFFLINE:-none}\"\n",
+        );
+        let iso_out = fingerprint::run_bounded_tool_probe(
+            &node_path,
+            "node",
+            Some(path_val),
+            true,
+            Duration::from_secs(2),
+            4096,
+        );
+        let current_cwd = std::env::current_dir().unwrap();
+        assert!(iso_out.contains("npm=none"), "ambient secret leaked: {iso_out}");
+        assert!(iso_out.contains("key=none"), "signing key leaked: {iso_out}");
+        assert!(iso_out.contains("off=true"), "offline env missing: {iso_out}");
+        assert!(
+            !iso_out.contains(&current_cwd.to_string_lossy().to_string()),
+            "probe must not execute in ambient project cwd: {iso_out}"
+        );
+
+        write_script("#!/bin/sh\nsleep 10\n");
+        let start = std::time::Instant::now();
+        let timed_out = fingerprint::run_bounded_tool_probe(
+            &node_path,
+            "node",
+            Some(path_val),
+            false,
+            Duration::from_millis(150),
+            4096,
+        );
+        assert_eq!(timed_out, "unavailable");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "hanging tool probe must terminate promptly on timeout"
+        );
+
+        write_script("#!/bin/sh\nyes 1234567890abcdef | head -c 262144\n");
+        let big_out = fingerprint::run_bounded_tool_probe(
+            &node_path,
+            "node",
+            Some(path_val),
+            false,
+            Duration::from_secs(2),
+            4096,
+        );
+        assert!(big_out.len() <= 128, "probe output must be capped: {}", big_out.len());
+        assert!(!big_out.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_rustup_probe_skips_missing_toolchain_download() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rustup_home = tmp.path().join("rustup");
+        fs::create_dir_all(rustup_home.join("toolchains/installed-1.0")).unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let marker = tmp.path().join("should-not-execute");
+        let rustc = bin_dir.join("rustc");
+        fs::write(
+            &rustc,
+            format!("#!/bin/sh\ntouch '{}'\necho rustc 1.99.0\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_home = std::env::var_os("RUSTUP_HOME");
+        let prev_tc = std::env::var_os("RUSTUP_TOOLCHAIN");
+        std::env::set_var("RUSTUP_HOME", &rustup_home);
+        std::env::set_var("RUSTUP_TOOLCHAIN", "uninstalled-9.9.9");
+
+        let res = fingerprint::run_bounded_tool_probe(
+            &rustc,
+            "rustc",
+            Some(bin_dir.as_os_str()),
+            true,
+            Duration::from_secs(2),
+            4096,
+        );
+
+        match prev_home {
+            Some(v) => std::env::set_var("RUSTUP_HOME", v),
+            None => std::env::remove_var("RUSTUP_HOME"),
+        }
+        match prev_tc {
+            Some(v) => std::env::set_var("RUSTUP_TOOLCHAIN", v),
+            None => std::env::remove_var("RUSTUP_TOOLCHAIN"),
+        }
+
+        assert_eq!(res, "unavailable");
+        assert!(
+            !marker.exists(),
+            "offline probe must not launch rustup for an uninstalled toolchain"
+        );
     }
 }

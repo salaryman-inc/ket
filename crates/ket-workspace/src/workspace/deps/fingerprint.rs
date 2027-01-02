@@ -5,14 +5,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
-    process::Command,
-    sync::{Mutex, OnceLock},
+    ffi::{OsStr, OsString},
+    fs,
+    io::Read as _,
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{mpsc, Mutex, OnceLock},
+    thread,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const ENV_FINGERPRINT_DOMAIN: &[u8] = b"ket-dep-env-v2:";
 const TRUST_SCOPE_DOMAIN: &[u8] = b"ket-dep-trust-scope-v2:";
 const EMPTY_ENV_DOMAIN: &[u8] = b"ket-dep-empty-v2:";
+const TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const TOOL_PROBE_MAX_OUTPUT_BYTES: usize = 4096;
+const TOOL_PROBE_SMALL_BINARY_HASH_CAP: u64 = 64 * 1024;
+const TOOL_PROBE_CACHE_MAX_ENTRIES: usize = 128;
 
 const fn default_timeout_seconds() -> u64 {
     180
@@ -640,50 +649,406 @@ fn resolve_provider_name(
     }
 }
 
-fn probe_tool_version_cached(tool: &str) -> String {
-    static CACHE: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
-    if is_shell_wrapper(tool) {
-        return "shell".to_owned();
-    }
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    let cached_value = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(tool)
-        .cloned();
-    if let Some(existing) = cached_value {
-        return existing;
-    }
-    let probed = probe_tool_version_once(tool);
-    cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(tool.to_owned(), probed.clone());
-    probed
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ToolProbeCacheKey {
+    tool: String,
+    offline: bool,
+    resolved_path: Option<PathBuf>,
+    canonical_path: Option<PathBuf>,
+    file_len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    ctime_secs: Option<i64>,
+    ctime_nanos: Option<u32>,
+    ino: Option<u64>,
+    dev: Option<u64>,
+    small_binary_digest: Option<[u8; 48]>,
+    selector_digest: [u8; 48],
 }
 
-fn probe_tool_version_once(tool: &str) -> String {
-    let allowed = matches!(
+fn is_allowed_probe_tool(tool: &str) -> bool {
+    matches!(
         tool,
-        "npm" | "pnpm" | "yarn" | "bun" | "node" | "cargo" | "rustc" | "python3" | "python" | "uv" | "poetry" | "pdm" | "pip3" | "pip"
-    );
-    if !allowed {
-        return "custom".to_owned();
+        "npm"
+            | "pnpm"
+            | "yarn"
+            | "bun"
+            | "node"
+            | "cargo"
+            | "rustc"
+            | "python3"
+            | "python"
+            | "uv"
+            | "poetry"
+            | "pdm"
+            | "pip3"
+            | "pip"
+    )
+}
+
+fn filter_absolute_path_dirs(path_env: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(raw) = path_env else {
+        return Vec::new();
+    };
+    std::env::split_paths(raw)
+        .filter(|dir| {
+            dir.is_absolute()
+                && !dir
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+        })
+        .collect()
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
     }
-    let Ok(output) = Command::new(tool).arg("--version").output() else {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(super) fn resolve_tool_executable(tool: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    if !is_allowed_probe_tool(tool) {
+        return None;
+    }
+    for dir in filter_absolute_path_dirs(path_env) {
+        let direct = dir.join(tool);
+        if is_executable_regular_file(&direct) {
+            return Some(direct);
+        }
+        #[cfg(windows)]
+        {
+            for ext in [".exe", ".cmd", ".bat", ".com"] {
+                let candidate = dir.join(format!("{tool}{ext}"));
+                if is_executable_regular_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn selector_env_keys_for_tool(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "cargo" | "rustc" => &["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"],
+        "python" | "python3" | "pip" | "pip3" | "uv" | "poetry" | "pdm" => {
+            &["VIRTUAL_ENV", "PYENV_VERSION", "UV_PYTHON"]
+        }
+        "node" | "npm" | "pnpm" | "yarn" | "bun" => &["NVM_BIN", "VOLTA_HOME", "COREPACK_HOME"],
+        _ => &[],
+    }
+}
+
+fn resolve_rustup_home_dir() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("RUSTUP_HOME") {
+        let p = PathBuf::from(explicit);
+        if p.is_absolute() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let candidate = PathBuf::from(home).join(".rustup");
+    candidate.is_dir().then_some(candidate)
+}
+
+fn rustup_toolchain_installed_offline(rustup_home: &Path, requested: &str) -> bool {
+    let toolchains_dir = rustup_home.join("toolchains");
+    let Ok(rd) = fs::read_dir(&toolchains_dir) else {
+        return true;
+    };
+    let mut found_any = false;
+    for entry in rd.flatten() {
+        found_any = true;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == requested || name_str.starts_with(&format!("{requested}-")) {
+            return true;
+        }
+    }
+    !found_any
+}
+
+fn compute_selector_digest(
+    tool: &str,
+    path_env: Option<&OsStr>,
+    include_path_digest: bool,
+) -> [u8; 48] {
+    let mut h = Sha384::new();
+    h.update(b"ket-tool-selector-v1:");
+    feed_len_str(&mut h, tool);
+    for key in selector_env_keys_for_tool(tool) {
+        feed_len_str(&mut h, key);
+        if let Some(val) = std::env::var_os(key) {
+            h.update([1u8]);
+            h.update(Sha384::digest(val.to_string_lossy().as_bytes()));
+        } else {
+            h.update([0u8]);
+        }
+    }
+    if matches!(tool, "cargo" | "rustc") {
+        if let Some(rh) = resolve_rustup_home_dir() {
+            h.update([1u8]);
+            h.update(Sha384::digest(rh.to_string_lossy().as_bytes()));
+        } else {
+            h.update([0u8]);
+        }
+    }
+    if include_path_digest {
+        let dirs = filter_absolute_path_dirs(path_env);
+        h.update((dirs.len() as u64).to_be_bytes());
+        for dir in dirs {
+            h.update(Sha384::digest(dir.to_string_lossy().as_bytes()));
+        }
+    }
+    h.finalize().into()
+}
+
+fn build_tool_probe_cache_key(
+    tool: &str,
+    offline: bool,
+    path_env: Option<&OsStr>,
+    resolved: Option<&Path>,
+) -> ToolProbeCacheKey {
+    let Some(exe) = resolved else {
+        return ToolProbeCacheKey {
+            tool: tool.to_owned(),
+            offline,
+            resolved_path: None,
+            canonical_path: None,
+            file_len: 0,
+            mtime_secs: 0,
+            mtime_nanos: 0,
+            ctime_secs: None,
+            ctime_nanos: None,
+            ino: None,
+            dev: None,
+            small_binary_digest: None,
+            selector_digest: compute_selector_digest(tool, path_env, true),
+        };
+    };
+    let canonical = exe.canonicalize().ok();
+    let stat_target = canonical.as_deref().unwrap_or(exe);
+    let meta = fs::metadata(stat_target).ok();
+    let file_len = meta.as_ref().map_or(0, fs::Metadata::len);
+    let (mtime_secs, mtime_nanos) = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .map_or((0, 0), |t| match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => (-(e.duration().as_secs() as i64), e.duration().subsec_nanos()),
+        });
+    #[cfg(unix)]
+    let (ctime_secs, ctime_nanos, ino, dev) = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.as_ref().map_or((None, None, None, None), |m| {
+            (
+                Some(m.ctime()),
+                Some(m.ctime_nsec() as u32),
+                Some(m.ino()),
+                Some(m.dev()),
+            )
+        })
+    };
+    #[cfg(not(unix))]
+    let (ctime_secs, ctime_nanos, ino, dev) = (None, None, None, None);
+
+    let small_binary_digest = if file_len <= TOOL_PROBE_SMALL_BINARY_HASH_CAP {
+        fs::read(stat_target)
+            .ok()
+            .map(|bytes| Sha384::digest(&bytes).into())
+    } else {
+        None
+    };
+
+    ToolProbeCacheKey {
+        tool: tool.to_owned(),
+        offline,
+        resolved_path: Some(exe.to_path_buf()),
+        canonical_path: canonical,
+        file_len,
+        mtime_secs,
+        mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
+        ino,
+        dev,
+        small_binary_digest,
+        selector_digest: compute_selector_digest(tool, path_env, false),
+    }
+}
+
+fn safe_probe_cwd() -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("ket-dep-probe-empty-{}", std::process::id()));
+    if !dir.is_dir() {
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(dir)
+}
+
+fn read_bounded_pipe<R: std::io::Read>(reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = reader.take(max_bytes as u64).read_to_end(&mut out);
+    out
+}
+
+pub(super) fn run_bounded_tool_probe(
+    exe_path: &Path,
+    tool: &str,
+    path_env: Option<&OsStr>,
+    offline: bool,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> String {
+    let Ok(safe_cwd) = safe_probe_cwd() else {
         return "unavailable".to_owned();
     };
-    if !output.status.success() {
+    if matches!(tool, "cargo" | "rustc") && offline {
+        if let (Some(rh), Some(tc)) = (
+            resolve_rustup_home_dir(),
+            std::env::var_os("RUSTUP_TOOLCHAIN"),
+        ) {
+            let tc_str = tc.to_string_lossy();
+            if !tc_str.is_empty() && !rustup_toolchain_installed_offline(&rh, &tc_str) {
+                return "unavailable".to_owned();
+            }
+        }
+    }
+
+    let safe_path_dirs = filter_absolute_path_dirs(path_env);
+    let joined_path = std::env::join_paths(&safe_path_dirs).unwrap_or_else(|_| OsString::new());
+
+    let mut cmd = Command::new(exe_path);
+    cmd.arg("--version")
+        .current_dir(&safe_cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .env("PATH", &joined_path)
+        .env("HOME", &safe_cwd)
+        .env("TMPDIR", &safe_cwd)
+        .env("TEMP", &safe_cwd)
+        .env("TMP", &safe_cwd)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("TERM", "dumb")
+        .env("CI", "true")
+        .env("NO_UPDATE_NOTIFIER", "1")
+        .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
+        .env("CARGO_HOME", &safe_cwd)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("NPM_CONFIG_OFFLINE", "true")
+        .env("UV_OFFLINE", "1")
+        .env("PIP_NO_INDEX", "1")
+        .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+        .env("RUSTUP_OFFLINE", "1")
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONSAFEPATH", "1");
+
+    if offline {
+        cmd.env("KET_OFFLINE", "1");
+    }
+
+    if matches!(tool, "cargo" | "rustc") {
+        if let Some(rh) = resolve_rustup_home_dir() {
+            cmd.env("RUSTUP_HOME", rh);
+        }
+        if let Some(tc) = std::env::var_os("RUSTUP_TOOLCHAIN") {
+            cmd.env("RUSTUP_TOOLCHAIN", tc);
+        }
+    }
+    if matches!(
+        tool,
+        "python" | "python3" | "pip" | "pip3" | "uv" | "poetry" | "pdm"
+    ) {
+        if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
+            let p = PathBuf::from(&venv);
+            if p.is_absolute() {
+                cmd.env("VIRTUAL_ENV", venv);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for win_var in ["SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR"] {
+            if let Some(v) = std::env::var_os(win_var) {
+                cmd.env(win_var, v);
+            }
+        }
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return "unavailable".to_owned();
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let data = stdout_pipe.map_or_else(Vec::new, |r| read_bounded_pipe(r, max_output_bytes));
+        let _ = out_tx.send(data);
+    });
+    thread::spawn(move || {
+        let data = stderr_pipe.map_or_else(Vec::new, |r| read_bounded_pipe(r, max_output_bytes));
+        let _ = err_tx.send(data);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let drain_grace = Duration::from_millis(150);
+    let stdout_bytes = out_rx.recv_timeout(drain_grace).unwrap_or_default();
+    let stderr_bytes = err_rx.recv_timeout(drain_grace).unwrap_or_default();
+    let Some(exit_status) = status else {
+        return "unavailable".to_owned();
+    };
+    if !exit_status.success() {
         return "unavailable".to_owned();
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout_bytes);
     let first = text
         .lines()
         .next()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .or_else(|| {
-            let err = String::from_utf8_lossy(&output.stderr);
+            let err = String::from_utf8_lossy(&stderr_bytes);
             err.lines()
                 .next()
                 .map(str::trim)
@@ -694,10 +1059,62 @@ fn probe_tool_version_once(tool: &str) -> String {
     first.chars().take(128).collect()
 }
 
+pub(super) fn probe_tool_version_cached_in_path(
+    tool: &str,
+    path_env: Option<&OsStr>,
+    offline: bool,
+) -> String {
+    static CACHE: OnceLock<Mutex<BTreeMap<ToolProbeCacheKey, String>>> = OnceLock::new();
+    if is_shell_wrapper(tool) {
+        return "shell".to_owned();
+    }
+    if !is_allowed_probe_tool(tool) {
+        return "custom".to_owned();
+    }
+    let resolved = resolve_tool_executable(tool, path_env);
+    let key = build_tool_probe_cache_key(tool, offline, path_env, resolved.as_deref());
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let cached_value = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned();
+    if let Some(existing) = cached_value {
+        return existing;
+    }
+    let probed = resolved.as_deref().map_or_else(
+        || "unavailable".to_owned(),
+        |exe| {
+            run_bounded_tool_probe(
+                exe,
+                tool,
+                path_env,
+                offline,
+                TOOL_PROBE_TIMEOUT,
+                TOOL_PROBE_MAX_OUTPUT_BYTES,
+            )
+        },
+    );
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= TOOL_PROBE_CACHE_MAX_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(key, probed.clone());
+    probed
+}
+
+fn probe_tool_version_cached(tool: &str, offline: bool) -> String {
+    let path_env = std::env::var_os("PATH");
+    probe_tool_version_cached_in_path(tool, path_env.as_deref(), offline)
+}
+
 fn resolve_provider_version(
     eco: &str,
     provider_name: &str,
     platform: &FingerprintPlatformContext,
+    offline: bool,
 ) -> String {
     if let Some(override_v) = platform.provider_version_overrides.get(eco) {
         return override_v.clone();
@@ -705,13 +1122,14 @@ fn resolve_provider_version(
     if is_shell_wrapper(provider_name) {
         return "shell".to_owned();
     }
-    probe_tool_version_cached(provider_name)
+    probe_tool_version_cached(provider_name, offline)
 }
 
 fn resolve_toolchain_version(
     eco: &str,
     cfg: Option<&DependencyConfig>,
     platform: &FingerprintPlatformContext,
+    offline: bool,
 ) -> String {
     if let Some(override_v) = platform.toolchain_version_overrides.get(eco) {
         return override_v.clone();
@@ -720,12 +1138,12 @@ fn resolve_toolchain_version(
         return override_v.clone();
     }
     match eco {
-        "npm" => probe_tool_version_cached("node"),
-        "cargo" => probe_tool_version_cached("rustc"),
+        "npm" => probe_tool_version_cached("node", offline),
+        "cargo" => probe_tool_version_cached("rustc", offline),
         "python" => {
-            let py3 = probe_tool_version_cached("python3");
+            let py3 = probe_tool_version_cached("python3", offline);
             if py3 == "unavailable" {
-                probe_tool_version_cached("python")
+                probe_tool_version_cached("python", offline)
             } else {
                 py3
             }
@@ -871,6 +1289,7 @@ pub(super) fn compute_ecosystem_fingerprint(
     platform: &FingerprintPlatformContext,
     trust_scope_override: Option<&str>,
     extra_secrets: &[String],
+    offline: bool,
 ) -> ComputedEnvironmentFingerprint {
     let mut manifest_hasher = Sha384::new();
     let mut manifest_paths = Vec::with_capacity(primary_files.len());
@@ -899,9 +1318,9 @@ pub(super) fn compute_ecosystem_fingerprint(
     }
 
     let workspace_layout: Vec<String> = workspace_layout_set.into_iter().collect();
-    let provider_name = resolve_provider_name(eco, cfg, &lockfile_paths);
-    let provider_version = resolve_provider_version(eco, &provider_name, platform);
-    let toolchain_version = resolve_toolchain_version(eco, cfg, platform);
+    let raw_provider_name = resolve_provider_name(eco, cfg, &lockfile_paths);
+    let raw_provider_version = resolve_provider_version(eco, &raw_provider_name, platform, offline);
+    let raw_toolchain_version = resolve_toolchain_version(eco, cfg, platform, offline);
     let (raw_flags, sanitized_flags) = extract_relevant_flags(eco, cfg, extra_secrets);
     let policy = cfg.map_or_default(|c| c.policy.clone());
     let raw_trust_scope = trust_scope_override
@@ -928,9 +1347,9 @@ pub(super) fn compute_ecosystem_fingerprint(
         feed_len_str(&mut h, dir);
     }
 
-    feed_len_str(&mut h, &provider_name);
-    feed_len_str(&mut h, &provider_version);
-    feed_len_str(&mut h, &toolchain_version);
+    feed_len_str(&mut h, &raw_provider_name);
+    feed_len_str(&mut h, &raw_provider_version);
+    feed_len_str(&mut h, &raw_toolchain_version);
     feed_len_str(&mut h, &platform.os);
     feed_len_str(&mut h, &platform.arch);
     feed_len_str(&mut h, &platform.abi);
@@ -956,12 +1375,12 @@ pub(super) fn compute_ecosystem_fingerprint(
             lockfile_paths,
             layout_config_paths,
             workspace_layout,
-            provider_name,
-            provider_version,
-            toolchain_version,
-            os: platform.os.clone(),
-            arch: platform.arch.clone(),
-            abi: platform.abi.clone(),
+            provider_name: sanitize_for_persistence(&raw_provider_name, extra_secrets),
+            provider_version: sanitize_for_persistence(&raw_provider_version, extra_secrets),
+            toolchain_version: sanitize_for_persistence(&raw_toolchain_version, extra_secrets),
+            os: sanitize_for_persistence(&platform.os, extra_secrets),
+            arch: sanitize_for_persistence(&platform.arch, extra_secrets),
+            abi: sanitize_for_persistence(&platform.abi, extra_secrets),
             flags: sanitized_flags,
             policy,
             trust_scope_label: sanitized_trust_scope,
@@ -980,10 +1399,11 @@ pub(super) fn compute_empty_ecosystem_fingerprint(
     platform: &FingerprintPlatformContext,
     trust_scope_override: Option<&str>,
     extra_secrets: &[String],
+    offline: bool,
 ) -> ComputedEnvironmentFingerprint {
-    let provider_name = resolve_provider_name(eco, cfg, &[]);
-    let provider_version = resolve_provider_version(eco, &provider_name, platform);
-    let toolchain_version = resolve_toolchain_version(eco, cfg, platform);
+    let raw_provider_name = resolve_provider_name(eco, cfg, &[]);
+    let raw_provider_version = resolve_provider_version(eco, &raw_provider_name, platform, offline);
+    let raw_toolchain_version = resolve_toolchain_version(eco, cfg, platform, offline);
     let (raw_flags, sanitized_flags) = extract_relevant_flags(eco, cfg, extra_secrets);
     let policy = cfg.map_or_default(|c| c.policy.clone());
     let raw_trust_scope = trust_scope_override
@@ -998,9 +1418,9 @@ pub(super) fn compute_empty_ecosystem_fingerprint(
     h.update(EMPTY_ENV_DOMAIN);
     feed_len_str(&mut h, eco);
     h.update([1u8]);
-    feed_len_str(&mut h, &provider_name);
-    feed_len_str(&mut h, &provider_version);
-    feed_len_str(&mut h, &toolchain_version);
+    feed_len_str(&mut h, &raw_provider_name);
+    feed_len_str(&mut h, &raw_provider_version);
+    feed_len_str(&mut h, &raw_toolchain_version);
     feed_len_str(&mut h, &platform.os);
     feed_len_str(&mut h, &platform.arch);
     feed_len_str(&mut h, &platform.abi);
@@ -1019,12 +1439,12 @@ pub(super) fn compute_empty_ecosystem_fingerprint(
             lockfile_paths: Vec::new(),
             layout_config_paths: Vec::new(),
             workspace_layout: Vec::new(),
-            provider_name,
-            provider_version,
-            toolchain_version,
-            os: platform.os.clone(),
-            arch: platform.arch.clone(),
-            abi: platform.abi.clone(),
+            provider_name: sanitize_for_persistence(&raw_provider_name, extra_secrets),
+            provider_version: sanitize_for_persistence(&raw_provider_version, extra_secrets),
+            toolchain_version: sanitize_for_persistence(&raw_toolchain_version, extra_secrets),
+            os: sanitize_for_persistence(&platform.os, extra_secrets),
+            arch: sanitize_for_persistence(&platform.arch, extra_secrets),
+            abi: sanitize_for_persistence(&platform.abi, extra_secrets),
             flags: sanitized_flags,
             policy,
             trust_scope_label: sanitized_trust_scope,
@@ -1043,6 +1463,7 @@ pub(super) fn compute_graph_environment_fingerprints(
     platform: &FingerprintPlatformContext,
     trust_scope_override: Option<&str>,
     extra_secrets: &[String],
+    offline: bool,
 ) -> BTreeMap<String, ComputedEnvironmentFingerprint> {
     let mut primary_by_eco: BTreeMap<&'static str, BTreeMap<String, &SemanticNode>> =
         BTreeMap::new();
@@ -1116,6 +1537,7 @@ pub(super) fn compute_graph_environment_fingerprints(
             platform,
             trust_scope_override,
             extra_secrets,
+            offline,
         );
         out.insert(eco.to_owned(), computed);
     }
@@ -1127,9 +1549,13 @@ pub(crate) fn compute_environment_fingerprints_from_files(
     primary_by_eco: &BTreeMap<String, Vec<(String, Vec<u8>)>>,
     layout_by_eco: &BTreeMap<String, Vec<(String, Vec<u8>)>>,
     cfg: Option<&DependencyConfig>,
+    offline: bool,
 ) -> BTreeMap<String, String> {
     let platform = FingerprintPlatformContext::host();
     let empty_dirs = BTreeSet::new();
+    let effective_offline = offline
+        || cfg.is_some_and(|c| c.policy.offline)
+        || std::env::var_os("KET_OFFLINE").as_deref() == Some("1".as_ref());
     let mut out = BTreeMap::new();
     for (eco, files) in primary_by_eco {
         let mut sorted_primary: Vec<(String, ManifestFileContent<'_>)> = files
@@ -1159,6 +1585,7 @@ pub(crate) fn compute_environment_fingerprints_from_files(
             &platform,
             None,
             &[],
+            effective_offline,
         );
         out.insert(eco.clone(), computed.env_fingerprint);
     }
@@ -1169,9 +1596,13 @@ pub(crate) fn compute_environment_fingerprints_from_files(
 pub(crate) fn readiness_graph_environment_fingerprints(
     graph: &SemanticGraph,
     cfg: Option<&DependencyConfig>,
+    offline: bool,
 ) -> BTreeMap<String, String> {
     let platform = FingerprintPlatformContext::host();
-    compute_graph_environment_fingerprints(graph, cfg, &platform, None, &[])
+    let effective_offline = offline
+        || cfg.is_some_and(|c| c.policy.offline)
+        || std::env::var_os("KET_OFFLINE").as_deref() == Some("1".as_ref());
+    compute_graph_environment_fingerprints(graph, cfg, &platform, None, &[], effective_offline)
         .into_iter()
         .map(|(eco, computed)| (eco, computed.env_fingerprint))
         .collect()

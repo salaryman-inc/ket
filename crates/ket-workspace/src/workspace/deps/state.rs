@@ -1,24 +1,29 @@
-//! Durable per-lens and per-ecosystem dependency environment state, failure tracking, and switch journals.
+//! Durable per-lens and per-ecosystem dependency environment state, integrity verification,
+//! failure tracking, and switch journals.
 
 use super::fingerprint::FingerprintInputsSummary;
 use crate::workspace::lens::canonicalize_best_effort;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha384};
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read as _,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(super) const DEPS_STATE_SCHEMA_VERSION: u32 = 2;
 pub(super) const ENV_META_FILENAME: &str = ".ket-env-meta.json";
+pub(super) const STAGING_INCOMPLETE_MARKER: &str = ".ket-staging-incomplete";
 const MAX_DEPS_STATE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ENV_META_BYTES: u64 = 512 * 1024;
 const MAX_FAILURES_BYTES: u64 = 512 * 1024;
+const MAX_VALIDATED_ENTRIES: usize = 50_000;
 
-const fn default_schema_version() -> u32 {
-    DEPS_STATE_SCHEMA_VERSION
+const fn default_legacy_schema_version() -> u32 {
+    1
 }
 
 /// Return current UNIX timestamp in seconds.
@@ -144,7 +149,7 @@ pub(super) struct State {
     pub(super) installations: BTreeMap<String, String>,
     #[serde(default)]
     pub(super) last_synced: BTreeMap<String, String>,
-    #[serde(default = "default_schema_version", rename = "schemaVersion")]
+    #[serde(default = "default_legacy_schema_version", rename = "schemaVersion")]
     pub(super) schema_version: u32,
     #[serde(default, rename = "nextGenerationSeq")]
     pub(super) next_generation_seq: u64,
@@ -152,6 +157,8 @@ pub(super) struct State {
     pub(super) environments: BTreeMap<String, EnvironmentRecord>,
     #[serde(default, rename = "fingerprintToGeneration")]
     pub(super) fingerprint_to_generation: BTreeMap<String, String>,
+    #[serde(default, rename = "legacyInstallations", skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(super) legacy_installations: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub(super) lenses: BTreeMap<String, LensDepsState>,
 }
@@ -165,12 +172,37 @@ impl Default for State {
             next_generation_seq: 0,
             environments: BTreeMap::new(),
             fingerprint_to_generation: BTreeMap::new(),
+            legacy_installations: std::collections::BTreeSet::new(),
             lenses: BTreeMap::new(),
         }
     }
 }
 
 impl State {
+    /// Upgrade a legacy v1 state in-place before writing v2 metadata, preserving genuine
+    /// pre-existing legacy installation hashes so they stay distinct from modern generations.
+    pub(super) fn upgrade_legacy_schema_before_write(&mut self, ket_dir: &Path) {
+        if self.schema_version < DEPS_STATE_SCHEMA_VERSION {
+            for (hash, dir_name) in &self.installations {
+                if self.fingerprint_to_generation.contains_key(hash)
+                    || self
+                        .environments
+                        .values()
+                        .any(|rec| rec.env_fingerprint == *hash || rec.dir_name == *dir_name)
+                {
+                    continue;
+                }
+                let meta_path = ket_dir.join("deps").join(dir_name).join(ENV_META_FILENAME);
+                if matches!(
+                    ket_lang::filesystem::open_regular_file_nonblocking_nofollow(&meta_path),
+                    Err(ref e) if e.kind == ket_lang::MaterializationErrorKind::NotFound
+                ) {
+                    self.legacy_installations.insert(hash.clone());
+                }
+            }
+            self.schema_version = DEPS_STATE_SCHEMA_VERSION;
+        }
+    }
     /// Allocate the next monotonic generation identifier (`g1`, `g2`, ...).
     pub(super) fn allocate_generation_id(&mut self) -> String {
         self.next_generation_seq = self.next_generation_seq.saturating_add(1);
@@ -201,8 +233,12 @@ pub(super) struct FailuresState {
 /// Strictly non-mutating snapshot of persisted `.ket/deps-state.json`, failures, and installed caches.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DepsPersistedSnapshot {
+    pub(crate) schema_version: u32,
     pub(crate) installations: BTreeMap<String, String>,
     pub(crate) last_synced: BTreeMap<String, String>,
+    pub(crate) environments: BTreeMap<String, EnvironmentRecord>,
+    pub(crate) fingerprint_to_generation: BTreeMap<String, String>,
+    pub(crate) legacy_installations: std::collections::BTreeSet<String>,
     pub(crate) lenses: BTreeMap<String, LensDepsState>,
     pub(crate) failures: BTreeMap<String, BTreeMap<String, ProvisioningFailure>>,
 }
@@ -258,6 +294,367 @@ pub(super) fn is_valid_published_dir_name(hash: &str, name: &str) -> bool {
     name.starts_with(&format!("{hash}-"))
         && name.len() > hash.len() + 1
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn dir_exists_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+fn dir_has_entries(path: &Path) -> bool {
+    fs::read_dir(path)
+        .ok()
+        .and_then(|mut rd| rd.next())
+        .is_some()
+}
+
+fn package_json_declares_dependencies(root: &Path) -> bool {
+    let pkg_path = root.join("package.json");
+    let Ok(bytes) = fs::read(&pkg_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    for field in [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ] {
+        if val
+            .get(field)
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cargo_manifest_declares_external_dependencies(root: &Path) -> bool {
+    if let Ok(lock) = fs::read_to_string(root.join("Cargo.lock")) {
+        let pkg_count = lock
+            .lines()
+            .filter(|l| l.trim() == "[[package]]")
+            .count();
+        if pkg_count > 1 {
+            return true;
+        }
+    }
+    let Ok(toml_text) = fs::read_to_string(root.join("Cargo.toml")) else {
+        return false;
+    };
+    let Ok(parsed) = toml_text.parse::<toml::Value>() else {
+        return false;
+    };
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if parsed
+            .get(section)
+            .and_then(toml::Value::as_table)
+            .is_some_and(|t| !t.is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_allowed_venv_python_symlink(rel: &str, target: &Path) -> bool {
+    (rel.starts_with(".venv/bin/")
+        || rel.starts_with("venv/bin/")
+        || rel.starts_with(".venv/Scripts/")
+        || rel.starts_with("venv/Scripts/"))
+        && target.is_file()
+        && target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with("python"))
+}
+
+/// Validate directory containment, reject unsafe or incomplete entries, and compute a full
+/// content + symlink-target SHA-384 artifact digest (excluding root `.ket-env-meta.json`).
+pub(super) fn validate_tree_containment_and_digest(root: &Path) -> Result<String, String> {
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|e| format!("Stat environment root {}: {e}", root.display()))?;
+    if ket_lang::filesystem::is_meta_link_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return Err(format!(
+            "environment root '{}' is not a real directory",
+            root.display()
+        ));
+    }
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("Canonicalize environment root: {e}"))?;
+    let mut stack = vec![root.to_path_buf()];
+    let mut entries: Vec<(String, u8, u64, [u8; 48])> = Vec::new();
+
+    while let Some(dir) = stack.pop() {
+        let rd = fs::read_dir(&dir)
+            .map_err(|e| format!("Read environment directory {}: {e}", dir.display()))?;
+        for item in rd {
+            let item = item.map_err(|e| e.to_string())?;
+            let path = item.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("Stat environment path {}: {e}", path.display()))?;
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == ENV_META_FILENAME {
+                continue;
+            }
+            if rel == STAGING_INCOMPLETE_MARKER
+                || rel.ends_with(&format!("/{STAGING_INCOMPLETE_MARKER}"))
+            {
+                return Err(format!(
+                    "staged installation left incomplete marker '{rel}'"
+                ));
+            }
+            if entries.len() >= MAX_VALIDATED_ENTRIES {
+                return Err(format!(
+                    "environment exceeded maximum validated entry cap ({MAX_VALIDATED_ENTRIES})"
+                ));
+            }
+            if ket_lang::filesystem::is_meta_link_or_reparse(&meta) {
+                let raw_target = fs::read_link(&path).map_err(|e| {
+                    format!("unreadable symlink in environment at '{rel}': {e}")
+                })?;
+                let target = path.canonicalize().map_err(|e| {
+                    format!("broken or unreadable symlink in staged install at '{rel}': {e}")
+                })?;
+                if !target.starts_with(&canon_root)
+                    && !is_allowed_venv_python_symlink(&rel, &target)
+                {
+                    return Err(format!(
+                        "symlink escape in staged install at '{rel}' pointing outside staging root"
+                    ));
+                }
+                let normalized_target = if let Ok(rel_target) = target.strip_prefix(&canon_root) {
+                    format!("rel:{}", rel_target.to_string_lossy().replace('\\', "/"))
+                } else {
+                    format!("ext:{}", target.to_string_lossy().replace('\\', "/"))
+                };
+                let mut lh = Sha384::new();
+                lh.update(b"symlink:");
+                lh.update(raw_target.to_string_lossy().as_bytes());
+                lh.update([0u8]);
+                lh.update(normalized_target.as_bytes());
+                let digest: [u8; 48] = lh.finalize().into();
+                entries.push((rel, 2, 0, digest));
+                continue;
+            }
+            if meta.is_dir() {
+                let mut dh = Sha384::new();
+                dh.update(b"dir:");
+                dh.update(rel.as_bytes());
+                let digest: [u8; 48] = dh.finalize().into();
+                entries.push((rel, 1, 0, digest));
+                stack.push(path);
+            } else if meta.is_file() {
+                let (mut file, opened_meta) =
+                    ket_lang::filesystem::open_regular_file_nonblocking_nofollow(&path).map_err(
+                        |e| format!("unable to open regular file '{rel}' for integrity check: {e}"),
+                    )?;
+                let mut fh = Sha384::new();
+                io::copy(&mut file, &mut fh).map_err(|e| {
+                    format!("unable to hash file '{rel}' for integrity check: {e}")
+                })?;
+                let digest: [u8; 48] = fh.finalize().into();
+                entries.push((rel, 0, opened_meta.len(), digest));
+            } else {
+                return Err(format!(
+                    "unsafe non-regular filesystem entry in staged install at '{rel}'"
+                ));
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut h = Sha384::new();
+    h.update(b"ket-dep-artifact-v3:");
+    for (rel, kind, len, entry_digest) in entries {
+        h.update((rel.len() as u64).to_be_bytes());
+        h.update(rel.as_bytes());
+        h.update([kind]);
+        h.update(len.to_be_bytes());
+        h.update(entry_digest);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Validate containment, ecosystem artifact completeness, and compute the artifact content digest.
+pub(super) fn validate_install_dir(
+    ecosystem_key: &str,
+    root: &Path,
+    is_empty_env: bool,
+) -> Result<String, String> {
+    let artifact_digest = validate_tree_containment_and_digest(root)?;
+    if is_empty_env {
+        return Ok(artifact_digest);
+    }
+    match ecosystem_key {
+        "npm" => {
+            let nm = root.join("node_modules");
+            let pnp = root.join(".pnp.cjs").is_file() || root.join(".pnp.mjs").is_file();
+            if !dir_exists_non_symlink(&nm) && !pnp {
+                return Err(
+                    "incomplete npm installation: expected node_modules directory or PnP manifest"
+                        .into(),
+                );
+            }
+            if !pnp && package_json_declares_dependencies(root) && !dir_has_entries(&nm) {
+                return Err(
+                    "incomplete npm installation: package.json declares dependencies but node_modules is empty"
+                        .into(),
+                );
+            }
+        }
+        "python" => {
+            let has_env = dir_exists_non_symlink(&root.join(".venv"))
+                || dir_exists_non_symlink(&root.join("venv"))
+                || dir_exists_non_symlink(&root.join(".uv-cache"))
+                || dir_exists_non_symlink(&root.join("site-packages"));
+            if !has_env {
+                return Err(
+                    "incomplete python installation: expected .venv, venv, .uv-cache, or site-packages directory"
+                        .into(),
+                );
+            }
+        }
+        "cargo" if cargo_manifest_declares_external_dependencies(root) => {
+            let cargo_home = root.join(".cargo-home");
+            let target_dir = root.join("target");
+            let has_artifacts = (dir_exists_non_symlink(&cargo_home)
+                && dir_has_entries(&cargo_home))
+                || (dir_exists_non_symlink(&target_dir) && dir_has_entries(&target_dir));
+            if !has_artifacts {
+                return Err(
+                    "incomplete cargo installation: external dependencies declared without populated .cargo-home or target"
+                        .into(),
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(artifact_digest)
+}
+
+fn is_modern_generation_entry(
+    schema_version: u32,
+    fingerprint_to_generation: &BTreeMap<String, String>,
+    environments: &BTreeMap<String, EnvironmentRecord>,
+    legacy_installations: &std::collections::BTreeSet<String>,
+    hash: &str,
+    dir_name: &str,
+) -> bool {
+    if fingerprint_to_generation.contains_key(hash)
+        || environments
+            .values()
+            .any(|rec| rec.env_fingerprint == hash || rec.dir_name == dir_name)
+    {
+        return true;
+    }
+    schema_version >= DEPS_STATE_SCHEMA_VERSION && !legacy_installations.contains(hash)
+}
+
+/// Strictly verify a published generation directory on disk before reuse, activation, leasing, or
+/// readiness reporting.
+///
+/// Modern generations (`schemaVersion >= 2` unless explicitly migrated from v1, or any entry
+/// tracked in `environments`/`fingerprintToGeneration`) require a readable, non-symlink
+/// `.ket-env-meta.json` and a matching recomputed full-tree content/symlink artifact digest plus
+/// ecosystem completeness check. Genuine legacy v1 entries (absent `schemaVersion` and absent
+/// metadata) remain reusable only after passing containment verification.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_published_generation_dir(
+    ket_dir: &Path,
+    schema_version: u32,
+    installations: &BTreeMap<String, String>,
+    fingerprint_to_generation: &BTreeMap<String, String>,
+    environments: &BTreeMap<String, EnvironmentRecord>,
+    legacy_installations: &std::collections::BTreeSet<String>,
+    hash: &str,
+) -> Option<(PathBuf, String, String)> {
+    let name = installations.get(hash)?;
+    if !is_valid_published_dir_name(hash, name) {
+        return None;
+    }
+    let dir = ket_dir.join("deps").join(name);
+    let dir_meta = fs::symlink_metadata(&dir).ok()?;
+    if ket_lang::filesystem::is_meta_link_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return None;
+    }
+
+    let modern = is_modern_generation_entry(
+        schema_version,
+        fingerprint_to_generation,
+        environments,
+        legacy_installations,
+        hash,
+        name,
+    );
+    let meta_path = dir.join(ENV_META_FILENAME);
+    match ket_lang::filesystem::open_regular_file_nonblocking_nofollow(&meta_path) {
+        Ok((file, meta)) => {
+            if meta.len() > MAX_ENV_META_BYTES {
+                return None;
+            }
+            let mut raw = Vec::with_capacity((meta.len() as usize).min(16 * 1024));
+            file.take(MAX_ENV_META_BYTES + 1)
+                .read_to_end(&mut raw)
+                .ok()?;
+            if raw.len() as u64 > MAX_ENV_META_BYTES {
+                return None;
+            }
+            let rec: EnvironmentRecord = serde_json::from_slice(&raw).ok()?;
+            if !rec.validated
+                || !rec.certified
+                || rec.env_fingerprint != hash
+                || rec.dir_name != *name
+                || rec.artifact_digest_sha384.is_empty()
+            {
+                return None;
+            }
+            if let Some(expected_gen) = fingerprint_to_generation.get(hash) {
+                if expected_gen != &rec.generation_id {
+                    return None;
+                }
+            }
+            if let Some(state_rec) = environments.get(&rec.generation_id) {
+                if !state_rec.validated
+                    || !state_rec.certified
+                    || state_rec.env_fingerprint != hash
+                    || state_rec.dir_name != *name
+                    || state_rec.ecosystem != rec.ecosystem
+                    || state_rec.artifact_digest_sha384 != rec.artifact_digest_sha384
+                {
+                    return None;
+                }
+            } else if modern {
+                return None;
+            }
+            let is_empty = rec.origin == EnvironmentOrigin::EmptyVerified;
+            let actual_digest = validate_install_dir(&rec.ecosystem, &dir, is_empty).ok()?;
+            if actual_digest != rec.artifact_digest_sha384 {
+                return None;
+            }
+            Some((dir, rec.generation_id, name.clone()))
+        }
+        Err(err) if err.kind == ket_lang::MaterializationErrorKind::NotFound => {
+            if modern {
+                return None;
+            }
+            validate_tree_containment_and_digest(&dir).ok()?;
+            let legacy_gen = name
+                .strip_prefix(&format!("{hash}-"))
+                .unwrap_or(name)
+                .to_owned();
+            Some((dir, legacy_gen, name.clone()))
+        }
+        Err(_) => None,
+    }
 }
 
 /// Read `.ket/deps-runtime/failures.json` strictly read-only without mutating disk.
@@ -329,41 +726,32 @@ pub(crate) fn read_deps_state_readonly(ket_dir: &Path) -> Result<DepsPersistedSn
     let parsed: State = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Invalid deps-state.json: {e}"))?;
     Ok(DepsPersistedSnapshot {
+        schema_version: parsed.schema_version,
         installations: parsed.installations,
         last_synced: parsed.last_synced,
+        environments: parsed.environments,
+        fingerprint_to_generation: parsed.fingerprint_to_generation,
+        legacy_installations: parsed.legacy_installations,
         lenses: parsed.lenses,
         failures,
     })
 }
 
-/// Check whether `hash` has a valid non-symlink installation directory under `.ket/deps/`.
+/// Check whether `hash` has a valid, integrity-verified non-symlink installation directory under
+/// `.ket/deps/`.
 pub(crate) fn is_dep_hash_installed(
     ket_dir: &Path,
     snapshot: &DepsPersistedSnapshot,
     hash: &str,
 ) -> bool {
-    let Some(name) = snapshot.installations.get(hash) else {
-        return false;
-    };
-    if !is_valid_published_dir_name(hash, name) {
-        return false;
-    }
-    let dir = ket_dir.join("deps").join(name);
-    if !dir.is_dir() || dir.is_symlink() {
-        return false;
-    }
-    let meta_path = dir.join(ENV_META_FILENAME);
-    if let Ok(meta) = fs::symlink_metadata(&meta_path) {
-        if meta.is_symlink() || !meta.is_file() {
-            return false;
-        }
-        let Ok(raw) = fs::read(&meta_path) else {
-            return false;
-        };
-        let Ok(rec) = serde_json::from_slice::<EnvironmentRecord>(&raw) else {
-            return false;
-        };
-        return rec.validated && rec.env_fingerprint == hash && rec.dir_name == *name;
-    }
-    true
+    verify_published_generation_dir(
+        ket_dir,
+        snapshot.schema_version,
+        &snapshot.installations,
+        &snapshot.fingerprint_to_generation,
+        &snapshot.environments,
+        &snapshot.legacy_installations,
+        hash,
+    )
+    .is_some()
 }

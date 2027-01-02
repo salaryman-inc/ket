@@ -1935,6 +1935,7 @@ impl ManifestScanResult {
 fn bounded_fs_manifest_fingerprints(
     root: &Path,
     deps_cfg: Option<&DependencyConfig>,
+    offline: bool,
 ) -> ManifestScanResult {
     const MANIFEST_FILES: [&str; 12] = [
         "package.json",
@@ -2041,14 +2042,19 @@ fn bounded_fs_manifest_fingerprints(
     }
 
     let empty_layout = BTreeMap::new();
-    result.fingerprints =
-        deps::compute_environment_fingerprints_from_files(&grouped, &empty_layout, deps_cfg);
+    result.fingerprints = deps::compute_environment_fingerprints_from_files(
+        &grouped,
+        &empty_layout,
+        deps_cfg,
+        offline,
+    );
     result
 }
 
 fn bounded_graph_manifest_fingerprints(
     graph: &SemanticGraph,
     deps_cfg: Option<&DependencyConfig>,
+    offline: bool,
 ) -> ManifestScanResult {
     let mut result = ManifestScanResult::default();
     let mut files = BTreeMap::new();
@@ -2108,7 +2114,8 @@ fn bounded_graph_manifest_fingerprints(
         }
     }
     if result.safety_issue.is_none() && !files.is_empty() {
-        result.fingerprints = deps::readiness_graph_environment_fingerprints(graph, deps_cfg);
+        result.fingerprints =
+            deps::readiness_graph_environment_fingerprints(graph, deps_cfg, offline);
     }
     result
 }
@@ -4958,8 +4965,8 @@ pub fn inspect_workspace_readiness_with_env(
 
     let deps_cfg = parsed_cfg.as_ref().and_then(|c| c.deps.as_ref());
     let working_scan = req.lens_dir.as_deref().map_or_else(
-        || bounded_fs_manifest_fingerprints(root, deps_cfg),
-        |dir| bounded_fs_manifest_fingerprints(dir, deps_cfg),
+        || bounded_fs_manifest_fingerprints(root, deps_cfg, offline),
+        |dir| bounded_fs_manifest_fingerprints(dir, deps_cfg, offline),
     );
     let scoped_rights = evaluate_scoped_rights_from_config(
         root,
@@ -5359,11 +5366,20 @@ impl KetWorkspaceServer {
             None
         };
 
-        let graph_scan =
-            bounded_graph_manifest_fingerprints(&self.repo.graph, self.deps.config.as_ref());
+        let graph_scan = bounded_graph_manifest_fingerprints(
+            &self.repo.graph,
+            self.deps.config.as_ref(),
+            offline,
+        );
         let working_scan = req.lens_dir.as_deref().map_or_else(
-            || bounded_fs_manifest_fingerprints(&self.source_dir, self.deps.config.as_ref()),
-            |dir| bounded_fs_manifest_fingerprints(dir, self.deps.config.as_ref()),
+            || {
+                bounded_fs_manifest_fingerprints(
+                    &self.source_dir,
+                    self.deps.config.as_ref(),
+                    offline,
+                )
+            },
+            |dir| bounded_fs_manifest_fingerprints(dir, self.deps.config.as_ref(), offline),
         );
         let manifest_safety_issue =
             merge_manifest_issue(graph_scan.safety_issue, working_scan.safety_issue);

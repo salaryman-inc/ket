@@ -669,3 +669,242 @@ fn enabled_per_user_service_matches_standalone_parity_for_multi_lens_deps() {
 
     drop(server);
 }
+
+#[test]
+fn modern_tampered_or_missing_metadata_is_rejected_on_all_reuse_paths() {
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+    let fx = DepsFixture::new();
+    fx.configure_deps(json!({
+        "commands": {
+            "npm": [
+                "/bin/sh",
+                "-c",
+                "mkdir -p node_modules && printf 'v1.0.0' > node_modules/marker && printf 'alt123' > node_modules/other && ln -s marker node_modules/link"
+            ]
+        }
+    }));
+    std::env::set_var("KET_TRUST_PROJECT_RUNNERS", "1");
+
+    let lens_a = fx.open_lens("lens-tamper-a");
+    fs::write(
+        lens_a.join("package.json"),
+        r#"{"name":"demo","dependencies":{"tamper":"1.0.0"}}"#,
+    )
+    .unwrap();
+
+    let mut ws = fx.open_ws();
+    let sync_1 = ws.dependencies_detached(&lens_a, true, false).unwrap();
+    let gen_1 = sync_1["ecosystems"]["npm"]["activeGeneration"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dir_1 = fx
+        .root
+        .join(".ket/deps")
+        .join(sync_1["environments"][&gen_1]["dirName"].as_str().unwrap());
+    let meta_1 = dir_1.join(".ket-env-meta.json");
+    assert!(meta_1.is_file());
+
+    let assert_rejected = |ws: &mut KetWorkspaceServer, label: &str| {
+        let status = ws.dependencies_detached(&lens_a, false, false).unwrap();
+        assert_eq!(status["status"], "deps_changed", "{label}: {status}");
+        assert_eq!(status["missing"], json!(["npm"]), "{label}: {status}");
+        assert_eq!(status["ecosystems"]["npm"]["certified"], false, "{label}: {status}");
+        assert_eq!(status["ecosystems"]["npm"]["drifted"], true, "{label}: {status}");
+        assert_eq!(status["ecosystems"]["npm"]["activeGeneration"], Value::Null, "{label}: {status}");
+        let offline = ws
+            .prepare_dependencies_snapshot()
+            .unwrap()
+            .execute_with_offline(&lens_a, true, false, true);
+        assert!(offline.is_err(), "{label}: offline reuse must reject tampered generation");
+        assert!(
+            ws.acquire_dependency_generation_lease("npm", Some(&lens_a), "tamper-check", Some(60))
+                .is_err(),
+            "{label}: leasing tampered generation must fail"
+        );
+        let readiness = ws.workspace_readiness(&ket_daemon::workspace::WorkspaceReadinessRequest {
+            lens_dir: Some(lens_a.clone()),
+            ..ket_daemon::workspace::WorkspaceReadinessRequest::default()
+        });
+        let npm_ready = readiness
+            .dependencies
+            .ecosystems
+            .iter()
+            .find(|e| e.ecosystem == "npm")
+            .unwrap();
+        assert!(!npm_ready.certified, "{label}: readiness must not certify tampered env");
+        assert!(!npm_ready.cached_provisioned, "{label}: readiness must not report cached");
+    };
+
+    let saved_meta = fs::read(&meta_1).unwrap();
+    fs::remove_file(&meta_1).unwrap();
+    assert_rejected(&mut ws, "missing_metadata");
+    fs::write(&meta_1, &saved_meta).unwrap();
+
+    fs::set_permissions(&meta_1, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_rejected(&mut ws, "inaccessible_metadata");
+    fs::set_permissions(&meta_1, fs::Permissions::from_mode(0o644)).unwrap();
+
+    fs::write(dir_1.join("node_modules/marker"), "v9.9.9").unwrap();
+    assert_rejected(&mut ws, "same_length_modified_file");
+    fs::write(dir_1.join("node_modules/marker"), "v1.0.0").unwrap();
+
+    fs::remove_file(dir_1.join("node_modules/marker")).unwrap();
+    assert_rejected(&mut ws, "deleted_package_file");
+    fs::write(dir_1.join("node_modules/marker"), "v1.0.0").unwrap();
+
+    fs::remove_file(dir_1.join("node_modules/link")).unwrap();
+    symlink("other", dir_1.join("node_modules/link")).unwrap();
+    assert_rejected(&mut ws, "symlink_target_changed");
+
+    let repaired = ws.dependencies_detached(&lens_a, true, false).unwrap();
+    let gen_2 = repaired["ecosystems"]["npm"]["activeGeneration"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(gen_2, gen_1, "repair must publish a fresh validated generation");
+    assert_eq!(repaired["ecosystems"]["npm"]["certified"], true);
+}
+
+#[test]
+fn coalescing_and_recovery_replace_tampered_generation_while_protecting_leased_generation() {
+    let fx = DepsFixture::new();
+    fx.configure_deps(json!({
+        "commands": {
+            "npm": [
+                "/bin/sh",
+                "-c",
+                "sleep 0.15 && mkdir -p node_modules && printf 'clean1' > node_modules/marker"
+            ]
+        }
+    }));
+    std::env::set_var("KET_TRUST_PROJECT_RUNNERS", "1");
+
+    let lens_a = fx.open_lens("lens-coal-tamper-a");
+    let lens_b = fx.open_lens("lens-coal-tamper-b");
+    let lens_c = fx.open_lens("lens-coal-tamper-c");
+    let pkg = r#"{"name":"demo","dependencies":{"coal-tamper":"1.0.0"}}"#;
+    for dir in [&lens_a, &lens_b, &lens_c] {
+        fs::write(dir.join("package.json"), pkg).unwrap();
+    }
+
+    let mut ws = fx.open_ws();
+    let sync_1 = ws.dependencies_detached(&lens_a, true, false).unwrap();
+    let gen_1 = sync_1["ecosystems"]["npm"]["activeGeneration"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let dir_1 = fx
+        .root
+        .join(".ket/deps")
+        .join(sync_1["environments"][&gen_1]["dirName"].as_str().unwrap());
+
+    let lease_g1 = ws
+        .acquire_dependency_generation_lease("npm", Some(&lens_a), "active-reader-g1", Some(600))
+        .unwrap();
+
+    fs::write(dir_1.join("node_modules/marker"), "EVIL99").unwrap();
+
+    let rec = ws.recover_dependency_environments().unwrap();
+    assert_eq!(rec.removed_orphan_dirs, 0);
+    assert!(dir_1.is_dir(), "recovery must protect leased generation directory");
+
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for dir in [lens_a.clone(), lens_b, lens_c] {
+        let b = Arc::clone(&barrier);
+        let root = fx.root.clone();
+        let home = fx.home.clone();
+        handles.push(thread::spawn(move || {
+            let mut local_ws =
+                KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home))
+                    .unwrap();
+            let snap = local_ws.prepare_dependencies_snapshot().unwrap();
+            b.wait();
+            snap.execute(&dir, true, false).unwrap()
+        }));
+    }
+    let results: Vec<Value> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let gen_2 = results[0]["ecosystems"]["npm"]["activeGeneration"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(gen_2, gen_1, "coalescing must not reuse tampered generation");
+    for res in &results {
+        assert_eq!(res["status"], "synced");
+        assert_eq!(res["ecosystems"]["npm"]["certified"], true);
+        assert_eq!(res["ecosystems"]["npm"]["activeGeneration"], gen_2);
+    }
+
+    let prune_leased = ws.prune_unused_dependency_environments().unwrap();
+    assert!(prune_leased.retained_by_lease.contains(&gen_1));
+    assert!(dir_1.is_dir(), "prune must keep leased generation intact");
+
+    lease_g1.release();
+    let prune_released = ws.prune_unused_dependency_environments().unwrap();
+    assert!(prune_released.removed_generations.contains(&gen_1));
+    assert!(prune_released.retained_generations.contains(&gen_2));
+    assert!(!dir_1.exists());
+}
+
+#[test]
+fn genuine_legacy_v1_installation_is_preserved_across_reuse_and_v2_migration() {
+    use std::os::unix::fs::symlink;
+
+    let fx = DepsFixture::new();
+    fx.configure_deps(json!({
+        "commands": {
+            "python": ["/bin/sh", "-c", "mkdir -p .venv && cp requirements.txt .venv/marker"]
+        }
+    }));
+    std::env::set_var("KET_TRUST_PROJECT_RUNNERS", "1");
+
+    let lens_a = fx.open_lens("lens-legacy-a");
+    fs::write(
+        lens_a.join("package.json"),
+        r#"{"name":"demo","dependencies":{"legacy-pkg":"1.0.0"}}"#,
+    )
+    .unwrap();
+
+    let mut ws = fx.open_ws();
+    let before = ws.dependencies_detached(&lens_a, false, false).unwrap();
+    assert_eq!(before["missing"], json!(["npm"]));
+    let npm_hash = before["working"]["npm"].as_str().unwrap().to_owned();
+
+    let legacy_dir_name = format!("{npm_hash}-legacy01");
+    let legacy_dir = fx.root.join(".ket/deps").join(&legacy_dir_name);
+    fs::create_dir_all(legacy_dir.join("node_modules")).unwrap();
+    fs::write(legacy_dir.join("node_modules/marker"), "legacy-ok").unwrap();
+    fs::write(
+        fx.root.join(".ket/deps-state.json"),
+        serde_json::to_vec(&json!({
+            "installations": { &npm_hash: &legacy_dir_name },
+            "last_synced": { "npm": &npm_hash }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let legacy_status = ws.dependencies_detached(&lens_a, false, false).unwrap();
+    assert_eq!(legacy_status["status"], "synced", "{legacy_status}");
+    assert_eq!(legacy_status["missing"], json!([]));
+
+    fs::write(lens_a.join("requirements.txt"), "demo==2.0\n").unwrap();
+    let after_py_sync = ws.dependencies_detached(&lens_a, true, false).unwrap();
+    assert_eq!(after_py_sync["status"], "synced", "{after_py_sync}");
+    assert_eq!(after_py_sync["missing"], json!([]));
+    assert!(
+        after_py_sync["ecosystems"]["python"]["activeGeneration"]
+            .as_str()
+            .is_some(),
+        "new modern python generation should coexist with migrated legacy npm entry"
+    );
+
+    symlink("/etc/hosts", legacy_dir.join("node_modules/escape")).unwrap();
+    let escaped_status = ws.dependencies_detached(&lens_a, false, false).unwrap();
+    assert_eq!(escaped_status["missing"], json!(["npm"]));
+    fs::remove_file(legacy_dir.join("node_modules/escape")).unwrap();
+    let restored = ws.dependencies_detached(&lens_a, false, false).unwrap();
+    assert_eq!(restored["missing"], json!([]));
+}
