@@ -537,7 +537,7 @@ fn supports_jsonl(command: &Commands) -> bool {
         Commands::Daily(daily) => matches!(**daily, daily::Command::Log),
         Commands::Daemon(opts) => opts.is_logs(),
         Commands::Service(opts) => opts.is_logs(),
-        Commands::Maintenance(maint) => matches!(**maint, maintenance::Commands::Doctor { .. }),
+        Commands::Maintenance(maint) => matches!(**maint, maintenance::Commands::Doctor(_)),
         Commands::Lens(lens) => lens.is_list(),
         _ => false,
     }

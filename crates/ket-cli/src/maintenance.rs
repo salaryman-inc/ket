@@ -60,8 +60,8 @@ pub(super) enum Commands {
         #[arg(long, conflicts_with_all = ["dry_run", "plan"])]
         interactive: bool,
     },
-    /// Diagnose tools, isolation, private keys, workspace lock and daemon
-    Doctor { root: Option<PathBuf> },
+    /// Diagnose tools, isolation, private keys, workspace lock, daemon, and lens filesystem capabilities
+    Doctor(Box<DoctorArgs>),
     /// Inspect and recover pre-#66 legacy request-signed history without mutating the original log
     RecoverLegacy {
         #[command(subcommand)]
@@ -94,6 +94,33 @@ pub(super) enum Commands {
         #[command(subcommand)]
         action: TrustAction,
     },
+}
+
+#[derive(Args, Clone, Default)]
+pub(super) struct DoctorArgs {
+    /// Workspace or lens root directory (auto-discovered from current directory when omitted)
+    pub(super) root: Option<PathBuf>,
+    /// Probe actual lens filesystem capabilities, volume boundaries, effective strategies, and fallback reasons (`#354`)
+    #[arg(long)]
+    pub(super) filesystem: bool,
+    /// Cache or backing source directory to probe with `--filesystem` (defaults to workspace source directory)
+    #[arg(long, requires = "filesystem")]
+    pub(super) cache_dir: Option<PathBuf>,
+    /// Lens projection destination directory to probe with `--filesystem` (defaults to enclosing lens when inside one)
+    #[arg(long, alias = "destination-dir", requires = "filesystem")]
+    pub(super) projection_dir: Option<PathBuf>,
+    /// Explicit local lens directory to inspect when resolving cache and projection destinations
+    #[arg(long, requires = "filesystem")]
+    pub(super) lens: Option<PathBuf>,
+    /// Evaluate filesystem diagnostics under forced private-copy policy (equivalent to `KET_LENS_FS_FORCE_COPY=1`)
+    #[arg(long, requires = "filesystem")]
+    pub(super) force_copy: bool,
+    /// Explicit signing key file used for authenticated per-user service requests when service mode is enabled
+    #[arg(long, requires = "filesystem")]
+    pub(super) key_file: Option<PathBuf>,
+    /// Explicit short-lived ML-DSA-87 certificate file used for authenticated per-user service requests when service mode is enabled
+    #[arg(long, requires = "filesystem")]
+    pub(super) cert_file: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -459,8 +486,11 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                 format_gc_report(&report)
             }
         }
-        Commands::Doctor { root } => {
-            let root = daily::work_dir(root)
+        Commands::Doctor(args) => {
+            if args.filesystem {
+                return doctor::run_filesystem(&args);
+            }
+            let root = daily::work_dir(args.root)
                 .or_else(|_| std::env::current_dir().map_err(|e| e.to_string()))?;
             return doctor::run(&root);
         }

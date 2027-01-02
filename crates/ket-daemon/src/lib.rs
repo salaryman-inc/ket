@@ -122,6 +122,7 @@ pub use ket_workspace::{
     probe_workspace_filesystem_paths, probe_workspace_filesystem_paths_with_backend,
     validate_workspace_destination_ownership, WorkspaceFilesystemMaterializeRequest,
     WorkspaceFilesystemProbeRequest,
+    inspect_filesystem_diagnostics, inspect_filesystem_diagnostics_with_provider,
     inspect_workspace_readiness_readonly, inspect_workspace_readiness_with_env,
     CallerReadinessContext, CertificateReadinessSummary, DefaultFilesystemReadinessProvider,
     DependenciesReadinessSection, DependencyEcosystemReadiness, DiskReadinessSummary,

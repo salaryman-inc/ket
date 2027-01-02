@@ -37,10 +37,10 @@ use ket_lang::filesystem::{
 };
 use ket_lang::suites::TestPolicy;
 use ket_lang::{
-    default_clone_backend, probe_filesystem_capabilities_with, probe_filesystem_space,
-    probe_sandbox_capabilities_uncached, redact_path_for_logs, CapabilityStatus, CloneBackend,
-    FilesystemCapabilityReport, FilesystemSpaceInfo, MaterializationErrorKind, MaterializerPolicy,
-    ProbeOptions, SandboxCapabilities, VolumeRelationship,
+    default_clone_backend, force_copy_env_enabled, probe_filesystem_capabilities_with,
+    probe_filesystem_space, probe_sandbox_capabilities_uncached, CapabilityStatus, CloneBackend,
+    FallbackReason, FilesystemCapabilityReport, FilesystemSpaceInfo, MaterializationErrorKind,
+    MaterializerPolicy, PathAccessStatus, ProbeOptions, SandboxCapabilities, VolumeRelationship,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -731,10 +731,17 @@ impl FilesystemReadinessProvider for DefaultFilesystemReadinessProvider {
             .backend
             .clone()
             .unwrap_or_else(default_clone_backend);
+        let effective_policy = if input.policy == MaterializerPolicy::ForceCopy
+            || force_copy_env_enabled()
+        {
+            MaterializerPolicy::ForceCopy
+        } else {
+            MaterializerPolicy::PreferCopyOnWrite
+        };
 
         let report = if let Some(ref cache_dir) = input.cache_dir {
             let options = ProbeOptions {
-                policy: input.policy,
+                policy: effective_policy,
                 probe_symlinks: input.probe_symlinks,
                 ..ProbeOptions::default()
             };
@@ -748,7 +755,7 @@ impl FilesystemReadinessProvider for DefaultFilesystemReadinessProvider {
         } else {
             let probe_req = WorkspaceFilesystemProbeRequest {
                 destination_dir: projection_dir.clone(),
-                policy: input.policy,
+                policy: effective_policy,
                 probe_symlinks: input.probe_symlinks,
             };
             match probe_workspace_filesystem_paths_with_backend(
@@ -792,26 +799,9 @@ impl FilesystemReadinessProvider for DefaultFilesystemReadinessProvider {
             }
         };
 
-        let mut redacted_report = report;
-        redacted_report.cache_dir =
-            redact_path_for_logs(Path::new(&redacted_report.cache_dir), redaction);
-        redacted_report.destination_dir =
-            redact_path_for_logs(Path::new(&redacted_report.destination_dir), redaction);
-        let cap_status = redacted_report.clone_capability.status;
-        let status = match cap_status {
-            CapabilityStatus::Verified => PrerequisiteStatus::Ready,
-            CapabilityStatus::Unsupported => PrerequisiteStatus::Unsupported,
-            CapabilityStatus::Restricted => PrerequisiteStatus::Denied,
-            CapabilityStatus::Untested => PrerequisiteStatus::Unknown,
-        };
-        let remediation = if status == PrerequisiteStatus::Ready {
-            None
-        } else {
-            Some(
-                "Place cache and projection directories on the same CoW-capable volume or accept private-copy fallback."
-                    .to_owned(),
-            )
-        };
+        let redacted_report = report.redacted(redaction);
+        let (status, cap_status, remediation) =
+            classify_probed_filesystem_report(&redacted_report);
         FilesystemReadinessSection {
             status,
             probed: true,
@@ -826,6 +816,168 @@ impl FilesystemReadinessProvider for DefaultFilesystemReadinessProvider {
             report: Some(redacted_report),
         }
     }
+}
+
+fn classify_probed_filesystem_report(
+    report: &FilesystemCapabilityReport,
+) -> (PrerequisiteStatus, CapabilityStatus, Option<String>) {
+    if report.cache_access == PathAccessStatus::Missing
+        || report.destination_access == PathAccessStatus::Missing
+    {
+        return (
+            PrerequisiteStatus::Missing,
+            CapabilityStatus::Untested,
+            Some(
+                "Create the target cache and projection directories before running explicit filesystem diagnostics."
+                    .to_owned(),
+            ),
+        );
+    }
+    if report.destination_access == PathAccessStatus::UnsafeLink
+        || (report.cache_access == PathAccessStatus::UnsafeLink
+            && report.clone_capability.status != CapabilityStatus::Verified)
+    {
+        return (
+            PrerequisiteStatus::Denied,
+            CapabilityStatus::Restricted,
+            Some(
+                "Replace symlink or reparse-point cache/projection paths with real directories before probing or projecting lenses."
+                    .to_owned(),
+            ),
+        );
+    }
+    if report.destination_access == PathAccessStatus::NotADirectory
+        || (report.cache_access == PathAccessStatus::NotADirectory
+            && report.clone_capability.status != CapabilityStatus::Verified)
+    {
+        return (
+            PrerequisiteStatus::Denied,
+            CapabilityStatus::Restricted,
+            Some(
+                "Supply directory paths (not regular files) for cache and projection destinations."
+                    .to_owned(),
+            ),
+        );
+    }
+    if report.destination_access == PathAccessStatus::PermissionDenied
+        || (report.cache_access == PathAccessStatus::PermissionDenied
+            && report.clone_capability.status != CapabilityStatus::Verified)
+    {
+        return (
+            PrerequisiteStatus::Denied,
+            CapabilityStatus::Restricted,
+            Some(
+                "Grant the current unprivileged user read/write directory permissions on the cache and projection paths and retry without elevated privileges."
+                    .to_owned(),
+            ),
+        );
+    }
+    if report.destination_access == PathAccessStatus::ReadOnly {
+        return (
+            PrerequisiteStatus::Denied,
+            CapabilityStatus::Restricted,
+            Some(
+                "Projection directory is read-only; choose a writable destination volume for lens projection."
+                    .to_owned(),
+            ),
+        );
+    }
+    if report.cache_access == PathAccessStatus::ReadOnly
+        && report.clone_capability.status != CapabilityStatus::Verified
+    {
+        return (
+            PrerequisiteStatus::Unknown,
+            CapabilityStatus::Untested,
+            Some(
+                "Cache directory is read-only and has no disposable probe file; probe against a writable cache directory or accept private-copy fallback."
+                    .to_owned(),
+            ),
+        );
+    }
+
+    match report.clone_capability.status {
+        CapabilityStatus::Verified => (PrerequisiteStatus::Ready, CapabilityStatus::Verified, None),
+        CapabilityStatus::Unsupported => {
+            let remediation = if report.volume_relationship == VolumeRelationship::CrossVolume
+                || report.clone_capability.reason == Some(FallbackReason::CrossVolumeBoundary)
+            {
+                "Cache and projection directories are on different volumes; place both on the same CoW-capable volume (APFS on macOS, Btrfs or reflink-enabled XFS on Linux, ReFS/Dev Drive on Windows) for native cloning, or accept private-copy fallback."
+            } else if report.clone_capability.reason == Some(FallbackReason::NoNativeCloneBackend) {
+                "No native copy-on-write clone backend is available on this platform; private-copy fallback applies."
+            } else {
+                "Underlying filesystem does not support native copy-on-write cloning on these paths; move both cache and projection directories onto a CoW-capable volume (APFS, Btrfs, reflink-enabled XFS, or ReFS/Dev Drive) for native cloning, or accept private-copy fallback."
+            };
+            (
+                PrerequisiteStatus::Unsupported,
+                CapabilityStatus::Unsupported,
+                Some(remediation.to_owned()),
+            )
+        }
+        CapabilityStatus::Restricted => {
+            if report.clone_capability.reason == Some(FallbackReason::ForcedCopyPolicy) {
+                (
+                    PrerequisiteStatus::Degraded,
+                    CapabilityStatus::Restricted,
+                    Some(
+                        "Native copy-on-write cloning is disabled by forced-copy policy (--force-copy or KET_LENS_FS_FORCE_COPY=1); unset KET_LENS_FS_FORCE_COPY and omit --force-copy to allow native cloning."
+                            .to_owned(),
+                    ),
+                )
+            } else if report.clone_capability.reason == Some(FallbackReason::ClonePermissionDenied)
+            {
+                (
+                    PrerequisiteStatus::Denied,
+                    CapabilityStatus::Restricted,
+                    Some(
+                        "Native copy-on-write cloning was denied by OS permissions or container policy; adjust directory permissions/policy or accept private-copy fallback."
+                            .to_owned(),
+                    ),
+                )
+            } else {
+                (
+                    PrerequisiteStatus::Denied,
+                    CapabilityStatus::Restricted,
+                    Some(
+                        "Native copy-on-write clone probe failed safety or isolation verification; private-copy fallback applies."
+                            .to_owned(),
+                    ),
+                )
+            }
+        }
+        CapabilityStatus::Untested => (
+            PrerequisiteStatus::Unknown,
+            CapabilityStatus::Untested,
+            Some(
+                "Filesystem clone capability could not be probed on the target paths; verify directory access and retry."
+                    .to_owned(),
+            ),
+        ),
+    }
+}
+
+/// Inspect lens filesystem capabilities directly through a [`FilesystemReadinessProvider`]
+/// with automatic secret and host-path redaction (`#354`, `#417`).
+pub fn inspect_filesystem_diagnostics_with_provider(
+    source_dir: &Path,
+    store_root: &Path,
+    input: &FilesystemReadinessInput,
+    provider: &dyn FilesystemReadinessProvider,
+) -> FilesystemReadinessSection {
+    let redaction = build_redaction_registry(None);
+    let mut section = provider.assess(source_dir, store_root, input, &redaction);
+    redact_filesystem_section(&mut section, &redaction);
+    section
+}
+
+/// Inspect lens filesystem capabilities directly through [`DefaultFilesystemReadinessProvider`]
+/// with automatic secret and host-path redaction (`#354`, `#417`).
+pub fn inspect_filesystem_diagnostics(
+    source_dir: &Path,
+    store_root: &Path,
+    input: &FilesystemReadinessInput,
+) -> FilesystemReadinessSection {
+    let provider = DefaultFilesystemReadinessProvider::default();
+    inspect_filesystem_diagnostics_with_provider(source_dir, store_root, input, &provider)
 }
 
 /// Injectable environment overrides for deterministic readiness evaluation and testing.
@@ -1352,6 +1504,21 @@ fn redact_vec(reg: &RedactionRegistry, values: &mut [String]) {
     }
 }
 
+fn redact_filesystem_section(
+    section: &mut FilesystemReadinessSection,
+    reg: &RedactionRegistry,
+) {
+    redact_opt(reg, &mut section.detail);
+    redact_opt(reg, &mut section.remediation);
+    if let Some(ref mut fs_rep) = section.report {
+        fs_rep.cache_dir = redact_text(reg, &fs_rep.cache_dir);
+        fs_rep.destination_dir = redact_text(reg, &fs_rep.destination_dir);
+        redact_opt(reg, &mut fs_rep.clone_capability.detail);
+        redact_opt(reg, &mut fs_rep.hardlink_capability.detail);
+        redact_opt(reg, &mut fs_rep.symlink_capability.detail);
+    }
+}
+
 fn redact_report(report: &mut WorkspaceReadinessReport, reg: &RedactionRegistry) {
     report.workspace.lock_status = redact_text(reg, &report.workspace.lock_status);
     redact_opt(reg, &mut report.workspace.detail);
@@ -1387,15 +1554,7 @@ fn redact_report(report: &mut WorkspaceReadinessReport, reg: &RedactionRegistry)
     }
     redact_opt(reg, &mut report.resources.disk.detail);
     redact_opt(reg, &mut report.resources.memory.detail);
-    redact_opt(reg, &mut report.filesystem.detail);
-    redact_opt(reg, &mut report.filesystem.remediation);
-    if let Some(ref mut fs_rep) = report.filesystem.report {
-        fs_rep.cache_dir = redact_text(reg, &fs_rep.cache_dir);
-        fs_rep.destination_dir = redact_text(reg, &fs_rep.destination_dir);
-        redact_opt(reg, &mut fs_rep.clone_capability.detail);
-        redact_opt(reg, &mut fs_rep.hardlink_capability.detail);
-        redact_opt(reg, &mut fs_rep.symlink_capability.detail);
-    }
+    redact_filesystem_section(&mut report.filesystem, reg);
     for diag in &mut report.blocking_reasons {
         diag.message = redact_text(reg, &diag.message);
         redact_opt(reg, &mut diag.remediation);
@@ -4145,6 +4304,18 @@ fn finalize_report(
                 filesystem.remediation.clone(),
                 true,
             );
+        } else if filesystem.status == PrerequisiteStatus::Missing {
+            record(
+                "filesystem",
+                "filesystem_path_missing",
+                PrerequisiteStatus::Missing,
+                filesystem
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "Target cache or projection path is missing.".to_owned()),
+                filesystem.remediation.clone(),
+                true,
+            );
         } else if filesystem.status == PrerequisiteStatus::Unsupported {
             record(
                 "filesystem",
@@ -4154,6 +4325,18 @@ fn finalize_report(
                     .detail
                     .clone()
                     .unwrap_or_else(|| "Native copy-on-write cloning is unsupported on this volume pair; private-copy fallback applies.".to_owned()),
+                filesystem.remediation.clone(),
+                false,
+            );
+        } else if filesystem.status == PrerequisiteStatus::Degraded {
+            record(
+                "filesystem",
+                "filesystem_cow_restricted",
+                PrerequisiteStatus::Degraded,
+                filesystem
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "Native copy-on-write cloning is restricted by policy; private-copy fallback applies.".to_owned()),
                 filesystem.remediation.clone(),
                 false,
             );

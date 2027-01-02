@@ -1,8 +1,23 @@
+use super::DoctorArgs;
 use crate::cli_contract::{self, OutputMode};
-use crate::service::inspect_service_diagnostics;
+use crate::service::{
+    effective_service_mode, inspect_service_diagnostics, select_backend_for_store,
+    SelectedStoreBackend,
+};
+use crate::{daily, find_ket_workspace_root};
 use ket_crypto::schema;
 use ket_daemon::service_ipc::ServiceModePolicy;
 use ket_daemon::user_service::RegistrationHealth;
+use ket_daemon::SystemClock;
+use ket_lang::filesystem::is_meta_link_or_reparse;
+use ket_lang::{
+    force_copy_env_enabled, CapabilityAssessment, CapabilityStatus, FilesystemCapabilityReport,
+    MaterializerPolicy, StrategyDecision, FILESYSTEM_REPORT_SCHEMA_VERSION,
+};
+use ket_workspace::{
+    inspect_filesystem_diagnostics, FilesystemReadinessInput, FilesystemReadinessSection,
+    PrerequisiteStatus, WorkspaceError, WorkspaceReadinessRequest,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -10,7 +25,561 @@ use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+fn resolve_input_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(path))
+    }
+}
+
+fn native_cow_verified(section: &FilesystemReadinessSection) -> bool {
+    section.probed
+        && section.capability_status == CapabilityStatus::Verified
+        && section
+            .report
+            .as_ref()
+            .is_some_and(|r| r.clone_capability.status == CapabilityStatus::Verified)
+}
+
+fn format_capability_human(assessment: &CapabilityAssessment) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref backend) = assessment.backend_id {
+        parts.push(format!("backend={backend}"));
+    }
+    if let Some(reason) = assessment.reason {
+        parts.push(format!("reason={reason}"));
+    }
+    if let Some(ref detail) = assessment.detail {
+        if !detail.is_empty() {
+            parts.push(format!("detail={detail}"));
+        }
+    }
+    if parts.is_empty() {
+        assessment.status.to_string()
+    } else {
+        format!("{} ({})", assessment.status, parts.join(", "))
+    }
+}
+
+fn format_strategy_human(decision: &StrategyDecision) -> String {
+    let mut meta = Vec::new();
+    if let Some(ref backend) = decision.backend_id {
+        meta.push(format!("backend={backend}"));
+    }
+    if !decision.fallback_reasons.is_empty() {
+        let joined = decision
+            .fallback_reasons
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        meta.push(format!("reasons={joined}"));
+    }
+    if meta.is_empty() {
+        decision.strategy.to_string()
+    } else {
+        format!("{} ({})", decision.strategy, meta.join(", "))
+    }
+}
+
+fn build_filesystem_doctor_diagnostics(
+    section: &FilesystemReadinessSection,
+    execution_mode: &str,
+    ok: bool,
+    verified_native: bool,
+    elapsed_ms: f64,
+) -> (
+    Option<ket_core::DecisionExplanation>,
+    Option<ket_core::VerboseDiagnostics>,
+) {
+    let opts = cli_contract::diagnostic_options();
+    if opts.is_disabled() {
+        return (None, None);
+    }
+    let reg = cli_contract::build_cli_redaction_registry();
+    let explanation = opts.wants_explain().then(|| {
+        let outcome = if verified_native {
+            ket_core::DecisionOutcome::Verified
+        } else if !ok {
+            match section.status {
+                PrerequisiteStatus::Denied => ket_core::DecisionOutcome::BlockedPolicy,
+                PrerequisiteStatus::Missing => ket_core::DecisionOutcome::BlockedMissingDependency,
+                _ => ket_core::DecisionOutcome::Failed,
+            }
+        } else {
+            ket_core::DecisionOutcome::Verified
+        };
+        let mut exp = ket_core::DecisionExplanation::new(
+            "doctor --filesystem",
+            outcome,
+            format!(
+                "Evaluated lens filesystem capabilities in {execution_mode} mode (probed={}, status={}, capability={}, volume={}, native_cow_verified={verified_native}).",
+                section.probed,
+                section.status,
+                section.capability_status,
+                section.volume_relationship,
+            ),
+        );
+        if section.capability_status == CapabilityStatus::Untested {
+            exp.push_uncertainty(ket_core::DecisionUncertainty {
+                code: "filesystem_capability_untested".to_owned(),
+                scope: "filesystem".to_owned(),
+                reason: section.detail.clone().unwrap_or_else(|| {
+                    "Disposable copy-on-write probe did not execute on the target paths."
+                        .to_owned()
+                }),
+                impact: "Native copy-on-write support was not verified; Ket never assumes support from an OS name."
+                    .to_owned(),
+            });
+        }
+        if let Some(ref remediation) = section.remediation {
+            exp.push_remediation(remediation.clone());
+        }
+        exp.redact(&reg);
+        exp
+    });
+    let diagnostics = opts.wants_verbose().then(|| {
+        let mut diag =
+            ket_core::VerboseDiagnostics::new("doctor --filesystem", opts, execution_mode);
+        diag.timings.total_ms = elapsed_ms;
+        diag.backend_notes.push(format!(
+            "probed={} status={} capability={} volume={} nativeCowVerified={verified_native}",
+            section.probed,
+            section.status,
+            section.capability_status,
+            section.volume_relationship,
+        ));
+        if let Some(ref rep) = section.report {
+            diag.backend_notes.push(format!(
+                "os={} policy={:?} cacheAccess={} destinationAccess={} sourceStrategy={} dependencyStrategy={} buildOutputStrategy={}",
+                rep.os,
+                rep.policy,
+                rep.cache_access,
+                rep.destination_access,
+                rep.strategies.source.strategy,
+                rep.strategies.dependency.strategy,
+                rep.strategies.build_output.strategy,
+            ));
+        }
+        diag.redact(&reg);
+        diag
+    });
+    (explanation, diagnostics)
+}
+
+fn render_filesystem_human(
+    section: &FilesystemReadinessSection,
+    execution_mode: &str,
+    verified_native: bool,
+) {
+    println!(
+        "Filesystem diagnostics ({execution_mode}, probed={}):",
+        section.probed
+    );
+    println!(
+        "  Status:              {} (capability={}, native_cow_verified={verified_native})",
+        section.status, section.capability_status
+    );
+    println!("  Volume relationship: {}", section.volume_relationship);
+
+    if let Some(ref report) = section.report {
+        println!(
+            "  OS:                  {} (verified on actual paths; never assumed from OS name)",
+            report.os
+        );
+        let policy_label = match report.policy {
+            MaterializerPolicy::PreferCopyOnWrite => "prefer_copy_on_write",
+            MaterializerPolicy::ForceCopy => "force_copy",
+        };
+        println!("  Policy:              {policy_label}");
+        println!(
+            "  Cache path:          {} (access={})",
+            report.cache_dir, report.cache_access
+        );
+        println!(
+            "  Projection path:     {} (access={})",
+            report.destination_dir, report.destination_access
+        );
+        println!(
+            "  Clone capability:    {}",
+            format_capability_human(&report.clone_capability)
+        );
+        println!(
+            "  Hardlink capability: {}",
+            format_capability_human(&report.hardlink_capability)
+        );
+        println!(
+            "  Symlink capability:  {}",
+            format_capability_human(&report.symlink_capability)
+        );
+        println!("  Effective strategies:");
+        println!(
+            "    source:            {}",
+            format_strategy_human(&report.strategies.source)
+        );
+        println!(
+            "    dependency:        {}",
+            format_strategy_human(&report.strategies.dependency)
+        );
+        println!(
+            "    build_output:      {}",
+            format_strategy_human(&report.strategies.build_output)
+        );
+        if report.fallback_reasons.is_empty() {
+            println!("  Fallback reasons:    none");
+        } else {
+            let reasons = report
+                .fallback_reasons
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("  Fallback reasons:    {reasons}");
+        }
+    } else if let Some(ref detail) = section.detail {
+        println!("  Detail:              {detail}");
+    }
+
+    if let Some(ref remediation) = section.remediation {
+        println!("  Next:                {remediation}");
+    }
+}
+
+const fn check_status_for_capability(cap: CapabilityStatus) -> &'static str {
+    match cap {
+        CapabilityStatus::Verified => "ok",
+        CapabilityStatus::Unsupported
+        | CapabilityStatus::Restricted
+        | CapabilityStatus::Untested => "warn",
+    }
+}
+
+fn emit_filesystem_jsonl(
+    section: &FilesystemReadinessSection,
+    execution_mode: &str,
+    ok: bool,
+    verified_native: bool,
+    exp: Option<&ket_core::DecisionExplanation>,
+    diag: Option<&ket_core::VerboseDiagnostics>,
+) -> Result<(), String> {
+    if let Some(ref report) = section.report {
+        let vol_status = match report.volume_relationship {
+            ket_lang::VolumeRelationship::SameVolume => "ok",
+            ket_lang::VolumeRelationship::CrossVolume
+            | ket_lang::VolumeRelationship::Indeterminate => "warn",
+        };
+        cli_contract::emit_jsonl_value(&json!({
+            "type": "check",
+            "name": "volume_relationship",
+            "status": vol_status,
+            "detail": report.volume_relationship.as_str(),
+            "details": {
+                "volumeRelationship": report.volume_relationship,
+                "os": report.os,
+                "policy": report.policy,
+            },
+        }))?;
+        let access_status = if report.cache_access == ket_lang::PathAccessStatus::Writable
+            && report.destination_access == ket_lang::PathAccessStatus::Writable
+        {
+            "ok"
+        } else {
+            "warn"
+        };
+        cli_contract::emit_jsonl_value(&json!({
+            "type": "check",
+            "name": "path_access",
+            "status": access_status,
+            "detail": format!("cache={} destination={}", report.cache_access, report.destination_access),
+            "details": {
+                "cacheDir": report.cache_dir,
+                "destinationDir": report.destination_dir,
+                "cacheAccess": report.cache_access,
+                "destinationAccess": report.destination_access,
+            },
+        }))?;
+        emit_capability_jsonl("clone_capability", &report.clone_capability)?;
+        emit_capability_jsonl("hardlink_capability", &report.hardlink_capability)?;
+        emit_capability_jsonl("symlink_capability", &report.symlink_capability)?;
+        cli_contract::emit_jsonl_value(&json!({
+            "type": "check",
+            "name": "effective_strategies",
+            "status": if verified_native { "ok" } else { "warn" },
+            "detail": format!(
+                "source={} dependency={} build_output={}",
+                report.strategies.source.strategy,
+                report.strategies.dependency.strategy,
+                report.strategies.build_output.strategy,
+            ),
+            "details": {
+                "strategies": report.strategies,
+                "fallbackReasons": report.fallback_reasons,
+            },
+        }))?;
+    } else {
+        cli_contract::emit_jsonl_value(&json!({
+            "type": "check",
+            "name": "filesystem_probe",
+            "status": if ok { "ok" } else { "warn" },
+            "detail": section.detail.as_deref().unwrap_or("filesystem probe did not execute"),
+            "details": {
+                "probed": section.probed,
+                "status": section.status,
+                "capabilityStatus": section.capability_status,
+                "volumeRelationship": section.volume_relationship,
+            },
+        }))?;
+    }
+
+    let fallback_reasons = section
+        .report
+        .as_ref()
+        .map_or_else(Vec::new, |r| r.fallback_reasons.clone());
+    cli_contract::emit_jsonl_value(&json!({
+        "type": "summary",
+        "schemaVersion": FILESYSTEM_REPORT_SCHEMA_VERSION,
+        "ok": ok,
+        "executionMode": execution_mode,
+        "probed": section.probed,
+        "status": section.status,
+        "capabilityStatus": section.capability_status,
+        "nativeCopyOnWriteVerified": verified_native,
+        "volumeRelationship": section.volume_relationship,
+        "fallbackReasons": fallback_reasons,
+        "detail": section.detail,
+        "remediation": section.remediation,
+    }))?;
+    if let Some(e) = exp {
+        cli_contract::emit_jsonl_explanation(e)?;
+    }
+    if let Some(d) = diag {
+        cli_contract::emit_jsonl_diagnostics(d)?;
+    }
+    Ok(())
+}
+
+fn emit_capability_jsonl(name: &str, assessment: &CapabilityAssessment) -> Result<(), String> {
+    cli_contract::emit_jsonl_value(&json!({
+        "type": "check",
+        "name": name,
+        "status": check_status_for_capability(assessment.status),
+        "detail": format_capability_human(assessment),
+        "details": assessment,
+    }))
+}
+
+fn build_filesystem_json_document(
+    section: &FilesystemReadinessSection,
+    execution_mode: &str,
+    ok: bool,
+    verified_native: bool,
+) -> Value {
+    let report_json: Option<&FilesystemCapabilityReport> = section.report.as_ref();
+    json!({
+        "schemaVersion": FILESYSTEM_REPORT_SCHEMA_VERSION,
+        "ok": ok,
+        "executionMode": execution_mode,
+        "probed": section.probed,
+        "status": section.status,
+        "capabilityStatus": section.capability_status,
+        "nativeCopyOnWriteVerified": verified_native,
+        "volumeRelationship": section.volume_relationship,
+        "detail": section.detail,
+        "remediation": section.remediation,
+        "report": report_json,
+    })
+}
+
+pub(super) fn run_filesystem(args: &DoctorArgs) -> Result<(), String> {
+    let started = Instant::now();
+    let discovered_lens = if let Some(ref explicit_lens) = args.lens {
+        daily::discover_lens_from(explicit_lens)?
+    } else if args.root.is_none() {
+        daily::discover_lens_cwd()?
+    } else {
+        None
+    };
+
+    let lens_dir = match (&args.lens, &discovered_lens) {
+        (Some(explicit), _) => Some(resolve_input_path(explicit)?),
+        (None, Some(discovered)) => Some(discovered.lens_root.clone()),
+        (None, None) => None,
+    };
+
+    let root = if let Some(ref explicit) = args.root {
+        resolve_input_path(explicit)?
+    } else if let Some(ref discovered) = discovered_lens {
+        discovered
+            .manifest
+            .store_root
+            .clone()
+            .or_else(|| discovered.manifest.source_dir.clone())
+            .unwrap_or_else(|| discovered.lens_root.clone())
+    } else if let Some(found) = find_ket_workspace_root(Path::new(".")) {
+        found
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?
+    };
+
+    let cache_dir = args
+        .cache_dir
+        .as_deref()
+        .map(resolve_input_path)
+        .transpose()?;
+    let projection_dir = match args.projection_dir.as_deref() {
+        Some(path) => Some(resolve_input_path(path)?),
+        None => lens_dir.clone(),
+    };
+    let cert = args
+        .cert_file
+        .as_deref()
+        .map(crate::readiness::load_cert_file)
+        .transpose()?;
+
+    let policy = if args.force_copy || force_copy_env_enabled() {
+        MaterializerPolicy::ForceCopy
+    } else {
+        MaterializerPolicy::PreferCopyOnWrite
+    };
+    let fs_input = FilesystemReadinessInput {
+        cache_dir,
+        projection_dir,
+        probe_explicitly: true,
+        policy,
+        probe_symlinks: true,
+    };
+
+    let service_mode = effective_service_mode(Some(&root), lens_dir.as_deref())?;
+    let (execution_mode, section) = match service_mode {
+        ServiceModePolicy::Disabled => (
+            "standalone",
+            inspect_filesystem_diagnostics(&root, &root, &fs_input),
+        ),
+        ServiceModePolicy::Enabled => {
+            let config_is_regular = fs::symlink_metadata(root.join(".ket/config.json"))
+                .is_ok_and(|meta| !is_meta_link_or_reparse(&meta) && meta.is_file());
+            if config_is_regular {
+                let manifest_ref = discovered_lens.as_ref().map(|d| &d.manifest);
+                match select_backend_for_store(
+                    &root,
+                    lens_dir.as_deref(),
+                    manifest_ref,
+                    args.key_file.as_deref(),
+                    args.cert_file.as_deref(),
+                )? {
+                    SelectedStoreBackend::PerUserService {
+                        client,
+                        store,
+                        signer,
+                    } => {
+                        let req = WorkspaceReadinessRequest {
+                            cert,
+                            lens_dir,
+                            offline: true,
+                            filesystem: fs_input,
+                            ..WorkspaceReadinessRequest::default()
+                        };
+                        let clock = SystemClock::new();
+                        let report = client
+                            .workspace_readiness(&store, &signer, &req, &clock)
+                            .map_err(cli_contract::map_workspace_err)?;
+                        ("per_user_service", report.filesystem)
+                    }
+                    SelectedStoreBackend::Embedded => {
+                        return Err(cli_contract::map_workspace_err(
+                            WorkspaceError::service_unavailable(
+                                "Invariant violation: embedded backend selected while per-user service is enabled",
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                let diag = inspect_service_diagnostics(None)?;
+                if !diag.running || diag.intentionally_stopped || diag.crash_detected {
+                    return Err(cli_contract::map_workspace_err(
+                        WorkspaceError::service_unavailable(
+                            "Per-user service mode is enabled, but ket-daemon is not running. Start it with `ket service start` or restore standalone mode with `ket service disable`.",
+                        ),
+                    ));
+                }
+                (
+                    "per_user_service",
+                    inspect_filesystem_diagnostics(&root, &root, &fs_input),
+                )
+            }
+        }
+    };
+
+    let verified_native = native_cow_verified(&section);
+    let ok = !matches!(
+        section.status,
+        PrerequisiteStatus::Denied | PrerequisiteStatus::Missing
+    );
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (exp, diag) = build_filesystem_doctor_diagnostics(
+        &section,
+        execution_mode,
+        ok,
+        verified_native,
+        elapsed_ms,
+    );
+    if exp.is_some() || diag.is_some() {
+        cli_contract::mark_diagnostic_emitted();
+    }
+
+    match cli_contract::output_mode() {
+        OutputMode::Json => {
+            let mut doc =
+                build_filesystem_json_document(&section, execution_mode, ok, verified_native);
+            cli_contract::attach_json_diagnostics_and_explanation(
+                &mut doc,
+                exp.as_ref(),
+                diag.as_ref(),
+            );
+            cli_contract::emit_json_value(&doc)?;
+        }
+        OutputMode::Jsonl => {
+            emit_filesystem_jsonl(
+                &section,
+                execution_mode,
+                ok,
+                verified_native,
+                exp.as_ref(),
+                diag.as_ref(),
+            )?;
+        }
+        OutputMode::Quiet => {
+            if !ok || !verified_native {
+                println!(
+                    "WARN filesystem: status={} capability={} volume={} native_cow_verified={verified_native}",
+                    section.status, section.capability_status, section.volume_relationship
+                );
+            }
+            if let Some(ref e) = exp {
+                cli_contract::emit_human_explanation(e, false);
+            }
+            if let Some(ref d) = diag {
+                cli_contract::emit_human_diagnostics(d);
+            }
+        }
+        OutputMode::Human => {
+            render_filesystem_human(&section, execution_mode, verified_native);
+            if let Some(ref e) = exp {
+                cli_contract::emit_human_explanation(e, false);
+            }
+            if let Some(ref d) = diag {
+                cli_contract::emit_human_diagnostics(d);
+            }
+        }
+    }
+
+    Ok(())
+}
 
 pub(super) fn run(root: &Path) -> Result<(), String> {
     let mode = cli_contract::output_mode();
