@@ -7682,6 +7682,7 @@ fn pull_from_store_locked(
                 .find(|pin| pin.id == *id)
                 .ok_or("Missing language capability")?;
             lock.save(&ws.store_root)?;
+            ws.invalidate_relinked_tip();
             crate::plugins::register(
                 std::sync::Arc::get_mut(&mut ws.registry).ok_or("Plugin registry in use")?,
                 &ws.store_root,

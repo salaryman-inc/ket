@@ -3065,8 +3065,19 @@ fn probe_lock_held(ket_dir: &Path) -> bool {
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
+/// Evidence that the last clean, relinked track replay matched the live graph.
+/// Keep only the identities, so no additional graph or patch history is pinned.
+#[derive(Debug)]
+struct RelinkedTip {
+    base: String,
+    tip: String,
+    root: String,
+    registry: std::sync::Weak<LanguageRegistry>,
+}
+
 #[derive(Debug)]
 pub struct KetWorkspaceServer {
+    relinked_tip: Option<RelinkedTip>,
     pub auto_install_plugins: bool,
     pub goals: GoalRegistry,
     proposal_journal: ProposalJournal,
@@ -4037,6 +4048,7 @@ impl KetWorkspaceServer {
                 tip_hash: effective_tip,
             });
         let mut server = Self {
+            relinked_tip: None,
             deps: deps::Dependencies::new(&ket_dir, &genesis_graph)
                 .with_source_root(source_dir.clone()),
             source_dir,
@@ -6889,9 +6901,13 @@ impl KetWorkspaceServer {
                 return Err(err);
             }
         };
-        if let Err(err) =
-            self.commit_advanced_patches(&report, default_env, trigger_patch_id, trigger_env)
-        {
+        if let Err(err) = self.commit_advanced_patches(
+            &report,
+            default_env,
+            trigger_patch_id,
+            trigger_env,
+            &repo_before.graph,
+        ) {
             self.repo = repo_before;
             self.migrations = migrations_before;
             return Err(err);
@@ -7032,12 +7048,47 @@ impl KetWorkspaceServer {
         validate_patch_paths_on_graph(&self.repo.graph, patch)
     }
 
+    /// Drop the weak registry reference before requesting exclusive plugin access.
+    pub(crate) fn invalidate_relinked_tip(&mut self) {
+        self.relinked_tip = None;
+    }
+
+    /// Only a complete, ordered, single-track log can attest the replay prefix.
+    /// Sparse, mixed, diverged, or rewritten histories use ordinary validation.
+    fn can_extend_track(&self, track: &str, patch: &CausalPatch) -> bool {
+        let Some(state) = self.tracks.tracks.get(track) else {
+            return false;
+        };
+        let log = &self.log.entries;
+        !self.has_v2_audit_entries()
+            && log.prefix_len() == 0
+            && state.patch_ids.len() == log.len()
+            && (!state.require_approval || patch.co_signed)
+            && !state.patch_ids.contains(&patch.id)
+            && !self.tracks.base_graph.has_tombstones()
+            && !self.registry.has_portable_packages()
+            && state.patch_ids.iter().zip(log.suffix()).all(|(id, entry)| {
+                *id == entry.patch.id && self.tracks.patch_catalog.get(id) == Some(&entry.patch)
+            })
+    }
+
+    fn matches_relinked_tip(&self, previous: &SemanticGraph) -> bool {
+        self.relinked_tip.as_ref().is_some_and(|tip| {
+            tip.registry.ptr_eq(&Arc::downgrade(&self.registry))
+                && tip.base == self.tracks.base_graph.merkle_root_hex()
+                && tip.tip == self.log.tip_hash()
+                && tip.root == previous.merkle_root_hex()
+                && !previous.has_tombstones()
+        })
+    }
+
     fn commit_advanced_patches(
         &mut self,
         report: &ket_core::SolveReport,
         default_env: &str,
         trigger_patch_id: Option<&str>,
         trigger_env: Option<&str>,
+        previous: &SemanticGraph,
     ) -> Result<(), String> {
         if report
             .advanced_patch_ids
@@ -7085,15 +7136,45 @@ impl KetWorkspaceServer {
             let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
             registry.relink_incremental(graph, &touched).map(|_| ())
         };
-        self.tracks
-            .validate_land_batch_with(&validation_batch, relink_step)?;
+        let mut next_root = None;
+        if let [(track, patch)] = validation_batch.as_slice() {
+            if self.can_extend_track(track, patch) {
+                let mut graph = if self.matches_relinked_tip(previous) {
+                    previous.clone()
+                } else {
+                    self.tracks.materialize_graph_with(
+                        &self.tracks.tracks[*track].patch_ids,
+                        relink_step,
+                    )?
+                };
+                let result = apply_patch_set(&graph, std::slice::from_ref(*patch));
+                if result.structural_conflicts.is_empty()
+                    && result.superpositions.is_empty()
+                    && result.causal_conflicts.is_empty()
+                {
+                    graph = result.graph;
+                    relink_step(&mut graph, patch)?;
+                    if !graph.has_tombstones() {
+                        next_root = Some(graph.merkle_root_hex());
+                    }
+                }
+            }
+        }
+        if next_root.is_none() {
+            self.tracks.validate_land_batch_with(&validation_batch, relink_step)?;
+        }
 
         let mut landed_batch_for_reeval: Vec<CausalPatch> = Vec::with_capacity(pending_commits.len());
         for (track_name, landed_patch) in pending_commits {
             let pid = landed_patch.id.clone();
             landed_batch_for_reeval.push(landed_patch.clone());
-            self.tracks
-                .land_in_track_with(&track_name, landed_patch.clone(), relink_step)?;
+            if next_root.is_some() {
+                self.tracks
+                    .land_preverified_in_track(&track_name, landed_patch.clone())?;
+            } else {
+                self.tracks
+                    .land_in_track_with(&track_name, landed_patch.clone(), relink_step)?;
+            }
             for op in &landed_patch.mutates {
                 self.read_tracking.record(
                     &landed_patch.author,
@@ -7164,6 +7245,12 @@ impl KetWorkspaceServer {
             }
             self.metrics.record("edit_collapsed", None, &pid);
         }
+        self.relinked_tip = next_root.map(|root| RelinkedTip {
+            base: self.tracks.base_graph.merkle_root_hex(),
+            tip: self.log.tip_hash(),
+            root,
+            registry: Arc::downgrade(&self.registry),
+        });
         if !landed_batch_for_reeval.is_empty() {
             self.reevaluate_open_proposals("landing", &landed_batch_for_reeval);
         }
@@ -10134,6 +10221,7 @@ impl KetWorkspaceServer {
 
     /// Invalidate all non-authoritative evictable caches without touching authoritative or unsaved state.
     pub fn invalidate_evictable_caches(&mut self) {
+        self.invalidate_relinked_tip();
         self.genesis_graph.invalidate_backing_caches();
         self.repo.graph.invalidate_backing_caches();
         self.search_index.invalidate();
@@ -17157,5 +17245,70 @@ mod read_witness_cache_tests {
             .map(|st| Arc::clone(&st.index))
             .unwrap();
         assert!(!Arc::ptr_eq(&cached_first, &cached_after_mutation));
+    }
+}
+
+#[cfg(test)]
+mod relinked_tip_tests {
+    use super::*;
+
+    #[test]
+    fn only_reuse_an_exact_relinked_track_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let home = dir.path().join("home");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("item.rs");
+        fs::write(&file, "pub fn value() -> i32 { 0 }\n").unwrap();
+        init_ket_workspace_in(&root, "author", Some(&home)).unwrap();
+        let mut ws =
+            KetWorkspaceServer::new_with_key_home(&root, None, McpProfile::Full, Some(home))
+                .unwrap();
+        open_human_lens(&ws.registry, &ws.repo.graph, &root, "F0").unwrap();
+        let track = ws.default_landing_track();
+        for n in 1..=3 {
+            let before = ws.repo.graph.clone();
+            fs::write(&file, format!("pub fn value() -> i32 {{ {n} }}\n")).unwrap();
+            let report = land_human_lens_detailed(&root, &mut ws, "author", "edit").unwrap();
+            assert!(report.ok);
+            assert!(ws.matches_relinked_tip(&ws.repo.graph));
+            assert!(!ws.matches_relinked_tip(&before));
+            let ids = &ws.tracks.tracks[&track].patch_ids;
+            let replay = ws
+                .tracks
+                .materialize_graph_with(ids, |graph, patch| {
+                    let touched = ket_lang::collect_touched_node_ids(std::slice::from_ref(patch));
+                    ws.registry.relink_incremental(graph, &touched).map(|_| ())
+                })
+                .unwrap();
+            assert_eq!(replay.merkle_root_hex(), ws.repo.graph.merkle_root_hex());
+        }
+        let mut next = ws.log.entries.suffix()[0].patch.clone();
+        next.id = "next".into();
+        assert!(ws.can_extend_track(&track, &next));
+        ws.tracks
+            .tracks
+            .get_mut(&track)
+            .unwrap()
+            .patch_ids
+            .swap(0, 1);
+        assert!(!ws.can_extend_track(&track, &next));
+        ws.tracks
+            .tracks
+            .get_mut(&track)
+            .unwrap()
+            .patch_ids
+            .swap(0, 1);
+        let id = ws.log.entries.suffix()[0].patch.id.clone();
+        ws.tracks
+            .patch_catalog
+            .get_mut(&id)
+            .unwrap()
+            .intent
+            .push('!');
+        assert!(!ws.can_extend_track(&track, &next));
+        ws.invalidate_evictable_caches();
+        assert!(!ws.matches_relinked_tip(&ws.repo.graph));
+        assert!(Arc::get_mut(&mut ws.registry).is_some());
     }
 }
