@@ -291,20 +291,12 @@ fn change_set_signing_ci_fixture_verifies_accounting_workflows_modes_and_invaria
         assert_eq!(mode["daemon_artifacts_absent_ok"], true, "{mode}");
         assert_eq!(mode["fsck_ok"], true, "{mode}");
         assert_eq!(mode["projected_source_parity_ok"], true, "{mode}");
-        if mode["mode"] == "service" {
-            let status = mode["evidence_402_status"].as_str().unwrap_or("");
-            assert!(
-                matches!(status, "reused" | "unreported_by_transport"),
-                "Unexpected service mode #402 status: {mode}"
-            );
-        } else {
-            assert_eq!(
-                mode["evidence_402_status"], "reused",
-                "Expected #402 evidence reuse on check->land arm in mode {}",
-                mode["mode"]
-            );
-            assert_eq!(mode["evidence_402_reuse_observed"], true, "{mode}");
-        }
+        assert_eq!(
+            mode["evidence_402_status"], "reused",
+            "Expected #402 evidence reuse on check->land arm in mode {}",
+            mode["mode"]
+        );
+        assert_eq!(mode["evidence_402_reuse_observed"], true, "{mode}");
         assert!(
             mode["pre_compact_base64_change_set_bytes"].as_u64().unwrap()
                 > mode["change_set_compacted_log_bytes"].as_u64().unwrap(),

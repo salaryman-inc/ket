@@ -36,6 +36,7 @@ use ket_workspace::{
     resolve_local_signer,
     validate_external_key_path,
     LensPatchOutcome,
+    LensPatchSubmission,
     LocalLensManifest,
     WorkspaceError,
     WorkspaceErrorCode,
@@ -3949,11 +3950,21 @@ pub(crate) fn interpret_tool_reconciliation_outcome(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn interpret_land_reconciliation_outcome(
     expected_request_id: &str,
     outcome: ReconciliationOutcome,
     original_err: &WorkspaceError,
 ) -> Result<(LensPatchOutcome, bool), String> {
+    interpret_land_reconciliation_submission(expected_request_id, outcome, original_err)
+        .map(|(submission, reconciled)| (submission.outcome, reconciled))
+}
+
+pub(crate) fn interpret_land_reconciliation_submission(
+    expected_request_id: &str,
+    outcome: ReconciliationOutcome,
+    original_err: &WorkspaceError,
+) -> Result<(LensPatchSubmission, bool), String> {
     match outcome {
         ReconciliationOutcome::AlreadyCompleted { receipt, .. } => {
             if receipt.request_id != expected_request_id {
@@ -3968,8 +3979,11 @@ pub(crate) fn interpret_land_reconciliation_outcome(
                 ));
             }
             if let Some(ref val) = receipt.outcome_json {
-                if let Ok(parsed) = serde_json::from_value::<LensPatchOutcome>(val.clone()) {
-                    return Ok((parsed, true));
+                if let Ok(parsed) = serde_json::from_value::<LensPatchSubmission>(val.clone()) {
+                    return Ok((
+                        LensPatchSubmission::new(parsed.outcome, parsed.evidence),
+                        true,
+                    ));
                 }
             }
             match receipt.status {
@@ -3978,20 +3992,20 @@ pub(crate) fn interpret_land_reconciliation_outcome(
                     frontier,
                     ..
                 } => Ok((
-                    LensPatchOutcome::Landed {
+                    LensPatchSubmission::without_evidence(LensPatchOutcome::Landed {
                         patch_id: pid,
                         frontier,
-                    },
+                    }),
                     true,
                 )),
                 MutationReceiptStatus::Superposition {
                     patch_id, frontier, ..
                 } => Ok((
-                    LensPatchOutcome::Superposition {
+                    LensPatchSubmission::without_evidence(LensPatchOutcome::Superposition {
                         patch_id,
                         frontier,
                         superpositions: Vec::new(),
-                    },
+                    }),
                     true,
                 )),
                 MutationReceiptStatus::Queued { patch_id, frontier } => {
@@ -4009,13 +4023,13 @@ pub(crate) fn interpret_land_reconciliation_outcome(
                     reason,
                     frontier,
                 } => Ok((
-                    LensPatchOutcome::VerificationFailed {
+                    LensPatchSubmission::without_evidence(LensPatchOutcome::VerificationFailed {
                         patch_id,
                         frontier,
                         type_errors: Vec::new(),
                         witness_results: Vec::new(),
                         detail: Some(reason),
-                    },
+                    }),
                     true,
                 )),
                 MutationReceiptStatus::Failed {
@@ -4250,8 +4264,9 @@ where
 }
 
 /// Reconcile an interrupted `lens.land.submit` mutation against the service receipt store and
-/// `#405` commit journal instead of blindly resubmitting.
-pub(crate) fn submit_land_with_recovery(
+/// `#405` commit journal instead of blindly resubmitting, preserving any actual verification
+/// evidence summary returned by the service.
+pub(crate) fn submit_land_with_evidence_recovery(
     client: &UserServiceClient,
     store: &CanonicalStoreIdentity,
     caller_signer: &CallerSigner,
@@ -4259,8 +4274,8 @@ pub(crate) fn submit_land_with_recovery(
     patch: &ket_core::CausalPatch,
     cert: Option<&ket_crypto::ShortLivedCert>,
     fresh: bool,
-) -> Result<(LensPatchOutcome, bool), String> {
-    submit_land_with_recovery_using(
+) -> Result<(LensPatchSubmission, bool), String> {
+    submit_land_with_evidence_recovery_using(
         client,
         store,
         caller_signer,
@@ -4273,7 +4288,7 @@ pub(crate) fn submit_land_with_recovery(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn submit_land_with_recovery_using<F>(
+fn submit_land_with_evidence_recovery_using<F>(
     client: &UserServiceClient,
     store: &CanonicalStoreIdentity,
     caller_signer: &CallerSigner,
@@ -4282,12 +4297,12 @@ fn submit_land_with_recovery_using<F>(
     cert: Option<&ket_crypto::ShortLivedCert>,
     fresh: bool,
     mut reconnect: F,
-) -> Result<(LensPatchOutcome, bool), String>
+) -> Result<(LensPatchSubmission, bool), String>
 where
     F: FnMut() -> Result<UserServiceClient, String>,
 {
     let clock = SystemClock::new();
-    match client.land_with_options(
+    match client.land_with_evidence(
         store,
         caller_signer,
         request_id.to_owned(),
@@ -4296,7 +4311,7 @@ where
         fresh,
         &clock,
     ) {
-        Ok(outcome) => Ok((outcome, false)),
+        Ok(submission) => Ok((submission, false)),
         Err(err)
             if matches!(
                 err.code,
@@ -4341,10 +4356,38 @@ where
                     ));
                 }
             };
-            interpret_land_reconciliation_outcome(request_id, outcome, &err)
+            interpret_land_reconciliation_submission(request_id, outcome, &err)
         }
         Err(err) => Err(cli_contract::map_workspace_err(err)),
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn submit_land_with_recovery_using<F>(
+    client: &UserServiceClient,
+    store: &CanonicalStoreIdentity,
+    caller_signer: &CallerSigner,
+    request_id: &str,
+    patch: &ket_core::CausalPatch,
+    cert: Option<&ket_crypto::ShortLivedCert>,
+    fresh: bool,
+    reconnect: F,
+) -> Result<(LensPatchOutcome, bool), String>
+where
+    F: FnMut() -> Result<UserServiceClient, String>,
+{
+    submit_land_with_evidence_recovery_using(
+        client,
+        store,
+        caller_signer,
+        request_id,
+        patch,
+        cert,
+        fresh,
+        reconnect,
+    )
+    .map(|(submission, reconciled)| (submission.outcome, reconciled))
 }
 
 /// Submit a client-signed `ket-change-set-v1` lens change set through the per-user service
@@ -5215,6 +5258,64 @@ mod tests {
         )
         .unwrap_err();
         assert!(land_fail.contains("land_op_2"), "{land_fail}");
+
+        let mut recorded_ev = ket_core::VerificationEvidenceSummary::default();
+        recorded_ev.record(ket_core::EvidenceDecision {
+            check_id: "typecheck:rs".to_owned(),
+            class: ket_core::CheckDeterminismClass::EnvironmentDependent,
+            outcome: ket_core::EvidenceOutcome::Reused,
+            reason: ket_core::EvidenceReason::CacheHitFull,
+            actual_executed: false,
+            detail: None,
+        });
+        let stored_sub = LensPatchSubmission::new(
+            LensPatchOutcome::Landed {
+                patch_id: "p_ev".to_owned(),
+                frontier: "F4".to_owned(),
+            },
+            Some(recorded_ev.clone()),
+        );
+        let (reconciled_with_ev, reconciled_flag) = interpret_land_reconciliation_submission(
+            "land_op_ev",
+            ReconciliationOutcome::AlreadyCompleted {
+                receipt: sample_receipt(
+                    "land_op_ev",
+                    MutationReceiptStatus::Committed {
+                        patch_id: Some("p_ev".to_owned()),
+                        frontier: "F4".to_owned(),
+                        log_index: Some(4),
+                        patch_digest_sha512: Some(sample_sha512()),
+                    },
+                    Some(serde_json::to_value(&stored_sub).unwrap()),
+                ),
+                from_commit_journal: false,
+            },
+            &transport_err,
+        )
+        .expect("reconciled submission preserves stored evidence");
+        assert!(reconciled_flag);
+        assert_eq!(reconciled_with_ev.evidence, Some(recorded_ev));
+
+        let (reconciled_no_ev, reconciled_flag) = interpret_land_reconciliation_submission(
+            "land_op_no_ev",
+            ReconciliationOutcome::AlreadyCompleted {
+                receipt: sample_receipt(
+                    "land_op_no_ev",
+                    MutationReceiptStatus::Committed {
+                        patch_id: Some("p_no_ev".to_owned()),
+                        frontier: "F5".to_owned(),
+                        log_index: Some(5),
+                        patch_digest_sha512: Some(sample_sha512()),
+                    },
+                    None,
+                ),
+                from_commit_journal: true,
+            },
+            &transport_err,
+        )
+        .expect("reconciled submission without outcome_json keeps missing evidence honest");
+        assert!(reconciled_flag);
+        assert!(reconciled_no_ev.evidence.is_none());
     }
 
     #[test]

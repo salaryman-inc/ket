@@ -106,7 +106,7 @@ pub use ket_workspace::{
     LensCheckEditRequest, LensCheckOptions, LensCheckReport, LensConflictsSidecar,
     LensDriftReport, LensDriftState, LensFileConflicts, LensLandOptions, LensLandReport,
     LensLandStatus, LensLock, LensMaterializationMode, LensMaterializationSummary,
-    LensMaterializeOptions, LensPatchOutcome, LensProjectionMode,
+    LensMaterializeOptions, LensPatchOutcome, LensPatchSubmission, LensProjectionMode,
     LensProjectionSnapshot, LENS_BACKING_CACHE_REL,
     LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry, LensRegistryEntry,
     LocalLensManifest, McpProfile, NodeChangeProvenance, NodeHeader, ObservedUpstreamFrontier,
