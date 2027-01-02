@@ -155,10 +155,11 @@ pub use probes::{
 };
 pub use python::PythonLanguageAdapter;
 pub use registry::{
-    verify_external_plugin_digest, BoundSymbol, ExternalLanguagePluginPin, IncrementalRelinkReport,
-    LanguageAdapter, LanguageBindRequest, LanguageBindResult, LanguageIngestArcs,
-    LanguageIngestNodes, LanguageIngestOutput, LanguageIngestStreamStats, LanguageRegistry,
-    PolyglotIngestSummary, PolyglotResourceLinkResult, StreamingPolyglotSummary,
+    find_bind_target, group_module_nodes_by_path, verify_external_plugin_digest, BoundSymbol,
+    ExternalLanguagePluginPin, IncrementalRelinkReport, LanguageAdapter, LanguageBindRequest,
+    LanguageBindResult, LanguageIngestArcs, LanguageIngestNodes, LanguageIngestOutput,
+    LanguageIngestStreamStats, LanguageRegistry, PolyglotIngestSummary,
+    PolyglotResourceLinkResult, StreamingPolyglotSummary,
 };
 pub use replay::{
     collect_touched_node_ids, relink_advanced_frontier_on_repo, replay_frontier_batch_on_graph,
@@ -217,8 +218,8 @@ pub use streaming_ingest::{
     StagedNodeSpool, StagedRepoIngest, StreamingRepoSummary,
 };
 pub use stubs::{
-    contract_stub_file_path, project_contract_stub_module, render_node_contract_stub,
-    render_node_meta_contract_stub,
+    contract_stub_file_path, project_contract_stub_module, project_contract_stub_module_for_nodes,
+    project_contract_stub_modules, render_node_contract_stub, render_node_meta_contract_stub,
     stub_ts_import_specifier,
 };
 pub use verification::validate_project_dep_dir;

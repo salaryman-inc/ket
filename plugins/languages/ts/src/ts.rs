@@ -1652,6 +1652,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
         &self,
         graph: &SemanticGraph,
         input: &LanguageBindRequest,
+        file_path: Option<&str>,
     ) -> Result<LanguageBindResult, String> {
         let parsed = parse_ts_with_oxc("__edit__.tsx", &input.code);
         let mut ops = Vec::new();
@@ -1664,9 +1665,7 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                 .as_deref()
                 .and_then(|id| graph.get_node(id))
                 .or_else(|| {
-                    graph
-                        .find_by_module_and_name(&input.module, &d.name)
-                        .filter(|n| n.language == "ts")
+                    ket_lang::find_bind_target(graph, "ts", &input.module, &d.name, file_path)
                 });
 
             let node_id = if let Some(ex) = existing {
@@ -1695,13 +1694,21 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                         return None;
                     }
                     let candidates = graph.find_by_name(ident);
-                    let chosen = candidates
-                        .iter()
-                        .copied()
-                        .find(|n| {
-                            n.language == "ts"
-                                && n.kind != NodeKind::Asset
-                                && n.module == input.module
+                    let chosen = file_path
+                        .and_then(|fp| {
+                            candidates.iter().copied().find(|n| {
+                                n.language == "ts"
+                                    && n.kind != NodeKind::Asset
+                                    && n.module == input.module
+                                    && n.file_path.as_deref() == Some(fp)
+                            })
+                        })
+                        .or_else(|| {
+                            candidates.iter().copied().find(|n| {
+                                n.language == "ts"
+                                    && n.kind != NodeKind::Asset
+                                    && n.module == input.module
+                            })
                         })
                         .or_else(|| {
                             candidates
@@ -1863,10 +1870,19 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                     });
                 }
             } else {
-                let sibling = graph
-                    .get_nodes_by_module(&input.module)
-                    .into_iter()
-                    .find(|n| n.language == "ts");
+                let sibling = file_path
+                    .and_then(|fp| {
+                        graph
+                            .get_nodes_by_module(&input.module)
+                            .into_iter()
+                            .find(|n| n.language == "ts" && n.file_path.as_deref() == Some(fp))
+                    })
+                    .or_else(|| {
+                        graph
+                            .get_nodes_by_module(&input.module)
+                            .into_iter()
+                            .find(|n| n.language == "ts")
+                    });
                 ops.push(GraphOp::AddNode {
                     node: SemanticNode {
                         id: node_id,
@@ -1874,8 +1890,9 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
                         kind: d.kind,
                         name: d.name,
                         language: ket_core::SharedStr::new("ts"),
-                        file_path: sibling
-                            .and_then(|s| s.file_path.clone())
+                        file_path: file_path
+                            .map(ket_core::SharedStr::new)
+                            .or_else(|| sibling.and_then(|s| s.file_path.clone()))
                             .or_else(|| Some(ket_core::SharedStr::from(format!("{}.ts", input.module)))),
                         directive: sibling.and_then(|s| s.directive.clone()),
                         order_rank: None,
@@ -1921,142 +1938,145 @@ impl crate::Adapter for TypeScriptLanguageAdapter {
             if raw_nodes.is_empty() {
                 continue;
             }
-            if raw_nodes.iter().all(|n| n.is_body_only()) {
-                if let Some(stub_mod) =
-                    ket_lang::stubs::project_contract_stub_module(graph, module, "ts")?
-                {
-                    out.push(stub_mod);
-                }
-                continue;
-            }
             let canonical_path = format!("{}.ts", module.replace("__", "/"));
-            let exact_path = raw_nodes
-                .iter()
-                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
-                .unwrap_or_else(|| canonical_path.clone());
-            if let Some(preserved_code) =
-                try_project_incremental_ts_module(graph, module, &exact_path, &raw_nodes)?
+            for (exact_path, file_nodes) in
+                ket_lang::group_module_nodes_by_path(&raw_nodes, || canonical_path.clone())
             {
-                out.push(ProjectedModule {
-                    module_name: module.clone(),
-                    file_name: format!("{module}.ts"),
-                    file_path: Some(exact_path),
-                    generated_imports: Vec::new(),
-                    code: preserved_code,
-                });
-                continue;
-            }
-            let ordered = graph.order_module_nodes(&raw_nodes);
-            let exact_path = ordered
-                .iter()
-                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
-                .unwrap_or_else(|| canonical_path.clone());
-            let directive = ordered.iter().find_map(|n| n.directive.clone());
+                if file_nodes.iter().all(|n| n.is_body_only()) {
+                    if let Some(stub_mod) =
+                        ket_lang::stubs::project_contract_stub_module_for_nodes(
+                            graph,
+                            module,
+                            "ts",
+                            &exact_path,
+                            &file_nodes,
+                        )?
+                    {
+                        out.push(stub_mod);
+                    }
+                    continue;
+                }
+                if let Some(preserved_code) =
+                    try_project_incremental_ts_module(graph, module, &exact_path, &file_nodes)?
+                {
+                    out.push(ProjectedModule {
+                        module_name: module.clone(),
+                        file_name: format!("{module}.ts"),
+                        file_path: Some(exact_path),
+                        generated_imports: Vec::new(),
+                        code: preserved_code,
+                    });
+                    continue;
+                }
+                let ordered = graph.order_module_nodes(&file_nodes);
+                let directive = ordered.iter().find_map(|n| n.directive.clone());
 
-            let mut imports_by_target: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
-                BTreeMap::new();
-            for n in &ordered {
-                for e in &n.edges {
-                    if let Some(target) = graph.get_node(&e.to) {
-                        if target.language == "ts"
-                            && target.module != *module
-                            && !target.is_opaque_scope()
-                        {
-                            let target_fp = target
-                                .file_path
-                                .as_deref()
-                                .map_or_else(|| format!("{}.ts", target.module), str::to_owned);
-                            let target_mod_all_body_only = graph
-                                .get_nodes_by_module(&target.module)
-                                .into_iter()
-                                .filter(|m| {
-                                    m.language == "ts"
-                                        && m.kind != NodeKind::Asset
-                                        && !m.is_opaque_scope()
-                                })
-                                .all(SemanticNode::is_body_only);
-                            let raw_spec = relative_import_specifier(&exact_path, &target_fp);
-                            let spec = if target_mod_all_body_only {
-                                ket_lang::stubs::stub_ts_import_specifier(&raw_spec)
-                            } else {
-                                raw_spec
-                            };
-                            let entry = imports_by_target.entry(spec).or_default();
-                            if target.kind == NodeKind::Type {
-                                entry.1.insert(target.name.clone());
-                            } else {
-                                entry.0.insert(target.name.clone());
+                let mut imports_by_target: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> =
+                    BTreeMap::new();
+                for n in &ordered {
+                    for e in &n.edges {
+                        if let Some(target) = graph.get_node(&e.to) {
+                            if target.language == "ts"
+                                && target.module != *module
+                                && !target.is_opaque_scope()
+                            {
+                                let target_fp = target
+                                    .file_path
+                                    .as_deref()
+                                    .map_or_else(|| format!("{}.ts", target.module), str::to_owned);
+                                let target_mod_all_body_only = graph
+                                    .get_nodes_by_module(&target.module)
+                                    .into_iter()
+                                    .filter(|m| {
+                                        m.language == "ts"
+                                            && m.kind != NodeKind::Asset
+                                            && !m.is_opaque_scope()
+                                            && m.file_path == target.file_path
+                                    })
+                                    .all(SemanticNode::is_body_only);
+                                let raw_spec = relative_import_specifier(&exact_path, &target_fp);
+                                let spec = if target_mod_all_body_only {
+                                    ket_lang::stubs::stub_ts_import_specifier(&raw_spec)
+                                } else {
+                                    raw_spec
+                                };
+                                let entry = imports_by_target.entry(spec).or_default();
+                                if target.kind == NodeKind::Type {
+                                    entry.1.insert(target.name.clone());
+                                } else {
+                                    entry.0.insert(target.name.clone());
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            let mut generated_imports = Vec::new();
-            for (spec, (values, types)) in imports_by_target {
-                if !values.is_empty() {
-                    let list: Vec<String> = values.into_iter().collect();
-                    generated_imports
-                        .push(format!("import {{ {} }} from \"{spec}\";", list.join(", ")));
-                }
-                if !types.is_empty() {
-                    let list: Vec<String> = types.into_iter().collect();
-                    generated_imports.push(format!(
-                        "import type {{ {} }} from \"{spec}\";",
-                        list.join(", ")
-                    ));
-                }
-            }
-
-            let mut ext_seen = BTreeSet::new();
-            for n in &ordered {
-                for ei in &n.external_imports {
-                    let line = if ei.is_type_only {
-                        format!("import type {} from \"{}\";", ei.clause, ei.specifier)
-                    } else {
-                        format!("import {} from \"{}\";", ei.clause, ei.specifier)
-                    };
-                    if ext_seen.insert(line.clone()) {
-                        generated_imports.push(line);
+                let mut generated_imports = Vec::new();
+                for (spec, (values, types)) in imports_by_target {
+                    if !values.is_empty() {
+                        let list: Vec<String> = values.into_iter().collect();
+                        generated_imports
+                            .push(format!("import {{ {} }} from \"{spec}\";", list.join(", ")));
+                    }
+                    if !types.is_empty() {
+                        let list: Vec<String> = types.into_iter().collect();
+                        generated_imports.push(format!(
+                            "import type {{ {} }} from \"{spec}\";",
+                            list.join(", ")
+                        ));
                     }
                 }
-            }
 
-            let mut sections = Vec::new();
-            if let Some(dir) = directive {
-                sections.push(format!("\"{dir}\";"));
-            }
-            if !generated_imports.is_empty() {
-                sections.push(generated_imports.join("\n"));
-            }
-            for n in &ordered {
-                let rendered = if n.is_body_only() {
-                    ket_lang::stubs::render_node_contract_stub(n, graph)?
-                } else {
-                    render_ts_node_capture_safe(n, graph)?
-                };
-                if rendered.trim().is_empty() {
-                    continue;
+                let mut ext_seen = BTreeSet::new();
+                for n in &ordered {
+                    for ei in &n.external_imports {
+                        let line = if ei.is_type_only {
+                            format!("import type {} from \"{}\";", ei.clause, ei.specifier)
+                        } else {
+                            format!("import {} from \"{}\";", ei.clause, ei.specifier)
+                        };
+                        if ext_seen.insert(line.clone()) {
+                            generated_imports.push(line);
+                        }
+                    }
                 }
-                if let Some(trivia) = n
-                    .leading_trivia
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    sections.push(format!("{trivia}\n{}", rendered.trim()));
-                } else {
-                    sections.push(rendered.trim().to_string());
-                }
-            }
 
-            out.push(ProjectedModule {
-                module_name: module.clone(),
-                file_name: format!("{module}.ts"),
-                file_path: Some(exact_path),
-                generated_imports,
-                code: format!("{}\n", sections.join("\n\n")),
-            });
+                let mut sections = Vec::new();
+                if let Some(dir) = directive {
+                    sections.push(format!("\"{dir}\";"));
+                }
+                if !generated_imports.is_empty() {
+                    sections.push(generated_imports.join("\n"));
+                }
+                for n in &ordered {
+                    let rendered = if n.is_body_only() {
+                        ket_lang::stubs::render_node_contract_stub(n, graph)?
+                    } else {
+                        render_ts_node_capture_safe(n, graph)?
+                    };
+                    if rendered.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(trivia) = n
+                        .leading_trivia
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        sections.push(format!("{trivia}\n{}", rendered.trim()));
+                    } else {
+                        sections.push(rendered.trim().to_string());
+                    }
+                }
+
+                out.push(ProjectedModule {
+                    module_name: module.clone(),
+                    file_name: format!("{module}.ts"),
+                    file_path: Some(exact_path),
+                    generated_imports,
+                    code: format!("{}\n", sections.join("\n\n")),
+                });
+            }
         }
         Ok(out)
     }

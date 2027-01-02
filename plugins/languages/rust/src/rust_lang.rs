@@ -1303,6 +1303,7 @@ impl crate::Adapter for RustLanguageAdapter {
         &self,
         graph: &SemanticGraph,
         input: &LanguageBindRequest,
+        file_path: Option<&str>,
     ) -> Result<LanguageBindResult, String> {
         let parsed = parse_rust_source(&input.code);
         let mut ops = Vec::new();
@@ -1315,9 +1316,7 @@ impl crate::Adapter for RustLanguageAdapter {
                 .as_deref()
                 .and_then(|id| graph.get_node(id))
                 .or_else(|| {
-                    graph
-                        .find_by_module_and_name(&input.module, &item.name)
-                        .filter(|n| n.language == "rs")
+                    ket_lang::find_bind_target(graph, "rs", &input.module, &item.name, file_path)
                 });
 
             let node_id = if let Some(ex) = existing {
@@ -1347,10 +1346,20 @@ impl crate::Adapter for RustLanguageAdapter {
                         return matched
                             .map(|t| (t.id.clone(), t.module.to_string(), t.kind.clone()));
                     }
-                    let chosen = candidates
-                        .iter()
-                        .copied()
-                        .find(|n| n.language == "rs" && n.module == input.module)
+                    let chosen = file_path
+                        .and_then(|fp| {
+                            candidates.iter().copied().find(|n| {
+                                n.language == "rs"
+                                    && n.module == input.module
+                                    && n.file_path.as_deref() == Some(fp)
+                            })
+                        })
+                        .or_else(|| {
+                            candidates
+                                .iter()
+                                .copied()
+                                .find(|n| n.language == "rs" && n.module == input.module)
+                        })
                         .or_else(|| candidates.into_iter().find(|n| n.language == "rs"));
                     chosen.map(|t| (t.id.clone(), t.module.to_string(), t.kind.clone()))
                 },
@@ -1553,11 +1562,15 @@ impl crate::Adapter for RustLanguageAdapter {
                     }
                 }
             } else {
-                let sibling_fp = graph
-                    .get_nodes_by_module(&input.module)
-                    .into_iter()
-                    .find(|n| n.language == "rs")
-                    .and_then(|n| n.file_path.clone())
+                let sibling_fp = file_path
+                    .map(ket_core::SharedStr::new)
+                    .or_else(|| {
+                        graph
+                            .get_nodes_by_module(&input.module)
+                            .into_iter()
+                            .find(|n| n.language == "rs")
+                            .and_then(|n| n.file_path.clone())
+                    })
                     .unwrap_or_else(|| ket_core::SharedStr::from(format!("src/{}.rs", input.module)));
                 ops.push(GraphOp::AddNode {
                     node: SemanticNode {
@@ -1603,7 +1616,7 @@ impl crate::Adapter for RustLanguageAdapter {
     ) -> Result<Vec<ProjectedModule>, String> {
         let mut out = Vec::new();
         for module in modules {
-            let mut rs_nodes: Vec<&SemanticNode> = graph
+            let rs_nodes: Vec<&SemanticNode> = graph
                 .get_nodes_by_module(module)
                 .into_iter()
                 .filter(|n| n.language == "rs" && !n.is_opaque_scope())
@@ -1611,91 +1624,86 @@ impl crate::Adapter for RustLanguageAdapter {
             if rs_nodes.is_empty() {
                 continue;
             }
-            let exact_path = rs_nodes
-                .iter()
-                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
-                .unwrap_or_else(|| format!("src/{module}.rs"));
-            if let Some(preserved_code) =
-                try_project_incremental_rust_module(graph, module, &exact_path, &rs_nodes)?
+            for (exact_path, mut file_nodes) in
+                ket_lang::group_module_nodes_by_path(&rs_nodes, || format!("src/{module}.rs"))
             {
-                out.push(ProjectedModule {
-                    module_name: module.clone(),
-                    file_name: format!("{module}.rs"),
-                    file_path: Some(exact_path),
-                    generated_imports: Vec::new(),
-                    code: preserved_code,
-                });
-                continue;
-            }
-            rs_nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
+                if let Some(preserved_code) =
+                    try_project_incremental_rust_module(graph, module, &exact_path, &file_nodes)?
+                {
+                    out.push(ProjectedModule {
+                        module_name: module.clone(),
+                        file_name: format!("{module}.rs"),
+                        file_path: Some(exact_path),
+                        generated_imports: Vec::new(),
+                        code: preserved_code,
+                    });
+                    continue;
+                }
+                file_nodes.sort_by_key(|n| n.order_rank.unwrap_or(9999));
 
-            let exact_path = rs_nodes
-                .iter()
-                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
-                .unwrap_or_else(|| format!("src/{module}.rs"));
-
-            let mut generated_imports = Vec::new();
-            let mut seen = BTreeSet::new();
-            for n in &rs_nodes {
-                for e in &n.edges {
-                    if let Some(target) = graph.get_node(&e.to) {
-                        if target.language == "rs"
-                            && target.module != *module
-                            && !target.is_opaque_scope()
-                        {
-                            let rust_mod = target
-                                .module
-                                .rsplit_once("__src__")
-                                .map_or(target.module.as_str(), |(_, name)| name)
-                                .replace("__", "::");
-                            let line = format!("use crate::{rust_mod}::{};", target.name);
-                            if seen.insert(line.clone()) {
-                                generated_imports.push(line);
+                let mut generated_imports = Vec::new();
+                let mut seen = BTreeSet::new();
+                for n in &file_nodes {
+                    for e in &n.edges {
+                        if let Some(target) = graph.get_node(&e.to) {
+                            if target.language == "rs"
+                                && target.module != *module
+                                && !target.is_opaque_scope()
+                            {
+                                let rust_mod = target
+                                    .module
+                                    .rsplit_once("__src__")
+                                    .map_or(target.module.as_str(), |(_, name)| name)
+                                    .replace("__", "::");
+                                let line = format!("use crate::{rust_mod}::{};", target.name);
+                                if seen.insert(line.clone()) {
+                                    generated_imports.push(line);
+                                }
                             }
                         }
                     }
                 }
-            }
-            for n in &rs_nodes {
-                for ei in &n.external_imports {
-                    if seen.insert(ei.clause.to_string()) {
-                        generated_imports.push(ei.clause.to_string());
+                for n in &file_nodes {
+                    for ei in &n.external_imports {
+                        if seen.insert(ei.clause.to_string()) {
+                            generated_imports.push(ei.clause.to_string());
+                        }
                     }
                 }
-            }
 
-            let mut blocks = Vec::new();
-            if !generated_imports.is_empty() {
-                blocks.push(generated_imports.join("\n"));
-            }
-            for n in &rs_nodes {
-                let rendered = if n.is_body_only() {
-                    ket_lang::stubs::render_node_contract_stub(n, graph)?
-                } else {
-                    render_rust_node_capture_safe(n, graph)?
-                };
-                if rendered.trim().is_empty() {
-                    continue;
+                let mut blocks = Vec::new();
+                if !generated_imports.is_empty() {
+                    blocks.push(generated_imports.join("\n"));
                 }
-                if let Some(trivia) = n
-                    .leading_trivia
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    blocks.push(format!("{trivia}\n{}", rendered.trim()));
-                } else {
-                    blocks.push(rendered.trim().to_string());
+                for n in &file_nodes {
+                    let rendered = if n.is_body_only() {
+                        ket_lang::stubs::render_node_contract_stub(n, graph)?
+                    } else {
+                        render_rust_node_capture_safe(n, graph)?
+                    };
+                    if rendered.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(trivia) = n
+                        .leading_trivia
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        blocks.push(format!("{trivia}\n{}", rendered.trim()));
+                    } else {
+                        blocks.push(rendered.trim().to_string());
+                    }
                 }
-            }
 
-            out.push(ProjectedModule {
-                module_name: module.clone(),
-                file_name: format!("{module}.rs"),
-                file_path: Some(exact_path),
-                generated_imports,
-                code: format!("{}\n", blocks.join("\n\n")),
-            });
+                out.push(ProjectedModule {
+                    module_name: module.clone(),
+                    file_name: format!("{module}.rs"),
+                    file_path: Some(exact_path),
+                    generated_imports,
+                    code: format!("{}\n", blocks.join("\n\n")),
+                });
+            }
         }
         Ok(out)
     }
