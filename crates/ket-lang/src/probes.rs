@@ -2,13 +2,14 @@
 //! and closed-loop deterministic Layer-1 regression witness generation.
 
 use crate::cache::{
-    config_and_asset_digest, verifier_fingerprint_for_custom, CachedVerificationPayload,
-    DeterminismTier, VerificationCache, VerificationCacheKey,
+    config_and_asset_digest_checked, graph_nondeterminism_reason, sandbox_policy_bypass_reason,
+    verifier_fingerprint_for_probe_checked, CacheLookupResult, CachedVerificationPayload,
+    DeterminismTier, NonDeterminismPolicy, VerificationCache, VerificationCacheKey,
 };
 use crate::sandbox::{run_sandboxed_witness_with_policy, SandboxPolicy, WitnessExecOutput};
 use ket_core::{
-    CounterexampleStep, CounterexampleTrace, EdgeKind, NodeId, SemanticGraph, Witness,
-    WitnessResult,
+    CheckDeterminismClass, CounterexampleStep, CounterexampleTrace, EvidenceDecision,
+    EvidenceOutcome, EvidenceReason, NodeId, SemanticGraph, Witness, WitnessResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1066,33 +1067,63 @@ fn probe_cache_key_if_eligible(
     graph: &SemanticGraph,
     policy: &SandboxPolicy,
     is_loop2_background: bool,
-) -> Option<(VerificationCacheKey, DeterminismTier)> {
-    let cache = cache?;
-    if is_loop2_background
-        || !probe.allow_cache
-        || !crate::cache::sandbox_policy_is_cacheable(policy)
-    {
+) -> Result<(VerificationCacheKey, DeterminismTier), (CheckDeterminismClass, EvidenceReason)> {
+    let Some(cache) = cache else {
+        let (class, reason) = if is_loop2_background || !probe.allow_cache || probe.seed.is_none() {
+            (
+                CheckDeterminismClass::NonDeterministic,
+                EvidenceReason::NonDeterministicCheck,
+            )
+        } else {
+            sandbox_policy_bypass_reason(policy).unwrap_or((
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceReason::CacheDisabled,
+            ))
+        };
+        return Err((class, reason));
+    };
+    if is_loop2_background || !probe.allow_cache {
         cache.record_bypass();
-        return None;
+        return Err((
+            CheckDeterminismClass::NonDeterministic,
+            EvidenceReason::NonDeterministicCheck,
+        ));
+    }
+    if cache.non_determinism_policy() == NonDeterminismPolicy::DisallowAll {
+        cache.record_bypass();
+        return Err((
+            CheckDeterminismClass::NonDeterministic,
+            EvidenceReason::PolicyDisallowsNonDeterministicReuse,
+        ));
+    }
+    if let Some((class, reason)) = sandbox_policy_bypass_reason(policy) {
+        cache.record_bypass();
+        return Err((class, reason));
     }
     let Some(seed) = probe.seed else {
         cache.record_bypass();
-        return None;
+        return Err((
+            CheckDeterminismClass::NonDeterministic,
+            EvidenceReason::NonDeterministicCheck,
+        ));
     };
-    if graph
-        .nodes
-        .values()
-        .any(|n| n.edges.iter().any(|e| e.kind == EdgeKind::EffectNet))
-    {
+    if let Some((class, reason)) = graph_nondeterminism_reason(graph) {
         cache.record_bypass();
-        return None;
+        return Err((class, reason));
     }
     let tier = DeterminismTier::SeededBounded { seed };
-    let salt = cache.fingerprint_salt();
+    let salt = Some(cache.effective_salt_for_policy(policy));
     let mut spec_hasher = Sha256::new();
-    spec_hasher.update(b"ket-behavioral-probe-v1:");
+    spec_hasher.update(b"ket-behavioral-probe-v2:");
     if probe.kind.blood() {
-        spec_hasher.update(crate::cache::compiler_digest("blood")?.as_bytes());
+        let digest = crate::cache::compiler_digest("blood").ok_or_else(|| {
+            cache.record_bypass();
+            (
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceReason::UnknownInput,
+            )
+        })?;
+        spec_hasher.update(digest.as_bytes());
     }
     spec_hasher.update(probe.id.as_bytes());
     spec_hasher.update([0]);
@@ -1112,17 +1143,30 @@ fn probe_cache_key_if_eligible(
         spec_hasher.update(f.as_bytes());
         spec_hasher.update([0]);
     }
+    let verifier_fingerprint = verifier_fingerprint_for_probe_checked(
+        probe.kind.as_str(),
+        argv,
+        graph,
+        tier,
+        salt.as_deref(),
+        policy,
+    )
+    .map_err(|reason| {
+        cache.record_bypass();
+        (CheckDeterminismClass::EnvironmentDependent, reason)
+    })?;
+    let config_and_asset_digest =
+        config_and_asset_digest_checked(graph, PROBE_CONFIG_MARKERS, None).map_err(|reason| {
+            cache.record_bypass();
+            (CheckDeterminismClass::EnvironmentDependent, reason)
+        })?;
     let key = VerificationCacheKey {
-        verifier_fingerprint: verifier_fingerprint_for_custom(
-            &format!("probe:{}", probe.kind.as_str()),
-            tier,
-            salt.as_deref(),
-        ),
+        verifier_fingerprint,
         witness_or_suite_hash: hex::encode(spec_hasher.finalize()),
         transitive_subgraph_digest: graph.merkle_root_hex(),
-        config_and_asset_digest: config_and_asset_digest(graph, PROBE_CONFIG_MARKERS, None),
+        config_and_asset_digest,
     };
-    Some((key, tier))
+    Ok((key, tier))
 }
 
 fn execute_probe_process(
@@ -1130,47 +1174,198 @@ fn execute_probe_process(
     command: &[String],
     policy: &SandboxPolicy,
 ) -> Result<WitnessExecOutput, String> {
+    if policy.is_cancelled() {
+        return Err("Verification cancelled".to_string());
+    }
     let (program, rest_args) = command.split_first().ok_or("Missing probe command")?;
     let arg_refs: Vec<&str> = rest_args.iter().map(String::as_str).collect();
     let out = run_sandboxed_witness_with_policy(program, &arg_refs, root, policy)
-        .map_err(|e| format!("Cannot run {program}: {e}"))?;
+        .map_err(|e| format!("Missing or unexecutable runner '{program}': Cannot run {program}: {e}"))?;
+    if out.cancelled {
+        return Err(format!("{program}: Verification cancelled"));
+    }
     if out.timed_out || out.exit_code.is_none() {
         return Err(format!("{program}: {}", out.status_desc));
     }
     Ok(out)
 }
 
-/// Execute a single configured behavioral probe inside the projected workspace under `policy`.
+/// Execute a single configured behavioral probe for pre-publication landing verification.
 ///
-/// Loop-2 background executions (`is_loop2_background == true`) never read or write the
-/// verification cache. Synchronous integration-gate runs only cache when `probe.allow_cache` is
-/// `true`, `probe.seed` is explicitly set, and execution is sandboxed without `EffectNet`.
-pub fn execute_behavioral_probe(
+/// Unlike [`execute_behavioral_probe`], infrastructure errors (timeout, cancellation, missing
+/// runner, or sandbox denial) are converted into explicit failing [`WitnessResult`] entries so
+/// parallel pre-publication verification blocks publication deterministically with full telemetry.
+pub fn execute_behavioral_probe_for_landing(
     workspace_root: &Path,
     graph: &SemanticGraph,
     probe: &BehavioralProbeConfig,
     base_policy: &SandboxPolicy,
     fallback_timeout: Duration,
     cache: Option<&VerificationCache>,
-    is_loop2_background: bool,
-) -> Result<(WitnessResult, bool), String> {
-    let argv = probe.resolved_command()?;
+) -> (WitnessResult, bool) {
     let probe_policy = probe.sandbox_policy(base_policy, fallback_timeout);
+    if probe_policy.is_cancelled() {
+        return (
+            WitnessResult {
+                witness_id: format!("probe:{}", probe.id),
+                description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                passed: false,
+                error: Some(format!(
+                    "Behavioral probe '{}' cancelled before execution",
+                    probe.id
+                )),
+                sandbox: None,
+                counterexample: None,
+            },
+            false,
+        );
+    }
+    let argv = match probe.resolved_command() {
+        Ok(argv) => argv,
+        Err(err) => {
+            return (
+                WitnessResult {
+                    witness_id: format!("probe:{}", probe.id),
+                    description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                    passed: false,
+                    error: Some(format!("Behavioral probe '{}' misconfigured: {err}", probe.id)),
+                    sandbox: None,
+                    counterexample: None,
+                },
+                false,
+            );
+        }
+    };
     let cache_slot =
-        probe_cache_key_if_eligible(cache, probe, &argv, graph, &probe_policy, is_loop2_background);
-    if let (Some(c), Some((key, tier))) = (cache, cache_slot.as_ref()) {
+        probe_cache_key_if_eligible(cache, probe, &argv, graph, &probe_policy, false);
+    if let (Some(c), Ok((key, tier))) = (cache, cache_slot.as_ref()) {
         if let Some(CachedVerificationPayload::SuiteWitness { result }) = c.get(key, *tier) {
-            return Ok((result, true));
+            return (result, true);
         }
     }
 
     let output = if probe.kind.blood() {
-        crate::blood::run_probe(graph, &argv, &probe_policy)?
+        match crate::blood::run_probe(graph, &argv, &probe_policy) {
+            Ok(out) => out,
+            Err(err) => {
+                return (
+                    WitnessResult {
+                        witness_id: format!("probe:{}", probe.id),
+                        description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                        passed: false,
+                        error: Some(format!(
+                            "Behavioral probe '{}' blocked publication: {err}",
+                            probe.id
+                        )),
+                        sandbox: None,
+                        counterexample: None,
+                    },
+                    false,
+                );
+            }
+        }
     } else {
-        execute_probe_process(workspace_root, &argv, &probe_policy)?
+        let Some((program, rest_args)) = argv.split_first() else {
+            return (
+                WitnessResult {
+                    witness_id: format!("probe:{}", probe.id),
+                    description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                    passed: false,
+                    error: Some(format!("Behavioral probe '{}' has empty command", probe.id)),
+                    sandbox: None,
+                    counterexample: None,
+                },
+                false,
+            );
+        };
+        let arg_refs: Vec<&str> = rest_args.iter().map(String::as_str).collect();
+        match run_sandboxed_witness_with_policy(program, &arg_refs, workspace_root, &probe_policy) {
+            Ok(out) => out,
+            Err(err) => {
+                return (
+                    WitnessResult {
+                        witness_id: format!("probe:{}", probe.id),
+                        description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                        passed: false,
+                        error: Some(format!(
+                            "Behavioral probe '{}' runner unavailable (Cannot run {program}: {err})",
+                            probe.id
+                        )),
+                        sandbox: None,
+                        counterexample: None,
+                    },
+                    false,
+                );
+            }
+        }
     };
+
+    if output.cancelled {
+        return (
+            WitnessResult {
+                witness_id: format!("probe:{}", probe.id),
+                description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                passed: false,
+                error: Some(format!("Behavioral probe '{}' cancelled", probe.id)),
+                sandbox: Some(output.telemetry),
+                counterexample: None,
+            },
+            false,
+        );
+    }
+    if output.timed_out {
+        return (
+            WitnessResult {
+                witness_id: format!("probe:{}", probe.id),
+                description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                passed: false,
+                error: Some(format!(
+                    "Behavioral probe '{}' timed out: {}",
+                    probe.id, output.status_desc
+                )),
+                sandbox: Some(output.telemetry),
+                counterexample: None,
+            },
+            false,
+        );
+    }
+    if output.exit_code.is_none() {
+        return (
+            WitnessResult {
+                witness_id: format!("probe:{}", probe.id),
+                description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                passed: false,
+                error: Some(format!(
+                    "Behavioral probe '{}' did not complete cleanly: {}",
+                    probe.id, output.status_desc
+                )),
+                sandbox: Some(output.telemetry),
+                counterexample: None,
+            },
+            false,
+        );
+    }
+
     let (passed, failure) = if probe.kind.blood() {
-        crate::blood::verdict(&output, &probe.id, &probe.spec_files[0])?
+        match crate::blood::verdict(&output, &probe.id, &probe.spec_files[0]) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    WitnessResult {
+                        witness_id: format!("probe:{}", probe.id),
+                        description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+                        passed: false,
+                        error: Some(format!(
+                            "Behavioral probe '{}' blocked publication: {err}",
+                            probe.id
+                        )),
+                        sandbox: Some(output.telemetry),
+                        counterexample: None,
+                    },
+                    false,
+                );
+            }
+        }
     } else {
         let json_passed =
             parse_json_value(&output.stdout).and_then(|v| v.get("passed").and_then(Value::as_bool));
@@ -1198,7 +1393,7 @@ pub fn execute_behavioral_probe(
         counterexample,
     };
 
-    if let (Some(c), Some((key, tier))) = (cache, cache_slot.as_ref()) {
+    if let (Some(c), Ok((key, tier))) = (cache, cache_slot.as_ref()) {
         c.put(
             key,
             *tier,
@@ -1208,7 +1403,169 @@ pub fn execute_behavioral_probe(
         );
     }
 
-    Ok((result, false))
+    (result, false)
+}
+
+/// Execute a single configured behavioral probe inside the projected workspace under `policy`.
+///
+/// Loop-2 background executions (`is_loop2_background == true`) never read or write the
+/// verification cache. Synchronous integration-gate runs only cache when `probe.allow_cache` is
+/// `true`, `probe.seed` is explicitly set, non-determinism policy allows seeded reuse, and
+/// execution is sandboxed without non-deterministic or mutable external effects.
+pub fn execute_behavioral_probe(
+    workspace_root: &Path,
+    graph: &SemanticGraph,
+    probe: &BehavioralProbeConfig,
+    base_policy: &SandboxPolicy,
+    fallback_timeout: Duration,
+    cache: Option<&VerificationCache>,
+    is_loop2_background: bool,
+) -> Result<(WitnessResult, bool), String> {
+    let (result, decision) = execute_behavioral_probe_detailed(
+        workspace_root,
+        graph,
+        probe,
+        base_policy,
+        fallback_timeout,
+        cache,
+        is_loop2_background,
+    )?;
+    Ok((result, decision.outcome == EvidenceOutcome::Reused))
+}
+
+/// Execute a single configured behavioral probe and return both its [`WitnessResult`] and
+/// structured [`EvidenceDecision`] for diagnostics and check-count accounting.
+pub fn execute_behavioral_probe_detailed(
+    workspace_root: &Path,
+    graph: &SemanticGraph,
+    probe: &BehavioralProbeConfig,
+    base_policy: &SandboxPolicy,
+    fallback_timeout: Duration,
+    cache: Option<&VerificationCache>,
+    is_loop2_background: bool,
+) -> Result<(WitnessResult, EvidenceDecision), String> {
+    let check_id = format!("probe:{}", probe.id);
+    let argv = probe.resolved_command()?;
+    let probe_policy = probe.sandbox_policy(base_policy, fallback_timeout);
+    let cache_slot =
+        probe_cache_key_if_eligible(cache, probe, &argv, graph, &probe_policy, is_loop2_background);
+    let (slot_opt, miss_class, miss_outcome, miss_reason) = match (cache, cache_slot) {
+        (Some(c), Ok((key, tier))) => match c.get_detailed(&key, tier) {
+            CacheLookupResult::Hit(payload) => {
+                if let CachedVerificationPayload::SuiteWitness { result } = *payload {
+                    let reason = if result.passed {
+                        EvidenceReason::CacheHitFull
+                    } else {
+                        EvidenceReason::CacheHitNegative
+                    };
+                    return Ok((
+                        result,
+                        EvidenceDecision {
+                            check_id,
+                            class: CheckDeterminismClass::EnvironmentDependent,
+                            outcome: EvidenceOutcome::Reused,
+                            reason,
+                            actual_executed: false,
+                            detail: None,
+                        },
+                    ));
+                }
+                (
+                    Some((key, tier)),
+                    CheckDeterminismClass::EnvironmentDependent,
+                    EvidenceOutcome::Recomputed,
+                    EvidenceReason::CacheMiss,
+                )
+            }
+            CacheLookupResult::Corrupt => (
+                Some((key, tier)),
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceOutcome::Recomputed,
+                EvidenceReason::TamperedOrCorrupt,
+            ),
+            CacheLookupResult::Expired => (
+                Some((key, tier)),
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceOutcome::Recomputed,
+                EvidenceReason::ExpiredTtl,
+            ),
+            CacheLookupResult::Bypassed(r) => (
+                None,
+                CheckDeterminismClass::NonDeterministic,
+                EvidenceOutcome::Bypassed,
+                r,
+            ),
+            CacheLookupResult::Miss => (
+                Some((key, tier)),
+                CheckDeterminismClass::EnvironmentDependent,
+                EvidenceOutcome::Recomputed,
+                EvidenceReason::CacheMiss,
+            ),
+        },
+        (_, Err((class, reason))) => (None, class, EvidenceOutcome::Bypassed, reason),
+        (None, Ok(_)) => (
+            None,
+            CheckDeterminismClass::EnvironmentDependent,
+            EvidenceOutcome::Bypassed,
+            EvidenceReason::CacheDisabled,
+        ),
+    };
+
+    let output = if probe.kind.blood() {
+        crate::blood::run_probe(graph, &argv, &probe_policy)?
+    } else {
+        execute_probe_process(workspace_root, &argv, &probe_policy)?
+    };
+    let (passed, failure) = if probe.kind.blood() {
+        crate::blood::verdict(&output, &probe.id, &probe.spec_files[0])?
+    } else {
+        let json_passed =
+            parse_json_value(&output.stdout).and_then(|v| v.get("passed").and_then(Value::as_bool));
+        (output.success && json_passed != Some(false), None)
+    };
+    let (error, counterexample) = if passed {
+        (None, None)
+    } else {
+        let mut trace = failure
+            .unwrap_or_else(|| parse_counterexample(probe.kind, &output.stdout, &output.stderr));
+        if probe.kind.blood() {
+            trace.runner_kind = probe.kind.as_str().into();
+        }
+        let trace = enrich_trace(trace, probe, graph);
+        let summary = format_counterexample_summary(&probe.id, &trace, &output.status_desc);
+        (Some(summary), Some(trace))
+    };
+
+    let result = WitnessResult {
+        witness_id: check_id.clone(),
+        description: format!("{} probe {}", probe.kind.as_str(), probe.id),
+        passed,
+        error,
+        sandbox: Some(output.telemetry),
+        counterexample,
+    };
+
+    if let (Some(c), Some((key, tier))) = (cache, slot_opt.as_ref()) {
+        c.put(
+            key,
+            *tier,
+            CachedVerificationPayload::SuiteWitness {
+                result: result.clone(),
+            },
+        );
+    }
+
+    Ok((
+        result,
+        EvidenceDecision {
+            check_id,
+            class: miss_class,
+            outcome: miss_outcome,
+            reason: miss_reason,
+            actual_executed: true,
+            detail: None,
+        },
+    ))
 }
 
 /// Format a concise human- and agent-readable summary of a failed behavioral probe and its trace.

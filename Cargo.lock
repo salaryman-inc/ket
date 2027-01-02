@@ -1606,27 +1606,26 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "clap",
+ "ctrlc",
  "futures-util",
  "hex",
- "hmac 0.12.1",
  "http-body",
  "ket-core",
  "ket-crypto",
  "ket-lang",
+ "ket-workspace",
+ "ket-workspace-host",
  "rand_core 0.6.4",
- "regex-automata",
- "semver",
+ "ring",
  "serde",
  "serde_json",
- "serde_yaml_ng",
  "sha2 0.10.9",
+ "similar",
  "subtle",
  "tempfile",
  "tokio",
- "toml",
- "tracing",
  "ureq",
- "url",
 ]
 
 [[package]]
@@ -1644,6 +1643,8 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "nix",
  "rand_core 0.6.4",
+ "reflink-copy",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1839,6 +1840,8 @@ dependencies = [
  "ket-crypto",
  "ket-daemon",
  "ket-lang",
+ "ket-workspace",
+ "ket-workspace-host",
  "postgres",
  "rand_core 0.6.4",
  "ring",
@@ -1856,6 +1859,44 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "webpki-roots",
+]
+
+[[package]]
+name = "ket-workspace"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "hex",
+ "hmac 0.12.1",
+ "ket-core",
+ "ket-crypto",
+ "ket-lang",
+ "rand_core 0.6.4",
+ "regex-automata",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "toml",
+ "tracing",
+ "ureq",
+ "url",
+]
+
+[[package]]
+name = "ket-workspace-host"
+version = "0.2.0"
+dependencies = [
+ "ket-core",
+ "ket-crypto",
+ "ket-workspace",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -2719,6 +2760,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "reflink-copy"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6c08dd4eaffac03792a173e1d61c501614e08e8026dd8559d45a5526bc61b50"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

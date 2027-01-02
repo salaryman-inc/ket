@@ -76,8 +76,12 @@ fn land_and_sync_use_the_active_daemon_and_fail_closed_on_bad_credentials() {
     descriptor["token"] = json!("wrong");
     fs::write(&path, descriptor.to_string()).unwrap();
     fs::write(root.join("b.py"), "def tax():\n    return 7\n").unwrap();
-    assert!(fails(root, &["land"]).contains("401"));
-    assert!(fails(root, &["sync"]).contains("401"));
+    for command in ["land", "sync"] {
+        let output = invoke(root, &[command, "--json"]);
+        assert_eq!(output.status.code(), Some(6), "{command}: {output:?}");
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"]["code"], "E_PERMISSION_DENIED", "{command}");
+    }
     assert!(server(root).log.entries.is_empty());
     fs::write(&path, original).unwrap();
     assert!(!root.join(".ket/human-key.json").exists());
@@ -250,9 +254,29 @@ fn tracks_approval_and_excision_persist() {
     .contains("prod@F1"));
     assert_eq!(server(root).tracks.tracks["prod"].frontier_index, 1);
     assert!(fails(root, &["excise", "alice"]).contains("cannot excise self"));
+    let preview: serde_json::Value = serde_json::from_str(&ket(
+        root,
+        &[
+            "excise",
+            "alice",
+            "--key-file",
+            ".ket/reviewer.json",
+            "--dry-run",
+            "--json",
+        ],
+    ))
+    .unwrap();
+    let plan_id = preview["planId"].as_str().unwrap();
     assert!(ket(
         root,
-        &["excise", "alice", "--key-file", ".ket/reviewer.json"]
+        &[
+            "excise",
+            "alice",
+            "--key-file",
+            ".ket/reviewer.json",
+            "--plan",
+            plan_id,
+        ]
     )
     .contains("Excised alice"));
     assert!(!ket(root, &["track"]).contains("p_1_alice"));
@@ -393,7 +417,12 @@ fn interactive_selection_lands_the_chosen_variant() {
         .unwrap();
     child.stdin.take().unwrap().write_all(b"2\n").unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("E_INTERACTIVE_REQUIRED"),
+        "{output:?}"
+    );
+    ket(root, &["resolve", "tax", "--take", "2"]);
     let ws = server(root);
     assert!(ws.repo.graph.find_by_name("tax")[0]
         .body
@@ -2016,9 +2045,13 @@ fn goal_switch_completion_and_atomic_discard() {
     fs::write(root.join("b.py"), "def tax():\n    return 5\n").unwrap();
     ket(root, &["land", "-m", "Late change"]);
     assert_eq!(view()["status"], "open");
-    assert!(ket(root, &["excise", "--goal", "rates", "--dry-run"]).contains("malicious"));
+    let abort_preview: serde_json::Value =
+        serde_json::from_str(&ket(root, &["excise", "--goal", "rates", "--dry-run", "--json"]))
+            .unwrap();
+    assert!(abort_preview.to_string().contains("malicious"));
+    let plan_id = abort_preview["planId"].as_str().unwrap();
     assert_eq!(view()["status"], "open");
-    ket(root, &["goal", "abort", "rates"]);
+    ket(root, &["goal", "abort", "rates", "--plan", plan_id]);
     assert_eq!(view()["status"], "aborted");
     assert_eq!(server(root).excised_patch_ids.len(), 2);
 }

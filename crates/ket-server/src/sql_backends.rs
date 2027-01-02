@@ -2,8 +2,8 @@
 //! database URL router, and `LocalJsonMetadataStore` -> SQL migration utilities.
 
 use crate::outbox::{
-    unix_now_secs, OutboxRetention, OutboxStoreStats, PendingRepoEvent, RepoEventWindow,
-    RepoSseEvent,
+    unix_now_secs, IntakeWakeBatch, OutboxRetention, OutboxStoreStats, PendingRepoEvent,
+    RepoEventWindow, RepoSseEvent, MAX_INTAKE_WAKE_ENTRIES_PER_REPO,
 };
 use crate::storage::{
     sql_like_prefix_pattern, LocalJsonMetadataStore, MetadataStore, SqlTableBackend, SqlWriteOp,
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 const POSTGRES_MIGRATION_LOCK_KEY: i64 = 7_382_910_451;
 
 const ALLOWED_TABLES: &[&str] = &[
@@ -174,9 +174,31 @@ impl SqliteSqlBackend {
             .map_err(|e| StorageError::Io(format!("sqlite create outbox tables: {e}")))?;
             tx.execute(
                 "INSERT OR IGNORE INTO ket_schema_migrations (version, applied_at) VALUES (?1, ?2)",
-                params![CURRENT_SCHEMA_VERSION, unix_now_i64()],
+                params![2_i64, unix_now_i64()],
             )
             .map_err(|e| StorageError::Io(format!("sqlite record migration v2: {e}")))?;
+        }
+        if current < 3 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ket_intake_wake_heads (
+                    ns TEXT PRIMARY KEY NOT NULL,
+                    seq INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ket_intake_wakes (
+                    ns TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    PRIMARY KEY (ns, slug)
+                );
+                CREATE INDEX IF NOT EXISTS ket_intake_wakes_ns_seq_idx
+                    ON ket_intake_wakes (ns, seq);",
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite create intake wake tables: {e}")))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO ket_schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![CURRENT_SCHEMA_VERSION, unix_now_i64()],
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite record migration v3: {e}")))?;
         }
         tx.commit()
             .map_err(|e| StorageError::Io(format!("sqlite commit migration: {e}")))?;
@@ -206,6 +228,16 @@ impl SqlTableBackend for SqliteSqlBackend {
         ops: &[SqlWriteOp],
         events: &[PendingRepoEvent],
         retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        self.execute_transaction_with_events_and_intake_wakes(ops, events, retention, &[])
+    }
+
+    fn execute_transaction_with_events_and_intake_wakes(
+        &self,
+        ops: &[SqlWriteOp],
+        events: &[PendingRepoEvent],
+        retention: OutboxRetention,
+        intake_wakes: &[(String, String)],
     ) -> Result<Vec<RepoSseEvent>, StorageError> {
         let now_unix = unix_now_secs();
         let mut guard = self
@@ -323,9 +355,119 @@ impl SqlTableBackend for SqliteSqlBackend {
                 .map_err(|e| StorageError::Io(format!("sqlite trim outbox age: {e}")))?;
             }
         }
+        if !intake_wakes.is_empty() {
+            let mut seen_wakes = BTreeSet::new();
+            let mut latest_wake_by_ns: BTreeMap<&str, i64> = BTreeMap::new();
+            for (ns, slug) in intake_wakes {
+                if slug.is_empty() || !seen_wakes.insert((ns.as_str(), slug.as_str())) {
+                    continue;
+                }
+                let seq: i64 = tx
+                    .query_row(
+                        "INSERT INTO ket_intake_wake_heads (ns, seq) VALUES (?1, 1) \
+                         ON CONFLICT(ns) DO UPDATE SET seq = ket_intake_wake_heads.seq + 1 RETURNING seq",
+                        params![ns],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| StorageError::Io(format!("sqlite allocate intake wake seq: {e}")))?;
+                tx.execute(
+                    "INSERT INTO ket_intake_wakes (ns, slug, seq) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(ns, slug) DO UPDATE SET seq = excluded.seq",
+                    params![ns, slug, seq],
+                )
+                .map_err(|e| StorageError::Io(format!("sqlite upsert intake wake: {e}")))?;
+                latest_wake_by_ns.insert(ns.as_str(), seq);
+            }
+            let max_wake_keep =
+                i64::try_from(MAX_INTAKE_WAKE_ENTRIES_PER_REPO.max(1)).unwrap_or(i64::MAX);
+            for (ns, latest_seq) in latest_wake_by_ns {
+                let cutoff_seq = latest_seq.saturating_sub(max_wake_keep);
+                if cutoff_seq > 0 {
+                    tx.execute(
+                        "DELETE FROM ket_intake_wakes WHERE ns = ?1 AND seq <= ?2",
+                        params![ns, cutoff_seq],
+                    )
+                    .map_err(|e| StorageError::Io(format!("sqlite trim intake wakes: {e}")))?;
+                }
+            }
+        }
         tx.commit()
             .map_err(|e| StorageError::Io(format!("sqlite commit tx: {e}")))?;
         Ok(committed)
+    }
+
+    fn latest_intake_wake_seq(&self, ns: &str) -> Result<u64, StorageError> {
+        let guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let latest: u64 = guard
+            .query_row(
+                "SELECT seq FROM ket_intake_wake_heads WHERE ns = ?1",
+                params![ns],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Io(format!("sqlite latest intake wake seq: {e}")))?
+            .map_or(0, |v| v.max(0) as u64);
+        Ok(latest)
+    }
+
+    fn read_intake_wakes_after(
+        &self,
+        ns: &str,
+        after_seq: u64,
+    ) -> Result<IntakeWakeBatch, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = guard
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| StorageError::Io(format!("sqlite read intake wakes tx: {e}")))?;
+        let latest_seq: u64 = tx
+            .query_row(
+                "SELECT seq FROM ket_intake_wake_heads WHERE ns = ?1",
+                params![ns],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Io(format!("sqlite read intake wake head: {e}")))?
+            .map_or(0, |v| v.max(0) as u64);
+        if latest_seq == after_seq {
+            return Ok(IntakeWakeBatch {
+                latest_seq,
+                slugs: Vec::new(),
+                overflowed: false,
+            });
+        }
+        if after_seq > latest_seq
+            || latest_seq.saturating_sub(after_seq) > MAX_INTAKE_WAKE_ENTRIES_PER_REPO as u64
+        {
+            return Ok(IntakeWakeBatch {
+                latest_seq,
+                slugs: Vec::new(),
+                overflowed: true,
+            });
+        }
+        let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
+        let mut stmt = tx
+            .prepare(
+                "SELECT slug FROM ket_intake_wakes WHERE ns = ?1 AND seq > ?2 ORDER BY seq ASC",
+            )
+            .map_err(|e| StorageError::Io(format!("sqlite prepare intake wakes: {e}")))?;
+        let rows = stmt
+            .query_map(params![ns, after_i64], |row| row.get::<_, String>(0))
+            .map_err(|e| StorageError::Io(format!("sqlite query intake wakes: {e}")))?;
+        let mut slugs = Vec::new();
+        for row in rows {
+            slugs.push(row.map_err(|e| StorageError::Io(format!("sqlite row intake wake: {e}")))?);
+        }
+        Ok(IntakeWakeBatch {
+            latest_seq,
+            slugs,
+            overflowed: false,
+        })
     }
 
     fn select_row(&self, table: &str, pk: &str) -> Result<Option<String>, StorageError> {
@@ -776,9 +918,31 @@ impl PostgresSqlBackend {
             }
             tx.execute(
                 "INSERT INTO ket_schema_migrations (version, applied_at) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
-                &[&CURRENT_SCHEMA_VERSION, &unix_now_i64()],
+                &[&2_i64, &unix_now_i64()],
             )
             .map_err(|e| StorageError::Io(format!("postgres record migration v2: {e}")))?;
+        }
+        if current < 3 {
+            tx.batch_execute(
+                "CREATE TABLE IF NOT EXISTS ket_intake_wake_heads (
+                    ns TEXT PRIMARY KEY NOT NULL,
+                    seq BIGINT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS ket_intake_wakes (
+                    ns TEXT NOT NULL,
+                    slug TEXT NOT NULL,
+                    seq BIGINT NOT NULL,
+                    PRIMARY KEY (ns, slug)
+                );
+                CREATE INDEX IF NOT EXISTS ket_intake_wakes_ns_seq_idx
+                    ON ket_intake_wakes (ns, seq);",
+            )
+            .map_err(|e| StorageError::Io(format!("postgres create intake wake tables: {e}")))?;
+            tx.execute(
+                "INSERT INTO ket_schema_migrations (version, applied_at) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING",
+                &[&CURRENT_SCHEMA_VERSION, &unix_now_i64()],
+            )
+            .map_err(|e| StorageError::Io(format!("postgres record migration v3: {e}")))?;
         }
         tx.commit()
             .map_err(|e| StorageError::Io(format!("postgres commit migration: {e}")))?;
@@ -837,6 +1001,16 @@ impl SqlTableBackend for PostgresSqlBackend {
         ops: &[SqlWriteOp],
         events: &[PendingRepoEvent],
         retention: OutboxRetention,
+    ) -> Result<Vec<RepoSseEvent>, StorageError> {
+        self.execute_transaction_with_events_and_intake_wakes(ops, events, retention, &[])
+    }
+
+    fn execute_transaction_with_events_and_intake_wakes(
+        &self,
+        ops: &[SqlWriteOp],
+        events: &[PendingRepoEvent],
+        retention: OutboxRetention,
+        intake_wakes: &[(String, String)],
     ) -> Result<Vec<RepoSseEvent>, StorageError> {
         let now_unix = unix_now_secs();
         self.with_client(|client| {
@@ -964,9 +1138,136 @@ impl SqlTableBackend for PostgresSqlBackend {
                     .map_err(|e| StorageError::Io(format!("postgres trim outbox age: {e}")))?;
                 }
             }
+            if !intake_wakes.is_empty() {
+                let wake_namespaces: BTreeSet<&str> = intake_wakes
+                    .iter()
+                    .filter(|(_, slug)| !slug.is_empty())
+                    .map(|(ns, _)| ns.as_str())
+                    .collect();
+                for ns in wake_namespaces {
+                    tx.execute(
+                        "INSERT INTO ket_intake_wake_heads (ns, seq) VALUES ($1, 0) ON CONFLICT (ns) DO NOTHING",
+                        &[&ns],
+                    )
+                    .map_err(|e| StorageError::Io(format!("postgres ensure intake wake head: {e}")))?;
+                    tx.query_one(
+                        "SELECT seq FROM ket_intake_wake_heads WHERE ns = $1 FOR UPDATE",
+                        &[&ns],
+                    )
+                    .map_err(|e| StorageError::Io(format!("postgres lock intake wake head: {e}")))?;
+                }
+                let mut seen_wakes = BTreeSet::new();
+                let mut latest_wake_by_ns: BTreeMap<&str, i64> = BTreeMap::new();
+                for (ns, slug) in intake_wakes {
+                    if slug.is_empty() || !seen_wakes.insert((ns.as_str(), slug.as_str())) {
+                        continue;
+                    }
+                    let seq: i64 = tx
+                        .query_one(
+                            "UPDATE ket_intake_wake_heads SET seq = seq + 1 WHERE ns = $1 RETURNING seq",
+                            &[ns],
+                        )
+                        .map_err(|e| StorageError::Io(format!("postgres allocate intake wake seq: {e}")))?
+                        .get(0);
+                    tx.execute(
+                        "INSERT INTO ket_intake_wakes (ns, slug, seq) VALUES ($1, $2, $3) \
+                         ON CONFLICT (ns, slug) DO UPDATE SET seq = EXCLUDED.seq",
+                        &[ns, slug, &seq],
+                    )
+                    .map_err(|e| StorageError::Io(format!("postgres upsert intake wake: {e}")))?;
+                    latest_wake_by_ns.insert(ns.as_str(), seq);
+                }
+                let max_wake_keep =
+                    i64::try_from(MAX_INTAKE_WAKE_ENTRIES_PER_REPO.max(1)).unwrap_or(i64::MAX);
+                for (ns, latest_seq) in latest_wake_by_ns {
+                    let cutoff_seq = latest_seq.saturating_sub(max_wake_keep);
+                    if cutoff_seq > 0 {
+                        tx.execute(
+                            "DELETE FROM ket_intake_wakes WHERE ns = $1 AND seq <= $2",
+                            &[&ns, &cutoff_seq],
+                        )
+                        .map_err(|e| StorageError::Io(format!("postgres trim intake wakes: {e}")))?;
+                    }
+                }
+            }
             tx.commit()
                 .map_err(|e| StorageError::Io(format!("postgres commit tx: {e}")))?;
             Ok(committed)
+        })
+    }
+
+    fn latest_intake_wake_seq(&self, ns: &str) -> Result<u64, StorageError> {
+        self.with_client(|client| {
+            let latest = client
+                .query_opt("SELECT seq FROM ket_intake_wake_heads WHERE ns = $1", &[&ns])
+                .map_err(|e| StorageError::Io(format!("postgres latest intake wake seq: {e}")))?
+                .map_or(0, |r| r.get::<_, i64>(0).max(0) as u64);
+            Ok(latest)
+        })
+    }
+
+    fn read_intake_wakes_after(
+        &self,
+        ns: &str,
+        after_seq: u64,
+    ) -> Result<IntakeWakeBatch, StorageError> {
+        self.with_client(|client| {
+            let quick_latest = client
+                .query_opt("SELECT seq FROM ket_intake_wake_heads WHERE ns = $1", &[&ns])
+                .map_err(|e| StorageError::Io(format!("postgres quick intake wake head: {e}")))?
+                .map_or(0, |r| r.get::<_, i64>(0).max(0) as u64);
+            if quick_latest == after_seq {
+                return Ok(IntakeWakeBatch {
+                    latest_seq: quick_latest,
+                    slugs: Vec::new(),
+                    overflowed: false,
+                });
+            }
+            let mut tx = client
+                .build_transaction()
+                .isolation_level(postgres::IsolationLevel::RepeatableRead)
+                .read_only(true)
+                .start()
+                .map_err(|e| StorageError::Io(format!("postgres read intake wakes tx: {e}")))?;
+            let latest_seq = tx
+                .query_opt("SELECT seq FROM ket_intake_wake_heads WHERE ns = $1", &[&ns])
+                .map_err(|e| StorageError::Io(format!("postgres read intake wake head: {e}")))?
+                .map_or(0, |r| r.get::<_, i64>(0).max(0) as u64);
+            if latest_seq == after_seq {
+                tx.commit()
+                    .map_err(|e| StorageError::Io(format!("postgres read intake wakes commit: {e}")))?;
+                return Ok(IntakeWakeBatch {
+                    latest_seq,
+                    slugs: Vec::new(),
+                    overflowed: false,
+                });
+            }
+            if after_seq > latest_seq
+                || latest_seq.saturating_sub(after_seq) > MAX_INTAKE_WAKE_ENTRIES_PER_REPO as u64
+            {
+                tx.commit()
+                    .map_err(|e| StorageError::Io(format!("postgres read intake wakes commit: {e}")))?;
+                return Ok(IntakeWakeBatch {
+                    latest_seq,
+                    slugs: Vec::new(),
+                    overflowed: true,
+                });
+            }
+            let after_i64 = i64::try_from(after_seq).unwrap_or(i64::MAX);
+            let rows = tx
+                .query(
+                    "SELECT slug FROM ket_intake_wakes WHERE ns = $1 AND seq > $2 ORDER BY seq ASC",
+                    &[&ns, &after_i64],
+                )
+                .map_err(|e| StorageError::Io(format!("postgres query intake wakes: {e}")))?;
+            let slugs: Vec<String> = rows.into_iter().map(|r| r.get::<_, String>(0)).collect();
+            tx.commit()
+                .map_err(|e| StorageError::Io(format!("postgres read intake wakes commit: {e}")))?;
+            Ok(IntakeWakeBatch {
+                latest_seq,
+                slugs,
+                overflowed: false,
+            })
         })
     }
 
@@ -1536,6 +1837,152 @@ mod tests {
             1
         );
         assert!(sql_store.find_tenant_token(&tok_digest).unwrap().is_some());
+    }
+
+    #[test]
+    fn sqlite_intake_wake_sequence_is_atomic_scoped_bounded_and_upgrades_v2_schema() {
+        let dir = tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy-v2.sqlite");
+        {
+            let conn = Connection::open(&legacy_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ket_schema_migrations (version INTEGER PRIMARY KEY NOT NULL, applied_at INTEGER NOT NULL);
+                 CREATE TABLE orgs (pk TEXT PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL);
+                 CREATE TABLE repos (pk TEXT PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL);
+                 CREATE TABLE crl_state (pk TEXT PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL);
+                 CREATE TABLE audit_index (pk TEXT PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL);
+                 CREATE TABLE tenant_tokens (pk TEXT PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL);
+                 CREATE TABLE delegated_certs (pk TEXT PRIMARY KEY NOT NULL, payload_json TEXT NOT NULL);
+                 CREATE TABLE ket_event_heads (ns TEXT PRIMARY KEY NOT NULL, seq INTEGER NOT NULL);
+                 CREATE TABLE ket_event_outbox (ns TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT NOT NULL, created_at INTEGER NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (ns, seq));
+                 INSERT INTO ket_schema_migrations (version, applied_at) VALUES (1, 100), (2, 100);",
+            )
+            .unwrap();
+        }
+        let upgraded = SqliteSqlBackend::open(&legacy_path).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let store = StructuredSqlMetadataStore::new(upgraded);
+        store
+            .upsert_org(OrgRecord {
+                org_id: "acme".to_string(),
+                display_name: "Acme".to_string(),
+                policy: OrgCapabilityPolicy::new("acme", CapabilityPolicy::default()),
+                retention_policy: crate::storage::RetentionQuotaPolicy::default(),
+                created_at: 100,
+            })
+            .unwrap();
+        assert!(store
+            .create_repo_if_absent(sample_repo("acme", "app"))
+            .unwrap());
+
+        assert_eq!(store.latest_intake_wake_seq("acme", "app").unwrap(), 0);
+        let repo0 = store.get_repo("acme", "app").unwrap().unwrap();
+        let rolled_back = store
+            .compare_and_swap_repo_with_events_and_intake_wakes(
+                99,
+                repo0.clone(),
+                Vec::new(),
+                OutboxRetention::default(),
+                vec!["external-rolled-back".to_string()],
+            )
+            .unwrap_err();
+        assert!(matches!(rolled_back, StorageError::Conflict(_)));
+        assert_eq!(store.latest_intake_wake_seq("acme", "app").unwrap(), 0);
+        let empty = store.read_intake_wakes_after("acme", "app", 0).unwrap();
+        assert_eq!(empty.latest_seq, 0);
+        assert!(empty.slugs.is_empty());
+        assert!(!empty.overflowed);
+
+        let (repo1, committed) = store
+            .compare_and_swap_repo_with_events_and_intake_wakes(
+                repo0.version,
+                repo0,
+                Vec::new(),
+                OutboxRetention::default(),
+                vec![
+                    "external-a".to_string(),
+                    "external-a".to_string(),
+                    "external-b".to_string(),
+                ],
+            )
+            .unwrap();
+        assert!(committed.is_empty());
+        assert_eq!(store.event_outbox_stats().unwrap().retained_events, 0);
+        assert_eq!(
+            store
+                .read_repo_events_after("acme", "app", 0, 16)
+                .unwrap()
+                .0
+                .latest_seq,
+            0
+        );
+        let batch1 = store.read_intake_wakes_after("acme", "app", 0).unwrap();
+        assert_eq!(batch1.latest_seq, 2);
+        assert_eq!(
+            batch1.slugs,
+            vec!["external-a".to_string(), "external-b".to_string()]
+        );
+        assert!(!batch1.overflowed);
+        let idle = store
+            .read_intake_wakes_after("acme", "app", batch1.latest_seq)
+            .unwrap();
+        assert!(idle.slugs.is_empty());
+        assert!(!idle.overflowed);
+
+        let mut cur = repo1;
+        let overflow_slugs: Vec<String> = (0..(MAX_INTAKE_WAKE_ENTRIES_PER_REPO + 5))
+            .map(|i| format!("external-burst-{i}"))
+            .collect();
+        let (repo2, _) = store
+            .compare_and_swap_repo_with_events_and_intake_wakes(
+                cur.version,
+                cur.clone(),
+                Vec::new(),
+                OutboxRetention::default(),
+                overflow_slugs,
+            )
+            .unwrap();
+        cur = repo2;
+        assert!(cur.version >= 2);
+        let latest = store.latest_intake_wake_seq("acme", "app").unwrap();
+        let overflow_batch = store.read_intake_wakes_after("acme", "app", 0).unwrap();
+        assert!(overflow_batch.overflowed);
+        assert_eq!(overflow_batch.latest_seq, latest);
+        let tail_batch = store
+            .read_intake_wakes_after("acme", "app", latest - 3)
+            .unwrap();
+        assert!(!tail_batch.overflowed);
+        assert_eq!(tail_batch.slugs.len(), 3);
+        assert_eq!(store.event_outbox_stats().unwrap().retained_events, 0);
+
+        let mem = StructuredSqlMetadataStore::new(crate::storage::InMemorySqlBackend::default());
+        assert!(mem
+            .create_repo_if_absent(sample_repo("acme", "mem"))
+            .unwrap());
+        let mem0 = mem.get_repo("acme", "mem").unwrap().unwrap();
+        assert!(matches!(
+            mem.compare_and_swap_repo_with_events_and_intake_wakes(
+                42,
+                mem0.clone(),
+                Vec::new(),
+                OutboxRetention::default(),
+                vec!["external-mem-rb".to_string()],
+            ),
+            Err(StorageError::Conflict(_))
+        ));
+        assert_eq!(mem.latest_intake_wake_seq("acme", "mem").unwrap(), 0);
+        let _ = mem
+            .compare_and_swap_repo_with_events_and_intake_wakes(
+                mem0.version,
+                mem0,
+                Vec::new(),
+                OutboxRetention::default(),
+                vec!["external-mem-1".to_string()],
+            )
+            .unwrap();
+        let mem_batch = mem.read_intake_wakes_after("acme", "mem", 0).unwrap();
+        assert_eq!(mem_batch.latest_seq, 1);
+        assert_eq!(mem_batch.slugs, vec!["external-mem-1".to_string()]);
     }
 
     #[test]

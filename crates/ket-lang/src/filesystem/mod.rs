@@ -14,12 +14,19 @@
 pub mod backend;
 pub mod containment;
 pub mod materialize;
+pub mod native;
 pub mod probe;
 pub mod types;
 
 pub use backend::{
-    default_clone_backend, force_copy_env_enabled, CloneBackend, CloneBackendChain, CloneFailure,
-    CloneFailureKind, CloneOutcome, ForcedFallbackCloneBackend, UnsupportedCloneBackend,
+    default_clone_backend, force_copy_env_enabled, native_clone_backend, CloneAttemptRecord,
+    CloneAttemptResult, CloneBackend, CloneBackendChain, CloneFailure, CloneFailureKind,
+    CloneOutcome, ForcedFallbackCloneBackend, RecordingCloneBackend, UnsupportedCloneBackend,
+};
+pub use native::{
+    classify_apfs_errno, classify_linux_ficlone_errno, classify_windows_refs_error,
+    ApfsCloneBackend, LinuxFicloneBackend, WindowsRefsCloneBackend, APFS_BACKEND_ID,
+    LINUX_FICLONE_BACKEND_ID, WINDOWS_REFS_BACKEND_ID,
 };
 pub use containment::{
     apply_staged_file_permissions, apply_staged_path_permissions, canonicalize_safe_root,

@@ -360,7 +360,10 @@ finally:
 fn default_system_python() -> &'static str {
     static CACHED: OnceLock<&'static str> = OnceLock::new();
     CACHED.get_or_init(|| {
-        if cfg!(windows) || Command::new("python").arg("--version").output().is_ok() {
+        if cfg!(windows)
+            || crate::sandbox::output_guarded_command(Command::new("python").arg("--version"))
+                .is_ok()
+        {
             "python"
         } else {
             "python3"
