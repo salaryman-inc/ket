@@ -1172,6 +1172,10 @@ fn standalone_call_tool_ket_land_surfaces_contention_when_retries_exhausted() {
             .unwrap()
     })));
 
+    assert!(
+        ws.prepare_speculative_tool_locked("ket_land", &req).is_some(),
+        "signed edits must be eligible for verification outside the workspace lock"
+    );
     let res = ws.call_tool("ket_land", &req).unwrap();
     assert_eq!(res["ok"], false, "{res}");
     assert_eq!(res["status"], "contention", "{res}");

@@ -1304,3 +1304,89 @@ fn lost_submission_response_reconciles_without_duplicate_mutation_across_memory_
     assert_eq!(conflict["ok"], false, "{conflict}");
     assert_eq!(conflict["reason"], "operation_id_conflict", "{conflict}");
 }
+
+#[test]
+fn overlapping_signed_lands_keep_their_prepared_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    fs::create_dir_all(&root).unwrap();
+    let mut source = String::new();
+    for i in 0..4 {
+        use std::fmt::Write;
+        writeln!(source, "def f{i}() -> int:\n    return {i}\n").unwrap();
+    }
+    for module in ["first", "second"] {
+        fs::write(root.join(format!("{module}.py")), &source).unwrap();
+    }
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Agent).unwrap();
+    let ca = ActorKeyPair::generate("test-ca").unwrap();
+    ws.add_trusted_ca(&ca);
+    let track = ws.default_landing_track();
+    let mut pending = Vec::new();
+    for i in 0..8 {
+        let actor = format!("writer-{i}");
+        let module = if i < 4 { "first" } else { "second" };
+        let function = format!("f{}", i % 4);
+        let key = ActorKeyPair::generate(&actor).unwrap();
+        let cert = issue_cert_for(
+            &ca,
+            &key,
+            &actor,
+            vec![module.into()],
+            vec![],
+            u64::MAX,
+            &track,
+        );
+        let signer = AgentSigner::new(key, cert).unwrap();
+        let mut captured = None;
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "ket_land", "arguments": {
+                "symbol": format!("{module}::{function}"),
+                "code": format!("def {function}() -> int:\n    return 301"),
+                "operationId": "same-id-different-actors"
+            }}
+        });
+        signer.forward(request, |msg| {
+            let args = &msg["params"]["arguments"];
+            let result = if args["prepareOnly"] == true {
+                ws.call_tool("ket_land", args)?
+            } else {
+                captured = Some(args.clone());
+                json!({"ok":true})
+            };
+            Ok(json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":result.to_string()}]}}))
+        }).unwrap();
+        pending.push(captured.unwrap());
+    }
+    assert_ne!(pending[0]["expectedPatchId"], pending[1]["expectedPatchId"]);
+    let mut stale = pending[0].clone();
+    stale["expectedPatchDigest"] = json!("0".repeat(128));
+    let rejected = ws.call_tool("ket_land", &stale).unwrap();
+    assert_eq!(rejected["status"], "stale_preparation");
+    assert_eq!(rejected["retryPreparation"], true);
+    let mut invalid = pending[0].clone();
+    invalid["clientSignature"] = json!("invalid");
+    let rejected = ws.call_tool("ket_land", &invalid).unwrap();
+    assert_eq!(rejected["status"], "security_rejected");
+    assert_eq!(rejected["retryPreparation"], false);
+    assert_eq!(ws.audit_entry_count(), 0);
+    for args in &pending {
+        let response = ws.call_tool("ket_land", args).unwrap();
+        assert_eq!(response["status"], "collapsed", "{response}");
+        assert_eq!(response["patchId"], args["expectedPatchId"]);
+    }
+    let frontier = ws.repo.frontier_id();
+    ws.persist_all().unwrap();
+    drop(ws);
+    let mut ws = KetWorkspaceServer::new(&root, None, McpProfile::Agent).unwrap();
+    assert_eq!(ws.audit_entry_count(), pending.len());
+    for args in &pending {
+        let replay = ws.call_tool("ket_land", args).unwrap();
+        assert_eq!(replay["reconciled"], true, "{replay}");
+        assert_eq!(replay["patchId"], args["expectedPatchId"]);
+        assert!(ws.has_committed_patch(replay["patchId"].as_str().unwrap()));
+    }
+    assert_eq!(ws.repo.frontier_id(), frontier);
+    assert_eq!(ws.audit_entry_count(), pending.len());
+}

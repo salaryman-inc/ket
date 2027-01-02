@@ -332,7 +332,7 @@ fn rejects_substituted_operations_before_signing_and_never_forwards_the_key() {
 }
 
 #[test]
-fn fresh_preparation_after_racing_writer_but_no_replay_after_transport_loss() {
+fn single_preparation_despite_racing_writer_but_no_replay_after_transport_loss() {
     let (_root, mut ws, signer, secret, mut request) = signer_fixture();
     let bob = ActorKeyPair::generate("bob").unwrap();
     ws.register_public_key_agent("bob", &bob.public_key_b64, ket_crypto::CapabilityPolicy::default());
@@ -367,14 +367,12 @@ fn fresh_preparation_after_racing_writer_but_no_replay_after_transport_loss() {
         }
         Ok(json!({"result":{"isError":result["ok"]==false,"content":[{"type":"text","text":result.to_string()}]}}))
     }).unwrap();
-    assert_eq!(prepared, [json!("p_1_alice"), json!("p_2_alice")]);
-    assert_eq!(contexts.len(), 2);
+    assert_eq!(prepared.len(), 1);
+    assert_eq!(prepared[0], ws.repo.pending_patches[1].id);
+    assert_eq!(contexts.len(), 1);
     assert_eq!(contexts[0].targets.len(), 1);
     assert!(contexts[0].omitted_target_ids.is_empty());
-    assert!(contexts[1].targets.is_empty());
-    assert_eq!(contexts[1].omitted_target_ids.len(), 1);
-    assert_eq!(signatures.len(), 2);
-    assert_ne!(signatures[0], signatures[1]);
+    assert_eq!(signatures.len(), 1);
     assert_eq!(ws.repo.pending_patches.len(), 2);
     let mut calls = 0;
     let lost = signer.forward(request, |req| {
@@ -416,8 +414,8 @@ fn agent_signer_rejects_invalid_and_self_referencing_parents() {
         .forward(request, |req| {
             let args = &req["params"]["arguments"];
             let mut prepared = ws.call_tool("ket_land", args)?;
-            prepared["tips"] = json!(["p_1_alice"]);
-            prepared["unsignedPatch"]["parents"] = json!(["p_1_alice"]);
+            prepared["tips"] = json!([prepared["unsignedPatch"]["id"]]);
+            prepared["unsignedPatch"]["parents"] = json!([prepared["unsignedPatch"]["id"]]);
             Ok(json!({"result":{"content":[{"type":"text","text":prepared.to_string()}]}}))
         })
         .unwrap_err();
@@ -678,10 +676,11 @@ fn frontier_cache_hits_on_same_frontier_and_invalidates_on_advance_and_root_chan
         &op.public_key_b64,
         ket_crypto::CapabilityPolicy::operator_full(),
     );
+    let withdraw_id = ws.repo.pending_patches[2].id.clone();
     let w_prep = ws
         .call_tool(
             "ket_withdraw",
-            &json!({"patchId": "p_3_alice", "actorId": "op-admin", "prepareOnly": true}),
+            &json!({"patchId": withdraw_id, "actorId": "op-admin", "prepareOnly": true}),
         )
         .unwrap();
     let w_sig = op
@@ -697,7 +696,7 @@ fn frontier_cache_hits_on_same_frontier_and_invalidates_on_advance_and_root_chan
         ws.call_tool(
             "ket_withdraw",
             &json!({
-                "patchId": "p_3_alice",
+                "patchId": withdraw_id,
                 "actorId": "op-admin",
                 "nonce": w_prep["nonce"],
                 "timestamp": w_prep["timestamp"],

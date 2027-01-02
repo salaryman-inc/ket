@@ -339,6 +339,19 @@ impl DaemonClient {
         res
     }
 
+    /// Wait for the spawned child to publish before probing its ownership lock.
+    /// An early shared probe can prevent the child acquiring its exclusive lock.
+    pub fn discover_spawned(root: &Path, child_pid: u32) -> Option<Self> {
+        let bytes = fs::read(root.join(".ket/daemon.json")).ok()?;
+        let descriptor: Descriptor = serde_json::from_slice(&bytes).ok()?;
+        if descriptor.pid != child_pid {
+            return None;
+        }
+        Self::discover_typed(root).ok().flatten().filter(|client| {
+            client.0.pid == child_pid && client.0.addr == descriptor.addr
+        })
+    }
+
     fn discover_inner(root: &Path) -> WorkspaceResult<Option<Self>> {
         let dir = root.join(".ket");
         let lock = match File::open(dir.join("daemon.lock")) {

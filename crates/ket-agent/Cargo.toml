@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+rand_core.workspace = true
 ket-core.workspace = true
 ket-crypto.workspace = true
 ket-lang.workspace = true

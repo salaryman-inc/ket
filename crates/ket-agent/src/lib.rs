@@ -36,7 +36,6 @@ use ket_lang::{create_default_language_registry, LanguageBindRequest, LanguageRe
 use renewal::{signal_stop, CredentialManager};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -45,7 +44,6 @@ const MAX_CACHED_FULL_NODES: usize = 256;
 const MAX_CACHED_STUBS: usize = 512;
 const MAX_EDIT_ATTEMPTS: usize = 3;
 const MAX_RECONCILE_ATTEMPTS: usize = 2;
-static NEXT_OPERATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const PROXY_MANAGED_FIELDS: &[&str] = &[
     "actorId",
@@ -650,14 +648,6 @@ impl AgentSigner {
         st.confirmed_cert_digest = None;
     }
 
-    fn next_operation_id(&self) -> String {
-        let seq = NEXT_OPERATION_SEQ.fetch_add(1, Ordering::Relaxed);
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis());
-        format!("op_{}_{ts}_{seq}", self.key.actor_id)
-    }
-
     /// Enable automatic background and on-demand short-lived certificate renewal
     /// with fail-closed local cryptographic verification.
     #[must_use]
@@ -1084,14 +1074,21 @@ impl AgentSigner {
             return Err("Credential fallback exhausted".into());
         }
 
-        let op_id = request["params"]["arguments"]["operationId"]
+        let op_id = if let Some(id) = request["params"]["arguments"]["operationId"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map_or_else(|| self.next_operation_id(), str::to_owned);
-        if request["params"]["arguments"]["operationId"].is_null() {
-            request["params"]["arguments"]["operationId"] = json!(op_id);
-        }
+        {
+            id.to_owned()
+        } else {
+            use rand_core::RngCore;
+            let mut nonce = [0u8; 16];
+            rand_core::OsRng
+                .try_fill_bytes(&mut nonce)
+                .map_err(|e| e.to_string())?;
+            format!("op_{:032x}", u128::from_be_bytes(nonce))
+        };
+        request["params"]["arguments"]["operationId"] = json!(op_id);
 
         let mut reconcile_attempts = 0usize;
         let mut force_full_cert = false;
@@ -1254,12 +1251,14 @@ impl AgentSigner {
                             .into(),
                     );
                 }
+                let mut header_parents = patch.parents.clone();
+                header_parents.sort_unstable();
                 if candidate.candidate_binding.author != patch.author
                     || candidate.candidate_binding.author != commit_cert.actor_id
                     || candidate.intent != patch.intent
                     || candidate.goal_id != patch.goal_id
                     || candidate.base_frontier != patch.base_frontier
-                    || candidate.parents != patch.parents
+                    || candidate.parents != header_parents
                     || candidate.metadata != patch.metadata
                     || candidate
                         .metadata
@@ -1388,6 +1387,9 @@ impl AgentSigner {
                 args_map.insert("expectedPatchId".into(), json!(patch.id));
                 args_map.insert("expectedPatchDigest".into(), json!(patch_digest));
                 args_map.insert("prepareOnly".into(), json!(false));
+            }
+            if !resolve {
+                request["params"]["arguments"]["baseFrontier"] = json!(patch.base_frontier);
             }
             let used_ref_submit = request["params"]["arguments"]
                 .get("certRef")
@@ -1520,6 +1522,7 @@ impl AgentSigner {
     ) -> Result<BindingContextCache, String> {
         let actor = args["actorId"].as_str().ok_or("Missing actor")?;
         let correlation = ket_core::PatchCorrelation::from_args(args)?;
+        let operation_patch_id = correlation.operation_patch_id(actor);
         let principal = Principal {
             actor_id: actor.to_owned(),
             actor_type: if resolve {
@@ -1537,24 +1540,26 @@ impl AgentSigner {
         } else {
             args["intent"].as_str().unwrap_or("Semantic edit")
         };
-        let sequence = if resolve {
-            patch.id.strip_prefix("p_synth_")
+        let id = if !resolve && patch.id.starts_with("p_op_") {
+            operation_patch_id.ok_or("Unexpected operation patch ID")?
         } else {
-            patch
-                .id
-                .strip_prefix("p_")
-                .and_then(|id| id.strip_suffix(&format!("_{actor}")))
-        }
-        .and_then(|id| id.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        .ok_or("Unexpected patch ID")?;
-        let mut expected = CausalPatch {
-            metadata: correlation.metadata,
-            id: if resolve {
+            let sequence = if resolve {
+                patch.id.strip_prefix("p_synth_")
+            } else {
+                patch.id.strip_prefix("p_").and_then(|id| id.strip_suffix(&format!("_{actor}")))
+            }
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .ok_or("Unexpected patch ID")?;
+            if resolve {
                 format!("p_synth_{sequence}")
             } else {
                 format!("p_{sequence}_{actor}")
-            },
+            }
+        };
+        let mut expected = CausalPatch {
+            metadata: correlation.metadata,
+            id,
             author: actor.to_owned(),
             intent: intent.to_owned(),
             goal_id: correlation.goal_id,
