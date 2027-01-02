@@ -7,10 +7,12 @@
 
 pub mod coordination;
 pub mod gc;
+pub mod host;
 pub mod http;
 pub mod oidc;
 pub mod otlp;
 pub mod outbox;
+pub mod plan;
 pub mod sql_backends;
 pub mod storage;
 pub mod tenant;
@@ -18,6 +20,18 @@ pub mod tenant;
 pub use gc::{
     AcquireUploadLeaseRequest, AcquireUploadLeaseResponse, RepoRetentionStatus, ServerGcReport,
     ServerGcRequest, ServerShredScopeReport, ServerShredScopeRequest,
+};
+pub use plan::{
+    compute_server_plan_digest, redact_server_error_text, sha256_canonical_json,
+    verify_server_plan, ConfirmationRequiredError, ServerActorRevokePreview,
+    ServerCaRevokePreview, ServerOrgPolicyUpdatePreview, ServerOrgRetentionUpdatePreview,
+    ServerReleaseRootRevokePreview, ServerRepoPolicyUpdatePreview,
+    ServerRepoRetentionUpdatePreview, ServerTokenRevokePreview, ServerTokenRevokeResult,
+    StalePlanError, SERVER_PLAN_DOMAIN,
+};
+pub use host::{
+    HostedTenantOpenContext, HostedTenantRuntime, HostedWorkspaceMetricsSnapshot,
+    HostedWorkspaceRegistry, DEFAULT_HOSTED_SWEEP_INTERVAL_SECS,
 };
 pub use http::{
     is_loopback_bind_addr, resolve_admin_token, KetServerConfig, KetServerHandle, McpSessionStore,
@@ -34,9 +48,9 @@ pub use otlp::{
     build_redacted_otlp_payload, export_otlp_traces_http, export_otlp_traces_http_with_redaction,
 };
 pub use outbox::{
-    DurableReplayPlan, EventOutboxMetricsSnapshot, OutboxRetention, OutboxStoreStats,
-    PendingRepoEvent, RepoEventScope, RepoEventWindow, RepoSseEvent,
-    DEFAULT_OUTBOX_REPLAY_BATCH_SIZE,
+    DurableReplayPlan, EventOutboxMetricsSnapshot, IntakeStreamMetricsSnapshot, IntakeWakeBatch,
+    OutboxRetention, OutboxStoreStats, PendingRepoEvent, RepoEventScope, RepoEventWindow,
+    RepoSseEvent, DEFAULT_OUTBOX_REPLAY_BATCH_SIZE, MAX_INTAKE_WAKE_ENTRIES_PER_REPO,
 };
 pub use storage::{
     build_s3_delete_objects_xml, content_md5_b64, escape_sql_like_literal, hash_bearer_token,

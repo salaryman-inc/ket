@@ -1,7 +1,8 @@
 //! Integration tests for Issue #301: bounded concurrent MCP reads through `ket agent-proxy`.
 
 use ket_crypto::{issue_signed_cert, sign_cert, ActorKeyPair, CertScope, ShortLivedCert};
-use ket_daemon::{KetHttpDaemon, KetWorkspaceServer, McpProfile};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;

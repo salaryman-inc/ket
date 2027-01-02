@@ -2,6 +2,7 @@
 max-threads = 1
 
 [profile.ci]
+failure-output = "immediate-final"
 retries = 0
 # Nightly runs the same profile with --ignore-default-filter.
 default-filter = '''

@@ -1528,6 +1528,7 @@ fn compile_single_change(
     working_graph: &SemanticGraph,
     spec: &ChangeSpec,
     chunk_store: Option<&ChunkStore>,
+    preserve_source: bool,
 ) -> Result<SingleChangeCompiled, String> {
     match &spec.target {
         ChangeTarget::SymbolOrNode {
@@ -1658,10 +1659,72 @@ fn compile_single_change(
                     behavior_tags: vec![],
                 },
             )?;
+            let ops = if preserve_source {
+                bound.ops
+            } else {
+                bound
+                    .ops
+                    .into_iter()
+                    .filter(|op| match op {
+                        GraphOp::MutateBody {
+                            node_id,
+                            new_body,
+                            new_edges,
+                            new_symbol_spans,
+                            new_blob_ref,
+                        } => !working_graph.get_node(node_id).is_some_and(|n| {
+                            node_matches_op(
+                                n,
+                                working_graph,
+                                new_body,
+                                new_symbol_spans.as_deref(),
+                                None,
+                                new_blob_ref.as_ref(),
+                            ) || crate::semantic_key::node_matches_op_semantically(
+                                registry,
+                                n,
+                                new_body,
+                                new_edges,
+                                new_symbol_spans.as_deref(),
+                                None,
+                                new_blob_ref.as_ref(),
+                            )
+                        }),
+                        GraphOp::ChangeContract {
+                            node_id,
+                            new_contract,
+                            new_body,
+                            new_edges,
+                            new_symbol_spans,
+                            new_blob_ref,
+                        } => !working_graph.get_node(node_id).is_some_and(|n| {
+                            node_matches_op(
+                                n,
+                                working_graph,
+                                new_body,
+                                new_symbol_spans.as_deref(),
+                                Some(new_contract),
+                                new_blob_ref.as_ref(),
+                            ) || crate::semantic_key::node_matches_op_semantically(
+                                registry,
+                                n,
+                                new_body,
+                                new_edges,
+                                new_symbol_spans.as_deref(),
+                                Some(new_contract),
+                                new_blob_ref.as_ref(),
+                            )
+                        }),
+                        _ => true,
+                    })
+                    .collect()
+            };
+            let filtered_assumes = filter_assumes_for_ops(bound.assumes, &ops);
+            let filtered_bound = filter_bound_symbols_for_ops(bound.bound_symbols, &ops);
             Ok(SingleChangeCompiled {
-                ops: bound.ops,
-                assumes: bound.assumes,
-                bound_symbols: bound.bound_symbols,
+                ops,
+                assumes: filtered_assumes,
+                bound_symbols: filtered_bound,
                 code,
             })
         }
@@ -1917,9 +1980,9 @@ fn compile_single_change(
                     GraphOp::MutateBody {
                         node_id,
                         new_body,
+                        new_edges,
                         new_symbol_spans,
                         new_blob_ref,
-                        ..
                     } => {
                         if working_graph.get_node(node_id).is_some_and(|n| {
                             node_matches_op(
@@ -1929,7 +1992,16 @@ fn compile_single_change(
                                 new_symbol_spans.as_deref(),
                                 None,
                                 new_blob_ref.as_ref(),
-                            )
+                            ) || (!preserve_source
+                                && crate::semantic_key::node_matches_op_semantically(
+                                    registry,
+                                    n,
+                                    new_body,
+                                    new_edges,
+                                    new_symbol_spans.as_deref(),
+                                    None,
+                                    new_blob_ref.as_ref(),
+                                ))
                         }) {
                             continue;
                         }
@@ -1938,9 +2010,9 @@ fn compile_single_change(
                         node_id,
                         new_contract,
                         new_body,
+                        new_edges,
                         new_symbol_spans,
                         new_blob_ref,
-                        ..
                     } => {
                         if working_graph.get_node(node_id).is_some_and(|n| {
                             node_matches_op(
@@ -1950,7 +2022,16 @@ fn compile_single_change(
                                 new_symbol_spans.as_deref(),
                                 Some(new_contract),
                                 new_blob_ref.as_ref(),
-                            )
+                            ) || (!preserve_source
+                                && crate::semantic_key::node_matches_op_semantically(
+                                    registry,
+                                    n,
+                                    new_body,
+                                    new_edges,
+                                    new_symbol_spans.as_deref(),
+                                    Some(new_contract),
+                                    new_blob_ref.as_ref(),
+                                ))
                         }) {
                             continue;
                         }
@@ -2036,6 +2117,21 @@ pub fn compile_change_specs(
     specs: &[ChangeSpec],
     chunk_store: Option<&ChunkStore>,
 ) -> Result<CompiledBatch, String> {
+    compile_change_specs_with_mode(registry, base_graph, specs, chunk_store, true)
+}
+
+/// Compile [`ChangeSpec`]s with explicit source-fidelity mode.
+///
+/// When `preserve_source` is `true`, explicit formatting-only source updates are allowed in
+/// preserved mode; when `false`, proven cosmetic-only edits are dropped so personal views
+/// never overwrite shared source.
+pub fn compile_change_specs_with_mode(
+    registry: &LanguageRegistry,
+    base_graph: &SemanticGraph,
+    specs: &[ChangeSpec],
+    chunk_store: Option<&ChunkStore>,
+    preserve_source: bool,
+) -> Result<CompiledBatch, String> {
     if specs.is_empty() {
         return Err("At least one change is required".to_string());
     }
@@ -2047,7 +2143,8 @@ pub fn compile_change_specs(
     let mut rendered_codes: Vec<String> = Vec::with_capacity(specs.len());
 
     for spec in specs {
-        let step = compile_single_change(registry, &working_graph, spec, chunk_store)?;
+        let step =
+            compile_single_change(registry, &working_graph, spec, chunk_store, preserve_source)?;
         rendered_codes.push(step.code);
 
         for op in &step.ops {

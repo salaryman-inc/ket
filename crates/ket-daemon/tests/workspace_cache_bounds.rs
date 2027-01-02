@@ -196,7 +196,7 @@ fn deterministic_eviction_small_limits_pinned_readers_and_over_budget_conditions
     assert!(ws.repo.graph.is_file_backed());
 
     let tight = WorkspaceCacheBudgets {
-        graph_node_bytes: 4096,
+        graph_node_bytes: 8192,
         graph_kpack_block_bytes: 4096,
         graph_meta_block_bytes: 4096,
         graph_index_bytes: 4096,

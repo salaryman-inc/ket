@@ -1,6 +1,6 @@
 use clap::{Args, Subcommand};
 use ket_crypto::{ActorKeyPair, ShortLivedCert};
-use ket_daemon::{git, remote, KetWorkspaceServer, McpProfile};
+use ket_workspace::{git, remote, KetWorkspaceServer, McpProfile};
 use std::fs;
 use std::path::PathBuf;
 
@@ -13,6 +13,11 @@ pub(super) struct Workspace {
 
 impl Workspace {
     fn open(self) -> Result<KetWorkspaceServer, String> {
+        crate::service::fail_closed_if_service_enabled(
+            "bridge",
+            Some(self.store.as_deref().unwrap_or(&self.src_dir)),
+            None,
+        )?;
         KetWorkspaceServer::new(self.src_dir, self.store, McpProfile::Full)
     }
 }
@@ -97,17 +102,38 @@ impl RemoteAuthArgs {
     }
 }
 
-pub(super) fn load_trusted_keys_and_cas(
-    ws: &mut KetWorkspaceServer,
+pub(super) fn parse_trusted_keys_and_cas(
     trusted_keys: &[PathBuf],
     trusted_cas: &[PathBuf],
-) -> Result<(), String> {
+) -> Result<(Vec<ActorKeyPair>, Vec<ActorKeyPair>), String> {
+    let mut keys = Vec::with_capacity(trusted_keys.len());
     for key_path in trusted_keys {
         let raw = fs::read(key_path)
             .map_err(|e| format!("Read trusted public key {}: {e}", key_path.display()))?;
         let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
             .map_err(|e| format!("Invalid trusted public key {}: {e}", key_path.display()))?;
         kp.validate_public()?;
+        keys.push(kp.public_only());
+    }
+    let mut cas = Vec::with_capacity(trusted_cas.len());
+    for ca_path in trusted_cas {
+        let raw = fs::read(ca_path)
+            .map_err(|e| format!("Read trusted CA key {}: {e}", ca_path.display()))?;
+        let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
+            .map_err(|e| format!("Invalid trusted CA key {}: {e}", ca_path.display()))?;
+        kp.validate_public()?;
+        cas.push(kp.public_only());
+    }
+    Ok((keys, cas))
+}
+
+pub(super) fn load_trusted_keys_and_cas(
+    ws: &mut KetWorkspaceServer,
+    trusted_keys: &[PathBuf],
+    trusted_cas: &[PathBuf],
+) -> Result<(), String> {
+    let (keys, cas) = parse_trusted_keys_and_cas(trusted_keys, trusted_cas)?;
+    for kp in keys {
         if ws
             .keys
             .get(&kp.actor_id)
@@ -117,13 +143,8 @@ pub(super) fn load_trusted_keys_and_cas(
         }
         ws.keys.register_public_key(&kp.actor_id, &kp.public_key_b64);
     }
-    for ca_path in trusted_cas {
-        let raw = fs::read(ca_path)
-            .map_err(|e| format!("Read trusted CA key {}: {e}", ca_path.display()))?;
-        let kp: ActorKeyPair = ket_crypto::schema::decode(&raw)
-            .map_err(|e| format!("Invalid trusted CA key {}: {e}", ca_path.display()))?;
-        kp.validate_public()?;
-        ws.add_trusted_ca(&kp.public_only());
+    for kp in cas {
+        ws.add_trusted_ca(&kp);
     }
     Ok(())
 }
@@ -159,6 +180,12 @@ pub(super) enum Commands {
         /// Override oversized `BlobRef` policy (`fail-closed`, `skip-with-manifest`, or `git-lfs-pointer`)
         #[arg(long)]
         oversized_blob_mode: Option<String>,
+        /// Projection mode (`preserved` default for minimal Git diffs, or `canonical`)
+        #[arg(long)]
+        projection: Option<String>,
+        /// Optional explicit versioned canonical projection config JSON file
+        #[arg(long)]
+        projection_config: Option<PathBuf>,
     },
     /// Publish a signed checkpoint and missing objects to a local directory or hosted HTTP(S) ket-server
     Push {
@@ -183,6 +210,9 @@ pub(super) enum Commands {
         /// Optional trusted CA ML-DSA-87 public key JSON file(s) for CA-chained cert verification
         #[arg(long = "trusted-ca")]
         trusted_cas: Vec<PathBuf>,
+        /// Explicitly reconcile diverged mixed v1/v2 history while preserving original signatures, dependencies, and atomic groups
+        #[arg(long)]
+        reconcile: bool,
     },
 }
 
@@ -210,6 +240,8 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             body_only_policy,
             max_blob_bytes,
             oversized_blob_mode,
+            projection,
+            projection_config,
         } => {
             let mut ws = workspace.open()?;
             let mut policy = ws.git_export_policy.clone();
@@ -222,7 +254,17 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             if let Some(ref raw) = oversized_blob_mode {
                 policy.blob_policy.oversized_mode = ket_core::OversizedBlobMode::parse_mode(raw)?;
             }
-            let options = ket_daemon::GitExportOptions::from_policy(policy);
+            let projection_mode = projection
+                .as_deref()
+                .map(ket_core::ProjectionMode::parse_mode)
+                .transpose()?
+                .unwrap_or(ket_core::ProjectionMode::Preserved);
+            let mut options = ket_workspace::GitExportOptions::from_policy(policy)
+                .with_projection_mode(projection_mode);
+            if let Some(ref cfg_path) = projection_config {
+                options = options
+                    .with_canonical_projection(crate::load_canonical_projection_config(cfg_path)?);
+            }
             let sha = git::sync_with_options(&mut ws, &git_dir, &remote, &branch, &options)?;
             println!("Synced {} at {sha}", ws.repo.frontier_id());
         }
@@ -231,8 +273,14 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             remote,
             auth,
         } => {
-            let auth = auth.resolve_for(&remote)?;
-            let stats = remote::push_target(&workspace.open()?, &remote, auth.as_ref())?;
+            let mut ws = workspace.open()?;
+            let remote_target = ws
+                .remotes
+                .get(&remote)
+                .map_or_else(|| remote.clone(), |configured| configured.url.clone());
+            let auth = auth.resolve_for(&remote_target)?;
+            let stats = remote::push_target(&ws, &remote_target, auth.as_ref())?;
+            let _ = remote::record_push_anchor(&mut ws, &remote_target);
             println!(
                 "{}",
                 serde_json::to_string(&stats).map_err(|e| e.to_string())?
@@ -244,11 +292,22 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             auth,
             trusted_keys,
             trusted_cas,
+            reconcile,
         } => {
-            let auth = auth.resolve_for(&remote)?;
             let mut ws = workspace.open()?;
+            let remote_target = ws
+                .remotes
+                .get(&remote)
+                .map_or_else(|| remote.clone(), |configured| configured.url.clone());
+            let auth = auth.resolve_for(&remote_target)?;
             load_trusted_keys_and_cas(&mut ws, &trusted_keys, &trusted_cas)?;
-            let stats = remote::pull_target(&mut ws, &remote, auth.as_ref())?;
+            let mode = if reconcile {
+                remote::MixedReconcileMode::Explicit
+            } else {
+                remote::MixedReconcileMode::FailClosed
+            };
+            let stats =
+                remote::pull_target_with_reconcile(&mut ws, &remote_target, auth.as_ref(), mode)?;
             println!(
                 "{}",
                 serde_json::to_string(&stats).map_err(|e| e.to_string())?

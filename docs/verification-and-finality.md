@@ -2,12 +2,33 @@
 
 Merging code cleanly does not help if the combined code fails to compile or silently breaks behavior. Ket builds verification directly into the version control loop so bad edits are caught before they land — or cleanly rolled back without disturbing unrelated work.
 
-## Two-Loop Verification Model
+## Pre-Publication Isolated Verification & Finality Model
 
-Ket splits verification into two loops so routine landings stay fast while heavier checks still guard the codebase:
+Ket requires **verified local landing before advancing the authoritative Frontier** across standalone CLI (`ket land`), foreground MCP (`ket serve` / `ket_land`), and daemon service mode (`ket daemon` / `/api/lens/land`):
 
-1. **Loop 1 — Synchronous Pre-Land Verification:** Runs *before* a patch can enter the active Frontier (`ket_check`, `ket_land`, `ket_resolve`, `ket check`). Covers structural validity, capability checks, typechecking, affected inline witnesses, and affected project test suites (including optional strict per-case red-to-green evidence).
-2. **Loop 2 — Asynchronous Behavioral Probes & Two-Stage Finality:** Runs *after* Loop 1 in the background (outside the workspace lock) for slower integration or end-to-end suites. While Loop 2 is running, the patch is marked `Tentative`. If all probes pass, it becomes `Settled`. If a probe fails, Ket excises the bad patch and replays surviving unrelated work.
+1. **Isolated Candidate Verification (Outside Workspace Lock):** Before any local landing advances the authoritative Frontier or appends to `.ket/log.jsonl`, Ket runs **all** required checks on the exact reconciled candidate in an isolated scratch workspace outside `.ket/lock` and outside the daemon workspace mutex:
+   - Structural validity, capability/policy authorization, and information-flow checks
+   - Typechecking and affected inline witnesses
+   - Affected project test suites (including optional strict per-case red-to-green evidence)
+   - All configured local-landing raw `probes` and structured `behavioralProbes` (running independent probes in parallel via isolated per-probe workspaces)
+   - Secret/environment contract and resource witnesses
+2. **Fail-Closed Publication Gate:** Any check failure, behavioral probe failure, timeout, cancellation, untrusted runner configuration, or missing runner executable **blocks publication immediately** and reports the exact reason (including any parsed `CounterexampleTrace`). Unverified candidates never enter `log.jsonl`, never become visible to other readers, and never create a `Tentative` record.
+3. **Commit-Time Revalidation & Immediate Settlement:** After isolated verification succeeds, Ket acquires `.ket/lock`, revalidates both the exact candidate fingerprint/frontier and live authority (including actor revocation and certificate expiry) inside the same lock critical section, and commits directly as `FinalityState::Settled`. If another writer advanced the Frontier concurrently, Ket retries against the new Frontier and re-verifies the combined candidate.
+4. **Recovery, Upgrade Safety, Excision & Hosted Gates:**
+   - **Edit preservation:** Working directory lens files remain untouched on any failure, timeout, cancellation, or crash, and non-confidential blocked candidates + captured counterexample traces are preserved in the non-authoritative `.ket/recovery/blocked-landings.json` store for recovery and `ket witness pin-counterexample`. A candidate blocked by verification keeps its allocated patch ID (only the patch counter is persisted; the log and frontier are untouched), so later landings in any mode never reuse it and every recovery record maps to exactly one candidate.
+   - **Legacy upgrade safety:** Workspaces upgraded from older Ket versions containing legacy `FinalityState::Tentative` records resolve them safely and synchronously on open (settling when no probes are configured or when trusted probes pass, rolling back with Theorem 11 guarantees when trusted probes fail, or blocking new landings with an actionable diagnostic when untrusted/unavailable without silently settling or falsely rolling back).
+   - **Retained post-compromise excision & hosted gates:** Post-compromise security actor excision (`ket_excise_actor`) remains fully intact across settled history, and independent asynchronous hosted proposal verification gates (`ket-server` + `ket verifier` / `ket.verifier/v1`) continue to run asynchronously on remote verifier workers.
+   - **Unified signed change-set landing (`#391`):** On repositories with an active signed `FormatActivationRecord` (`minWriteProtocolVersion = 2`; default writes remain gated on `ket-patch-v1:` until `#387` rollout gates pass), MCP (`ket_land` / `ket_resolve`) and filesystem lens (`ket land` in both standalone and per-user service modes) verify all members together atomically through the exact same pre-publication checks, reject the entire change set if any single member is denied or fails verification, preserve independent member patch identities without introducing false causal dependencies, and return `changeSetId`, `memberPatchIds`, `goalId`, `status`, and settled per-member `finality`.
+
+### Deterministic Gate Order & Preexisting Conflict Policy (`#487`)
+
+Across `ket check` (default frontier-reconciled and `--local`), `ket land` (standalone, active daemon, per-user service, `v1` patches, and `v2` signed change sets), and MCP (`ket_check` / `ket_land`), Ket enforces a single deterministic gate order independent of environment:
+
+1. **Authority, capability policy & information-flow preflight (`E_PERMISSION_DENIED`, exit `6`):** Validates actor identity, certificate scope/revocation, module/track capability policy, and information-flow rules before graph application or verification.
+2. **Structural & algebraic dry-run (`E_CONFLICT`, exit `4`):** Applies candidate operations via `apply_patch_set` / `solve_component` to detect structural conflicts (`DuplicateName`, `DanglingReference`, `ConcurrentRename`, `ConcurrentMove`, `DeleteVsModify`, `MissingNode`), superpositions, and causal conflicts. Any conflict stops execution immediately before language verification (`verify.run`) or `ket:env-contracts` runs.
+3. **Candidate verification (`E_VERIFICATION_FAILED`, exit `3`, or `E_MISSING_DEPENDENCY`, exit `8`):** Runs dependency/derived resource checks, language typechecking and affected inline witnesses (`verify.run`), affected project test suites and landing probes, and Loop-1 static witnesses (`ket:secret-scanner`, `ket:env-contracts`, and resource witnesses).
+
+**Preexisting unrelated conflicts remain fail-closed:** Ket preserves its correctness gates rather than downgrading preexisting base violations to warnings or waiving them on unrelated edits. Structural conflicts detected in the applied candidate (including preexisting `DuplicateName` collisions inside a touched module) continue to block with `E_CONFLICT` (exit `4`) before verification, and preexisting Loop-1 static witness violations in untouched files (such as undeclared `env::var` / `process.env` reads flagged by `ket:env-contracts`) continue to block with `E_VERIFICATION_FAILED` (exit `3`) after `verify.run`. Non-self-contained partial slices of external repositories (such as the 400-file `rs0`/`ts0` benchmark slices) are therefore expected to fail verification cleanly with exit `3` after running `verify.run`, while self-consistent verification benchmarks use pinned self-contained fixtures (`rust_verify`, `ts_verify`).
 
 ## 1. Selective Verification (Dirty Cone & Witness Indexing)
 
@@ -57,24 +78,25 @@ When `tests.redToGreen` is enabled in `.ket/config.json`, Ket enforces real test
    - Every new or modified test case must be **red on base** and **green on candidate**.
    - **Fail-closed on ambiguity:** Setup errors, collection failures, skipped tests, missing reports, missing executables, or timeouts fail verification rather than silently passing.
 
-## 4. Two-Stage Finality, Stateful Model Checking & Property-Based Probes
+## 4. Pre-Publication Behavioral Probes, Stateful Model Checking & Property-Based Probes
 
-When background `probes` or structured `behavioralProbes` are configured in `.ket/config.json` (and opted into via `KET_TRUST_PROJECT_RUNNERS=1`):
+When `probes` or structured `behavioralProbes` are configured in `.ket/config.json` (and opted into via `KET_TRUST_PROJECT_RUNNERS=1`), Ket executes them **before publication** in isolated per-probe workspaces (permitting parallel execution across independent probes and suites) outside `.ket/lock`:
 
 ```txt
-Loop 1 passes ──► Patch lands as Tentative
-                        │
-                        ▼  (background probe worker, outside workspace lock, inside OS sandbox)
-              ┌─────────┴──────────┐
-              │ All probes pass    │ Any probe exits non-zero
-              ▼                    ▼
-          Settled             RolledBack / Excised
-                              - Bad patch excised from Frontier & tracks
-                              - Surviving unrelated patches replayed cleanly
-                              - Later tentative patches only excised if they
-                                can no longer replay cleanly
-                              - Structured CounterexampleTrace persisted in finality state
-                              - Immutable audit log preserves full history
+Candidate reconciled ──► Isolated verification outside .ket/lock
+                         (typecheck, witnesses, suites, & behavioral probes in parallel)
+                                    │
+                       ┌────────────┴────────────┐
+                       │ All required checks     │ Any failure, timeout,
+                       │ and probes pass         │ cancellation, or missing runner
+                       ▼                         ▼
+           Revalidate candidate +           Publication BLOCKED
+           live authority under             - Authoritative Frontier unchanged
+           .ket/lock (zero TOCTOU)          - Other readers never see candidate
+                       │                    - Local lens edits preserved on disk
+                       ▼                    - CounterexampleTrace reported & saved
+               Settled immediately            in .ket/recovery/blocked-landings.json
+                                              for `ket witness pin-counterexample`
 ```
 
 ### Declarative Model-Checking & Property-Based Runners (`tests.behavioralProbes`)
@@ -85,20 +107,20 @@ Loop 1 passes ──► Patch lands as Tentative
 - **Property-based & stateful fuzzing suites:** `fast-check`, `hypothesis`, `proptest`, `kani`
 - **Custom structured adapters:** `json` (structured `{ "passed": false, "counterexample": { ... } }` output) and `command` (auto-detecting counterexample parser)
 
-Each profile supports explicit `id`, `kind`, `command`, `timeoutMs`, `seed`, `maxExamples`, `maxSteps`, `targetPaths`, `specFiles`, `runAsBackgroundProbe` (default `true`), `requireOnIntegrateTracks` (e.g. `["staging", "prod"]`), and `allowCache` (default `false`).
+Each profile supports explicit `id`, `kind`, `command`, `timeoutMs`, `seed`, `maxExamples`, `maxSteps`, `targetPaths`, `specFiles`, `runAsBackgroundProbe` (default `true`, meaning the probe runs before every local landing; set `false` to restrict it to `requireOnIntegrateTracks` promotion gates), `requireOnIntegrateTracks` (e.g. `["staging", "prod"]`), and `allowCache` (default `false`).
 
-- **Fast Loop-1 + Asynchronous Loop-2 + Synchronous Integration Gates:** Routine `ket_land` calls stay fast by running Loop-1 unit/contract checks synchronously while executing heavier model-checking and property probes asynchronously in Loop 2. Setting `requireOnIntegrateTracks: ["staging", "prod"]` additionally executes those probes **synchronously** during `ket_integrate` / `ket integrate`, blocking integration with the structured counterexample trace whenever an invariant is violated.
-- **OS sandbox & cache discipline:** Every behavioral probe executes inside Ket's OS-level sandbox (`crates/ket-lang/src/sandbox.rs`) with scrubbed host environment variables and safe `KET_PROBE_*` configuration variables. Loop-2 background probes and unseeded probabilistic probes **never** read or write `.ket/cache/`; synchronous integration-gate probes may opt into bounded-TTL `SeededBounded` caching only when `allowCache: true`, an explicit `seed` is set, and execution is sandboxed without `EffectNet`.
-- **Shortest counterexample traces (`CounterexampleTrace`):** When a structured behavioral probe fails, Ket parses the minimal/shrunk failing input and state-transition steps (Quint `[State N]`, TLA+ `State N:`, `hypothesis` `Falsifying example:`, `proptest` `minimal failing input:`, `fast-check` `Counterexample:` + `Shrunk N time(s)`, `kani` concrete playback, or structured JSON), transitions the tentative patch to `FinalityState::RolledBack` (`"rolled_back"`), persists the `CounterexampleTrace` durably in finality state, and surfaces it in `ket_status`, `ket status`, and `finality` SSE events.
-- **No silent loss on tool errors:** If a probe executable is missing or times out, the patch stays `Tentative` for retry on the next trusted open rather than silently settling or falsely rolling back.
-- **Instant settlement when no background probes are configured:** Without background probes, passing Loop 1 settles the patch immediately.
+- **Identical Pre-Publication Finality & Track Promotion Gates:** Standalone `ket land`, foreground MCP `ket_land`, and daemon service mode all enforce the exact same pre-publication checks and settle immediately upon commit (`FinalityState::Settled`). Probes with `runAsBackgroundProbe: false` and `requireOnIntegrateTracks: ["staging", "prod"]` run synchronously during `ket_integrate` / `ket integrate` (and direct landings targeting those tracks), blocking promotion with the structured counterexample trace whenever an invariant is violated.
+- **OS sandbox & cache discipline:** Every behavioral probe executes inside Ket's OS-level sandbox (`crates/ket-lang/src/sandbox.rs`) with scrubbed host environment variables and safe `KET_PROBE_*` configuration variables. Unseeded probes and probes with `allowCache: false` **never** read or write `.ket/cache/`; seeded probes may opt into bounded-TTL `SeededBounded` caching only when `allowCache: true`, an explicit `seed` is set, `--fresh` / `fresh` is not requested, and execution is sandboxed without `EffectNet`.
+- **Shortest counterexample traces (`CounterexampleTrace`):** When a structured behavioral probe fails, Ket parses the minimal/shrunk failing input and state-transition steps (Quint `[State N]`, TLA+ `State N:`, `hypothesis` `Falsifying example:`, `proptest` `minimal failing input:`, `fast-check` `Counterexample:` + `Shrunk N time(s)`, `kani` concrete playback, or structured JSON), blocks publication before the Frontier advances, returns the `CounterexampleTrace` directly in the landing/check diagnostics, and records a redacted recovery entry in `.ket/recovery/blocked-landings.json` (outside authoritative consensus) so `ket status`, `ket witness list`, and `ket witness pin-counterexample` can inspect and pin it.
+- **Fail-closed on tool errors, timeouts, and cancellation:** If a probe executable is missing, untrusted, times out, or is cancelled, Ket **blocks publication** and reports the exact reason rather than advancing the Frontier or creating a `Tentative` record.
+- **Safe legacy tentative resolution on upgrade:** Workspaces upgraded from older Ket releases that still contain `FinalityState::Tentative` records in `.ket/state.json` resolve them synchronously on open (settling if no probes are configured or trusted probes pass, rolling back with Theorem 11 guarantees if trusted probes fail, or blocking new landings with an actionable diagnostic if untrusted/missing until resolved).
 
 ### Closed-Loop Counterexample Pinning (Layer 3/4 → Layer 1)
 
-Once a model checker or property-based probe catches a bug and persists a `CounterexampleTrace`, any authorized actor can pin that minimal reproduction as a permanent, millisecond Loop-1 regression `Witness` (Python, TypeScript, or Rust):
+Once a model checker or property-based probe catches a bug and captures a `CounterexampleTrace` (either from a blocked local landing or a legacy rolled-back record), any authorized actor can pin that minimal reproduction as a permanent, millisecond Layer-1 regression `Witness` (Python, TypeScript, or Rust):
 
 - **CLI:** `ket witness pin-counterexample <patch-id-or-witness-id> [--target-node <node-or-symbol>] [--language py|ts|rs] [--code <override>]` (and `ket witness list` to inspect registered witnesses and captured counterexamples).
-- **Daemon RPC / MCP:** `ket_pin_counterexample` verifies the synthesized regression witness against the current Frontier, signs a witness-registration patch with ML-DSA-87, and indexes it in `WitnessIndex` so every future `ket_check` and `ket_land` catches that exact regression synchronously in milliseconds.
+- **Daemon RPC / MCP:** `ket_pin_counterexample` verifies the synthesized regression witness against the current Frontier (and confirms red-to-green detection against the reconstructed failing candidate), signs a witness-registration patch with ML-DSA-87, and indexes it in `WitnessIndex` so every future `ket_check` and `ket_land` catches that exact regression synchronously in milliseconds.
 
 ## 5. OS-Level Execution Sandbox & Runtime Effect Enforcement
 

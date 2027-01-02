@@ -42,6 +42,22 @@ impl Scope {
         }
         Ok(scope)
     }
+    pub(crate) fn enter_for_languages(
+        registry: &LanguageRegistry,
+        languages: &std::collections::BTreeSet<String>,
+    ) -> Result<Self, String> {
+        let scope = Self(ACTIVE.with_borrow(Vec::len), std::marker::PhantomData);
+        for &(id, _, _) in LANGUAGES {
+            if registry.is_package(id) && languages.contains(id) {
+                let w = registry
+                    .get_adapter(id)?
+                    .source_worker()
+                    .ok_or("Missing signed source worker")?;
+                ACTIVE.with_borrow_mut(|stack| stack.push(w));
+            }
+        }
+        Ok(scope)
+    }
     pub(crate) fn single(worker: ExternalPluginAdapter) -> Self {
         let i = ACTIVE.with_borrow_mut(|stack| {
             let i = stack.len();
@@ -329,6 +345,29 @@ macro_rules! proxy {
         ) -> Result<crate::registry::LanguageIngestArcs, String> {
             crate::official::worker($id)?.ingest_candidate_files_arcs(root, files)
         }
+        fn ingest_files_streaming_with_budget(
+            &self,
+            root: &Path,
+            files: &[std::path::PathBuf],
+            skip_non_text: bool,
+            budget: &ket_core::IngestBudgetConfig,
+            gate: &ket_core::ByteBudgetGate,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+            on_node: &mut dyn FnMut(ket_core::SemanticNode) -> Result<(), String>,
+        ) -> Result<crate::registry::LanguageIngestStreamStats, String> {
+            crate::official::worker($id)?.ingest_files_streaming_with_budget(
+                root,
+                files,
+                skip_non_text,
+                budget,
+                gate,
+                cancel,
+                on_node,
+            )
+        }
+        fn has_resource_extractor(&self) -> bool {
+            $id == "blood"
+        }
         fn retire_idle_worker(&self) -> bool {
             crate::official::retire_idle_worker_by_id($id)
         }
@@ -338,6 +377,14 @@ macro_rules! proxy {
             input: &LanguageBindRequest,
         ) -> Result<LanguageBindResult, String> {
             crate::official::worker($id)?.bind_edit(g, input)
+        }
+        fn bind_edit_for_path(
+            &self,
+            g: &SemanticGraph,
+            input: &LanguageBindRequest,
+            file_path: Option<&str>,
+        ) -> Result<LanguageBindResult, String> {
+            crate::official::worker($id)?.bind_edit_for_path(g, input, file_path)
         }
         fn project(&self, g: &SemanticGraph) -> Result<Vec<ProjectedModule>, String> {
             self.project_modules(g, &g.get_modules().into_iter().collect())
@@ -363,6 +410,13 @@ macro_rules! proxy {
             crate::official::worker($id)
                 .ok()?
                 .verifier_fingerprint_identity()
+        }
+        fn verifier_fingerprint_identity_checked(
+            &self,
+        ) -> Result<Option<String>, ket_core::EvidenceReason> {
+            crate::official::worker($id)
+                .map_err(|_| ket_core::EvidenceReason::UnknownInput)?
+                .verifier_fingerprint_identity_checked()
         }
     };
 }
@@ -403,7 +457,7 @@ pub fn module(id: &str, path: &str) -> Option<String> {
         clean
     })
 }
-pub(crate) fn default_path(id: &str, module: &str) -> String {
+pub fn default_path(id: &str, module: &str) -> String {
     match id {
         "rs" => format!("src/{module}.rs"),
         "svelte" => format!("{module}.svelte"),

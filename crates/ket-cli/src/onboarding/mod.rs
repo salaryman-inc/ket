@@ -8,7 +8,7 @@ use ket_crypto::{
     persistence::{write_private, WorkspaceLock},
     ActorEncryptionKeyPair, ActorKeyPair, CertScope, ShortLivedCert, SignedCrl,
 };
-use ket_daemon::remote::{self, RemoteAuth};
+use ket_workspace::remote::{self, RemoteAuth};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -496,7 +496,12 @@ pub(super) fn agent_signer(margin: f64, seconds: u64) -> Result<ket_agent::Agent
         return Err("Invalid certificate renewal margin".into());
     }
     let (src, store, _, _) = crate::daily::resolve_workspace_context(None, None)?;
-    let ws = ket_daemon::KetWorkspaceServer::new(src, store, ket_daemon::McpProfile::Full)?;
+    crate::service::fail_closed_if_service_enabled(
+        "agent-proxy (workspace-login credential lookup; pass --cert and --key)",
+        Some(store.as_deref().unwrap_or(&src)),
+        None,
+    )?;
+    let ws = ket_workspace::KetWorkspaceServer::new(src, store, ket_workspace::McpProfile::Full)?;
     let url = &ws
         .remotes
         .get("origin")
