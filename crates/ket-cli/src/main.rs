@@ -1444,7 +1444,16 @@ fn land_via_user_service(
                         ..
                     } => {
                         frontier.clone_from(f);
-                        unresolved_status.get_or_insert(LensLandStatus::StructuralConflict);
+                        if !matches!(
+                            unresolved_status,
+                            Some(
+                                LensLandStatus::StructuralConflict
+                                    | LensLandStatus::CausalConflict
+                                    | LensLandStatus::Superposition
+                            )
+                        ) {
+                            unresolved_status = Some(LensLandStatus::StructuralConflict);
+                        }
                         structural_conflicts.extend(sc.iter().cloned());
                     }
                     LensPatchOutcome::VerificationFailed {
@@ -1999,7 +2008,16 @@ fn land_via_active_daemon(
                         ..
                     } => {
                         frontier.clone_from(f);
-                        unresolved_status.get_or_insert(LensLandStatus::StructuralConflict);
+                        if !matches!(
+                            unresolved_status,
+                            Some(
+                                LensLandStatus::StructuralConflict
+                                    | LensLandStatus::CausalConflict
+                                    | LensLandStatus::Superposition
+                            )
+                        ) {
+                            unresolved_status = Some(LensLandStatus::StructuralConflict);
+                        }
                         structural_conflicts.extend(sc.iter().cloned());
                     }
                     LensPatchOutcome::VerificationFailed {

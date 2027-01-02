@@ -2809,6 +2809,16 @@ impl KetWorkspaceServer {
         }
 
         let applied = apply_patch_set(&candidate_repo.graph, &member_patches);
+        if !applied.structural_conflicts.is_empty() {
+            return Err(ChangeSetError::new(
+                ChangeSetErrorCode::ConstraintViolation,
+                format!(
+                    "Atomic change set '{}' has {} structural conflict(s)",
+                    signed.envelope.change_set_id,
+                    applied.structural_conflicts.len()
+                ),
+            ));
+        }
         if !applied.superpositions.is_empty() || !applied.causal_conflicts.is_empty() {
             return Err(ChangeSetError::new(
                 ChangeSetErrorCode::ConstraintViolation,
