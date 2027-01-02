@@ -393,11 +393,12 @@ fn staged_multi_chunk_ts_and_rust_ingestion_is_deterministic_and_preserves_links
         "export function sharedBase(x: number): number {\n  return x + 1;\n}\n",
     )
     .unwrap();
+    let padding = " ".repeat(2048);
     for i in 0..270usize {
         fs::write(
             root.join(format!("ts_mod/m{i:03}.ts")),
             format!(
-                "import {{ sharedBase }} from \"./base\";\nexport function fn{i:03}(v: number): number {{\n  return sharedBase(v) + {i};\n}}\n"
+                "import {{ sharedBase }} from \"./base\";\nexport function fn{i:03}(v: number): number {{\n  {padding}return sharedBase(v) + {i};\n}}\n"
             ),
         )
         .unwrap();
@@ -412,7 +413,7 @@ fn staged_multi_chunk_ts_and_rust_ingestion_is_deterministic_and_preserves_links
         fs::write(
             root.join(format!("src/r{i:03}.rs")),
             format!(
-                "use crate::common::shared_rs;\npub fn rfn_{i:03}(v: usize) -> usize {{\n    shared_rs(v) + {i}\n}}\n"
+                "use crate::common::shared_rs;\npub fn rfn_{i:03}(v: usize) -> usize {{\n{padding}shared_rs(v) + {i}\n}}\n"
             ),
         )
         .unwrap();

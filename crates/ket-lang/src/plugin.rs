@@ -1323,6 +1323,22 @@ fn plan_staged_parse_chunks_with_oversized(
     max_chunk_bytes: usize,
     oversized_file_bytes: usize,
 ) -> Vec<(usize, usize)> {
+    /// A single `parse_files` response builds a full JSON tree before decoding
+    /// nodes. Use typed pages for medium batches, keeping the configured plan
+    /// unchanged for imports that already require staging.
+    const INLINE_SOURCE_LIMIT: u64 = 512 * 1024;
+    let stage_medium = file_sizes.len() > 1
+        && file_sizes.len() <= max_chunk_files
+        && file_sizes.iter().all(|&size| size < oversized_file_bytes as u64)
+        && {
+            let bytes = file_sizes.iter().copied().fold(0u64, u64::saturating_add);
+            bytes > INLINE_SOURCE_LIMIT && bytes <= max_chunk_bytes as u64
+        };
+    let max_chunk_files = if stage_medium {
+        max_chunk_files.min(128)
+    } else {
+        max_chunk_files
+    };
     let mut chunk_ranges = Vec::new();
     let mut total_source_bytes = 0u64;
     let mut has_oversized = false;
@@ -1353,7 +1369,8 @@ fn plan_staged_parse_chunks_with_oversized(
         chunk_bytes = chunk_bytes.saturating_add(sz_usize);
     }
     if chunk_start < file_sizes.len()
-        && (has_oversized
+        && (stage_medium
+            || has_oversized
             || file_sizes.len() > max_chunk_files
             || total_source_bytes > max_chunk_bytes as u64)
     {
@@ -2895,6 +2912,16 @@ mod tests {
 
         let rs_idents = extract_code_identifiers("pub fn r#type() -> usize { 1 }", "rs");
         assert!(rs_idents.contains("r#type"));
+    }
+
+    #[test]
+    fn medium_source_batches_use_typed_pages_within_the_existing_budget() {
+        let plan = |sizes: &[u64]| plan_staged_parse_chunks(sizes, 512, 4 * 1024 * 1024);
+        assert!(plan(&[256 * 1024; 2]).is_empty());
+        assert_eq!(plan(&[256 * 1024, 256 * 1024 + 1]), [(0, 2)]);
+        assert_eq!(plan(&[4096; 129]), [(0, 128), (128, 129)]);
+        assert_eq!(plan(&[4096; 513]), [(0, 512), (512, 513)]);
+        assert_eq!(plan(&[1, 5 * 1024 * 1024, 1]), [(0, 1), (1, 2), (2, 3)]);
     }
 
     #[test]
