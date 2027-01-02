@@ -5,9 +5,9 @@
 //! - Streaming blob download (`/sync/blobs/{manifest}`) and partial `Range` chunk downloads.
 
 use ket_crypto::{ActorKeyPair, CapabilityPolicy, OrgCapabilityPolicy, RepoCapabilityOverride};
-use ket_daemon::remote::{self, RemoteAuth};
-use ket_daemon::workspace::maintenance::fsck;
-use ket_daemon::{
+use ket_workspace::remote::{self, RemoteAuth};
+use ket_workspace::workspace::maintenance::fsck;
+use ket_workspace::{
     init_ket_workspace_in, land_human_lens, open_human_lens, KetWorkspaceServer, McpProfile,
 };
 use ket_lang::sha512_hex;
@@ -85,7 +85,7 @@ fn fixture_store() -> ket_server::S3ObjectStore {
         endpoint,
         region: "us-east-1".into(),
         bucket: "ket-test".into(),
-        prefix: ket_daemon::generate_action_nonce().unwrap(),
+        prefix: ket_workspace::generate_action_nonce().unwrap(),
         access_key_id: "test".into(),
         secret_access_key: "test-secret".into(),
         session_token: None,
@@ -310,7 +310,7 @@ fn hosted_server_small_edit_in_multimb_binary_transfers_only_affected_chunks() {
 #[ignore = "requires loopback S3 fixture with ket-test bucket and KET_S3_ORIGIN"]
 fn packed_gc_preserves_live_members_and_rejects_bad_uploads() {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use ket_daemon::remote::pack;
+    use ket_workspace::remote::pack;
     use ket_server::{ObjectStore, ServerGcRequest};
     use serde_json::json;
     let store = fixture_store();

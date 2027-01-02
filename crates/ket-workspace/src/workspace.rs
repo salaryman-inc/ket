@@ -52,7 +52,14 @@ mod discovery;
 mod edit;
 pub(crate) mod excision;
 mod explain;
+mod filesystem;
 pub use explain::enrich_value_with_service_diagnostics;
+pub use filesystem::{
+    materialize_workspace_file_paths, materialize_workspace_file_paths_with_backend,
+    probe_workspace_filesystem_paths, probe_workspace_filesystem_paths_with_backend,
+    validate_workspace_destination_ownership, WorkspaceFilesystemMaterializeRequest,
+    WorkspaceFilesystemProbeRequest,
+};
 pub use excision::{
     AdditionalRemovalsPlan, CosignatureImpact, InvariantConflict, ProposalApprovalImpact,
     UnaffectedSiblingGroup,

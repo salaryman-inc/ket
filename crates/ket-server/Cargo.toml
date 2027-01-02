@@ -24,7 +24,6 @@ sha2.workspace = true
 hex.workspace = true
 base64.workspace = true
 thiserror.workspace = true
-tempfile.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -43,7 +42,7 @@ tokio-postgres-rustls = { version = "0.14", features = ["aws-lc-rs"] }
 webpki-roots = "1"
 
 [dev-dependencies]
-ket-daemon.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

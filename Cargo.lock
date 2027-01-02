@@ -1643,6 +1643,8 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "nix",
  "rand_core 0.6.4",
+ "reflink-copy",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1836,7 +1838,6 @@ dependencies = [
  "hmac 0.12.1",
  "ket-core",
  "ket-crypto",
- "ket-daemon",
  "ket-lang",
  "ket-workspace",
  "ket-workspace-host",
@@ -2758,6 +2759,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags",
+]
+
+[[package]]
+name = "reflink-copy"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6c08dd4eaffac03792a173e1d61c501614e08e8026dd8559d45a5526bc61b50"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

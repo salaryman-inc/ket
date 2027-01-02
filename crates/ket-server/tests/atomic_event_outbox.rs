@@ -14,8 +14,8 @@ use ket_crypto::{
     ActorKeyPair, CapabilityPolicy, CertScope, OrgCapabilityPolicy, RepoCapabilityOverride,
     ShortLivedCert,
 };
-use ket_daemon::remote::{self, RemoteAuth, SyncRefsResponse};
-use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
+use ket_workspace::remote::{self, RemoteAuth, SyncRefsResponse};
+use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 use ket_server::{
     hosted_workspace_id, migrate_json_dir_to_metadata_store, open_metadata_store_from_url,
     ApproveProposalRequest, CreateProposalRequest, InMemorySqlBackend, KetServerConfig,

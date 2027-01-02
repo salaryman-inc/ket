@@ -26,14 +26,14 @@ use ket_crypto::{
     sign_cert, sign_cert_pop_request, ActorEncryptionKeyPair, ActorKeyPair, CapabilityPolicy,
     CertScope, OrgCapabilityPolicy, ShortLivedCert,
 };
-use ket_daemon::remote::change_set::{
+use ket_workspace::remote::change_set::{
     compare_full_and_partial_authorized_state, pull_partial_url, PartialChangeSetSyncRequest,
     PartialSyncDisclosurePolicy,
 };
-use ket_daemon::remote::{
+use ket_workspace::remote::{
     self, ExcisionSyncRecord, RemoteAuth, SyncHead, SyncInventory, SyncPushRequest,
 };
-use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile, SetSecretRequest};
+use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile, SetSecretRequest};
 use ket_workspace::WorkspaceChangeSetPublishOptions;
 use ket_server::{KetServerConfig, KetServerHandle};
 use serde_json::{json, Value};

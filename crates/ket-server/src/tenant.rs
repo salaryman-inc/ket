@@ -1277,6 +1277,15 @@ impl TenantManager {
             .map_or(0, |hub| hub.active_subscriber_count())
     }
 
+    pub(crate) fn repo_active_intake_stream_count(&self, org: &str, repo: &str) -> usize {
+        let ns = format!("{org}/{repo}");
+        self.repo_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&ns)
+            .map_or(0, |hub| hub.active_intake_stream_count())
+    }
+
     /// Check whether a raw bearer token matches the server admin token.
     pub fn is_admin_token(&self, bearer_token: &str) -> bool {
         use subtle::ConstantTimeEq;

@@ -127,4 +127,8 @@ pub use workspace::{
     DEFAULT_COMMIT_MAX_BACKOFF_MS, DEFAULT_COMMIT_MAX_RETRIES, DEFAULT_MAX_LENS_READ_ENTRIES,
     LENS_CONFLICTS_SCHEMA_VERSION, LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,
     OPERATION_ID_METADATA_KEY,
+    materialize_workspace_file_paths, materialize_workspace_file_paths_with_backend,
+    probe_workspace_filesystem_paths, probe_workspace_filesystem_paths_with_backend,
+    validate_workspace_destination_ownership, WorkspaceFilesystemMaterializeRequest,
+    WorkspaceFilesystemProbeRequest,
 };
