@@ -1,8 +1,11 @@
 //! Deterministic server-side plan digests and typed preview/error payloads for
 //! destructive `ket-server` administrative operations.
 
+use crate::storage::{RepoRetentionQuotaOverride, RetentionQuotaPolicy};
 use crate::tenant::TenantError;
-use ket_crypto::ReleaseTrustRootStatus;
+use ket_crypto::{
+    CapabilityPolicy, OrgCapabilityPolicy, ReleaseTrustRootStatus, RepoCapabilityOverride,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -111,6 +114,104 @@ pub struct ServerReleaseRootRevokePreview {
     pub already_revoked: bool,
     pub attestation_count: usize,
     pub repo_version: u64,
+}
+
+/// Dry-run impact preview for `POST /v1/ca/revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCaRevokePreview {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub plan_id: String,
+    pub cert_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_actor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_version: Option<u64>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    pub excise_history: bool,
+    pub crl_issuer_id: String,
+    pub crl_sequence: u64,
+    pub already_revoked: bool,
+    pub known_certificate: bool,
+    pub affected_repo_count: usize,
+    pub affected_repos: Vec<String>,
+}
+
+/// Dry-run impact preview for `PUT /v1/orgs/{org}/policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerOrgPolicyUpdatePreview {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub plan_id: String,
+    pub org: String,
+    pub org_version: u64,
+    pub current_policy: OrgCapabilityPolicy,
+    pub proposed_policy: OrgCapabilityPolicy,
+    pub current_policy_digest: String,
+    pub proposed_policy_digest: String,
+    pub unchanged: bool,
+    pub affected_repo_count: usize,
+    pub affected_repos: Vec<String>,
+}
+
+/// Dry-run impact preview for `PUT /v1/orgs/{org}/retention`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerOrgRetentionUpdatePreview {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub plan_id: String,
+    pub org: String,
+    pub org_version: u64,
+    pub current_retention_policy: RetentionQuotaPolicy,
+    pub proposed_retention_policy: RetentionQuotaPolicy,
+    pub unchanged: bool,
+    pub affected_repo_count: usize,
+    pub affected_repos: Vec<String>,
+}
+
+/// Dry-run impact preview for `PUT /v1/repos/{org}/{repo}/policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerRepoPolicyUpdatePreview {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub plan_id: String,
+    pub org: String,
+    pub repo: String,
+    pub org_version: u64,
+    pub repo_version: u64,
+    pub current_repo_override: RepoCapabilityOverride,
+    pub proposed_repo_override: RepoCapabilityOverride,
+    pub effective_policy: CapabilityPolicy,
+    pub effective_require_approval: bool,
+    pub unchanged: bool,
+}
+
+/// Dry-run impact preview for `PUT /v1/repos/{org}/{repo}/retention`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerRepoRetentionUpdatePreview {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub plan_id: String,
+    pub org: String,
+    pub repo: String,
+    pub org_version: u64,
+    pub repo_version: u64,
+    pub org_policy: RetentionQuotaPolicy,
+    pub current_repo_override: RepoRetentionQuotaOverride,
+    pub proposed_repo_override: RepoRetentionQuotaOverride,
+    pub effective_policy: RetentionQuotaPolicy,
+    pub unchanged: bool,
 }
 
 fn canonicalize_json(value: &Value) -> Value {

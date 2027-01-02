@@ -272,6 +272,7 @@ fn atomic_outbox_rollback_publishes_nothing_across_all_backends() {
             .upsert_org(ket_server::OrgRecord {
                 org_id: "acme".into(),
                 display_name: "Acme".into(),
+                version: 0,
                 policy: OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full()),
                 retention_policy: ket_server::RetentionQuotaPolicy::default(),
                 created_at: 100,
@@ -439,6 +440,7 @@ fn concurrent_writers_and_cas_retries_preserve_strict_gapless_ordering() {
         .upsert_org(ket_server::OrgRecord {
             org_id: "acme".into(),
             display_name: "Acme".into(),
+            version: 0,
             policy: OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full()),
             retention_policy: ket_server::RetentionQuotaPolicy::default(),
             created_at: 100,
@@ -1477,6 +1479,7 @@ fn json_to_sqlite_migration_preserves_outbox_history_and_monotonic_cursors() {
         .upsert_org(ket_server::OrgRecord {
             org_id: "acme".into(),
             display_name: "Acme".into(),
+            version: 0,
             policy: OrgCapabilityPolicy::new("acme", CapabilityPolicy::operator_full()),
             retention_policy: ket_server::RetentionQuotaPolicy::default(),
             created_at: 100,

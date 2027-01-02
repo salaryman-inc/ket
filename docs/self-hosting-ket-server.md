@@ -241,13 +241,25 @@ ket server release-root pin acme payments --root-file release-root.json
 ket server release-root revoke acme payments <key-id> --dry-run
 ket server release-root revoke acme payments <key-id> --plan <planId>
 
-# 6. Revoke a token or actor immediately (supports --dry-run / --plan <planId>, rejects stale plans with HTTP 409 / E_STALE_PLAN)
+# 6. Revoke a token, actor, or CA certificate immediately (supports --dry-run / --plan <planId>, rejects stale plans with HTTP 409 / E_STALE_PLAN)
 ket server token revoke acme payments --token-id <token-id> --dry-run
 ket server token revoke acme payments --token-id <token-id> --plan <planId>
 ket server actor revoke acme payments alice --dry-run
 ket server actor revoke acme payments alice --plan <planId>
+ket server ca revoke <cert-id> --org acme --dry-run
+ket server ca revoke <cert-id> --org acme --plan <planId>
 
-# 7. Preview and authorize irreversible scope crypto-shredding during hosted GC
+# 7. Preview and authorize org/repo policy and retention updates (versioned CAS + --dry-run / --plan <planId>)
+ket server org policy acme --policy-file org-policy.json --dry-run
+ket server org policy acme --policy-file org-policy.json --plan <planId>
+ket server org retention acme --max-storage-bytes 104857600 --dry-run
+ket server org retention acme --max-storage-bytes 104857600 --plan <planId>
+ket server repo policy acme payments --override-file repo-override.json --dry-run
+ket server repo policy acme payments --override-file repo-override.json --plan <planId>
+ket server repo retention acme payments --gc-grace-secs 300 --dry-run
+ket server repo retention acme payments --gc-grace-secs 300 --plan <planId>
+
+# 8. Preview and authorize irreversible scope crypto-shredding during hosted GC
 ket server gc acme payments --grace-secs 0 --shred-scope secrets/retired --dry-run
 ket server gc acme payments --grace-secs 0 --shred-scope secrets/retired --plan <planId>
 ```

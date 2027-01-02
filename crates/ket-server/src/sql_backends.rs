@@ -1696,6 +1696,7 @@ mod tests {
         let org_a = OrgRecord {
             org_id: "acme_prod".to_string(),
             display_name: "Acme Underscore".to_string(),
+            version: 0,
             policy: OrgCapabilityPolicy::new("acme_prod", CapabilityPolicy::default()),
             retention_policy: crate::storage::RetentionQuotaPolicy::default(),
             created_at: 100,
@@ -1703,6 +1704,7 @@ mod tests {
         let org_b = OrgRecord {
             org_id: "acmexprod".to_string(),
             display_name: "Acme X".to_string(),
+            version: 0,
             policy: OrgCapabilityPolicy::new("acmexprod", CapabilityPolicy::default()),
             retention_policy: crate::storage::RetentionQuotaPolicy::default(),
             created_at: 101,
@@ -1787,6 +1789,7 @@ mod tests {
             .upsert_org(OrgRecord {
                 org_id: "acme".to_string(),
                 display_name: "Acme".to_string(),
+                version: 0,
                 policy: OrgCapabilityPolicy::new("acme", CapabilityPolicy::default()),
                 retention_policy: crate::storage::RetentionQuotaPolicy::default(),
                 created_at: 100,
@@ -1866,6 +1869,7 @@ mod tests {
             .upsert_org(OrgRecord {
                 org_id: "acme".to_string(),
                 display_name: "Acme".to_string(),
+                version: 0,
                 policy: OrgCapabilityPolicy::new("acme", CapabilityPolicy::default()),
                 retention_policy: crate::storage::RetentionQuotaPolicy::default(),
                 created_at: 100,
