@@ -5,6 +5,7 @@ use crate::WitnessExecOutput;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(test)]
 use std::path::Path;
 
 /// Outcome of an individual test case extracted from a runner report.
@@ -67,14 +68,7 @@ impl fmt::Display for SuiteReportError {
     }
 }
 
-pub(super) const fn report_file_name(runner: Runner) -> &'static str {
-    match runner {
-        Runner::Vitest | Runner::Jest => "report.json",
-        Runner::Pytest => "report.xml",
-        Runner::Cargo => "report.txt",
-    }
-}
-
+#[cfg(test)]
 pub(super) fn command_with_report_args(
     runner: Runner,
     command: &[String],
@@ -102,6 +96,7 @@ pub(super) fn command_with_report_args(
     Ok((program.clone(), args))
 }
 
+#[cfg(test)]
 pub(super) fn parse_runner_report(
     runner: Runner,
     suite_path: &str,
@@ -151,6 +146,7 @@ pub(super) fn parse_runner_report(
     }
 }
 
+#[cfg(test)]
 fn classify_pytest_exit_without_report(
     suite_path: &str,
     output: &WitnessExecOutput,

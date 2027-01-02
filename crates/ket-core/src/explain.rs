@@ -686,6 +686,8 @@ pub struct ExecutionTimings {
     pub solve_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_breakdown: Option<crate::RunnerTimingBreakdown>,
 }
 
 /// Verification cache & evidence reuse summary reported under `-v` and `-vv`.
@@ -788,6 +790,9 @@ impl VerboseDiagnostics {
         for note in &mut self.backend_notes {
             *note = redact_diagnostic_string(registry, note);
         }
+        if let Some(ref mut rb) = self.timings.runner_breakdown {
+            redact_runner_timing_breakdown(registry, rb);
+        }
         if let Some(ref mut deep) = self.deep {
             if let Some(ref mut sb) = deep.sandbox {
                 sb.backend = redact_diagnostic_string(registry, &sb.backend);
@@ -814,6 +819,35 @@ impl VerboseDiagnostics {
             }
             deep.redaction_applied = true;
         }
+    }
+}
+
+/// Redact any sensitive tokens or host paths inside a [`crate::RunnerTimingBreakdown`].
+pub fn redact_runner_timing_breakdown(
+    registry: &RedactionRegistry,
+    breakdown: &mut crate::RunnerTimingBreakdown,
+) {
+    let redact_phase = |phase: &mut crate::PhaseMeasurement| {
+        if let crate::PhaseMeasurement::Unavailable { reason } = phase {
+            *reason = redact_diagnostic_string(registry, reason);
+        }
+    };
+    redact_phase(&mut breakdown.selection);
+    redact_phase(&mut breakdown.runner_startup);
+    redact_phase(&mut breakdown.discovery);
+    redact_phase(&mut breakdown.compilation);
+    redact_phase(&mut breakdown.test_execution);
+    redact_phase(&mut breakdown.result_processing);
+    for runner in &mut breakdown.runners {
+        runner.runner_id = redact_diagnostic_string(registry, &runner.runner_id);
+        runner.plugin_version = redact_diagnostic_string(registry, &runner.plugin_version);
+        runner.execution_mode = redact_diagnostic_string(registry, &runner.execution_mode);
+        redact_phase(&mut runner.selection);
+        redact_phase(&mut runner.runner_startup);
+        redact_phase(&mut runner.discovery);
+        redact_phase(&mut runner.compilation);
+        redact_phase(&mut runner.test_execution);
+        redact_phase(&mut runner.result_processing);
     }
 }
 
@@ -1173,6 +1207,30 @@ pub fn format_diagnostics_human(diag: &VerboseDiagnostics) -> String {
     }
     if !timing_parts.is_empty() {
         let _ = writeln!(out, "[verbose] timings: {}", timing_parts.join(" "));
+    }
+    if let Some(ref rb) = diag.timings.runner_breakdown {
+        let fmt_phase = |m: &crate::PhaseMeasurement| -> String {
+            match m {
+                crate::PhaseMeasurement::Measured { duration_ms } => format!("{duration_ms:.2}ms"),
+                crate::PhaseMeasurement::Unavailable { reason } => format!("unavailable({reason})"),
+            }
+        };
+        let _ = writeln!(
+            out,
+            "[verbose] runner_timings: selection={} startup={} discovery={} compile={} exec={} parse={} invocations={} batched={} worker_reuses={} artifact_reuses={} evidence_hits={} evidence_misses={}",
+            fmt_phase(&rb.selection),
+            fmt_phase(&rb.runner_startup),
+            fmt_phase(&rb.discovery),
+            fmt_phase(&rb.compilation),
+            fmt_phase(&rb.test_execution),
+            fmt_phase(&rb.result_processing),
+            rb.invocations,
+            rb.batched_invocations,
+            rb.worker_reuses,
+            rb.artifact_reuses,
+            rb.evidence_hits,
+            rb.evidence_misses,
+        );
     }
     if let Some(ref cache) = diag.cache_summary {
         let _ = writeln!(

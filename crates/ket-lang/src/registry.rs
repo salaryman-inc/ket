@@ -472,6 +472,7 @@ pub struct LanguageRegistry {
     resource_linkers: Vec<ResourceLinker>,
     has_custom_resource_linkers: bool,
     resource_registry: Option<Arc<crate::resource::ResourceRegistry>>,
+    test_runner_registry: Arc<crate::test_runner::TestRunnerRegistry>,
     semantic_key_cache: Arc<crate::semantic_key::SemanticKeyCache>,
     canonical_projection_cache: Arc<crate::canonical_cache::CanonicalProjectionCache>,
 }
@@ -510,11 +511,35 @@ impl LanguageRegistry {
             resource_linkers: Vec::new(),
             has_custom_resource_linkers: false,
             resource_registry: None,
+            test_runner_registry: Arc::new(
+                crate::test_runner::TestRunnerRegistry::with_first_party_defaults(),
+            ),
             semantic_key_cache: Arc::new(crate::semantic_key::SemanticKeyCache::in_memory()),
             canonical_projection_cache: Arc::new(
                 crate::canonical_cache::CanonicalProjectionCache::in_memory(),
             ),
         }
+    }
+
+    /// Access the independent test runner plugin registry attached to this workspace.
+    pub const fn test_runners(&self) -> &Arc<crate::test_runner::TestRunnerRegistry> {
+        &self.test_runner_registry
+    }
+
+    /// Replace the attached [`crate::test_runner::TestRunnerRegistry`].
+    pub fn set_test_runner_registry(
+        &mut self,
+        registry: Arc<crate::test_runner::TestRunnerRegistry>,
+    ) {
+        self.test_runner_registry = registry;
+    }
+
+    /// Register a test runner plugin directly on the attached test runner registry.
+    pub fn register_test_runner_plugin(
+        &self,
+        plugin: Arc<dyn crate::test_runner::TestRunnerPlugin>,
+    ) {
+        self.test_runner_registry.register(plugin);
     }
 
     /// Replace the registry's versioned semantic key cache (e.g., with a disk-backed

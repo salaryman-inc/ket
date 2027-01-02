@@ -26,20 +26,20 @@ struct JsSuiteSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RequiredGroup {
-    pub(super) name: String,
-    pub(super) case_ids: Vec<String>,
+pub(crate) struct RequiredGroup {
+    pub(crate) name: String,
+    pub(crate) case_ids: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(super) struct EvidencePlan {
-    pub(super) unchanged: bool,
-    pub(super) required_cases: BTreeSet<String>,
-    pub(super) required_groups: Vec<RequiredGroup>,
-    pub(super) require_any_red: bool,
+pub(crate) struct EvidencePlan {
+    pub(crate) unchanged: bool,
+    pub(crate) required_cases: BTreeSet<String>,
+    pub(crate) required_groups: Vec<RequiredGroup>,
+    pub(crate) require_any_red: bool,
 }
 
-pub(super) fn build_evidence_plan(
+pub(crate) fn build_evidence_plan(
     language: &str,
     suite_path: &str,
     old_source: Option<&str>,
@@ -250,7 +250,7 @@ fn collect_js_modifications(
 }
 
 /// Evaluate per-case green and red-to-green evidence according to the computed plan.
-pub(super) fn evaluate_suite_reports(
+pub(crate) fn evaluate_suite_reports(
     runner: Runner,
     suite_path: &str,
     old_report: Option<&SuiteReport>,

@@ -2228,6 +2228,128 @@ fn resolve_python_for_graph(graph: &SemanticGraph) -> String {
     }
 }
 
+/// Compute a checked verifier fingerprint for a test runner plugin.
+///
+/// Binds plugin identity, version, contract, artifact SHA-512, effective runner config and
+/// options, resolved executable/toolchain, host environment, and sandbox policy.
+#[allow(clippy::too_many_arguments)]
+pub fn verifier_fingerprint_for_runner_plugin_checked(
+    identity: &crate::test_runner::RunnerPluginIdentity,
+    runner_key: &str,
+    cmd: &[String],
+    options: &BTreeMap<String, String>,
+    language: &str,
+    graph: &SemanticGraph,
+    tier: DeterminismTier,
+    salt: Option<&str>,
+    policy: &SandboxPolicy,
+) -> Result<String, EvidenceReason> {
+    let env_lang = match language {
+        "py" | "ts" | "rs" | "blood" => language,
+        _ => "*",
+    };
+    let env_fp = environment_fingerprint_for_lang(env_lang, policy)?;
+    let mut h = Sha256::new();
+    h.update(b"ket-runner-plugin-verifier-fp-v1:");
+    feed_str(&mut h, &identity.plugin_id);
+    feed_str(&mut h, &identity.plugin_version);
+    feed_str(&mut h, &identity.contract_version);
+    feed_str(&mut h, &identity.framework);
+    h.update([u8::from(identity.first_party)]);
+    if let Some(ref sha) = identity.artifact_sha512 {
+        h.update([1u8]);
+        feed_str(&mut h, sha);
+    } else {
+        h.update([0u8]);
+    }
+    feed_str(&mut h, runner_key);
+    if let Some(adapter) = crate::official::host(env_lang) {
+        feed_str(&mut h, &official_host_identity_checked(adapter)?);
+    }
+    feed_str(&mut h, &tier.tag());
+    feed_str(&mut h, SANDBOX_TIER_TAG);
+    feed_str(&mut h, &env_fp);
+    feed_str(
+        &mut h,
+        crate::sandbox::probe_sandbox_capabilities()
+            .backend
+            .as_str(),
+    );
+    if let Some(s) = salt {
+        h.update([1u8]);
+        feed_str(&mut h, s);
+    } else {
+        h.update([0u8]);
+    }
+    h.update((options.len() as u64).to_be_bytes());
+    for (k, v) in options {
+        feed_str(&mut h, k);
+        feed_str(&mut h, v);
+    }
+    let cwd = graph.project_root();
+    let Some((program, args)) = cmd.split_first() else {
+        return Err(EvidenceReason::UnknownInput);
+    };
+    feed_str(
+        &mut h,
+        &probe_tool_fingerprint_checked(program, &["--version"], cwd)?,
+    );
+    for arg in args {
+        feed_str(&mut h, arg);
+        let direct = Path::new(arg);
+        let resolved = if direct.is_file() {
+            Some(direct.to_path_buf())
+        } else {
+            cwd.map(|r| r.join(arg)).filter(|p| p.is_file())
+        };
+        if let Some(file) = resolved {
+            let digest = file_content_sha256(&file).ok_or(EvidenceReason::UnknownInput)?;
+            h.update([1u8]);
+            feed_str(&mut h, &digest);
+        }
+    }
+    if identity.plugin_id == "cargo" || identity.framework == "cargo" {
+        feed_str(
+            &mut h,
+            &probe_tool_fingerprint_checked("rustc", &["--version", "--verbose"], cwd)?,
+        );
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Canonical hash of a selected test suite/case under a specific test runner plugin and command.
+#[allow(clippy::too_many_arguments)]
+pub fn hash_plugin_suite_spec(
+    identity: &crate::test_runner::RunnerPluginIdentity,
+    runner_key: &str,
+    cmd: &[String],
+    mode: &str,
+    suite_id: &str,
+    suite_path: &str,
+    selector: &str,
+    code: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"ket-plugin-suite-spec-v1:");
+    feed_str(&mut h, &identity.plugin_id);
+    feed_str(&mut h, &identity.plugin_version);
+    feed_str(&mut h, &identity.contract_version);
+    if let Some(ref sha) = identity.artifact_sha512 {
+        feed_str(&mut h, sha);
+    }
+    feed_str(&mut h, runner_key);
+    feed_str(&mut h, mode);
+    feed_str(&mut h, suite_id);
+    feed_str(&mut h, suite_path);
+    feed_str(&mut h, selector);
+    feed_str(&mut h, code);
+    h.update((cmd.len() as u64).to_be_bytes());
+    for arg in cmd {
+        feed_str(&mut h, arg);
+    }
+    hex::encode(h.finalize())
+}
+
 /// Compute a checked verifier fingerprint for a configured project test suite runner,
 /// returning [`EvidenceReason::UnknownInput`] if the runner binary or environment cannot be
 /// resolved deterministically.
@@ -2555,6 +2677,24 @@ pub fn config_and_asset_digest_checked(
     markers: &[&str],
     active_suite_node: Option<&str>,
 ) -> Result<String, EvidenceReason> {
+    config_and_asset_digest_for_suite_checked(
+        graph,
+        markers,
+        active_suite_node,
+        &BTreeSet::new(),
+    )
+}
+
+/// Checked variant of [`config_and_asset_digest_checked`] excluding sibling plugin test suites.
+///
+/// Excludes sibling test files discovered by independent test runner plugins
+/// (`discovered_suite_nodes`) from invalidating unrelated suites' cache entries.
+pub fn config_and_asset_digest_for_suite_checked(
+    graph: &SemanticGraph,
+    markers: &[&str],
+    active_suite_node: Option<&str>,
+    discovered_suite_nodes: &BTreeSet<NodeId>,
+) -> Result<String, EvidenceReason> {
     let mut h = Sha256::new();
     h.update(b"ket-config-assets-v2:");
 
@@ -2565,7 +2705,9 @@ pub fn config_and_asset_digest_checked(
         }
         let rel = node.file_path.as_deref().unwrap_or(&node.name);
         if let Some(active_id) = active_suite_node {
-            if node.id != active_id && standalone_test(rel) {
+            if node.id != active_id
+                && (standalone_test(rel) || discovered_suite_nodes.contains(&node.id))
+            {
                 continue;
             }
         }

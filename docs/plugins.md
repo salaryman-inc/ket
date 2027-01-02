@@ -1,6 +1,6 @@
 # Installable plugins
 
-A single signed release can provide language, resource and storage codec capabilities. The package lifecycle is shared. Language execution uses the sandboxed ABI below. See [resource plugins](resource-plugins.md) for bounded reads, semantic edits and recoverable chunk recipes. Installing a package never migrates a graph or changes the representation of an existing asset.
+A single signed release can provide language, resource, storage codec and test runner (`test_runner`) capabilities. The package lifecycle is shared. Language execution uses the sandboxed ABI below. See [resource plugins](resource-plugins.md) for bounded reads, semantic edits and recoverable chunk recipes, and [test runner plugins](test-runner-plugins.md) for the independent `ket.test-runner/v1` contract, conformance testing, batching, warm workers and Cargo artifact reuse. Installing a package never migrates a graph or changes the representation of an existing asset.
 
 ## Local trust and installation
 

@@ -3128,7 +3128,7 @@ fn evaluate_runners_section(
     let (sandbox_status, sandbox_detail) =
         evaluate_sandbox_section(&caps, sandbox_caps.require_isolation, allow_unsandboxed);
 
-    let project_runners_configured = !tests.runners.is_empty()
+    let project_runners_configured = tests.has_configured_runners()
         || !tests.probes.is_empty()
         || !tests.behavioral_probes.is_empty()
         || !untrusted_triggers.is_empty();
@@ -3170,6 +3170,40 @@ fn evaluate_runners_section(
         runner_entries.push(RunnerCommandReadiness {
             name,
             kind: "suite_runner".to_owned(),
+            status: entry_status,
+            program,
+            detail: Some(if project_runners_trusted {
+                check.detail
+            } else {
+                format!("{}; blocked until KET_TRUST_PROJECT_RUNNERS=1", check.detail)
+            }),
+            remediation,
+        });
+    }
+
+    for (key, cfg) in &tests.runner_plugins {
+        let program = cfg.command.first().cloned().unwrap_or_default();
+        let check = check_command_program(root, &program, env);
+        let entry_status = if project_runners_trusted {
+            check.status
+        } else {
+            check.status.combine(PrerequisiteStatus::Denied)
+        };
+        section_status = section_status.combine(entry_status);
+        let remediation = if !project_runners_trusted {
+            Some("Review .ket/config.json and set KET_TRUST_PROJECT_RUNNERS=1.".to_owned())
+        } else if check.status == PrerequisiteStatus::Missing {
+            Some(format!(
+                "Install runner binary '{program}' or update tests.runnerPlugins.{key}.command in .ket/config.json."
+            ))
+        } else if check.status == PrerequisiteStatus::Denied {
+            Some(format!("Check execute permissions for runner '{program}'."))
+        } else {
+            None
+        };
+        runner_entries.push(RunnerCommandReadiness {
+            name: key.clone(),
+            kind: "test_runner_plugin".to_owned(),
             status: entry_status,
             program,
             detail: Some(if project_runners_trusted {

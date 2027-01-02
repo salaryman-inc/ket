@@ -3343,6 +3343,7 @@ impl WarmVerifier {
                 cache_hits,
                 cache_misses,
                 evidence,
+                runner_breakdown: None,
             },
             sandbox,
         };

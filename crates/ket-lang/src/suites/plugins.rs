@@ -232,24 +232,32 @@ fn report(
     Ok(row)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify(
     registry: &LanguageRegistry,
     graph: &SemanticGraph,
     red_base: Option<&SemanticGraph>,
     selected: Option<&BTreeSet<String>>,
     options: (&[crate::BehavioralProbeConfig], Option<&VerificationCache>),
+    skip_blood_compat: bool,
     policy: &SandboxPolicy,
     result: &mut VerificationResult,
 ) -> Result<(), String> {
     for id in languages(graph)
         .into_iter()
-        .filter(|id| registry.has_adapter(id))
+        .filter(|id| registry.has_adapter(id) && !(skip_blood_compat && *id == "blood"))
     {
+        let disc_start = std::time::Instant::now();
         let adapter = registry.get_adapter(id)?;
         let cases = adapter.discover_tests(graph)?;
+        let disc_ms = disc_start.elapsed().as_secs_f64() * 1000.0;
         if cases.is_empty() {
             continue;
         }
+        let exec_start = std::time::Instant::now();
+        let hits_before = result.timings.cache_hits;
+        let misses_before = result.timings.cache_misses;
+        let mut executed_cases = 0u32;
         let (probes, cache) = options;
         let native = id == "blood" && registry.native_blood();
         let mut green_overlay = native.then(Box::<crate::blood::Overlay>::default);
@@ -316,6 +324,58 @@ pub(super) fn verify(
             }
             result.ok &= green.passed;
             result.witness_results.push(green);
+            executed_cases = executed_cases.saturating_add(1);
+        }
+        if executed_cases > 0 {
+            let exec_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
+            let hits = result.timings.cache_hits.saturating_sub(hits_before);
+            let misses = result.timings.cache_misses.saturating_sub(misses_before);
+            let per = ket_core::PerRunnerTimingSummary {
+                runner_id: format!("{id}-compat"),
+                plugin_version: crate::test_runner::FIRST_PARTY_RUNNER_VERSION.to_owned(),
+                execution_mode: "compat".to_owned(),
+                selection: ket_core::PhaseMeasurement::unavailable(
+                    "language-provided test selection",
+                ),
+                runner_startup: ket_core::PhaseMeasurement::unavailable(
+                    "compat adapter lifecycle managed by language host",
+                ),
+                discovery: ket_core::PhaseMeasurement::measured(disc_ms),
+                compilation: ket_core::PhaseMeasurement::unavailable(
+                    "compilation handled inside language-provided verifier",
+                ),
+                test_execution: ket_core::PhaseMeasurement::measured(exec_ms),
+                result_processing: ket_core::PhaseMeasurement::unavailable(
+                    "result normalization folded into language-provided verifier",
+                ),
+                invocations: executed_cases.saturating_sub(hits),
+                batched_invocations: 0,
+                worker_spawns: 0,
+                worker_reuses: 0,
+                worker_discards: 0,
+                artifact_builds: 0,
+                artifact_reuses: 0,
+                evidence_hits: hits,
+                evidence_misses: misses,
+                widened_selections: 0,
+            };
+            let mut b = ket_core::RunnerTimingBreakdown {
+                discovery: ket_core::PhaseMeasurement::measured(disc_ms),
+                test_execution: ket_core::PhaseMeasurement::measured(exec_ms),
+                invocations: per.invocations,
+                evidence_hits: hits,
+                evidence_misses: misses,
+                runners: vec![per],
+                ..ket_core::RunnerTimingBreakdown::default()
+            };
+            if let Some(ref mut existing) = result.timings.runner_breakdown {
+                existing.merge(&b);
+            } else {
+                b.selection = ket_core::PhaseMeasurement::unavailable(
+                    "language-provided test selection",
+                );
+                result.timings.runner_breakdown = Some(b);
+            }
         }
     }
     Ok(())

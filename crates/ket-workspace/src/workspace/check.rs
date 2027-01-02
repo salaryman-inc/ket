@@ -310,6 +310,7 @@ pub(super) struct OnDemandWitnessSelection {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn select_on_demand_witnesses(
     repo: &ket_core::KetRepo,
+    registry: &ket_lang::LanguageRegistry,
     tests: &TestPolicy,
     opts: &OnDemandCheckOptions,
     scope: &OnDemandScope,
@@ -326,7 +327,17 @@ pub(super) fn select_on_demand_witnesses(
         }));
     }
 
-    let discovered = discover_suite_infos(&repo.graph)?;
+    let mut discovered = discover_suite_infos(&repo.graph)?;
+    if !tests.runner_plugins.is_empty() {
+        let mut seen: BTreeSet<String> = discovered.iter().map(|s| s.witness.id.clone()).collect();
+        if let Ok(extra) = ket_lang::test_runner::discover_plugin_suite_infos(tests, registry, &repo.graph) {
+            for info in extra {
+                if seen.insert(info.witness.id.clone()) {
+                    discovered.push(info);
+                }
+            }
+        }
+    }
 
     if !opts.requested_witness_ids.is_empty() {
         let mut selected_registered = Vec::new();
@@ -413,13 +424,13 @@ pub(super) fn select_on_demand_witnesses(
         let mut selected_ids: Vec<String> =
             selected_registered.iter().map(|w| w.id.clone()).collect();
         for sid in &selected_suites {
-            if tests.runners.is_empty() {
+            if !tests.has_configured_runners() {
                 continue;
             }
             selected_ids.push(sid.clone());
         }
 
-        let run_suites = !tests.runners.is_empty() && !selected_suites.is_empty();
+        let run_suites = tests.has_configured_runners() && !selected_suites.is_empty();
         return Ok(Ok(OnDemandWitnessSelection {
             registered_witnesses: selected_registered,
             selected_suite_ids: Some(selected_suites),
@@ -452,7 +463,7 @@ pub(super) fn select_on_demand_witnesses(
     }
 
     let mut selected_ids: Vec<String> = selected_registered.iter().map(|w| w.id.clone()).collect();
-    if !tests.runners.is_empty() {
+    if tests.has_configured_runners() {
         selected_ids.extend(allowed_suites.iter().cloned());
     }
 

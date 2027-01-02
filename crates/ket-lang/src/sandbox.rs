@@ -1121,6 +1121,51 @@ impl SandboxedChild {
         }
     }
 
+    /// Read the next line from the sandboxed worker's stdout with a wall-clock deadline and
+    /// cooperative cancellation via `policy`.
+    pub fn read_line_timeout_with_policy(
+        &mut self,
+        timeout: Duration,
+        policy: &SandboxPolicy,
+    ) -> Result<String, String> {
+        let start = std::time::Instant::now();
+        loop {
+            if policy.is_cancelled() {
+                self.kill();
+                return Err("Verification cancelled".into());
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                self.kill();
+                return Err(format!(
+                    "sandboxed worker timed out after {}ms",
+                    timeout.as_millis()
+                ));
+            }
+            let slice = remaining.min(Duration::from_millis(25));
+            match self.stdout_rx.recv_timeout(slice) {
+                Ok(Ok(line)) => {
+                    return if line.is_empty() {
+                        Err(self.unexpected_exit_error("sandboxed worker exited unexpectedly"))
+                    } else {
+                        #[cfg(target_os = "linux")]
+                        {
+                            self.received_stdout = true;
+                        }
+                        Ok(line)
+                    };
+                }
+                Ok(Err(e)) => return Err(format!("sandboxed worker read failed: {e}")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        self.unexpected_exit_error("sandboxed worker closed stdout unexpectedly")
+                    );
+                }
+            }
+        }
+    }
+
     /// Return the OS process ID of the sandboxed child when available.
     pub fn pid(&self) -> Option<u32> {
         match &self.inner {

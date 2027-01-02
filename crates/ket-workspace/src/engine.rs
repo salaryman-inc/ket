@@ -573,7 +573,7 @@ impl ProposalReviewContext {
             tracks: &self.tracks,
             excised_patch_ids: &self.excised_patch_ids,
             redaction: self.redaction.clone(),
-            test_suites: self.tests.runners.len(),
+            test_suites: self.tests.configured_runner_count(),
             has_integration_probes: self.tests.has_integration_probes(target),
             witness_count: self.registered_witnesses.len(),
         };

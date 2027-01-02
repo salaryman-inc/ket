@@ -82,7 +82,8 @@ pub use events::{
 pub use explain::{
     dedup_preserve_order, evidence_reason_human, evidence_reason_is_uncertain,
     format_diagnostics_human, format_explanation_human, redact_diagnostic_json,
-    redact_diagnostic_string, sanitize_host_paths, AffectedNodeProvenance, CacheDiagnosticsSummary,
+    redact_diagnostic_string, redact_runner_timing_breakdown, sanitize_host_paths,
+    AffectedNodeProvenance, CacheDiagnosticsSummary,
     ConflictScopeItem, DecisionExplanation, DecisionOutcome, DecisionUncertainty, DeepDiagnostics,
     DiagnosticOptions, EvidenceDecisionExplanation, EvidenceExplanation, ExecutionTimings,
     ExplainedNode, ResourceConstraintsExplanation, TestSelectionProvenance, TestSelectionReason,
