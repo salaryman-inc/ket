@@ -1,75 +1,170 @@
-pub mod advisory;
-pub(crate) mod checkpoint_codec;
-pub mod gc;
-pub mod git;
-pub(crate) mod graph_store;
-pub(crate) mod log_pack;
-pub(crate) mod object_pack;
-pub mod object_store;
-pub mod plugins;
-pub mod range;
-pub mod releases;
-pub mod remote;
-pub mod security;
+mod config_policy;
+pub use config_policy::lifecycle_policy_from_report;
+pub use ket_workspace::{apply_sandbox_config, EffectiveSandboxCaps};
+pub use ket_workspace::{
+    advisory, engine, error, gc, git, log_pack, object_store, plugins, range, releases, remote,
+    security, verifier,
+};
 pub mod server;
-mod transaction;
-pub mod verifier;
-pub mod workspace;
+pub mod service_ipc;
+pub mod user_service;
 
-pub use gc::{
-    acquire_upload_lease, list_upload_leases, pin_provenance_bundle_for_gc,
-    pin_release_attestation_for_gc, record_retired_proposal, record_scope_ciphertext_refs,
-    release_upload_lease, run_local_gc, write_upload_lease, GcCategory, GcCategoryBreakdown,
-    GcCategorySummary, GcOptions, GcReport, RetiredProposalRecord, ScopeCiphertextIndex,
-    ScopeCiphertextRefs, UploadLease, UploadLeaseGuard, DEFAULT_GC_GRACE_SECS,
-    DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS, DEFAULT_UPLOAD_LEASE_TTL_SECS,
-};
-pub use ket_crypto::persistence::write_atomic;
-pub use object_store::{
-    CheckpointDeltaPack, CheckpointPrefixCache, CheckpointWriteStats, ContentObjectStore,
-    FrontierCheckpoint, NodeHeader, DEFAULT_MAX_DELTA_CHAIN_LEN,
-};
-pub use server::{
-    serve_stdio, KetHttpDaemon, LifecycleClock, LifecycleEvaluation, ManualClock,
-    MemoryPressureSignal, SystemClock, WorkspaceLifecyclePolicy, WorkspaceLifecycleReport,
-    WorkspaceResidencyState, WorkspaceWakeHook, DEFAULT_MANAGED_IDLE_EXIT_SECS,
-    DEFAULT_MANAGED_PRESSURE_IDLE_SECS, DEFAULT_MANAGED_WORKSPACE_UNLOAD_SECS,
-    DEFAULT_MAX_UNLOAD_BACKOFF_SECS, DEFAULT_MCP_SESSION_GRACE_SECS, DEFAULT_MIN_RESIDENCY_SECS,
-    DEFAULT_PRESSURE_UTILIZATION_THRESHOLD, DEFAULT_THRASH_WINDOW_SECS,
-};
-#[allow(deprecated)]
-pub use workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
-pub use git::{GitExportOptions, GIT_BLOB_MANIFEST_FILE};
-pub use workspace::{
+pub mod workspace {
+    pub use ket_workspace::workspace::*;
+
+    use crate::server::DaemonClient;
+    use ket_workspace::WorkspaceSubmissionTransport;
+    use std::path::Path;
+
+    /// Compatibility wrapper landing local lens edits directly or through a live `ket daemon`.
+    pub fn land_human_lens_with_daemon(
+        work_dir: &Path,
+        server: &mut KetWorkspaceServer,
+        actor_id: &str,
+        intent: &str,
+        daemon: Option<&DaemonClient>,
+    ) -> Result<LensLandReport, String> {
+        land_human_lens_with_options(
+            work_dir,
+            server,
+            actor_id,
+            intent,
+            daemon,
+            &LensLandOptions::default(),
+        )
+    }
+
+    /// Compatibility wrapper landing local lens edits with options directly or through a live `ket daemon`.
+    pub fn land_human_lens_with_options(
+        work_dir: &Path,
+        server: &mut KetWorkspaceServer,
+        actor_id: &str,
+        intent: &str,
+        daemon: Option<&DaemonClient>,
+        options: &LensLandOptions,
+    ) -> Result<LensLandReport, String> {
+        let transport = daemon.map(|client| client as &dyn WorkspaceSubmissionTransport);
+        ket_workspace::workspace::land_human_lens_with_transport(
+            work_dir, server, actor_id, intent, transport, options,
+        )
+    }
+}
+
+pub use ket_workspace::{
+    acquire_upload_lease, batch_operation_id, build_next_lens_patch,
     canonical_proposal_approval_payload, canonical_read_payload, canonical_rpc_action_payload,
-    check_lens_edit_offline, clear_lens_reads, compute_node_provenance,
+    capture_conflicts_sidecar_snapshot_locked, capture_lens_projection_snapshot,
+    capture_lens_projection_snapshot_for_actor_id, check_lens_edit_offline, classify_legacy_message,
+    clear_lens_reads, clear_pending_lens_submission, compute_lens_drift,
+    compute_lens_submission_fingerprint, compute_node_provenance,
+    compute_node_provenance_from_audit, compute_remote_freshness,
+    compute_remote_freshness_multi,
     compute_webhook_signature, deliver_webhook_json, dry_check_human_lens,
+    dry_check_human_lens_with_options, enrich_causal_conflicts_from_symbols, ensure_in_place_lens,
     evaluate_lens_check_edit, export_frontier_to_git, export_frontier_to_git_with_options,
-    flush_webhook_outbox, flush_webhook_outbox_redacted, generate_action_nonce, human_lens_status,
+    export_with_options_typed, flush_webhook_outbox, flush_webhook_outbox_redacted,
+    generate_action_nonce, generate_operation_id, has_pending_transaction, human_lens_status,
     hydrate_lens_asset, hydrate_lens_cone, init_ket_workspace, init_ket_workspace_in,
     init_ket_workspace_with_mode, init_ket_workspace_with_options, land_human_lens,
-    land_human_lens_detailed, land_human_lens_with_daemon, land_human_lens_with_options,
+    land_human_lens_detailed, land_human_lens_with_transport, list_upload_leases,
     load_lens_conflicts_sidecar, load_lens_reads, load_lens_registry,
-    load_pinned_release_trust_roots, open_agent_lens, open_human_lens, open_human_lens_with_mode,
-    open_lens_for_actor, open_raw_lens, record_lens_file_read, refresh_lens_after_resolve,
-    refresh_lens_conflicts_sidecar, register_lens, save_lens_reads, sign_read_args,
-    sign_rpc_action, sync_human_lens, sync_human_lens_with_mode, unregister_lens,
-    update_lens_conflicts_sidecar, validate_external_key_path, verify_webhook_signature,
-    CausalConflictDetail, ConcurrentChangeKind, ConcurrentModificationWarning,
-    ContractDriftWarning, DecryptedGraphView, FileMetadataStamp, GrantScopeReport,
-    HttpProposalWebhookHook, InitKeyMode, KetWorkspaceServer, LensBinding, LensCheckEditReport,
-    LensCheckEditRequest, LensCheckReport, LensConflictsSidecar, LensFileConflicts,
-    LensLandOptions, LensLandReport, LensLandStatus, LensMaterializationMode, LensPatchOutcome,
+    load_pending_lens_submission, load_pinned_release_trust_roots, open_agent_lens,
+    open_human_lens, open_human_lens_with_mode, open_lens_for_actor, open_raw_lens,
+    pin_provenance_bundle_for_gc, pin_release_attestation_for_gc, prepare_clean_resolution,
+    prepare_dry_check_human_lens, prepare_lens_land, reconcile_lens_land,
+    reconcile_lens_land_snapshot, reconcile_lens_submission, record_lens_file_read,
+    record_retired_proposal, record_scope_ciphertext_refs, recover_workspace_transaction,
+    recover_workspace_transaction_typed, refresh_lens_after_resolve,
+    refresh_lens_conflicts_sidecar, refresh_lens_conflicts_sidecar_from_snapshot, register_lens,
+    release_upload_lease, resolve_local_signer, run_local_gc, save_lens_reads,
+    save_pending_lens_submission, semantic_patch_payload_digest, sign_read_args, sign_rpc_action,
+    sync_human_lens, sync_human_lens_with_mode, unregister_lens, update_lens_conflicts_sidecar,
+    validate_external_key_path, validate_operation_id, verify_and_sign_clean_resolution,
+    verify_webhook_signature, workspace_id_for_genesis, workspace_open_counts, workspace_revision,
+    workspace_revision_id, write_atomic, write_upload_lease, BlockedLandingRecord,
+    CandidateFingerprint, CandidateScopeMode, CausalConflictDetail, CheckpointDeltaPack,
+    CheckpointPrefixCache, CheckpointWriteStats, CommitContention, CommitRetryPolicy,
+    ConcurrentChangeKind, ConcurrentModificationWarning, ConflictsSidecarSnapshot,
+    ContentObjectStore, ContractDriftWarning, DaemonCleanResolutionCandidate,
+    DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
+    DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
+    DaemonLandReconcileResponse, DecryptedGraphView, DependenciesSnapshot,
+    DetachedLensDryCheckJob, FileMetadataStamp, FileStatFingerprint, FrontierCheckpoint,
+    GcCategory, GcCategoryBreakdown, GcCategorySummary, GcOptions, GcReport, GitExportOptions,
+    GrantScopeReport, HostedWorkspaceEngine, HttpProposalWebhookHook, InitKeyMode,
+    IpcErrorPayload, IpcResultEnvelope, KetWorkspaceServer, LensBinding, LensCheckEditReport,
+    LensCheckEditRequest, LensCheckOptions, LensCheckReport, LensConflictsSidecar,
+    LensDriftReport, LensDriftState, LensFileConflicts, LensLandOptions, LensLandReport,
+    LensLandStatus, LensLock, LensMaterializationMode, LensPatchOutcome, LensProjectionMode,
+    LensProjectionSnapshot,
     LensReadEntry, LensReadsLog, LensRecordReadReport, LensRegistry, LensRegistryEntry,
-    LocalLensManifest, McpProfile, NodeChangeProvenance, PersistedKetConfig, PreservedBase,
-    QuarantinedPatch, ReadOnlyWorkspaceSnapshot, RevokeScopeReport, ScopeAuditEntry,
-    SecretAuditReport, SecretKeyAuditEntry, SecretNeedsRotationEntry, SetConfidentialityReport,
-    SetSecretReport, SetSecretRequest, ShredScopeReport, StartupTimings, StructuralConflictDetail,
-    SuperpositionDetail, SuperpositionVariantSummary, TracksConfig, VerificationFailureDetail,
-    WebhookConfig, WebhookFlushReport, WebhookOutbox, WebhookOutboxEntry, WebhookOutboxStatus,
-    WorkspaceDirFingerprint, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_CONFLICTS_SCHEMA_VERSION,
-    LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,
+    LocalLensManifest, McpProfile, NodeChangeProvenance, NodeHeader, ObservedUpstreamFrontier,
+    PendingLensBatch, PendingLensSubmission, PersistedKetConfig, PreparedLandBatch,
+    PreparedLensDryCheck, PreservedBase, ProposalReviewContext, QuarantinedPatch,
+    ReadOnlyWorkspaceSnapshot, RemoteEndpointFreshness, RemoteFreshnessReport,
+    RemoteFreshnessState, RetiredProposalRecord, RevokeScopeReport, ScopeAuditEntry,
+    ScopeCiphertextIndex, ScopeCiphertextRefs, SecretAuditReport, SecretKeyAuditEntry,
+    SecretNeedsRotationEntry, SetConfidentialityReport, SetSecretReport, SetSecretRequest,
+    ShredScopeReport, SnapshotToken, StartupTimings, StructuralConflictDetail, SubmissionState,
+    SuperpositionDetail, SuperpositionVariantSummary, TracksConfig, UploadLease, UploadLeaseGuard,
+    VerificationFailureDetail, WebhookConfig, WebhookFlushReport, WebhookOutbox,
+    WebhookOutboxEntry, WebhookOutboxStatus, WorkspaceAuthorizationApi, WorkspaceDirFingerprint,
+    WorkspaceError, WorkspaceErrorCategory, WorkspaceErrorCode, WorkspaceHistoryApi,
+    WorkspaceOpenCounts, WorkspaceReconciliationApi, WorkspaceResult,
+    WorkspaceSubmissionTransport, WorkspaceTransactionApi, WorkspaceVerificationApi,
+    AffectedRevertNode, DownstreamDependentInfo, OriginChangeSetSummary, PersistentInvariantCheck,
+    PreparedRevertExecution, PreparedRevertPayload, RevertAuthorizationPreview, RevertBlocker,
+    RevertExecutionOutcome, RevertOverlapInfo, RevertPrepareOptions, RevertPreview,
+    RevertPreviewRequest, RevertSelection, RevertSiblingInfo, RevertVerificationScope,
+    SelectedRevertPatch, REVERT_DIGEST_METADATA_KEY, REVERT_OF_METADATA_KEY,
+    REVERT_ORIGIN_CHANGE_SET_METADATA_KEY, REVERT_ORIGIN_ROOT_METADATA_KEY,
+    REVERT_PREVIEW_ID_METADATA_KEY, REVERT_SCOPE_METADATA_KEY,
+    materialize_workspace_file_paths, materialize_workspace_file_paths_with_backend,
+    probe_workspace_filesystem_paths, probe_workspace_filesystem_paths_with_backend,
+    validate_workspace_destination_ownership, WorkspaceFilesystemMaterializeRequest,
+    WorkspaceFilesystemProbeRequest,
+    inspect_filesystem_diagnostics, inspect_filesystem_diagnostics_with_provider,
+    inspect_workspace_readiness_readonly, inspect_workspace_readiness_with_env,
+    CallerReadinessContext, CertificateReadinessSummary, DefaultFilesystemReadinessProvider,
+    DependenciesReadinessSection, DependencyEcosystemReadiness, DiskReadinessSummary,
+    ExternalPluginReadiness, FilesystemReadinessInput, FilesystemReadinessProvider,
+    FilesystemReadinessSection, HostResourceProbe, MemoryReadinessSummary, MemoryTelemetry,
+    OsHostResourceProbe, PrerequisiteStatus, ReadinessDiagnostic, ReadinessEnvironment,
+    ResourceProbeOutcome, ResourceThresholds, ResourcesReadinessSection, RunnerCommandReadiness,
+    RunnersReadinessSection, ScopedRightsReadinessSection, SynchronizationReadinessSection,
+    ToolchainEntry, ToolchainsReadinessSection, TrustReadinessSection,
+    WorkspaceProvisioningSection, WorkspaceReadinessReport, WorkspaceReadinessRequest,
+    READINESS_REPORT_SCHEMA_VERSION,
+    ChangeSetPublicationOptions, ChangeSetPublicationOutcome, HistoricalChangeSetEvidence,
+    PublishedChangeSetReport, VerifiedFrontierCheckout, WorkspaceChangeSetPublishOptions,
+    WorkspaceChangeSetVerifyOptions,
+    DEFAULT_COMMIT_INITIAL_BACKOFF_MS, DEFAULT_COMMIT_LOCK_TIMEOUT_MS,
+    verify_and_sign_clean_resolution_with_trust, verify_and_sign_prepared_lens_change_set,
+    verify_pre_reconciled_lens_change_set, LocalLensLandTrust,
+    DEFAULT_COMMIT_MAX_BACKOFF_MS, DEFAULT_COMMIT_MAX_RETRIES, DEFAULT_GC_GRACE_SECS,
+    DEFAULT_MAX_DELTA_CHAIN_LEN, DEFAULT_MAX_LENS_READ_ENTRIES,
+    DEFAULT_RETIRED_PROPOSAL_RETENTION_SECS, DEFAULT_UPLOAD_LEASE_TTL_SECS, GIT_BLOB_MANIFEST_FILE,
+    IPC_ERROR_CATEGORY_HEADER, IPC_ERROR_CODE_HEADER, IPC_ERROR_PAYLOAD_HEADER,
+    LENS_CONFLICTS_SCHEMA_VERSION, LENS_READS_SCHEMA_VERSION, MAX_PER_FILE_READ_ENTRIES,
+    OPERATION_ID_METADATA_KEY,
 };
+#[allow(deprecated)]
+pub use ket_workspace::{canonical_client_edit_payload, canonical_human_cosign_payload};
+pub use server::{
+    list_stored_drafts, remove_stored_draft, sanitize_draft_arguments, serve_stdio,
+    serve_stdio_hosted, DaemonLensSpawnRequest, DaemonLensSpawnResponse, DaemonRemoteAuth, DaemonRemoteSyncRequest,
+    DaemonRemoteSyncResponse, DaemonSignerCallback, DaemonSyncWorktreeRequest,
+    DaemonSyncWorktreeResponse, DaemonWorkspaceContext, ForegroundMcpSession, KetHttpDaemon,
+    LifecycleClock, LifecycleEvaluation, ManualClock, McpDraftRecord, McpDraftStatus, McpDraftView,
+    MemoryPressureSignal, RemoteSignRequest, RemoteSignResponse, SystemClock,
+    WorkspaceLifecyclePolicy, WorkspaceLifecycleReport, WorkspaceResidencyState, WorkspaceWakeHook,
+    DEFAULT_MANAGED_IDLE_EXIT_SECS, DEFAULT_MANAGED_PRESSURE_IDLE_SECS,
+    DEFAULT_MANAGED_WORKSPACE_UNLOAD_SECS, DEFAULT_MAX_UNLOAD_BACKOFF_SECS,
+    DEFAULT_MCP_SESSION_GRACE_SECS, DEFAULT_MIN_RESIDENCY_SECS,
+    DEFAULT_PRESSURE_UTILIZATION_THRESHOLD, DEFAULT_THRASH_WINDOW_SECS,
+    MCP_DRAFTS_SCHEMA_VERSION,
+};
+pub use workspace::{land_human_lens_with_daemon, land_human_lens_with_options};
 
 #[cfg(test)]
 mod tests {
@@ -1096,7 +1191,7 @@ mod tests {
             json!({ "actorId": "a", "module": "m", "symbol": "f", "solve": false, "code": "export function f() { return 1; }" }),
             &key_a,
         );
-        assert_eq!(queued["status"], "queued");
+        assert_eq!(queued["status"], "queued", "{queued}");
 
         let immediate = signed_call(
             &mut ws,
@@ -1104,7 +1199,7 @@ mod tests {
             json!({ "actorId": "b", "module": "m", "symbol": "g", "code": "export function g() { return 2; }" }),
             &key_b,
         );
-        assert_eq!(immediate["status"], "collapsed");
+        assert_eq!(immediate["status"], "collapsed", "{immediate}");
         assert_eq!(ws.log.entries.len(), 2);
         drop(ws);
 
@@ -1122,6 +1217,69 @@ mod tests {
             .body
             .contains("return 1"));
         assert!(reopened.resolve_symbol_alias("g").is_some());
+    }
+
+    #[test]
+    fn interleaved_workspace_add_node_does_not_invalidate_prepared_signature() {
+        let src_a = tempfile::tempdir().unwrap();
+        let store_a = tempfile::tempdir().unwrap();
+        let src_b = tempfile::tempdir().unwrap();
+        let store_b = tempfile::tempdir().unwrap();
+        fs::write(src_a.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+        fs::write(src_b.path().join("m.ts"), "export function f() { return 0; }\n").unwrap();
+
+        let mut ws_a = KetWorkspaceServer::new(
+            src_a.path(),
+            Some(store_a.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        let mut ws_b = KetWorkspaceServer::new(
+            src_b.path(),
+            Some(store_b.path().to_path_buf()),
+            McpProfile::Full,
+        )
+        .unwrap();
+        attach_oxc_fallback_if_no_tsc(&mut ws_a);
+        attach_oxc_fallback_if_no_tsc(&mut ws_b);
+
+        let key_a = ActorKeyPair::generate("a").unwrap();
+        let key_b = ActorKeyPair::generate("b").unwrap();
+        ws_a.register_public_key_agent("a", &key_a.public_key_b64, CapabilityPolicy::default());
+        ws_b.register_public_key_agent("b", &key_b.public_key_b64, CapabilityPolicy::default());
+
+        let mut b_args = json!({
+            "actorId": "b",
+            "module": "m",
+            "symbol": "g",
+            "code": "export function g() { return 2; }",
+            "prepareOnly": true
+        });
+        let prep_b = ws_b.call_tool("ket_land", &b_args).unwrap();
+        assert_eq!(prep_b["ok"], true, "{prep_b}");
+        let mut patch_b: ket_core::CausalPatch =
+            serde_json::from_value(prep_b["unsignedPatch"].clone()).unwrap();
+        let sig_b = ket_crypto::sign_patch(&mut patch_b, &key_b).unwrap();
+
+        let landed_a = signed_call(
+            &mut ws_a,
+            "ket_land",
+            json!({ "actorId": "a", "module": "m", "symbol": "g", "code": "export function g() { return 1; }" }),
+            &key_a,
+        );
+        assert_eq!(landed_a["status"], "collapsed", "{landed_a}");
+        let updated_a = signed_call(
+            &mut ws_a,
+            "ket_land",
+            json!({ "actorId": "a", "module": "m", "symbol": "g", "code": "export function g() { return 3; }" }),
+            &key_a,
+        );
+        assert_eq!(updated_a["status"], "collapsed", "{updated_a}");
+
+        b_args["prepareOnly"] = json!(false);
+        b_args["clientSignature"] = json!(sig_b);
+        let landed_b = ws_b.call_tool("ket_land", &b_args).unwrap();
+        assert_eq!(landed_b["status"], "collapsed", "{landed_b}");
     }
 
     #[test]

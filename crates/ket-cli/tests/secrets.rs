@@ -296,8 +296,8 @@ fn cli_secret_lifecycle_zero_disk_run_honest_revocation_and_zero_key_fsck() {
 #[test]
 fn cli_recovers_with_sealed_approvals_and_no_original_decapsulation_key() {
     use ket_crypto::{ActorEncryptionKeyPair, ActorKeyPair};
-    use ket_daemon::workspace::ActorRole;
-    use ket_daemon::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
+    use ket_workspace::workspace::ActorRole;
+    use ket_workspace::{init_ket_workspace_in, KetWorkspaceServer, McpProfile};
 
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");

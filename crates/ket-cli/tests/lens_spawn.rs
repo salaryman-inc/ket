@@ -1,4 +1,5 @@
-use ket_daemon::{KetHttpDaemon, KetWorkspaceServer, LocalLensManifest, McpProfile};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{KetWorkspaceServer, LocalLensManifest, McpProfile};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -554,6 +555,14 @@ fn spawned_lens_enforces_env_scope_resolves_superposition_and_delegates_from_orc
     assert!(
         esc_err.contains("exceeds issuer certificate scope"),
         "expected attenuation failure: {esc_err}"
+    );
+    assert!(
+        !h.root.join(".ket/daemon.json").exists(),
+        "standalone lens spawn, land, and resolve must not implicitly start a daemon"
+    );
+    assert!(
+        !h.root.join(".ket/daemon.lock").exists(),
+        "standalone lens workflow must not create daemon.lock"
     );
 }
 

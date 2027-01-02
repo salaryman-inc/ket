@@ -1,4 +1,4 @@
-use ket_daemon::range::inventory::scan::scan;
+use ket_workspace::range::inventory::scan::scan;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;

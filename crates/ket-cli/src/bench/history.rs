@@ -8,9 +8,9 @@
 //! repository bytes, and verifying source parity, historical checkout, and offline `ket fsck`.
 
 use super::{Report, Result, Suite};
-use ket_daemon::gc::{run_local_gc, GcOptions};
-use ket_daemon::workspace::maintenance::fsck;
-use ket_daemon::{
+use ket_workspace::gc::{run_local_gc, GcOptions};
+use ket_workspace::workspace::maintenance::fsck;
+use ket_workspace::{
     init_ket_workspace_in, land_human_lens_detailed, open_human_lens, KetWorkspaceServer,
     McpProfile,
 };

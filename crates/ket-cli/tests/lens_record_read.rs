@@ -1,6 +1,5 @@
-use ket_daemon::{
-    load_lens_reads, KetHttpDaemon, KetWorkspaceServer, McpProfile, WorkspaceDirFingerprint,
-};
+use ket_daemon::KetHttpDaemon;
+use ket_workspace::{load_lens_reads, KetWorkspaceServer, McpProfile, WorkspaceDirFingerprint};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write as _;

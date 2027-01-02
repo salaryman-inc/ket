@@ -975,6 +975,21 @@ fn web_ui_proposal_approval_binds_target_track_and_prevents_staging_to_prod_inte
     );
     assert_eq!(pv["ok"], true, "{pv}");
 
+    let (stale_code, stale) = ui_post(
+        &daemon,
+        "/api/ui/prepare-approve",
+        &json!({
+            "kind": "proposal_approve",
+            "slug": "track-bound-ui",
+            "approverId": "staging-approver",
+            "targetTrack": "staging",
+            "expectedRevision": 2,
+        }),
+    );
+    assert_eq!(stale_code, 400, "{stale}");
+    assert_eq!(stale["status"], "bad_request");
+    assert!(stale["reason"].as_str().unwrap().contains("Stale proposal revision"));
+
     let (prep_staging_code, prep_staging) = ui_post(
         &daemon,
         "/api/ui/prepare-approve",
@@ -1061,3 +1076,6 @@ fn web_ui_proposal_approval_binds_target_track_and_prevents_staging_to_prod_inte
 
 #[path = "web_ui/media.rs"]
 mod media;
+
+#[path = "web_ui/resource_summaries.rs"]
+mod resource_summaries;
