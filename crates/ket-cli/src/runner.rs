@@ -3,7 +3,7 @@ use ket_crypto::{
     verification::{digest, Checks, Statement, VerificationAttestation},
     ActorKeyPair,
 };
-use ket_daemon::{remote, verifier::Job};
+use ket_workspace::{remote, verifier::Job};
 use ket_lang::{SandboxPolicy, VerificationCache, WarmVerificationPool};
 use serde_json::{json, Value};
 use std::{path::PathBuf, time::Duration};
@@ -56,7 +56,7 @@ impl Worker {
         let policy = SandboxPolicy::default()
             .with_unsafe_allow_unsandboxed(false)
             .with_allow_network(false);
-        let portable = ket_daemon::plugins::verification_registry(&j.base, &j.graph)?;
+        let portable = ket_workspace::plugins::verification_registry(&j.base, &j.graph)?;
         let registry = portable.as_ref().unwrap_or(&self.registry);
         let mut r = registry.verify_polyglot_graph_cached_with_sandbox(
             &self.pool,
@@ -166,12 +166,12 @@ impl Runner {
             }
         }
         if let Some(root) = &self.plugin_root {
-            let lock = ket_daemon::plugins::Lock::read(root)?;
+            let lock = ket_workspace::plugins::Lock::read(root)?;
             tools.push_str(&digest(&lock)?);
-            ket_daemon::plugins::register_lock(
+            ket_workspace::plugins::register_lock(
                 &mut registry,
                 &lock,
-                ket_daemon::plugins::offline(),
+                ket_workspace::plugins::offline(),
             )?;
         }
         let formatters = if let Some(path) = &self.formatters {
@@ -188,10 +188,10 @@ impl Runner {
             formatters,
         };
         let execute = |mut job: Job| -> Result<VerificationAttestation, String> {
-            let env = ket_daemon::verifier::environment(&job.graph, &tools);
+            let env = ket_workspace::verifier::environment(&job.graph, &tools)?;
             if let Some(dir) = &self.dependencies {
                 for graph in [&mut job.graph, &mut job.base] {
-                    for (ecosystem, hash) in ket_daemon::workspace::dependency_fingerprints(graph) {
+                    for (ecosystem, hash) in ket_workspace::workspace::dependency_fingerprints(graph) {
                         if let Some(root) = ket_lang::validate_project_dep_dir(dir, &dir.join(hash))
                         {
                             *graph = std::mem::take(graph).with_dependency_root(&ecosystem, &root);
@@ -231,7 +231,7 @@ impl Runner {
             job.lease.clear();
             job.lease = digest(&job)?;
             let a = execute(job)?;
-            ket_daemon::write_atomic(
+            ket_workspace::write_atomic(
                 &path.with_extension("proof"),
                 &serde_json::to_vec(&a).map_err(|e| e.to_string())?,
             )?;

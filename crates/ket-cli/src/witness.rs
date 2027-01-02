@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use ket_daemon::{KetWorkspaceServer, McpProfile};
+use ket_workspace::{KetWorkspaceServer, McpProfile};
 use ket_lang::unsafe_unsandboxed_env_enabled;
 use serde_json::json;
 use std::path::PathBuf;
@@ -51,6 +51,7 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
     match command {
         Commands::Witness { store, action } => {
             let root = super::daily::work_dir(store)?;
+            crate::service::fail_closed_if_service_enabled("witness", Some(&root), None)?;
             match action {
                 WitnessAction::List => {
                     let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
@@ -82,6 +83,32 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
                             println!(
                                 "  {} ({:?}, runner={}, shrunk={})",
                                 rec.patch_id, rec.state, ce.runner_kind, ce.shrunk
+                            );
+                            if let Some(ref inv) = ce.invariant_violated {
+                                println!("    invariant: {inv}");
+                            }
+                            if let Some(ref input) = ce.minimal_input {
+                                println!("    counterexample: {input}");
+                            }
+                            if let Some(ref seed) = ce.seed {
+                                println!("    seed: {seed}");
+                            }
+                        }
+                    }
+                    let blocked = ws.load_blocked_landings();
+                    let blocked_traces: Vec<_> = blocked
+                        .iter()
+                        .flat_map(|rec| rec.counterexamples.iter().map(move |ce| (rec, ce)))
+                        .collect();
+                    if !blocked_traces.is_empty() {
+                        println!(
+                            "Captured blocked-landing counterexamples ({}):",
+                            blocked_traces.len()
+                        );
+                        for (rec, ce) in blocked_traces {
+                            println!(
+                                "  {} (blocked, runner={}, shrunk={})",
+                                rec.patch_id, ce.runner_kind, ce.shrunk
                             );
                             if let Some(ref inv) = ce.invariant_violated {
                                 println!("    invariant: {inv}");

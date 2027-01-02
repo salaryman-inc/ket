@@ -12,7 +12,7 @@ use std::time::Instant;
 pub(crate) struct Overlay {
     root: Option<tempfile::TempDir>,
     last: Option<SemanticGraph>,
-    paths: BTreeMap<String, String>,
+    paths: BTreeMap<String, Vec<String>>,
     written: std::collections::BTreeSet<String>,
     synthetic: bool,
 }
@@ -32,14 +32,16 @@ impl Overlay {
         };
         let files = BloodLanguageAdapter.project_modules(g, &dirty)?;
         for m in &dirty {
-            if let Some(path) = self.paths.remove(m) {
-                self.written.remove(&path);
-                std::fs::remove_file(crate::output_path(root, &path)?)
-                    .map_err(|e| e.to_string())?;
+            if let Some(old_paths) = self.paths.remove(m) {
+                for path in old_paths {
+                    self.written.remove(&path);
+                    std::fs::remove_file(crate::output_path(root, &path)?)
+                        .map_err(|e| e.to_string())?;
+                }
             }
         }
         for file in files {
-            let path = file.file_name;
+            let path = file.file_path.unwrap_or(file.file_name);
             if Path::new(&path)
                 .extension()
                 .is_none_or(|ext| ext != "blood")
@@ -48,7 +50,7 @@ impl Overlay {
                 return Err(format!("Invalid or duplicate Blood path {path}"));
             }
             crate::write_output_file(root, &path, file.code)?;
-            self.paths.insert(file.module_name, path);
+            self.paths.entry(file.module_name).or_default().push(path);
         }
         let synthetic =
             !self.written.contains("package.blood") && !self.written.contains("workspace.blood");

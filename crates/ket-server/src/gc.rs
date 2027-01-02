@@ -1,6 +1,11 @@
 //! Hosted multi-tenant garbage collection, retention & storage quota enforcement,
 //! upload-in-progress leases, and scope crypto-shredding for `ket-server`.
 
+use crate::plan::{
+    compute_server_plan_digest, sha256_canonical_json, verify_server_plan,
+    ConfirmationRequiredError, ServerOrgRetentionUpdatePreview, ServerRepoRetentionUpdatePreview,
+    StalePlanError,
+};
 use crate::storage::{
     validate_identifier, validate_object_key, BatchDeleteError, OrgRecord, RepoGcState,
     RepoRetentionQuotaOverride, RetentionQuotaPolicy, ServerGcMarkEntry, ServerRetiredProposal,
@@ -9,10 +14,12 @@ use crate::storage::{
 use crate::tenant::{TenantCaller, TenantError, TenantManager};
 use ket_core::{validate_scope_id, BlobRef, CausalPatch, SemanticNode};
 use ket_crypto::{KeyringManifest, LogEntry, ShreddedScopeRecord};
-use ket_daemon::gc::{GcCategory, GcCategoryBreakdown};
-use ket_daemon::object_store::FrontierCheckpoint;
+use ket_workspace::gc::{GcCategory, GcCategoryBreakdown};
+use ket_workspace::object_store::FrontierCheckpoint;
 use ket_lang::{legacy_binary_asset_digest, validate_sha512_hex, ChunkManifest};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,6 +39,8 @@ pub struct ServerGcRequest {
     pub actor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
 }
 
 /// Structured report returned by `POST /v1/repos/{org}/{repo}/gc`.
@@ -41,6 +50,8 @@ pub struct ServerGcReport {
     pub org: String,
     pub repo: String,
     pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_id: String,
     pub grace_secs: u64,
     pub evaluated_at_unix: u64,
     pub live_objects: usize,
@@ -79,6 +90,10 @@ pub struct ServerShredScopeRequest {
     pub ciphertext_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_unix: Option<u64>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
 }
 
 const fn default_true() -> bool {
@@ -91,6 +106,10 @@ const fn default_true() -> bool {
 pub struct ServerShredScopeReport {
     pub org: String,
     pub repo: String,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_id: String,
     pub shredded: ShreddedScopeRecord,
     pub keyring_deks_destroyed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -254,32 +273,70 @@ fn collect_patch_keys(
     }
 }
 
-fn shred_keyring_object_if_present(
+struct PreparedKeyringShred {
+    encoded_keyring: Option<Vec<u8>>,
+    records: BTreeMap<String, ShreddedScopeRecord>,
+}
+
+fn prepare_shred_keyring_objects(
     objects: &dyn crate::storage::ObjectStore,
     ns: &str,
-    scope_id: &str,
+    scope_ids: &[String],
     actor_id: &str,
-    reason: Option<String>,
+    reason: Option<&str>,
     now_unix: u64,
-) -> Result<(Option<ShreddedScopeRecord>, bool), TenantError> {
+) -> Result<PreparedKeyringShred, TenantError> {
     const KEYRING_KEY: &str = "keyring.json";
     let Some(raw) = objects.get_object(ns, KEYRING_KEY)? else {
-        return Ok((None, false));
+        return Ok(PreparedKeyringShred {
+            encoded_keyring: None,
+            records: BTreeMap::new(),
+        });
     };
     let mut manifest: KeyringManifest = serde_json::from_slice(&raw)
         .map_err(|e| TenantError::Internal(format!("corrupt keyring.json in '{ns}': {e}")))?;
-    if !manifest.scopes.contains_key(scope_id) && !manifest.shredded_scopes.contains_key(scope_id) {
-        return Ok((None, false));
+    let mut records = BTreeMap::new();
+    for scope_id in scope_ids {
+        if !manifest.scopes.contains_key(scope_id)
+            && !manifest.shredded_scopes.contains_key(scope_id)
+        {
+            continue;
+        }
+        let rec = manifest
+            .shred_scope(scope_id, actor_id, reason.map(str::to_owned), now_unix)
+            .map_err(TenantError::BadRequest)?;
+        records.insert(scope_id.clone(), rec);
     }
-    let rec = manifest
-        .shred_scope(scope_id, actor_id, reason, now_unix)
-        .map_err(TenantError::BadRequest)?;
+    if records.is_empty() {
+        return Ok(PreparedKeyringShred {
+            encoded_keyring: None,
+            records,
+        });
+    }
     let encoded =
         serde_json::to_vec_pretty(&manifest).map_err(|e| TenantError::Internal(e.to_string()))?;
-    objects.delete_object(ns, KEYRING_KEY)?;
-    objects.put_object(ns, KEYRING_KEY, &encoded)?;
-    Ok((Some(rec), true))
+    Ok(PreparedKeyringShred {
+        encoded_keyring: Some(encoded),
+        records,
+    })
 }
+
+fn commit_shredded_keyring(
+    objects: &dyn crate::storage::ObjectStore,
+    ns: &str,
+    encoded: &[u8],
+) -> Result<(), TenantError> {
+    const KEYRING_KEY: &str = "keyring.json";
+    objects.delete_object(ns, KEYRING_KEY)?;
+    objects.put_object(ns, KEYRING_KEY, encoded)?;
+    Ok(())
+}
+
+type OrgRetentionUpdateState = (
+    OrgRecord,
+    Vec<(String, u64)>,
+    ServerOrgRetentionUpdatePreview,
+);
 
 impl TenantManager {
     /// Retrieve an organization's [`RetentionQuotaPolicy`].
@@ -295,22 +352,19 @@ impl TenantManager {
         Ok(org.retention_policy)
     }
 
-    /// Update an organization's [`RetentionQuotaPolicy`], failing closed if any existing
-    /// repository override violates the new organization storage quota ceiling.
-    pub fn update_org_retention_policy(
+    fn compute_org_retention_update_state(
         &self,
         org_id: &str,
-        policy: RetentionQuotaPolicy,
-    ) -> Result<OrgRecord, TenantError> {
-        validate_identifier(org_id, "org")?;
-        let org_lock = self.write_lock(org_id)?;
-        let _org_guard = org_lock.enter();
-        let mut org = self
+        policy: &RetentionQuotaPolicy,
+    ) -> Result<OrgRetentionUpdateState, TenantError> {
+        let org = self
             .metadata
             .get_org(org_id)?
             .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
-        for repo in self.metadata.list_repos(org_id)? {
-            if let Err(err) = repo.retention_override.merge_with_org(&policy) {
+        let mut existing_repos = self.metadata.list_repos(org_id)?;
+        existing_repos.sort_by(|a, b| a.repo.cmp(&b.repo));
+        for repo in &existing_repos {
+            if let Err(err) = repo.retention_override.merge_with_org(policy) {
                 self.record_security_denial_metric(
                     "quota_escalation",
                     "admin",
@@ -320,9 +374,116 @@ impl TenantManager {
                 return Err(TenantError::Forbidden(err));
             }
         }
-        org.retention_policy = policy;
-        self.metadata.upsert_org(org.clone())?;
-        Ok(org)
+        let expected_repo_versions: Vec<(String, u64)> = existing_repos
+            .iter()
+            .map(|r| (r.repo.clone(), r.version))
+            .collect();
+        let repo_states: Vec<serde_json::Value> = existing_repos
+            .iter()
+            .map(|r| {
+                json!({
+                    "repo": r.repo,
+                    "version": r.version,
+                    "retentionOverrideDigest": sha256_canonical_json(&r.retention_override),
+                })
+            })
+            .collect();
+        let affected_repos: Vec<String> = existing_repos
+            .iter()
+            .map(crate::storage::RepoRecord::namespace)
+            .collect();
+        let canonical = json!({
+            "org": org_id,
+            "orgVersion": org.version,
+            "orgPolicyDigest": sha256_canonical_json(&org.policy),
+            "currentRetentionDigest": sha256_canonical_json(&org.retention_policy),
+            "proposedRetentionDigest": sha256_canonical_json(policy),
+            "repos": repo_states,
+        });
+        let plan_id = compute_server_plan_digest("server-org-retention-update", &canonical);
+        let preview = ServerOrgRetentionUpdatePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            org_version: org.version,
+            unchanged: org.retention_policy == *policy,
+            current_retention_policy: org.retention_policy.clone(),
+            proposed_retention_policy: policy.clone(),
+            affected_repo_count: affected_repos.len(),
+            affected_repos,
+        };
+        Ok((org, expected_repo_versions, preview))
+    }
+
+    /// Preview updating an organization's [`RetentionQuotaPolicy`], validating all existing
+    /// repository quota ceilings and returning a deterministic server-side `planId`.
+    pub fn preview_update_org_retention_policy(
+        &self,
+        org_id: &str,
+        policy: &RetentionQuotaPolicy,
+    ) -> Result<ServerOrgRetentionUpdatePreview, TenantError> {
+        validate_identifier(org_id, "org")?;
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let (_, _, preview) = self.compute_org_retention_update_state(org_id, policy)?;
+        Ok(preview)
+    }
+
+    /// Update an organization's [`RetentionQuotaPolicy`], failing closed if any existing
+    /// repository override violates the new organization storage quota ceiling.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn update_org_retention_policy(
+        &self,
+        org_id: &str,
+        policy: RetentionQuotaPolicy,
+    ) -> Result<OrgRecord, TenantError> {
+        self.update_org_retention_policy_with_plan(org_id, &policy, None)
+            .map(|(org, _)| org)
+    }
+
+    /// Update an organization's [`RetentionQuotaPolicy`], atomically revalidating repo quota
+    /// ceilings and `expected_plan_id` (when supplied) under versioned org CAS.
+    pub fn update_org_retention_policy_with_plan(
+        &self,
+        org_id: &str,
+        policy: &RetentionQuotaPolicy,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(OrgRecord, String), TenantError> {
+        validate_identifier(org_id, "org")?;
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let (mut org, expected_repo_versions, preview) =
+            self.compute_org_retention_update_state(org_id, policy)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server org retention", supplied, &preview.plan_id)?;
+        }
+        let expected_version = org.version;
+        org.retention_policy = policy.clone();
+        let (updated, _) = match self
+            .metadata
+            .compare_and_swap_org_with_repo_checks_and_events(
+                expected_version,
+                org,
+                &expected_repo_versions,
+                Vec::new(),
+                self.outbox_retention(),
+            ) {
+            Ok(res) => res,
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let (_, _, fresh) = self.compute_org_retention_update_state(org_id, policy)?;
+                verify_server_plan(
+                    "server org retention",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh.plan_id,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent metadata update on org '{org_id}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        };
+        Ok((updated, preview.plan_id))
     }
 
     /// Retrieve effective retention policy, quota limits, and current storage usage for `<org>/<repo>`.
@@ -366,29 +527,29 @@ impl TenantManager {
         })
     }
 
-    /// Update a repository's [`RepoRetentionQuotaOverride`], failing closed on quota escalation.
-    pub fn update_repo_retention_override(
+    fn compute_repo_retention_update_state(
         &self,
         org_id: &str,
         repo_name: &str,
-        retention_override: RepoRetentionQuotaOverride,
-    ) -> Result<RepoRetentionStatus, TenantError> {
-        validate_identifier(org_id, "org")?;
-        validate_identifier(repo_name, "repo")?;
+        retention_override: &RepoRetentionQuotaOverride,
+    ) -> Result<
+        (
+            OrgRecord,
+            crate::storage::RepoRecord,
+            RetentionQuotaPolicy,
+            ServerRepoRetentionUpdatePreview,
+        ),
+        TenantError,
+    > {
         let ns = format!("{org_id}/{repo_name}");
-        let org_lock = self.write_lock(org_id)?;
-        let _org_guard = org_lock.enter();
-        let repo_lock = self.write_lock(&ns)?;
-        let _repo_guard = repo_lock.enter();
         let org = self
             .metadata
             .get_org(org_id)?
             .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
-        let mut repo = self
+        let repo = self
             .metadata
             .get_repo(org_id, repo_name)?
             .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
-        let expected_version = repo.version;
         let effective = retention_override
             .merge_with_org(&org.retention_policy)
             .map_err(|err| {
@@ -396,14 +557,119 @@ impl TenantManager {
                     "quota_escalation",
                     "admin",
                     &err,
-                    Some(ns.clone()),
+                    Some(ns),
                 );
                 TenantError::Forbidden(err)
             })?;
+        let canonical = json!({
+            "org": org_id,
+            "repo": repo_name,
+            "orgVersion": org.version,
+            "orgRetentionDigest": sha256_canonical_json(&org.retention_policy),
+            "repoVersion": repo.version,
+            "currentRepoRetentionDigest": sha256_canonical_json(&repo.retention_override),
+            "proposedRepoRetentionDigest": sha256_canonical_json(retention_override),
+        });
+        let plan_id = compute_server_plan_digest("server-repo-retention-update", &canonical);
+        let preview = ServerRepoRetentionUpdatePreview {
+            ok: true,
+            dry_run: true,
+            plan_id,
+            org: org_id.to_owned(),
+            repo: repo_name.to_owned(),
+            org_version: org.version,
+            repo_version: repo.version,
+            unchanged: repo.retention_override == *retention_override,
+            org_policy: org.retention_policy.clone(),
+            current_repo_override: repo.retention_override.clone(),
+            proposed_repo_override: retention_override.clone(),
+            effective_policy: effective.clone(),
+        };
+        Ok((org, repo, effective, preview))
+    }
+
+    /// Preview updating a repository's [`RepoRetentionQuotaOverride`], validating against the live
+    /// organization quota ceiling and returning a deterministic server-side `planId`.
+    pub fn preview_update_repo_retention_override(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        retention_override: &RepoRetentionQuotaOverride,
+    ) -> Result<ServerRepoRetentionUpdatePreview, TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (_, _, _, preview) =
+            self.compute_repo_retention_update_state(org_id, repo_name, retention_override)?;
+        Ok(preview)
+    }
+
+    /// Update a repository's [`RepoRetentionQuotaOverride`], failing closed on quota escalation.
+    pub fn update_repo_retention_override(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        retention_override: RepoRetentionQuotaOverride,
+    ) -> Result<RepoRetentionStatus, TenantError> {
+        self.update_repo_retention_override_with_plan(org_id, repo_name, retention_override, None)
+            .map(|(status, _)| status)
+    }
+
+    /// Update a repository's [`RepoRetentionQuotaOverride`], atomically revalidating org quota
+    /// ceilings and `expected_plan_id` (when supplied) against live org and repository versions.
+    pub fn update_repo_retention_override_with_plan(
+        &self,
+        org_id: &str,
+        repo_name: &str,
+        retention_override: RepoRetentionQuotaOverride,
+        expected_plan_id: Option<&str>,
+    ) -> Result<(RepoRetentionStatus, String), TenantError> {
+        validate_identifier(org_id, "org")?;
+        validate_identifier(repo_name, "repo")?;
+        let ns = format!("{org_id}/{repo_name}");
+        let org_lock = self.write_lock(org_id)?;
+        let _org_guard = org_lock.enter();
+        let repo_lock = self.write_lock(&ns)?;
+        let _repo_guard = repo_lock.enter();
+        let (org, mut repo, effective, preview) =
+            self.compute_repo_retention_update_state(org_id, repo_name, &retention_override)?;
+        if let Some(supplied) = expected_plan_id {
+            verify_server_plan("server repo retention", supplied, &preview.plan_id)?;
+        }
+        let expected_version = repo.version;
+        let expected_org_version = org.version;
         repo.retention_override = retention_override.clone();
-        self.metadata
-            .compare_and_swap_repo(expected_version, repo)
-            .map_err(map_storage_error)?;
+        match self
+            .metadata
+            .compare_and_swap_repo_with_org_check_and_events(
+                expected_version,
+                expected_org_version,
+                repo,
+                Vec::new(),
+                self.outbox_retention(),
+            ) {
+            Ok(_) => {}
+            Err(StorageError::Conflict(_)) if expected_plan_id.is_some() => {
+                let (_, _, _, fresh) = self.compute_repo_retention_update_state(
+                    org_id,
+                    repo_name,
+                    &retention_override,
+                )?;
+                verify_server_plan(
+                    "server repo retention",
+                    expected_plan_id.unwrap_or_default(),
+                    &fresh.plan_id,
+                )?;
+                return Err(TenantError::Conflict(format!(
+                    "concurrent metadata update on '{ns}'"
+                )));
+            }
+            Err(err) => return Err(map_storage_error(err)),
+        }
         let objs = self.objects.list_objects_with_sizes(&ns, "")?;
         let object_count = objs.len() as u64;
         let used_bytes: u64 = objs.iter().map(|(_, s)| *s).sum();
@@ -413,15 +679,18 @@ impl TenantManager {
             object_count,
             effective.max_storage_bytes,
         );
-        Ok(RepoRetentionStatus {
-            org: org_id.to_string(),
-            repo: repo_name.to_string(),
-            org_policy: org.retention_policy,
-            repo_override: retention_override,
-            effective_policy: effective,
-            used_bytes,
-            object_count,
-        })
+        Ok((
+            RepoRetentionStatus {
+                org: org_id.to_string(),
+                repo: repo_name.to_string(),
+                org_policy: org.retention_policy,
+                repo_override: retention_override,
+                effective_policy: effective,
+                used_bytes,
+                object_count,
+            },
+            preview.plan_id,
+        ))
     }
 
     /// Atomically enforce the repository's effective `max_storage_bytes` quota, store `bytes`
@@ -711,6 +980,11 @@ impl TenantManager {
     ) -> Result<ServerShredScopeReport, TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
+        if req.dry_run && req.plan_id.is_some() {
+            return Err(TenantError::BadRequest(
+                "cannot specify both dryRun and planId".into(),
+            ));
+        }
         validate_scope_id(&req.scope_id).map_err(TenantError::BadRequest)?;
         for key in &req.ciphertext_keys {
             validate_object_key(key, "object key")?;
@@ -718,15 +992,101 @@ impl TenantManager {
         let ns = format!("{org_id}/{repo_name}");
         let actor = req.actor_id.unwrap_or_else(|| "admin".to_string());
         let now = req.now_unix.unwrap_or_else(unix_now);
+        let mut sorted_ct_keys = req.ciphertext_keys.clone();
+        sorted_ct_keys.sort();
+        sorted_ct_keys.dedup();
 
-        let (shredded_record, keyring_destroyed) = {
+        let (plan_id, shredded_record, keyring_destroyed) = {
             let repo_lock = self.write_lock(&ns)?;
             let _repo_guard = repo_lock.enter();
+            let org = self
+                .metadata
+                .get_org(org_id)?
+                .ok_or_else(|| TenantError::NotFound(format!("org '{org_id}' not found")))?;
             let mut repo = self
                 .metadata
                 .get_repo(org_id, repo_name)?
                 .ok_or_else(|| TenantError::NotFound(format!("repo '{ns}' not found")))?;
             let expected_version = repo.version;
+            let keyring_sha256 = self
+                .objects
+                .get_object(&ns, "keyring.json")?
+                .map(|bytes| hex::encode(Sha256::digest(&bytes)));
+            let tracked_scope_keys: Vec<String> = repo
+                .gc_state
+                .scope_object_keys
+                .get(&req.scope_id)
+                .map_or_default(|s| s.iter().cloned().collect());
+            let existing_shredded: Vec<(&str, u64)> = repo
+                .gc_state
+                .shredded_scopes
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.last_epoch))
+                .collect();
+            let canonical = json!({
+                "org": org_id,
+                "repo": repo_name,
+                "repoVersion": repo.version,
+                "orgPolicyDigest": sha256_canonical_json(&org.policy),
+                "orgRetentionDigest": sha256_canonical_json(&org.retention_policy),
+                "repoOverrideDigest": sha256_canonical_json(&repo.repo_override),
+                "repoRetentionDigest": sha256_canonical_json(&repo.retention_override),
+                "scopeId": req.scope_id,
+                "sweepImmediately": req.sweep_immediately,
+                "ciphertextKeys": sorted_ct_keys,
+                "trackedScopeKeys": tracked_scope_keys,
+                "existingShreddedScopes": existing_shredded,
+                "keyringSha256": keyring_sha256,
+            });
+            let plan_id = compute_server_plan_digest("server-shred-scope", &canonical);
+
+            if req.dry_run {
+                let preview_record = repo
+                    .gc_state
+                    .shredded_scopes
+                    .get(&req.scope_id)
+                    .cloned()
+                    .unwrap_or_else(|| ShreddedScopeRecord {
+                        scope_id: req.scope_id.clone(),
+                        last_epoch: 0,
+                        destroyed_epochs: Vec::new(),
+                        shredded_at_unix: now,
+                        shredded_by: actor.clone(),
+                        reason: req.reason.clone(),
+                    });
+                return Ok(ServerShredScopeReport {
+                    org: org_id.to_string(),
+                    repo: repo_name.to_string(),
+                    dry_run: true,
+                    plan_id,
+                    shredded: preview_record,
+                    keyring_deks_destroyed: false,
+                    purged_keys: Vec::new(),
+                    purged_bytes: 0,
+                });
+            }
+
+            match req.plan_id.as_deref() {
+                Some(supplied) => verify_server_plan("server gc shred-scope", supplied, &plan_id)?,
+                None => {
+                    return Err(TenantError::ConfirmationRequired(
+                        ConfirmationRequiredError {
+                            operation: "server gc shred-scope".to_owned(),
+                            plan_id: plan_id.clone(),
+                            message: format!(
+                                "Refusing irreversible crypto-shredding of scope '{}' without explicit plan authorization",
+                                req.scope_id
+                            ),
+                            details: json!({
+                                "planId": plan_id,
+                                "scopeId": req.scope_id,
+                                "sweepImmediately": req.sweep_immediately,
+                                "ciphertextKeys": sorted_ct_keys,
+                            }),
+                        },
+                    ));
+                }
+            }
 
             if !req.ciphertext_keys.is_empty() {
                 repo.gc_state
@@ -736,14 +1096,17 @@ impl TenantManager {
                     .extend(req.ciphertext_keys.iter().cloned());
             }
 
-            let (keyring_rec, destroyed) = shred_keyring_object_if_present(
+            let mut prepared = prepare_shred_keyring_objects(
                 self.objects.as_ref(),
                 &ns,
-                &req.scope_id,
+                std::slice::from_ref(&req.scope_id),
                 &actor,
-                req.reason.clone(),
+                req.reason.as_deref(),
                 now,
             )?;
+            let keyring_rec = prepared.records.remove(&req.scope_id);
+            let encoded_keyring = prepared.encoded_keyring;
+            let destroyed = encoded_keyring.is_some();
 
             let record = keyring_rec.unwrap_or_else(|| {
                 repo.gc_state
@@ -762,10 +1125,24 @@ impl TenantManager {
             repo.gc_state
                 .shredded_scopes
                 .insert(req.scope_id.clone(), record.clone());
-            self.metadata
-                .compare_and_swap_repo(expected_version, repo)
-                .map_err(map_storage_error)?;
-            (record, destroyed)
+            match self.metadata.compare_and_swap_repo(expected_version, repo) {
+                Ok(_) => {}
+                Err(StorageError::Conflict(_)) => {
+                    return Err(TenantError::StalePlan(StalePlanError {
+                        operation: "server gc shred-scope".to_owned(),
+                        supplied_plan_id: req.plan_id.unwrap_or_default(),
+                        current_plan_id: "changed".to_owned(),
+                        message: format!(
+                            "Stale server gc shred-scope plan: concurrent metadata update on '{ns}'"
+                        ),
+                    }));
+                }
+                Err(err) => return Err(map_storage_error(err)),
+            }
+            if let Some(ref encoded) = encoded_keyring {
+                commit_shredded_keyring(self.objects.as_ref(), &ns, encoded)?;
+            }
+            (plan_id, record, destroyed)
         };
 
         let mut purged_keys = Vec::new();
@@ -781,6 +1158,7 @@ impl TenantManager {
                     shred_reason: None,
                     actor_id: Some(actor),
                     now_unix: Some(now),
+                    plan_id: None,
                 },
             )?;
             purged_bytes = gc_report.swept.excised_patches.bytes;
@@ -809,6 +1187,8 @@ impl TenantManager {
         Ok(ServerShredScopeReport {
             org: org_id.to_string(),
             repo: repo_name.to_string(),
+            dry_run: false,
+            plan_id,
             shredded: shredded_record,
             keyring_deks_destroyed: keyring_destroyed,
             purged_keys,
@@ -827,6 +1207,19 @@ impl TenantManager {
     ) -> Result<ServerGcReport, TenantError> {
         validate_identifier(org_id, "org")?;
         validate_identifier(repo_name, "repo")?;
+        if req.dry_run && req.plan_id.is_some() {
+            return Err(TenantError::BadRequest(
+                "cannot specify both dryRun and planId".into(),
+            ));
+        }
+        let mut sorted_shred_scopes = Vec::with_capacity(req.shred_scopes.len());
+        for scope_id in &req.shred_scopes {
+            validate_scope_id(scope_id).map_err(TenantError::BadRequest)?;
+            sorted_shred_scopes.push(scope_id.clone());
+        }
+        sorted_shred_scopes.sort();
+        sorted_shred_scopes.dedup();
+
         let ns = format!("{org_id}/{repo_name}");
         let now_unix = req.now_unix.unwrap_or_else(unix_now);
         let actor = req.actor_id.clone().unwrap_or_else(|| "admin".to_string());
@@ -847,40 +1240,10 @@ impl TenantManager {
             .merge_with_org(&org.retention_policy)
             .map_err(TenantError::Forbidden)?;
         let grace_secs = req.grace_secs.unwrap_or(effective.gc_grace_secs);
-
-        let mut shredded_records = Vec::new();
-        if !req.dry_run {
-            repo.expire_submissions(now_unix);
-            for scope_id in &req.shred_scopes {
-                validate_scope_id(scope_id).map_err(TenantError::BadRequest)?;
-                let (keyring_rec, _) = shred_keyring_object_if_present(
-                    self.objects.as_ref(),
-                    &ns,
-                    scope_id,
-                    &actor,
-                    req.shred_reason.clone(),
-                    now_unix,
-                )?;
-                let record = keyring_rec.unwrap_or_else(|| {
-                    repo.gc_state
-                        .shredded_scopes
-                        .get(scope_id)
-                        .cloned()
-                        .unwrap_or_else(|| ShreddedScopeRecord {
-                            scope_id: scope_id.clone(),
-                            last_epoch: 0,
-                            destroyed_epochs: Vec::new(),
-                            shredded_at_unix: now_unix,
-                            shredded_by: actor.clone(),
-                            reason: req.shred_reason.clone(),
-                        })
-                });
-                repo.gc_state
-                    .shredded_scopes
-                    .insert(scope_id.clone(), record.clone());
-                shredded_records.push(record);
-            }
-        }
+        let keyring_sha256 = self
+            .objects
+            .get_object(&ns, "keyring.json")?
+            .map(|bytes| hex::encode(Sha256::digest(&bytes)));
 
         let mut live_keys: BTreeSet<String> = BTreeSet::new();
         let mut abandoned_keys: BTreeSet<String> = BTreeSet::new();
@@ -974,7 +1337,16 @@ impl TenantManager {
             }
         }
 
-        for scope_id in repo.gc_state.shredded_scopes.keys() {
+        let mut effective_shredded_scopes: BTreeSet<&str> = repo
+            .gc_state
+            .shredded_scopes
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for scope_id in &sorted_shred_scopes {
+            effective_shredded_scopes.insert(scope_id.as_str());
+        }
+        for scope_id in effective_shredded_scopes {
             if let Some(keys) = repo.gc_state.scope_object_keys.get(scope_id) {
                 for k in keys {
                     collect_key_with_closure(self.objects.as_ref(), &ns, k, &mut excised_keys);
@@ -1037,13 +1409,13 @@ impl TenantManager {
             dry_run: req.dry_run,
             grace_secs,
             evaluated_at_unix: now_unix,
-            shredded_scopes: shredded_records.clone(),
             active_leases,
             storage_quota_bytes: effective.max_storage_bytes,
             ..ServerGcReport::default()
         };
 
         let mut unreachable_keys = BTreeSet::new();
+        let mut unreachable_summary: Vec<(&str, u64)> = Vec::new();
         let mut eligible_keys: Vec<(String, GcCategory, u64)> = Vec::new();
         let mut total_bytes_before = 0u64;
 
@@ -1056,6 +1428,7 @@ impl TenantManager {
                 continue;
             }
             unreachable_keys.insert(key.clone());
+            unreachable_summary.push((key.as_str(), *byte_len));
             let computed_category = if excised_keys.contains(key) {
                 GcCategory::ExcisedPatches
             } else if expired_proposal_keys.contains(key) {
@@ -1087,11 +1460,149 @@ impl TenantManager {
         }
 
         marks.retain(|k, _| unreachable_keys.contains(k));
+        unreachable_summary.sort_unstable();
+        let mut eligible_summary: Vec<(&str, GcCategory, u64)> = eligible_keys
+            .iter()
+            .map(|(k, c, b)| (k.as_str(), *c, *b))
+            .collect();
+        eligible_summary.sort_by(|a, b| a.0.cmp(b.0));
+        let existing_shredded: Vec<(&str, u64)> = repo
+            .gc_state
+            .shredded_scopes
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.last_epoch))
+            .collect();
+        let canonical_plan = json!({
+            "org": org_id,
+            "repo": repo_name,
+            "repoVersion": repo.version,
+            "orgPolicyDigest": sha256_canonical_json(&org.policy),
+            "orgRetentionDigest": sha256_canonical_json(&org.retention_policy),
+            "repoOverrideDigest": sha256_canonical_json(&repo.repo_override),
+            "repoRetentionDigest": sha256_canonical_json(&repo.retention_override),
+            "headManifest": repo.head.as_ref().map(|h| h.manifest.as_str()),
+            "auditTipHash": repo.audit_tip_hash.as_deref(),
+            "auditEntryCount": repo.audit_entry_count,
+            "keyringSha256": keyring_sha256,
+            "existingShreddedScopes": existing_shredded,
+            "shredScopes": sorted_shred_scopes,
+            "graceSecs": grace_secs,
+            "liveObjects": report.live_objects,
+            "liveBytes": report.live_bytes,
+            "activeLeases": active_leases,
+            "reclaimable": report.reclaimable,
+            "eligibleKeysDigest": sha256_canonical_json(&eligible_summary),
+            "unreachableKeysDigest": sha256_canonical_json(&unreachable_summary),
+        });
+        let plan_id = compute_server_plan_digest("server-gc", &canonical_plan);
+        report.plan_id.clone_from(&plan_id);
 
         let mut total_bytes_after = total_bytes_before;
         let mut object_count_after = all_objects.len() as u64;
+        let mut shredded_records = Vec::new();
 
         if !req.dry_run {
+            if let Some(ref supplied) = req.plan_id {
+                verify_server_plan("server gc", supplied, &plan_id)?;
+            } else if !sorted_shred_scopes.is_empty() {
+                return Err(TenantError::ConfirmationRequired(
+                    ConfirmationRequiredError {
+                        operation: "server gc --shred-scope".to_owned(),
+                        plan_id: plan_id.clone(),
+                        message: format!(
+                            "Refusing irreversible crypto-shredding of scope(s) [{}] without explicit plan authorization",
+                            sorted_shred_scopes.join(", ")
+                        ),
+                        details: json!({
+                            "planId": plan_id,
+                            "shredScopes": sorted_shred_scopes,
+                            "reclaimableObjects": report.reclaimable.total_objects(),
+                            "reclaimableBytes": report.reclaimable.total_bytes(),
+                        }),
+                    },
+                ));
+            }
+
+            let expired_intake = repo.expire_submissions(now_unix);
+            let prepared = if sorted_shred_scopes.is_empty() {
+                PreparedKeyringShred {
+                    encoded_keyring: None,
+                    records: BTreeMap::new(),
+                }
+            } else {
+                prepare_shred_keyring_objects(
+                    self.objects.as_ref(),
+                    &ns,
+                    &sorted_shred_scopes,
+                    &actor,
+                    req.shred_reason.as_deref(),
+                    now_unix,
+                )?
+            };
+            let encoded_keyring = prepared.encoded_keyring;
+            let mut keyring_recs = prepared.records;
+            for scope_id in &sorted_shred_scopes {
+                let record = keyring_recs.remove(scope_id).unwrap_or_else(|| {
+                    repo.gc_state
+                        .shredded_scopes
+                        .get(scope_id)
+                        .cloned()
+                        .unwrap_or_else(|| ShreddedScopeRecord {
+                            scope_id: scope_id.clone(),
+                            last_epoch: 0,
+                            destroyed_epochs: Vec::new(),
+                            shredded_at_unix: now_unix,
+                            shredded_by: actor.clone(),
+                            reason: req.shred_reason.clone(),
+                        })
+                });
+                repo.gc_state
+                    .shredded_scopes
+                    .insert(scope_id.clone(), record.clone());
+                shredded_records.push(record);
+            }
+
+            let mut planned_marks = marks.clone();
+            for (key, _, _) in &eligible_keys {
+                planned_marks.remove(key);
+            }
+            for lease_id in &expired_persisted_lease_ids {
+                repo.gc_state.upload_leases.remove(lease_id);
+                report.expired_leases_cleaned += 1;
+            }
+            repo.gc_state.marks = planned_marks;
+            repo.gc_state.retired_proposals = surviving_retired_proposals;
+
+            let updated_gc_state: RepoGcState = repo.gc_state.clone();
+            repo.gc_state = updated_gc_state;
+            let committed_repo = match self
+                .metadata
+                .compare_and_swap_repo_with_events_and_intake_wakes(
+                    expected_version,
+                    repo,
+                    Vec::new(),
+                    self.outbox_retention(),
+                    expired_intake.clone(),
+                ) {
+                Ok((updated, _)) => updated,
+                Err(StorageError::Conflict(_)) if req.plan_id.is_some() => {
+                    return Err(TenantError::StalePlan(StalePlanError {
+                        operation: "server gc".to_owned(),
+                        supplied_plan_id: req.plan_id.clone().unwrap_or_default(),
+                        current_plan_id: "changed".to_owned(),
+                        message: format!(
+                            "Stale server gc plan: concurrent metadata update on '{ns}'"
+                        ),
+                    }));
+                }
+                Err(err) => return Err(map_storage_error(err)),
+            };
+            self.notify_intake_slugs(&ns, &expired_intake);
+
+            if let Some(ref encoded) = encoded_keyring {
+                commit_shredded_keyring(self.objects.as_ref(), &ns, encoded)?;
+            }
+
             let delete_key_list: Vec<String> =
                 eligible_keys.iter().map(|(k, _, _)| k.clone()).collect();
             let batch_res = if delete_key_list.is_empty() {
@@ -1100,6 +1611,7 @@ impl TenantManager {
                 self.objects.delete_objects(&ns, &delete_key_list)?
             };
             let deleted_set: BTreeSet<String> = batch_res.deleted.into_iter().collect();
+            let mut undeleted_marks = Vec::new();
             for (key, category, byte_len) in &eligible_keys {
                 if deleted_set.contains(key) {
                     report.swept_objects += 1;
@@ -1108,28 +1620,30 @@ impl TenantManager {
                     marks.remove(key);
                     total_bytes_after = total_bytes_after.saturating_sub(*byte_len);
                     object_count_after = object_count_after.saturating_sub(1);
+                } else if let Some(entry) = marks.get(key) {
+                    undeleted_marks.push((key.clone(), entry.clone()));
                 }
             }
             report.batch_delete_errors = batch_res.errors;
 
-            for lease_id in &expired_persisted_lease_ids {
-                repo.gc_state.upload_leases.remove(lease_id);
-                report.expired_leases_cleaned += 1;
+            if !undeleted_marks.is_empty() {
+                let mut patched = committed_repo;
+                let patched_version = patched.version;
+                for (k, entry) in undeleted_marks {
+                    patched.gc_state.marks.insert(k, entry);
+                }
+                let _ = self
+                    .metadata
+                    .compare_and_swap_repo(patched_version, patched);
             }
+
             if !expired_auto_lease_keys.is_empty() {
                 report.expired_leases_cleaned +=
                     self.prune_expired_auto_upload_leases(&ns, now_unix);
             }
-            repo.gc_state.marks = marks.clone();
-            repo.gc_state.retired_proposals = surviving_retired_proposals;
-
-            let updated_gc_state: RepoGcState = repo.gc_state.clone();
-            repo.gc_state = updated_gc_state;
-            self.metadata
-                .compare_and_swap_repo(expected_version, repo)
-                .map_err(map_storage_error)?;
         }
 
+        report.shredded_scopes = shredded_records;
         report.marked_objects = marks.len();
         report.marked_bytes = marks.values().map(|m| m.byte_len).sum();
         report.storage_used_bytes_after = total_bytes_after;
@@ -1147,7 +1661,7 @@ impl TenantManager {
             report.swept_bytes,
             report.marked_objects as u64,
             report.marked_bytes,
-            shredded_records.len() as u64,
+            report.shredded_scopes.len() as u64,
         );
 
         Ok(report)

@@ -1,13 +1,11 @@
 //! Explicit per-machine trust and per-workspace package activation.
-use ket_daemon::{
+use crate::cli_contract::{self, CliError};
+use ket_workspace::{
     plugins::{Contract, Lock, Manager, Operation, FILE},
     KetWorkspaceServer, McpProfile,
 };
 use ket_lang::ExternalLanguagePluginPin;
-use std::{
-    io::IsTerminal,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args)]
 pub(super) struct Args {
@@ -119,15 +117,20 @@ pub(super) fn init(
     src: &Path,
     root: &Path,
     auto: bool,
+    interactive: bool,
     offline: bool,
 ) -> Result<Vec<ExternalLanguagePluginPin>, String> {
-    let offline = offline || ket_daemon::plugins::offline();
+    let offline = offline || ket_workspace::plugins::offline();
     let manager = Manager::open()?;
     if src.join(FILE).is_file() {
         let contract = read_contract(src)?;
         let needed = manager.detect_excluding(src, &contract.lock, &[], false, &contract.opaque)?;
         if !auto && !needed.packages.is_empty() {
-            return Err("Review ket.plugins and pass --auto-install-plugins".into());
+            return Err(CliError::missing_dependency(
+                "Review ket.plugins and pass --auto-install-plugins",
+            )
+            .with_next_step("Inspect `ket.plugins`, then re-run `ket init --auto-install-plugins`.")
+            .into_tagged_string());
         }
         contract.check(&needed)?;
         manager.resolve(&needed, offline)?;
@@ -151,11 +154,19 @@ pub(super) fn init(
         manager.resolve(&needed, true)?;
     }
     if !auto {
-        if !std::io::stdin().is_terminal() {
-            return Err(format!(
+        if !interactive {
+            return Err(CliError::missing_dependency(format!(
                 "Plugins available: {ids}. Review and pass --auto-install-plugins to activate"
-            ));
+            ))
+            .with_next_step(
+                "Re-run with `ket init --auto-install-plugins` (or `ket init --interactive` in a TTY).",
+            )
+            .into_tagged_string());
         }
+        cli_contract::require_interactive_tty(
+            "plugin installation",
+            "Re-run with `ket init --auto-install-plugins` for non-interactive automation.",
+        )?;
         eprintln!("Install trusted plugins {ids}? [y/N]");
         let mut answer = String::new();
         std::io::stdin()
@@ -163,7 +174,11 @@ pub(super) fn init(
             .map_err(|e| e.to_string())?;
         if !answer.trim().eq_ignore_ascii_case("y") {
             if !lock.packages.is_empty() {
-                return Err("Required plugins declined".into());
+                return Err(CliError::confirmation_required("Required plugins declined")
+                    .with_next_step(
+                        "Re-run with `ket init --auto-install-plugins` once plugins are reviewed.",
+                    )
+                    .into_tagged_string());
             }
             return Ok(vec![]);
         }
@@ -188,7 +203,7 @@ fn selected_graph(
     frontier: Option<&str>,
 ) -> Result<ket_core::SemanticGraph, String> {
     if let Some(name) = frontier.and_then(|f| f.strip_prefix("track:")) {
-        return ket_daemon::plugins::track_graph(ws, name);
+        return ket_workspace::plugins::track_graph(ws, name);
     }
     if let Some(id) = frontier {
         return ws
@@ -200,7 +215,7 @@ fn selected_graph(
 
 impl Args {
     pub(super) fn run(mut self) -> Result<(), String> {
-        self.offline |= ket_daemon::plugins::offline();
+        self.offline |= ket_workspace::plugins::offline();
         let mut manager = Manager::open()?;
         let root = &self.root;
         let workspace = root.join(".ket/config.json").exists();
@@ -229,6 +244,7 @@ impl Args {
                 Command::Sync { .. } | Command::Verify | Command::Bundle { .. }
             )
         {
+            crate::service::fail_closed_if_service_enabled("plugin", Some(root), None)?;
             let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
             if let Some(active) = Contract::read(&ws.repo.graph)? {
                 if let Command::Sync { path, discover } = &self.command {
@@ -266,6 +282,7 @@ impl Args {
                 if !workspace {
                     return Err("Expected an initialized workspace".into());
                 }
+                crate::service::fail_closed_if_service_enabled("plugin history", Some(root), None)?;
                 let ws = KetWorkspaceServer::open_for_review(root.clone(), None)?;
                 let rows = ws.plugin_history(
                     args.at.as_deref().or(args.from.as_deref()),
@@ -283,6 +300,7 @@ impl Args {
                 if !workspace {
                     return Err("Expected an initialized workspace".into());
                 }
+                crate::service::fail_closed_if_service_enabled("plugin migrate", Some(root), None)?;
                 let mut ws = KetWorkspaceServer::open_for_review(root.clone(), None)?;
                 let proposal = if args.rollback.is_none() {
                     let mut c = read_contract(root)?;
@@ -313,9 +331,10 @@ impl Args {
                 since,
                 track,
             } => {
+                crate::service::fail_closed_if_service_enabled("plugin show", Some(root), None)?;
                 let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
                 let graph = if let Some(name) = track {
-                    ket_daemon::plugins::track_graph(&ws, &name)?
+                    ket_workspace::plugins::track_graph(&ws, &name)?
                 } else {
                     selected_graph(&ws, frontier.as_deref())?
                 };
@@ -329,6 +348,7 @@ impl Args {
                 path,
                 frontier,
             } => {
+                crate::service::fail_closed_if_service_enabled("plugin resolve", Some(root), None)?;
                 let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
                 let graph = selected_graph(&ws, frontier.as_deref())?;
                 let op = serde_json::from_value(serde_json::Value::String(operation))
@@ -343,6 +363,7 @@ impl Args {
                 return Ok(());
             }
             Command::Import => {
+                crate::service::fail_closed_if_service_enabled("plugin import", Some(root), None)?;
                 let ws = KetWorkspaceServer::new(root, None, McpProfile::Full)?;
                 for pin in ws.external_plugins {
                     let req = manager.select(&pin.id, Some(&pin.expected_sha512))?;

@@ -135,15 +135,25 @@ pub(super) fn resolve(graph: &SemanticGraph, n: &mut SemanticNode) -> Result<(),
 pub(super) fn edit(
     g: &SemanticGraph,
     input: &LanguageBindRequest,
+    file_path: Option<&str>,
 ) -> Result<LanguageBindResult, String> {
     let local = g
         .get_nodes_by_module(&input.module)
         .into_iter()
-        .filter(|n| n.language == "blood")
+        .filter(|n| {
+            n.language == "blood"
+                && file_path.is_none_or(|fp| {
+                    n.file_path.as_deref() == Some(fp) || n.file_path.is_none()
+                })
+        })
         .collect::<Vec<_>>();
-    let path = local
-        .iter()
-        .find_map(|n| n.file_path.as_deref().map(str::to_owned))
+    let path = file_path
+        .map(str::to_owned)
+        .or_else(|| {
+            local
+                .iter()
+                .find_map(|n| n.file_path.as_deref().map(str::to_owned))
+        })
         .unwrap_or_else(|| format!("{}.blood", input.module.replace("__", "/")));
     let parse = |source: &str| -> Result<SemanticNode, String> {
         let mut nodes = syntax::parse(&input.module, &path, source)?;
