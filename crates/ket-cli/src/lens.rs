@@ -129,6 +129,12 @@ pub(super) struct SpawnArgs {
     /// Comma-separated binary `BlobRef` asset paths to hydrate eagerly while leaving other binary assets lazy
     #[arg(long, value_delimiter = ',')]
     hydrate_assets: Vec<String>,
+    /// Projection mode (`preserved` default, or `canonical`)
+    #[arg(long)]
+    projection: Option<String>,
+    /// Optional explicit versioned canonical projection config JSON file
+    #[arg(long)]
+    projection_config: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -608,13 +614,17 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         return Err("Workspace is not initialized. Run 'ket init' first".into());
     }
 
-    let service_backend = crate::service::select_backend_for_store(
-        store_root,
-        cwd_lens.as_ref().map(|l| l.lens_root.as_path()),
-        cwd_lens.as_ref().map(|l| &l.manifest),
-        args.issuer_key.as_deref(),
-        args.issuer_cert.as_deref(),
-    )?;
+    let service_backend = if args.projection.is_some() || args.projection_config.is_some() {
+        crate::service::SelectedStoreBackend::Embedded
+    } else {
+        crate::service::select_backend_for_store(
+            store_root,
+            cwd_lens.as_ref().map(|l| l.lens_root.as_path()),
+            cwd_lens.as_ref().map(|l| &l.manifest),
+            args.issuer_key.as_deref(),
+            args.issuer_cert.as_deref(),
+        )?
+    };
     let _work_guard =
         ket_core::startup_profile_guard("cli.command_work", || "cmd=lens_spawn".to_owned());
     let abs_dir = absolutize(&args.dir)?;
@@ -1007,8 +1017,17 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             cert_file: Some(cert_path.clone()),
         };
         let snapshot = capture_lens_projection_snapshot_for_actor_id(&mut ws, &args.actor, None)?;
-        let mat_opts =
+        let mut mat_opts =
             ket_workspace::LensMaterializeOptions::from_env().with_policy(filesystem_policy);
+        if let Some(ref raw_mode) = args.projection {
+            if ket_core::ProjectionMode::parse_mode(raw_mode)?.is_canonical() {
+                mat_opts.projection_mode = ket_workspace::LensProjectionMode::Canonical;
+            }
+        }
+        if let Some(ref cfg_path) = args.projection_config {
+            mat_opts.canonical_projection =
+                Some(crate::load_canonical_projection_config(cfg_path)?);
+        }
         let (manifest, summary) = snapshot.materialize_lens_with_options(
             &canon_lens,
             Some(binding),

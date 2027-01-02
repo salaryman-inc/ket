@@ -4546,7 +4546,17 @@ pub(super) fn run_daily_command(
                 plugin_root,
                 offline,
                 out,
+                projection,
+                projection_config,
             } = *args;
+            let projection_mode = projection
+                .as_deref()
+                .map(ket_core::ProjectionMode::parse_mode)
+                .transpose()?;
+            let canonical_projection = projection_config
+                .as_deref()
+                .map(crate::load_canonical_projection_config)
+                .transpose()?;
             let payload = client
                 .workspace_checkout(
                     store,
@@ -4557,6 +4567,8 @@ pub(super) fn run_daily_command(
                         paths: path,
                         plugin_root,
                         offline,
+                        projection_mode,
+                        canonical_projection,
                     },
                     &clock,
                 )

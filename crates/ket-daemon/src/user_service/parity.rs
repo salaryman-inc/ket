@@ -114,6 +114,12 @@ pub struct WorkspaceCheckoutRequest {
     /// Disable network fetches during export.
     #[serde(default)]
     pub offline: bool,
+    /// Optional explicit projection mode (`preserved` or `canonical`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_mode: Option<ket_core::ProjectionMode>,
+    /// Optional canonical projection configuration override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_projection: Option<ket_core::CanonicalProjectionConfig>,
 }
 
 /// Request payload for `workspace.goals` (`ket goal list` and `ket goal show`).
@@ -1388,7 +1394,7 @@ pub(crate) fn execute_checkout(
             ket_core::validate_node_paths(node)
                 .map_err(|e| WorkspaceError::invalid_invocation(format!("Unsafe output path: {e}")))?;
         }
-        let registry = if let Some(portable) = crate::plugins::registry_for(
+        let mut registry = if let Some(portable) = crate::plugins::registry_for(
             &graph,
             crate::plugins::Operation::Project,
             &req.paths,
@@ -1396,7 +1402,7 @@ pub(crate) fn execute_checkout(
         )
         .map_err(WorkspaceError::from_legacy_message)?
         {
-            std::sync::Arc::new(portable)
+            portable
         } else if let Some(ref root) = req.plugin_root {
             let mut registry = ket_lang::create_default_language_registry();
             let lock =
@@ -1407,16 +1413,87 @@ pub(crate) fn execute_checkout(
                 req.offline || crate::plugins::offline(),
             )
             .map_err(WorkspaceError::from_legacy_message)?;
-            std::sync::Arc::new(registry)
+            registry
         } else if ws.registry.has_portable_packages() {
-            std::sync::Arc::new(ket_lang::create_default_language_registry())
+            ket_lang::create_default_language_registry()
         } else if req.offline {
-            std::sync::Arc::new(
-                ws.offline_language_registry()
-                    .map_err(WorkspaceError::from_legacy_message)?,
-            )
+            ws.offline_language_registry()
+                .map_err(WorkspaceError::from_legacy_message)?
         } else {
-            std::sync::Arc::clone(&ws.registry)
+            let canonical_cfg = ws
+                .effective_canonical_projection_config(
+                    &graph,
+                    req.canonical_projection.as_ref(),
+                )
+                .map_err(WorkspaceError::from_legacy_message)?;
+            let effective_mode = req.projection_mode.unwrap_or(canonical_cfg.default_mode);
+            let proj_opts = if effective_mode.is_canonical() {
+                ket_core::CanonicalProjectionOptions::canonical(
+                    canonical_cfg,
+                    ket_core::CanonicalVisibilityContext::checkout_standard(),
+                )
+                .map_err(WorkspaceError::from_legacy_message)?
+            } else {
+                ket_core::CanonicalProjectionOptions::preserved()
+            };
+            let selected = |name: &str| {
+                req.paths.is_empty() || req.paths.iter().any(|p| Path::new(name).starts_with(p))
+            };
+            for node in graph.nodes.values() {
+                if node.file_path.as_deref().is_none_or(selected)
+                    && node.kind != NodeKind::Asset
+                    && !node.kind.is_resource_semantic()
+                    && !node.kind.is_polyglot_resource()
+                    && !node.kind.is_secret()
+                    && !node.is_opaque_scope()
+                {
+                    ws.registry
+                        .get_adapter(&node.language)
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                }
+            }
+            fs::create_dir(dir).map_err(|e| {
+                WorkspaceError::invalid_invocation(format!("Choose a new output directory: {e}"))
+            })?;
+            let export_res = if req.paths.is_empty() {
+                ws.registry
+                    .export_polyglot_graph_with_options(&graph, dir, &proj_opts)
+            } else {
+                ws.registry
+                    .export_selected_with_options(&graph, dir, &selected, &proj_opts)
+            };
+            let files = match export_res {
+                Ok(files) => files,
+                Err(err) => {
+                    let _ = fs::remove_dir(dir);
+                    return Err(WorkspaceError::from_legacy_message(err));
+                }
+            };
+            return Ok(json!({
+                "ok": true,
+                "frontier": req.frontier,
+                "nodes": graph.nodes.len(),
+                "merkleRoot": merkle_root,
+                "outDir": dir,
+                "projectionMode": effective_mode.as_str(),
+                "exportedFiles": files,
+            }));
+        };
+        registry.set_canonical_projection_cache(std::sync::Arc::clone(
+            ws.registry.canonical_projection_cache(),
+        ));
+        let canonical_cfg = ws
+            .effective_canonical_projection_config(&graph, req.canonical_projection.as_ref())
+            .map_err(WorkspaceError::from_legacy_message)?;
+        let effective_mode = req.projection_mode.unwrap_or(canonical_cfg.default_mode);
+        let proj_opts = if effective_mode.is_canonical() {
+            ket_core::CanonicalProjectionOptions::canonical(
+                canonical_cfg,
+                ket_core::CanonicalVisibilityContext::checkout_standard(),
+            )
+            .map_err(WorkspaceError::from_legacy_message)?
+        } else {
+            ket_core::CanonicalProjectionOptions::preserved()
         };
         let selected = |name: &str| {
             req.paths.is_empty() || req.paths.iter().any(|p| Path::new(name).starts_with(p))
@@ -1437,14 +1514,17 @@ pub(crate) fn execute_checkout(
         fs::create_dir(dir).map_err(|e| {
             WorkspaceError::invalid_invocation(format!("Choose a new output directory: {e}"))
         })?;
-        let files = if req.paths.is_empty() {
-            registry
-                .export_polyglot_graph(&graph, dir)
-                .map_err(WorkspaceError::from_legacy_message)?
+        let export_res = if req.paths.is_empty() {
+            registry.export_polyglot_graph_with_options(&graph, dir, &proj_opts)
         } else {
-            registry
-                .export_selected(&graph, dir, &selected)
-                .map_err(WorkspaceError::from_legacy_message)?
+            registry.export_selected_with_options(&graph, dir, &selected, &proj_opts)
+        };
+        let files = match export_res {
+            Ok(files) => files,
+            Err(err) => {
+                let _ = fs::remove_dir(dir);
+                return Err(WorkspaceError::from_legacy_message(err));
+            }
         };
         return Ok(json!({
             "ok": true,

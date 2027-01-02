@@ -180,6 +180,12 @@ pub(super) enum Commands {
         /// Override oversized `BlobRef` policy (`fail-closed`, `skip-with-manifest`, or `git-lfs-pointer`)
         #[arg(long)]
         oversized_blob_mode: Option<String>,
+        /// Projection mode (`preserved` default for minimal Git diffs, or `canonical`)
+        #[arg(long)]
+        projection: Option<String>,
+        /// Optional explicit versioned canonical projection config JSON file
+        #[arg(long)]
+        projection_config: Option<PathBuf>,
     },
     /// Publish a signed checkpoint and missing objects to a local directory or hosted HTTP(S) ket-server
     Push {
@@ -234,6 +240,8 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             body_only_policy,
             max_blob_bytes,
             oversized_blob_mode,
+            projection,
+            projection_config,
         } => {
             let mut ws = workspace.open()?;
             let mut policy = ws.git_export_policy.clone();
@@ -246,7 +254,17 @@ pub(super) fn run(command: Commands) -> Result<(), String> {
             if let Some(ref raw) = oversized_blob_mode {
                 policy.blob_policy.oversized_mode = ket_core::OversizedBlobMode::parse_mode(raw)?;
             }
-            let options = ket_workspace::GitExportOptions::from_policy(policy);
+            let projection_mode = projection
+                .as_deref()
+                .map(ket_core::ProjectionMode::parse_mode)
+                .transpose()?
+                .unwrap_or(ket_core::ProjectionMode::Preserved);
+            let mut options = ket_workspace::GitExportOptions::from_policy(policy)
+                .with_projection_mode(projection_mode);
+            if let Some(ref cfg_path) = projection_config {
+                options = options
+                    .with_canonical_projection(crate::load_canonical_projection_config(cfg_path)?);
+            }
             let sha = git::sync_with_options(&mut ws, &git_dir, &remote, &branch, &options)?;
             println!("Synced {} at {sha}", ws.repo.frontier_id());
         }

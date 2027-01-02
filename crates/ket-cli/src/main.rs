@@ -75,6 +75,18 @@ use std::path::{Path, PathBuf};
 
 mod watch;
 
+pub(crate) fn load_canonical_projection_config(
+    path: &Path,
+) -> Result<ket_core::CanonicalProjectionConfig, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        format!(
+            "Failed to read canonical projection config '{}': {e}",
+            path.display()
+        )
+    })?;
+    ket_core::CanonicalProjectionConfig::from_json_str(&raw)
+}
+
 #[derive(clap::Args)]
 struct InitArgs {
     #[arg(long)]
@@ -303,6 +315,12 @@ struct GitExportArgs {
     /// Override oversized `BlobRef` policy (`fail-closed`, `skip-with-manifest`, or `git-lfs-pointer`)
     #[arg(long)]
     oversized_blob_mode: Option<String>,
+    /// Projection mode (`preserved` default for minimal Git diffs, or `canonical`)
+    #[arg(long)]
+    projection: Option<String>,
+    /// Optional explicit versioned canonical projection config JSON file
+    #[arg(long)]
+    projection_config: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -327,6 +345,12 @@ struct OpenArgs {
     /// Comma-separated binary `BlobRef` asset paths to hydrate eagerly while leaving other binary assets lazy
     #[arg(long, value_delimiter = ',')]
     hydrate_assets: Vec<String>,
+    /// Projection mode (`preserved` default, or `canonical`)
+    #[arg(long)]
+    projection: Option<String>,
+    /// Optional explicit versioned canonical projection config JSON file
+    #[arg(long)]
+    projection_config: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -397,7 +421,16 @@ enum Commands {
     /// Dry-run candidate verification: check reconciled edits, conflicts, and policy against the live Frontier
     Check(Box<CheckArgs>),
     /// Export unified `SemanticGraph` to disk
-    Export { src_dir: PathBuf, out_dir: PathBuf },
+    Export {
+        src_dir: PathBuf,
+        out_dir: PathBuf,
+        /// Projection mode (`preserved` or `canonical`; defaults to repository default or `preserved`)
+        #[arg(long)]
+        projection: Option<String>,
+        /// Optional explicit versioned canonical projection config JSON file
+        #[arg(long)]
+        projection_config: Option<PathBuf>,
+    },
     /// Export verified public-surface Frontier to a Git commit
     GitExport(Box<GitExportArgs>),
     /// Print dogfood telemetry summary
@@ -2837,7 +2870,17 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 store,
                 lazy_assets,
                 hydrate_assets,
+                projection,
+                projection_config,
             } = *args;
+            let explicit_mode = projection
+                .as_deref()
+                .map(ket_core::ProjectionMode::parse_mode)
+                .transpose()?;
+            let explicit_canonical_cfg = projection_config
+                .as_deref()
+                .map(load_canonical_projection_config)
+                .transpose()?;
             let materialization_mode = if !hydrate_assets.is_empty() {
                 ket_workspace::LensMaterializationMode::Selective {
                     hydrate_node_ids: std::collections::BTreeSet::new(),
@@ -2850,56 +2893,64 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
             };
             let filesystem_policy = ket_lang::MaterializerConfig::from_env().policy;
             let open_store_root = store.as_deref().unwrap_or(&src_dir);
-            if let service::SelectedStoreBackend::PerUserService {
-                client: svc_client,
-                store: canonical_store,
-                signer: caller_signer,
-            } = service::select_backend_for_store(
-                open_store_root,
-                Some(&work_dir),
-                None,
-                None,
-                None,
-            )? {
-                let abs_work = if work_dir.is_absolute() {
-                    work_dir.clone()
-                } else {
-                    std::env::current_dir()
-                        .map_err(|e| e.to_string())?
-                        .join(&work_dir)
-                };
-                let resp = svc_client
-                    .open_lens(
-                        &canonical_store,
-                        &caller_signer,
-                        &ket_daemon::user_service::LensOpenRequest {
-                            work_dir: abs_work,
-                            materialization_mode,
-                            filesystem_policy,
-                        },
-                        &ket_daemon::SystemClock::new(),
-                    )
-                    .map_err(cli_contract::map_workspace_err)?;
-                if cli_contract::is_json() {
-                    cli_contract::emit_json_value(&resp)?;
-                } else if !cli_contract::is_quiet() {
-                    println!(
-                        "Opened local Lens at {} ({} files @ {})",
-                        work_dir.display(),
-                        resp["files"].as_u64().unwrap_or(0),
-                        resp["baseFrontier"].as_str().unwrap_or("F0")
-                    );
-                    println!(
-                        "Next: edit files in {} and run `ket check` or `ket land`.",
-                        work_dir.display()
-                    );
+            if explicit_mode.is_none() && explicit_canonical_cfg.is_none() {
+                if let service::SelectedStoreBackend::PerUserService {
+                    client: svc_client,
+                    store: canonical_store,
+                    signer: caller_signer,
+                } = service::select_backend_for_store(
+                    open_store_root,
+                    Some(&work_dir),
+                    None,
+                    None,
+                    None,
+                )? {
+                    let abs_work = if work_dir.is_absolute() {
+                        work_dir.clone()
+                    } else {
+                        std::env::current_dir()
+                            .map_err(|e| e.to_string())?
+                            .join(&work_dir)
+                    };
+                    let resp = svc_client
+                        .open_lens(
+                            &canonical_store,
+                            &caller_signer,
+                            &ket_daemon::user_service::LensOpenRequest {
+                                work_dir: abs_work,
+                                materialization_mode,
+                                filesystem_policy,
+                            },
+                            &ket_daemon::SystemClock::new(),
+                        )
+                        .map_err(cli_contract::map_workspace_err)?;
+                    if cli_contract::is_json() {
+                        cli_contract::emit_json_value(&resp)?;
+                    } else if !cli_contract::is_quiet() {
+                        println!(
+                            "Opened local Lens at {} ({} files @ {})",
+                            work_dir.display(),
+                            resp["files"].as_u64().unwrap_or(0),
+                            resp["baseFrontier"].as_str().unwrap_or("F0")
+                        );
+                        println!(
+                            "Next: edit files in {} and run `ket check` or `ket land`.",
+                            work_dir.display()
+                        );
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
             let mut ws = KetWorkspaceServer::new(&src_dir, store, McpProfile::Full)?;
             let snapshot = capture_lens_projection_snapshot(&mut ws, None, "")?;
-            let mat_opts =
+            let mut mat_opts =
                 ket_workspace::LensMaterializeOptions::from_env().with_policy(filesystem_policy);
+            if explicit_mode == Some(ket_core::ProjectionMode::Canonical) {
+                mat_opts.projection_mode = ket_workspace::LensProjectionMode::Canonical;
+            }
+            if let Some(cfg) = explicit_canonical_cfg {
+                mat_opts.canonical_projection = Some(cfg);
+            }
             let binding = ket_workspace::LensBinding {
                 store_root: Some(snapshot.store_root.clone()),
                 source_dir: Some(snapshot.source_dir.clone()),
@@ -3808,14 +3859,43 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
             println!("  edgesResolved:     {}", res.edges_resolved);
             println!("  polyglotResources: {}", res.polyglot_resources_linked);
         }
-        Commands::Export { src_dir, out_dir } => {
+        Commands::Export {
+            src_dir,
+            out_dir,
+            projection,
+            projection_config,
+        } => {
+            let explicit_mode = projection
+                .as_deref()
+                .map(ket_core::ProjectionMode::parse_mode)
+                .transpose()?;
+            let explicit_cfg = projection_config
+                .as_deref()
+                .map(load_canonical_projection_config)
+                .transpose()?;
             let reg = create_default_language_registry();
             let res = reg.ingest_polyglot_repo(&src_dir)?;
-            let written = reg.export_polyglot_graph(&res.graph, &out_dir)?;
+            let canonical_cfg = if let Some(cfg) = explicit_cfg {
+                cfg
+            } else {
+                ket_core::CanonicalProjectionConfig::from_graph(&res.graph)?.unwrap_or_default()
+            };
+            let effective_mode = explicit_mode.unwrap_or(canonical_cfg.default_mode);
+            let proj_opts = if effective_mode.is_canonical() {
+                ket_core::CanonicalProjectionOptions::canonical(
+                    canonical_cfg,
+                    ket_core::CanonicalVisibilityContext::checkout_standard(),
+                )?
+            } else {
+                ket_core::CanonicalProjectionOptions::preserved()
+            };
+            let written =
+                reg.export_polyglot_graph_with_options(&res.graph, &out_dir, &proj_opts)?;
             println!(
-                "Exported {} file(s) to {}",
+                "Exported {} file(s) to {} (mode: {})",
                 written.len(),
-                out_dir.display()
+                out_dir.display(),
+                effective_mode.as_str()
             );
         }
         Commands::GitExport(args) => {
@@ -3825,7 +3905,18 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                 body_only_policy,
                 max_blob_bytes,
                 oversized_blob_mode,
+                projection,
+                projection_config,
             } = *args;
+            let projection_mode = projection
+                .as_deref()
+                .map(ket_core::ProjectionMode::parse_mode)
+                .transpose()?
+                .unwrap_or(ket_core::ProjectionMode::Preserved);
+            let canonical_cfg = projection_config
+                .as_deref()
+                .map(load_canonical_projection_config)
+                .transpose()?;
             let mut export_flags = Vec::new();
             if let Some(ref raw) = body_only_policy {
                 let parsed = ket_core::BodyOnlyExportPolicy::parse_policy(raw)?;
@@ -3888,7 +3979,11 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
             {
                 policy.blob_policy.oversized_mode = ket_core::OversizedBlobMode::parse_mode(raw)?;
             }
-            let options = GitExportOptions::from_policy(policy);
+            let mut options =
+                GitExportOptions::from_policy(policy).with_projection_mode(projection_mode);
+            if let Some(cfg) = canonical_cfg {
+                options = options.with_canonical_projection(cfg);
+            }
             let (sha, files, ok) = export_with_options_typed(&ws, &git_dir, &options)
                 .map_err(cli_contract::map_workspace_err)?;
             println!(

@@ -16,6 +16,7 @@ pub mod intern;
 pub mod merkle;
 pub mod migration;
 pub mod path_safety;
+pub mod projection;
 pub mod redaction;
 pub mod schema_change;
 pub mod secrets;
@@ -143,6 +144,14 @@ pub use migration::{
 pub use path_safety::{
     is_protected_dir_name, is_protected_short_name, is_windows_reserved_device_name,
     validate_graph_op_paths, validate_node_paths, validate_path_component, validate_relative_path,
+};
+pub use projection::{
+    CanonicalProjectionConfig, CanonicalProjectionOptions, CanonicalVisibilityContext, IndentStyle,
+    LineEnding, ProjectionMode, RustCanonicalFormatConfig, RustFormatterBackend, RustTrailingComma,
+    TsArrowParens, TsCanonicalFormatConfig, TsFormatterBackend, TsQuoteStyle, TsSemicolons,
+    TsTrailingComma, CANONICAL_FORMAT_PROTOCOL, CANONICAL_PROJECTION_FILE,
+    CANONICAL_PROJECTION_SCHEMA_VERSION, RUST_BUILTIN_FORMATTER_VERSION,
+    TS_BUILTIN_FORMATTER_VERSION,
 };
 pub use redaction::{
     redact_json_value, redact_secret_patterns, redact_sensitive_text, RedactionRegistry,
