@@ -3564,10 +3564,13 @@ impl Dispatcher {
             } else {
                 true
             };
-            let (updated, preserved) = if should_sync {
-                snapshot.sync_human_lens(&req.work_dir)?
+            let (updated, preserved, materialization) = if should_sync {
+                let opts = ket_workspace::LensMaterializeOptions::from_env()
+                    .with_policy(req.filesystem_policy);
+                let (u, p, s) = snapshot.sync_human_lens_with_options(&req.work_dir, &opts)?;
+                (u, p, Some(s))
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), None)
             };
             if let Some(ref cs) = conflicts_snap {
                 let _ = refresh_lens_conflicts_sidecar_from_snapshot(cs, &req.work_dir);
@@ -3579,6 +3582,7 @@ impl Dispatcher {
                 updated,
                 preserved,
                 remote_freshness,
+                materialization,
             })
         })
         .await
@@ -3713,6 +3717,8 @@ impl Dispatcher {
     ) -> Result<DaemonLensSpawnResponse, String> {
         let work_dir = req.work_dir.clone();
         let binding = req.binding.clone();
+        let mode = req.materialization_mode.clone();
+        let fs_policy = req.filesystem_policy;
         let snapshot = self
             .write(move |ws| {
                 let cert = ws.register_signed_cert(
@@ -3729,11 +3735,14 @@ impl Dispatcher {
             .await?;
 
         tokio::task::spawn_blocking(move || {
-            let manifest = snapshot.materialize_lens(&work_dir, Some(binding))?;
+            let opts = ket_workspace::LensMaterializeOptions::from_env().with_policy(fs_policy);
+            let (manifest, summary) =
+                snapshot.materialize_lens_with_options(&work_dir, Some(binding), &mode, &opts)?;
             Ok(DaemonLensSpawnResponse {
                 base_frontier: manifest.base_frontier,
                 files: manifest.file_hashes.len(),
                 revision: snapshot.revision,
+                materialization: Some(summary),
             })
         })
         .await

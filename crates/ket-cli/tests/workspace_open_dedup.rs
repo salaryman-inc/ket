@@ -601,6 +601,7 @@ fn warm_service_preserves_stale_revision_checks_and_sandbox_policy() {
             only_if_behind: false,
             refresh_conflicts: false,
             ensure_in_place: true,
+            filesystem_policy: ket_lang::MaterializerPolicy::default(),
         })
         .unwrap_err();
     assert!(

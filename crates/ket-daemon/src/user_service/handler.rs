@@ -76,12 +76,12 @@ use crate::service_ipc::{
 use crate::workspace::{
     build_next_lens_patch, capture_conflicts_sidecar_snapshot_locked,
     capture_lens_projection_snapshot, compute_node_provenance_from_audit,
-    compute_remote_freshness_multi, evaluate_lens_check_edit, human_lens_status, open_human_lens,
+    compute_remote_freshness_multi, evaluate_lens_check_edit, human_lens_status,
     prepare_clean_resolution, prepare_dry_check_human_lens, prepare_lens_land,
     reconcile_lens_land_snapshot, refresh_lens_conflicts_sidecar_from_snapshot, register_lens,
     replay_frontier_graph_from_audit_readonly,
     DaemonCleanResolutionRequest, DaemonLandPatchRequest, DaemonLandPrepareRequest,
-    DaemonLandReconcileRequest, KetWorkspaceServer, LensCheckEditRequest, LensLock,
+    DaemonLandReconcileRequest, KetWorkspaceServer, LensCheckEditRequest,
     LensPatchOutcome, LensProjectionSnapshot, LensRegistryEntry, ObservedUpstreamFrontier,
     PreparedCheck, PreparedLensDryCheck, OPERATION_ID_METADATA_KEY,
     enter_verification_subscriber_context, materialize_workspace_file_paths,
@@ -1207,12 +1207,15 @@ impl UserServiceHandler {
                 } else {
                     true
                 };
-                let (updated, preserved) = if should_sync {
-                    snapshot
-                        .sync_human_lens(&req.work_dir)
-                        .map_err(WorkspaceError::from_legacy_message)?
+                let (updated, preserved, materialization) = if should_sync {
+                    let opts = ket_workspace::LensMaterializeOptions::from_env()
+                        .with_policy(req.filesystem_policy);
+                    let (u, p, s) = snapshot
+                        .sync_human_lens_with_options(&req.work_dir, &opts)
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    (u, p, Some(s))
                 } else {
-                    (Vec::new(), Vec::new())
+                    (Vec::new(), Vec::new(), None)
                 };
                 if let Some(ref cs) = conflicts_snap {
                     let _ = refresh_lens_conflicts_sidecar_from_snapshot(cs, &req.work_dir);
@@ -1224,6 +1227,7 @@ impl UserServiceHandler {
                     updated,
                     preserved,
                     remote_freshness,
+                    materialization,
                 };
                 let val = serde_json::to_value(resp)
                     .map_err(|e| WorkspaceError::general(format!("Encode sync worktree: {e}")))?;
@@ -1238,6 +1242,8 @@ impl UserServiceHandler {
                     })?;
                 let work_dir = req.work_dir.clone();
                 let binding = req.binding.clone();
+                let mode = req.materialization_mode.clone();
+                let fs_policy = req.filesystem_policy;
                 let (cert_actor_id, snapshot) = leased
                     .runtime()
                     .with_workspace(|ws| {
@@ -1260,13 +1266,15 @@ impl UserServiceHandler {
                         Ok((cert.actor_id, snapshot))
                     })
                     .map_err(WorkspaceError::from_legacy_message)?;
-                let manifest = snapshot
-                    .materialize_lens(&work_dir, Some(binding))
+                let opts = ket_workspace::LensMaterializeOptions::from_env().with_policy(fs_policy);
+                let (manifest, summary) = snapshot
+                    .materialize_lens_with_options(&work_dir, Some(binding), &mode, &opts)
                     .map_err(WorkspaceError::from_legacy_message)?;
                 let resp = DaemonLensSpawnResponse {
                     base_frontier: manifest.base_frontier,
                     files: manifest.file_hashes.len(),
                     revision: snapshot.revision,
+                    materialization: Some(summary),
                 };
                 let val = serde_json::to_value(resp)
                     .map_err(|e| WorkspaceError::general(format!("Encode spawn lens: {e}")))?;
@@ -1294,22 +1302,21 @@ impl UserServiceHandler {
                     .runtime()
                     .with_workspace(|ws| capture_lens_projection_snapshot(ws, None, ""))
                     .map_err(WorkspaceError::from_legacy_message)?;
-                let mut manifest = open_human_lens(
-                    &snapshot.registry,
-                    &snapshot.graph,
-                    &req.work_dir,
-                    &snapshot.frontier,
-                )
-                .map_err(WorkspaceError::from_legacy_message)?;
-                manifest.store_root = Some(snapshot.store_root.clone());
-                manifest.source_dir = Some(snapshot.source_dir);
-                {
-                    let _lens_lock = LensLock::acquire(&req.work_dir)
-                        .map_err(WorkspaceError::from_legacy_message)?;
-                    manifest
-                        .save(&req.work_dir)
-                        .map_err(WorkspaceError::from_legacy_message)?;
-                }
+                let opts = ket_workspace::LensMaterializeOptions::from_env()
+                    .with_policy(req.filesystem_policy);
+                let binding = ket_workspace::LensBinding {
+                    store_root: Some(snapshot.store_root.clone()),
+                    source_dir: Some(snapshot.source_dir.clone()),
+                    ..ket_workspace::LensBinding::default()
+                };
+                let (manifest, summary) = snapshot
+                    .materialize_lens_with_options(
+                        &req.work_dir,
+                        Some(binding),
+                        &req.materialization_mode,
+                        &opts,
+                    )
+                    .map_err(WorkspaceError::from_legacy_message)?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
@@ -1333,6 +1340,7 @@ impl UserServiceHandler {
                         "path": req.work_dir,
                         "files": manifest.file_hashes.len(),
                         "baseFrontier": manifest.base_frontier,
+                        "materialization": summary,
                     }),
                     None,
                     None,
@@ -2824,12 +2832,15 @@ impl UserServiceHandler {
                 } else {
                     true
                 };
-                let (updated, preserved) = if should_sync {
-                    snapshot
-                        .sync_human_lens(&req.work_dir)
-                        .map_err(WorkspaceError::from_legacy_message)?
+                let (updated, preserved, materialization) = if should_sync {
+                    let opts = ket_workspace::LensMaterializeOptions::from_env()
+                        .with_policy(req.filesystem_policy);
+                    let (u, p, s) = snapshot
+                        .sync_human_lens_with_options(&req.work_dir, &opts)
+                        .map_err(WorkspaceError::from_legacy_message)?;
+                    (u, p, Some(s))
                 } else {
-                    (Vec::new(), Vec::new())
+                    (Vec::new(), Vec::new(), None)
                 };
                 if let Some(ref cs) = conflicts_snap {
                     let _ = refresh_lens_conflicts_sidecar_from_snapshot(cs, &req.work_dir);
@@ -2841,6 +2852,7 @@ impl UserServiceHandler {
                     updated,
                     preserved,
                     remote_freshness,
+                    materialization,
                 };
                 let val = serde_json::to_value(resp)
                     .map_err(|e| WorkspaceError::general(format!("Encode sync worktree: {e}")))?;
@@ -2871,13 +2883,21 @@ impl UserServiceHandler {
                         )
                     })
                     .map_err(WorkspaceError::from_legacy_message)?;
-                let manifest = snapshot
-                    .materialize_lens(&req.work_dir, Some(req.binding))
+                let opts = ket_workspace::LensMaterializeOptions::from_env()
+                    .with_policy(req.filesystem_policy);
+                let (manifest, summary) = snapshot
+                    .materialize_lens_with_options(
+                        &req.work_dir,
+                        Some(req.binding),
+                        &req.materialization_mode,
+                        &opts,
+                    )
                     .map_err(WorkspaceError::from_legacy_message)?;
                 let resp = DaemonLensSpawnResponse {
                     base_frontier: manifest.base_frontier,
                     files: manifest.file_hashes.len(),
                     revision: snapshot.revision,
+                    materialization: Some(summary),
                 };
                 let val = serde_json::to_value(resp)
                     .map_err(|e| WorkspaceError::general(format!("Encode spawn lens: {e}")))?;

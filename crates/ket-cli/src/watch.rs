@@ -502,6 +502,7 @@ impl Watch {
                         only_if_behind: true,
                         refresh_conflicts: true,
                         ensure_in_place: false,
+                        filesystem_policy: ket_lang::MaterializerConfig::from_env().policy,
                     })?;
                     state.frontier = res.frontier;
                     state.last_stamp = Some(stamp);
@@ -579,6 +580,7 @@ impl Watch {
                         only_if_behind: true,
                         refresh_conflicts: true,
                         ensure_in_place: false,
+                        filesystem_policy: ket_lang::MaterializerConfig::from_env().policy,
                     });
                 } else if let Some(ref server) = state.standalone_server {
                     let _ = refresh_lens_conflicts_sidecar(server, work_dir);
@@ -700,6 +702,7 @@ impl Watch {
                     only_if_behind: true,
                     refresh_conflicts: true,
                     ensure_in_place: false,
+                    filesystem_policy: ket_lang::MaterializerConfig::from_env().policy,
                 };
                 let res = match client.sync_worktree(store, signer, &req, &clock) {
                     Ok(r) => r,
@@ -767,6 +770,7 @@ impl Watch {
                         only_if_behind: true,
                         refresh_conflicts: true,
                         ensure_in_place: false,
+                        filesystem_policy: ket_lang::MaterializerConfig::from_env().policy,
                     },
                     &clock,
                 );

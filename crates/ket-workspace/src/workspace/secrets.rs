@@ -142,6 +142,7 @@ pub struct SetConfidentialityReport {
 pub struct DecryptedGraphView {
     pub graph: SemanticGraph,
     pub decrypted_confidential: bool,
+    pub decrypted_node_ids: BTreeSet<NodeId>,
     pub stubbed_modules: BTreeSet<String>,
     pub hidden_opaque_count: usize,
 }
@@ -1116,6 +1117,7 @@ impl KetWorkspaceServer {
         let mut dek_cache: BTreeMap<(String, u64), ket_crypto::ScopeDek> = BTreeMap::new();
         let mut out_nodes = Vec::with_capacity(self.repo.graph.nodes.len());
         let mut decrypted_confidential = false;
+        let mut decrypted_node_ids = BTreeSet::new();
         let mut stubbed_modules = BTreeSet::new();
         let mut hidden_opaque_count = 0usize;
 
@@ -1162,6 +1164,7 @@ impl KetWorkspaceServer {
                                 plain.file_path.as_deref(),
                             );
                             if policy.allows_read_module(&plain.module) {
+                                decrypted_node_ids.insert(plain.id.clone());
                                 out_nodes.push(plain);
                                 decrypted_confidential = true;
                             } else {
@@ -1195,6 +1198,7 @@ impl KetWorkspaceServer {
                             let author_pk = self.keys.get(&conf.envelope.author);
                             let plain =
                                 decrypt_body_only_node(node, &dek, &workspace_id, author_pk)?;
+                            decrypted_node_ids.insert(plain.id.clone());
                             out_nodes.push(plain);
                             decrypted_confidential = true;
                         } else {
@@ -1247,9 +1251,16 @@ impl KetWorkspaceServer {
         if let Some(root) = self.repo.graph.project_root() {
             graph = graph.with_project_root(root);
         }
+        let store_root = self
+            .repo
+            .graph
+            .store_root()
+            .unwrap_or(self.store_root.as_path());
+        graph = graph.with_store_root(store_root);
         Ok(DecryptedGraphView {
             graph,
             decrypted_confidential,
+            decrypted_node_ids,
             stubbed_modules: stubbed_modules.into_iter().map(|m| m.to_string()).collect(),
             hidden_opaque_count,
         })

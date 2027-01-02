@@ -20,7 +20,7 @@ pub use assets::{
 pub use chunk_pack::{
     verify_chunk_pack_exhaustive, ChunkPackEntryKind, ChunkPackIndex, CHUNK_PACK_THRESHOLD,
 };
-pub use chunk_store::{ChunkStore, STREAMING_INGEST_THRESHOLD_BYTES};
+pub use chunk_store::{ChunkBlobReader, ChunkStore, STREAMING_INGEST_THRESHOLD_BYTES};
 
 /// Compress a single contiguous block using `zstd` at `level`.
 pub fn zstd_compress_block(bytes: &[u8], level: i32) -> Result<Vec<u8>, String> {

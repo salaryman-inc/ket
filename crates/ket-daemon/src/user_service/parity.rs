@@ -4,7 +4,7 @@
 use crate::service_ipc::VerifiedCallerAuthority;
 use crate::workspace::{
     compute_lens_drift, compute_remote_freshness_multi,
-    ensure_in_place_lens, load_lens_registry, open_human_lens, open_raw_lens,
+    ensure_in_place_lens, load_lens_registry, open_raw_lens,
     refresh_lens_after_resolve, register_lens, unregister_lens, CausalConflictDetail,
     KetWorkspaceServer, LensLock, LensRegistryEntry, LocalLensManifest,
     ObservedUpstreamFrontier, RemoteFreshnessState, SuperpositionDetail,
@@ -155,6 +155,12 @@ pub struct LensSwitchGoalRequest {
 pub struct LensOpenRequest {
     /// Destination directory where the local human lens will be projected.
     pub work_dir: PathBuf,
+    /// Optional binary asset materialization mode (defaults to `Eager` full-tree).
+    #[serde(default)]
+    pub materialization_mode: ket_workspace::LensMaterializationMode,
+    /// Optional filesystem copy-on-write vs forced-copy policy.
+    #[serde(default)]
+    pub filesystem_policy: ket_lang::MaterializerPolicy,
 }
 
 /// Request payload for `lens.close` (`ket lens close`).
@@ -1527,37 +1533,29 @@ pub(crate) fn execute_lens_open(
     ws: &mut KetWorkspaceServer,
     req: &LensOpenRequest,
 ) -> WorkspaceResult<Value> {
-    let (registry, graph, frontier, store_root, source_dir) = ws
-        .with_snapshot(|ws| {
-            Ok((
-                std::sync::Arc::clone(&ws.registry),
-                ws.repo.graph.clone(),
-                ws.repo.frontier_id(),
-                ws.store_root
-                    .canonicalize()
-                    .unwrap_or_else(|_| ws.store_root.clone()),
-                ws.source_dir
-                    .canonicalize()
-                    .unwrap_or_else(|_| ws.source_dir.clone()),
-            ))
-        })
+    let snapshot = ws
+        .with_snapshot(ket_workspace::LensProjectionSnapshot::capture_locked)
         .map_err(WorkspaceError::from_legacy_message)?;
-    let mut manifest = open_human_lens(&registry, &graph, &req.work_dir, &frontier)
+    let opts = ket_workspace::LensMaterializeOptions::from_env()
+        .with_policy(req.filesystem_policy);
+    let binding = ket_workspace::LensBinding {
+        store_root: Some(snapshot.store_root.clone()),
+        source_dir: Some(snapshot.source_dir.clone()),
+        ..ket_workspace::LensBinding::default()
+    };
+    let (manifest, summary) = snapshot
+        .materialize_lens_with_options(
+            &req.work_dir,
+            Some(binding),
+            &req.materialization_mode,
+            &opts,
+        )
         .map_err(WorkspaceError::from_legacy_message)?;
-    manifest.store_root = Some(store_root.clone());
-    manifest.source_dir = Some(source_dir);
-    {
-        let _lens_lock =
-            LensLock::acquire(&req.work_dir).map_err(WorkspaceError::from_legacy_message)?;
-        manifest
-            .save(&req.work_dir)
-            .map_err(WorkspaceError::from_legacy_message)?;
-    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let _ = register_lens(
-        &store_root,
+        &snapshot.store_root,
         LensRegistryEntry {
             path: req.work_dir.clone(),
             actor_id: None,
@@ -1575,6 +1573,7 @@ pub(crate) fn execute_lens_open(
         "path": req.work_dir,
         "files": manifest.file_hashes.len(),
         "baseFrontier": manifest.base_frontier,
+        "materialization": summary,
     }))
 }
 

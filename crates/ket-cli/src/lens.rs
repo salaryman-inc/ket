@@ -123,6 +123,12 @@ pub(super) struct SpawnArgs {
     /// Optional issuer certificate when sub-delegating from a cert-authenticated orchestrator
     #[arg(long)]
     issuer_cert: Option<PathBuf>,
+    /// Leave binary `BlobRef` assets dehydrated until hydrated on demand (source files remain materialized)
+    #[arg(long)]
+    lazy_assets: bool,
+    /// Comma-separated binary `BlobRef` asset paths to hydrate eagerly while leaving other binary assets lazy
+    #[arg(long, value_delimiter = ',')]
+    hydrate_assets: Vec<String>,
 }
 
 #[derive(Args)]
@@ -613,6 +619,18 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         ket_core::startup_profile_guard("cli.command_work", || "cmd=lens_spawn".to_owned());
     let abs_dir = absolutize(&args.dir)?;
 
+    let materialization_mode = if !args.hydrate_assets.is_empty() {
+        ket_workspace::LensMaterializationMode::Selective {
+            hydrate_node_ids: BTreeSet::new(),
+            hydrate_paths: args.hydrate_assets.into_iter().collect(),
+        }
+    } else if args.lazy_assets {
+        ket_workspace::LensMaterializationMode::Lazy
+    } else {
+        ket_workspace::LensMaterializationMode::Eager
+    };
+    let filesystem_policy = ket_lang::MaterializerConfig::from_env().policy;
+
     let (
         canon_source,
         canon_store,
@@ -624,6 +642,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
         allowed_tracks,
         base_frontier,
         files_count,
+        materialization_summary,
     ) = if let crate::service::SelectedStoreBackend::PerUserService {
         client: svc_client,
         store: canonical_store,
@@ -750,6 +769,8 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
                 subject_public_key: keypair.public_only(),
                 ttl: args.ttl,
                 binding,
+                materialization_mode,
+                filesystem_policy,
             },
             &clock,
         ) {
@@ -774,6 +795,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             allowed_tracks,
             spawned.base_frontier,
             spawned.files,
+            spawned.materialization,
         )
     } else if let Some(ref client) = crate::daemon::active_owner(store_root)? {
         let ctx = client.workspace_context()?;
@@ -889,6 +911,8 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             subject_public_key: keypair.public_only(),
             ttl: args.ttl,
             binding,
+            materialization_mode,
+            filesystem_policy,
         }) {
             Ok(resp) => resp,
             Err(err) => {
@@ -911,6 +935,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             allowed_tracks,
             spawned.base_frontier,
             spawned.files,
+            spawned.materialization,
         )
     } else {
         let mut ws = KetWorkspaceServer::new(&src_dir, store_opt, McpProfile::Full)?;
@@ -982,7 +1007,14 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             cert_file: Some(cert_path.clone()),
         };
         let snapshot = capture_lens_projection_snapshot_for_actor_id(&mut ws, &args.actor, None)?;
-        let manifest = snapshot.materialize_lens(&canon_lens, Some(binding))?;
+        let mat_opts =
+            ket_workspace::LensMaterializeOptions::from_env().with_policy(filesystem_policy);
+        let (manifest, summary) = snapshot.materialize_lens_with_options(
+            &canon_lens,
+            Some(binding),
+            &materialization_mode,
+            &mat_opts,
+        )?;
         (
             canon_source,
             canon_store,
@@ -994,6 +1026,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
             allowed_tracks,
             manifest.base_frontier,
             manifest.file_hashes.len(),
+            Some(summary),
         )
     };
 
@@ -1052,6 +1085,7 @@ fn spawn(args: SpawnArgs) -> Result<(), String> {
                 "certFile": cert_path,
                 "watchPid": watch_pid,
                 "hookFiles": hook_files,
+                "materialization": materialization_summary,
             }))
             .map_err(|e| e.to_string())?
         );

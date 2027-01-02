@@ -764,6 +764,7 @@ fn journal_reconciliation_before_retries_drain_restart_disable_and_subscriptions
                 only_if_behind: false,
                 refresh_conflicts: false,
                 ensure_in_place: true,
+                filesystem_policy: ket_lang::MaterializerPolicy::default(),
             },
             &*clock,
         )

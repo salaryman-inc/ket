@@ -3,8 +3,10 @@ use crate::workspace::{
     DaemonCleanResolutionRequest, DaemonCleanResolutionResponse, DaemonLandPatchRequest,
     DaemonLandPrepareRequest, DaemonLandPrepareResponse, DaemonLandReconcileRequest,
     DaemonLandReconcileResponse, LensBinding, LensCheckEditReport, LensCheckEditRequest,
-    LensPatchOutcome, ObservedUpstreamFrontier, RemoteFreshnessReport,
+    LensMaterializationMode, LensMaterializationSummary, LensPatchOutcome,
+    ObservedUpstreamFrontier, RemoteFreshnessReport,
 };
+use ket_lang::MaterializerPolicy;
 use crate::{
     IpcResultEnvelope, WorkspaceError, WorkspaceErrorCode, WorkspaceResult, IPC_ERROR_CODE_HEADER,
     IPC_ERROR_PAYLOAD_HEADER,
@@ -65,6 +67,8 @@ pub struct DaemonSyncWorktreeRequest {
     pub refresh_conflicts: bool,
     #[serde(default)]
     pub ensure_in_place: bool,
+    #[serde(default)]
+    pub filesystem_policy: MaterializerPolicy,
 }
 
 /// Response payload for `POST /api/lens/sync-worktree`.
@@ -78,6 +82,8 @@ pub struct DaemonSyncWorktreeResponse {
     pub preserved: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_freshness: Option<RemoteFreshnessReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialization: Option<LensMaterializationSummary>,
 }
 
 /// Serializable loopback authentication parameters for `POST /api/remote/sync`.
@@ -216,6 +222,10 @@ pub struct DaemonLensSpawnRequest {
     pub subject_public_key: ActorKeyPair,
     pub ttl: u64,
     pub binding: LensBinding,
+    #[serde(default)]
+    pub materialization_mode: LensMaterializationMode,
+    #[serde(default)]
+    pub filesystem_policy: MaterializerPolicy,
 }
 
 /// Response payload for `POST /api/lens/spawn`.
@@ -225,6 +235,8 @@ pub struct DaemonLensSpawnResponse {
     pub base_frontier: FrontierId,
     pub files: usize,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialization: Option<LensMaterializationSummary>,
 }
 
 #[derive(Serialize, Deserialize)]
