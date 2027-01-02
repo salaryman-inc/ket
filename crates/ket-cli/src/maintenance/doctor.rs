@@ -463,54 +463,44 @@ pub(super) fn run_filesystem(args: &DoctorArgs) -> Result<(), String> {
         ServiceModePolicy::Enabled => {
             let config_is_regular = fs::symlink_metadata(root.join(".ket/config.json"))
                 .is_ok_and(|meta| !is_meta_link_or_reparse(&meta) && meta.is_file());
-            if config_is_regular {
-                let manifest_ref = discovered_lens.as_ref().map(|d| &d.manifest);
-                match select_backend_for_store(
-                    &root,
-                    lens_dir.as_deref(),
-                    manifest_ref,
-                    args.key_file.as_deref(),
-                    args.cert_file.as_deref(),
-                )? {
-                    SelectedStoreBackend::PerUserService {
-                        client,
-                        store,
-                        signer,
-                    } => {
-                        let req = WorkspaceReadinessRequest {
-                            cert,
-                            lens_dir,
-                            offline: true,
-                            filesystem: fs_input,
-                            ..WorkspaceReadinessRequest::default()
-                        };
-                        let clock = SystemClock::new();
-                        let report = client
-                            .workspace_readiness(&store, &signer, &req, &clock)
-                            .map_err(cli_contract::map_workspace_err)?;
-                        ("per_user_service", report.filesystem)
-                    }
-                    SelectedStoreBackend::Embedded => {
-                        return Err(cli_contract::map_workspace_err(
-                            WorkspaceError::service_unavailable(
-                                "Invariant violation: embedded backend selected while per-user service is enabled",
-                            ),
-                        ));
-                    }
+            if !config_is_regular {
+                return Err(cli_contract::map_workspace_err(
+                    WorkspaceError::service_unavailable(
+                        "Filesystem diagnostics in service mode require an initialized Ket workspace with a regular .ket/config.json. Supply the workspace root or run from a workspace.",
+                    ),
+                ));
+            }
+            let manifest_ref = discovered_lens.as_ref().map(|d| &d.manifest);
+            match select_backend_for_store(
+                &root,
+                lens_dir.as_deref(),
+                manifest_ref,
+                args.key_file.as_deref(),
+                args.cert_file.as_deref(),
+            )? {
+                SelectedStoreBackend::PerUserService {
+                    client,
+                    store,
+                    signer,
+                } => {
+                    let req = WorkspaceReadinessRequest {
+                        cert,
+                        lens_dir,
+                        offline: true,
+                        filesystem: fs_input,
+                        ..WorkspaceReadinessRequest::default()
+                    };
+                    let clock = SystemClock::new();
+                    let report = client
+                        .workspace_readiness(&store, &signer, &req, &clock)
+                        .map_err(cli_contract::map_workspace_err)?;
+                    ("per_user_service", report.filesystem)
                 }
-            } else {
-                let diag = inspect_service_diagnostics(None)?;
-                if !diag.running || diag.intentionally_stopped || diag.crash_detected {
-                    return Err(cli_contract::map_workspace_err(
-                        WorkspaceError::service_unavailable(
-                            "Per-user service mode is enabled, but ket-daemon is not running. Start it with `ket service start` or restore standalone mode with `ket service disable`.",
-                        ),
-                    ));
-                }
-                (
-                    "per_user_service",
-                    inspect_filesystem_diagnostics(&root, &root, &fs_input),
-                )
+                SelectedStoreBackend::Embedded => return Err(cli_contract::map_workspace_err(
+                    WorkspaceError::service_unavailable(
+                        "Invariant violation: embedded backend selected while per-user service is enabled",
+                    ),
+                )),
             }
         }
     };

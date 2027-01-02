@@ -495,12 +495,9 @@ impl FilesystemCapabilityReport {
     }
 }
 
-/// Redact a filesystem path for shared logs and diagnostics using `registry`.
-///
-/// Scrubs registered secrets, credential token patterns, opaque scope identifiers,
-/// and absolute host filesystem paths.
-pub fn redact_path_for_logs(path: &Path, registry: &RedactionRegistry) -> String {
-    ket_core::redact_diagnostic_string(registry, &path.display().to_string())
+/// Replace the entire path, including whitespace and relative components.
+pub fn redact_path_for_logs(_path: &Path, _registry: &RedactionRegistry) -> String {
+    ket_core::REDACTED_HOST_PATH_MARKER.to_owned()
 }
 
 /// Structured category for every error returned by the filesystem API.

@@ -110,8 +110,8 @@ fn cli_doctor_filesystem_standalone_same_volume_forced_copy_jsonl_redaction_and_
     let home = tmp.path().join("home");
     let state_dir = tmp.path().join("service-state");
     let machine_cfg = tmp.path().join("machine.json");
-    let cache = tmp.path().join("sensitive-tenant-cache-alpha");
-    let proj = tmp.path().join("sensitive-lens-proj-beta");
+    let cache = tmp.path().join("private folder sensitive-tenant-cache-alpha");
+    let proj = tmp.path().join("private folder sensitive-lens-proj-beta");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&state_dir).unwrap();
     fs::create_dir_all(&cache).unwrap();
@@ -612,6 +612,19 @@ fn cli_doctor_filesystem_standalone_and_enabled_service_parity_plus_lens_discove
     let mut cfg = UserServiceConfig::new(&state_dir);
     cfg.clock = clock;
     let server = UserServiceServer::start(cfg).unwrap();
+
+    let outside = ket_cmd(&home, &state_dir, &machine_cfg)
+        .current_dir(tmp.path())
+        .env("KET_SERVICE_MODE", "service")
+        .args(["doctor", "--filesystem", "--json", "--cache-dir"])
+        .arg(&cache)
+        .arg("--projection-dir")
+        .arg(&proj)
+        .output()
+        .unwrap();
+    assert_eq!(outside.status.code(), Some(7));
+    let err: Value = serde_json::from_slice(&outside.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "E_SERVICE_UNAVAILABLE");
 
     let svc_same = ket_cmd(&home, &state_dir, &machine_cfg)
         .current_dir(&repo)

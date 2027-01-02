@@ -45,7 +45,7 @@ ket doctor --filesystem --cache-dir /path/to/cache --projection-dir /path/to/len
 ```
 
 - **Unprivileged, self-cleaning, and redacted:** Probes create only disposable `.ket-fs-probe-*` files using caller-owned permissions, verify write isolation in place, remove every temporary probe artifact on exit (including error paths), and scrub sensitive host paths and credential tokens before writing output or shared logs.
-- **No implicit service startup & service parity:** In default standalone mode (`#399`), `ket doctor --filesystem` executes in-process via `#417` `FilesystemReadinessProvider` and never starts `ket-daemon`. When per-user service mode is enabled (`#411`), it routes through the authenticated `workspace.readiness` operation (failing closed with `E_SERVICE_UNAVAILABLE` if the service is stopped) and reports identical volume, capability, strategy, and fallback diagnostics.
+- **No implicit service startup & service parity:** In default standalone mode (`#399`), `ket doctor --filesystem` executes in-process via `#417` `FilesystemReadinessProvider` and never starts `ket-daemon`. When per-user service mode is enabled (`#411`), the command requires an initialized workspace and routes through the authenticated `workspace.readiness` operation (failing closed with `E_SERVICE_UNAVAILABLE` if the service is stopped) and reports identical volume, capability, strategy, and fallback diagnostics.
 
 ### Supported vs. Verified Status Semantics
 
