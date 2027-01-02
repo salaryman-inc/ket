@@ -127,8 +127,10 @@ pub fn classify_ket_rel_path(rel: &str) -> StoreEntryClass {
         | "preview-nonces.json"
         | "transaction.json" => StoreEntryClass::MachineLocalRuntime,
         n if n.starts_with("migration-backup-") => StoreEntryClass::MachineLocalRuntime,
-        "graph" | "search" | "witness-index.bin" | "cache" | "deps" | "deps-state.json" | "gc"
-        | "history" | "schema-prep" | "verification" => StoreEntryClass::DerivedRebuildable,
+        "graph" | "search" | "witness-index.bin" | "cache" | "deps" | "deps-runtime"
+        | "deps-state.json" | "gc" | "history" | "schema-prep" | "verification" => {
+            StoreEntryClass::DerivedRebuildable
+        }
         "checkpoints" => {
             if segments.len() == 1 {
                 return StoreEntryClass::PortableAuthoritative;

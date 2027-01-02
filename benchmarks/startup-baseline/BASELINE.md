@@ -8,7 +8,7 @@ Standalone-default baseline only — no new latency or memory limits are propose
 - **Host:** Linux-7.0.0-56-generic-x86_64-with-glibc2.43 · AMD Ryzen 7 8845HS w/ Radeon 780M Graphics · 58.7 GiB RAM
 - **Compiler:** `rustc 1.101.0 (4fe83d837 2026-12-22)`
 - **Reference latency hardware:** `false (observational only)`
-- **Notes:** Standalone-default baseline on main e7fa4fb plus #397 (c278d44), after #400/#449 single-owner daemon execution, with rs0 sync re-measured for #486 (N=3, pinned release workers on Linux x86_64, ext4 /var/tmp, host load ~4.0-4.7/16; before-fix rs0 sync on 3bb436f was 4.55-29.18 s). Other rows remain from c278d44 (host load ~10/16). All latency rows are observational/insufficient (N < 100 and not on the M4 Max 64 GiB reference hardware).
+- **Notes:** Mixed-vintage standalone-default baseline (do not compare timings across sections): [Historical c278d44, release build, load ~10/16] small (all 24 pairs) and rs0 status/lens_spawn/watch_once (N=1); [Historical #486, release build, ext4 /var/tmp, load ~4.0-4.7/16] rs0 sync (N=3; before-fix rs0 sync on 3bb436f was 4.55-29.18 s); [Targeted #487 validation, debug build on main + #584/#493, rustc 1.101.0, tsc 5.9.3, ext4 /var/tmp] pinned self-consistent rust_verify and ts_verify check/land (N=1 across all 4 service states, exit 0, verify.run=1). All latency rows are observational/insufficient (N < 100 and not on the M4 Max 64 GiB reference hardware).
 
 ## Fixture: `small` (8 files)
 
@@ -164,11 +164,94 @@ Standalone-default baseline only — no new latency or memory limits are propose
 | `watch_once` | warm | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 (0) | 0 | 0 | 0 | 1/0 |
 | `watch_once` | dormant | 0 | 1 | 1 | 1 | 0 | 1 | 0 | 3 (0) | 0 | 0 | 0 | 1/0 |
 
+## Fixture: `rust_verify` (pinned `fb50b4b8e9cb`, 32 files)
+
+### Wall Time, Initialization vs Command Work, Memory & Surviving Processes
+
+| Command | State | N | Wall med (ms) | Wall p95 (ms) | Init med (ms) | Work med (ms) | Peak tree (MiB) | CLI / Daemon / Workers (MiB) | Surviving (D/W) | Status |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `check` | absent | 1 | 327.9 | — | 10.64 | 308.1 | 177.6 | 82.52 / 0 / 104.3 | 0 / 0 | insufficient |
+| `check` | cold | 1 | 315.8 | — | 11.22 | 295.6 | 255.6 | 84.68 / 63.23 / 116.7 | 1 / 0 | insufficient |
+| `check` | warm | 1 | 318.4 | — | 11 | 299.1 | 275.3 | 84.17 / 67.41 / 133.0 | 1 / 0 | insufficient |
+| `check` | dormant | 1 | 319.1 | — | 11.31 | 299.6 | 254.2 | 85.23 / 64.6 / 114.3 | 1 / 0 | insufficient |
+| `land` | absent | 1 | 359.5 | — | 11.33 | 341.0 | 206.9 | 82.94 / 0 / 132.5 | 0 / 0 | insufficient |
+| `land` | cold | 1 | 345.9 | — | 7.13 | 333.2 | 256.1 | 56.72 / 92.11 / 116.4 | 1 / 1 | insufficient |
+| `land` | warm | 1 | 363.6 | — | 7.34 | 351.0 | 285.1 | 56.31 / 94.54 / 134.2 | 1 / 1 | insufficient |
+| `land` | dormant | 1 | 324.5 | — | 10.94 | 307.9 | 247.6 | 56.15 / 94.24 / 106.8 | 1 / 1 | insufficient |
+
+### Phase Breakdown (Median ms)
+
+| Command | State | Startup | Discovery | WS Load | Lock Wait | Hydrate | Sign | Verify | Persist | Lens Proj | Lens Mat |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `check` | absent | 6.24 | 0.46 | 3.94 | 0.01 | 2.15 | 0 | 158.6 | 0 | 0 | 0 |
+| `check` | cold | 6.29 | 1.18 | 3.75 | 0 | 2.11 | 0 | 155.9 | 0 | 0 | 0 |
+| `check` | warm | 5.89 | 1.16 | 3.95 | 0 | 2.31 | 0 | 146.5 | 0 | 0 | 0 |
+| `check` | dormant | 6.3 | 1.19 | 3.82 | 0.01 | 2.16 | 0 | 158.5 | 0 | 0 | 0 |
+| `land` | absent | 6.73 | 0.43 | 4.17 | 0.01 | 2.5 | 6.17 | 156.4 | 12.92 | 7.06 | 7.2 |
+| `land` | cold | 5.97 | 1.16 | 0 | 0 | 0 | 3.26 | 146.4 | 11.52 | 7.74 | 6.69 |
+| `land` | warm | 6.18 | 1.16 | 0 | 0.02 | 0 | 2.19 | 159.1 | 11.88 | 6.62 | 6.45 |
+| `land` | dormant | 5.38 | 1.11 | 3.52 | 0.01 | 2.24 | 1.52 | 133.5 | 10.79 | 6.3 | 6.33 |
+
+### Deterministic Process & Workspace Open Counters
+
+| Command | State | CLI Opens | Daemon Opens | Total Opens | Hydrations | Daemon Spawns | Wakes | Worker Spawns | Locks (Contended) | Sign | Verify | Persist | Surviving (D/W) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `check` | absent | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 2 (0) | 0 | 1 | 0 | 0/0 |
+| `check` | cold | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 2 (0) | 0 | 1 | 0 | 1/0 |
+| `check` | warm | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 2 (0) | 0 | 1 | 0 | 1/0 |
+| `check` | dormant | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 2 (0) | 0 | 1 | 0 | 1/0 |
+| `land` | absent | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 5 (0) | 1 | 1 | 2 | 0/0 |
+| `land` | cold | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 8 (0) | 1 | 1 | 2 | 1/1 |
+| `land` | warm | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 8 (0) | 1 | 1 | 2 | 1/1 |
+| `land` | dormant | 0 | 1 | 1 | 1 | 0 | 1 | 1 | 11 (0) | 1 | 1 | 2 | 1/1 |
+
+## Fixture: `ts_verify` (pinned `5cb9fef61e40`, 32 files)
+
+### Wall Time, Initialization vs Command Work, Memory & Surviving Processes
+
+| Command | State | N | Wall med (ms) | Wall p95 (ms) | Init med (ms) | Work med (ms) | Peak tree (MiB) | CLI / Daemon / Workers (MiB) | Surviving (D/W) | Status |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `check` | absent | 1 | 707.9 | — | 9.74 | 689.3 | 247.1 | 79.86 / 0 / 168.5 | 0 / 0 | insufficient |
+| `check` | cold | 1 | 707.2 | — | 10.37 | 689.1 | 314.0 | 82.37 / 63.88 / 169.3 | 1 / 0 | insufficient |
+| `check` | warm | 1 | 704.7 | — | 10.36 | 685.5 | 317.6 | 82.04 / 67.15 / 170.1 | 1 / 0 | insufficient |
+| `check` | dormant | 1 | 724.2 | — | 10.25 | 703.9 | 326.2 | 82.22 / 64.79 / 181.0 | 1 / 0 | insufficient |
+| `land` | absent | 1 | 727.4 | — | 9.85 | 709.4 | 255.2 | 81.19 / 0 / 174.0 | 0 / 0 | insufficient |
+| `land` | cold | 1 | 774.3 | — | 6.55 | 762.5 | 314.2 | 57.07 / 93.69 / 168.7 | 1 / 1 | insufficient |
+| `land` | warm | 1 | 738.2 | — | 6.32 | 726.4 | 316.8 | 55.87 / 96.67 / 169.6 | 1 / 1 | insufficient |
+| `land` | dormant | 1 | 788.2 | — | 11.76 | 771.2 | 320.3 | 56.25 / 95.31 / 173.5 | 1 / 1 | insufficient |
+
+### Phase Breakdown (Median ms)
+
+| Command | State | Startup | Discovery | WS Load | Lock Wait | Hydrate | Sign | Verify | Persist | Lens Proj | Lens Mat |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `check` | absent | 5.47 | 0.43 | 3.84 | 0 | 2.31 | 0 | 567.9 | 0 | 0 | 0 |
+| `check` | cold | 5.5 | 1.18 | 3.69 | 0 | 2.22 | 0 | 567.9 | 0 | 0 | 0 |
+| `check` | warm | 5.35 | 1.11 | 3.9 | 0.01 | 2.07 | 0 | 564.1 | 0 | 0 | 0 |
+| `check` | dormant | 5.56 | 1.21 | 3.48 | 0 | 1.98 | 0 | 582.9 | 0 | 0 | 0 |
+| `land` | absent | 5.53 | 0.43 | 3.89 | 0 | 2.39 | 1.94 | 556.2 | 10.83 | 6.18 | 5.89 |
+| `land` | cold | 5.5 | 1.05 | 0 | 0 | 0 | 2.72 | 590.5 | 10.97 | 7.31 | 5.93 |
+| `land` | warm | 5.3 | 1.02 | 0 | 0 | 0 | 2.06 | 558.8 | 17.18 | 6.75 | 5.82 |
+| `land` | dormant | 5.97 | 1.48 | 3.2 | 0.01 | 1.76 | 1.27 | 598.5 | 11.87 | 6.27 | 6.17 |
+
+### Deterministic Process & Workspace Open Counters
+
+| Command | State | CLI Opens | Daemon Opens | Total Opens | Hydrations | Daemon Spawns | Wakes | Worker Spawns | Locks (Contended) | Sign | Verify | Persist | Surviving (D/W) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `check` | absent | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 2 (0) | 0 | 1 | 0 | 0/0 |
+| `check` | cold | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 2 (0) | 0 | 1 | 0 | 1/0 |
+| `check` | warm | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 2 (0) | 0 | 1 | 0 | 1/0 |
+| `check` | dormant | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 2 (0) | 0 | 1 | 0 | 1/0 |
+| `land` | absent | 1 | 0 | 1 | 1 | 0 | 0 | 1 | 5 (0) | 1 | 1 | 2 | 0/0 |
+| `land` | cold | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 8 (0) | 1 | 1 | 2 | 1/1 |
+| `land` | warm | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 8 (0) | 1 | 1 | 2 | 1/1 |
+| `land` | dormant | 0 | 1 | 1 | 1 | 0 | 1 | 1 | 11 (0) | 1 | 1 | 2 | 1/1 |
+
 ## Coverage & Gaps
 
-- **Missing command/state pairs:** rs0/check/absent, rs0/check/cold, rs0/check/warm, rs0/check/dormant, rs0/land/absent, rs0/land/cold, rs0/land/warm, rs0/land/dormant
+- **Missing command/state pairs:** rs0/check/absent, rs0/check/cold, rs0/check/warm, rs0/check/dormant, rs0/land/absent, rs0/land/cold, rs0/land/warm, rs0/land/dormant, rust_verify/status/absent, rust_verify/status/cold, rust_verify/status/warm, rust_verify/status/dormant, rust_verify/sync/absent, rust_verify/sync/cold, rust_verify/sync/warm, rust_verify/sync/dormant, rust_verify/lens_spawn/absent, rust_verify/lens_spawn/cold, rust_verify/lens_spawn/warm, rust_verify/lens_spawn/dormant, rust_verify/watch_once/absent, rust_verify/watch_once/cold, rust_verify/watch_once/warm, rust_verify/watch_once/dormant, ts_verify/status/absent, ts_verify/status/cold, ts_verify/status/warm, ts_verify/status/dormant, ts_verify/sync/absent, ts_verify/sync/cold, ts_verify/sync/warm, ts_verify/sync/dormant, ts_verify/lens_spawn/absent, ts_verify/lens_spawn/cold, ts_verify/lens_spawn/warm, ts_verify/lens_spawn/dormant, ts_verify/watch_once/absent, ts_verify/watch_once/cold, ts_verify/watch_once/warm, ts_verify/watch_once/dormant
 - Timing is not comparable run to run on this shared host (load average ~10/16 during this run). Wall times here are 2-8x higher than in STANDALONE-4683ade.md for several small-fixture pairs (for example land/absent 1385 ms vs 182 ms). That difference cannot be attributed to code without an A/B run on a quiet host. Deterministic counters are unaffected by load.
-- rs0 measured status, lens_spawn and watch_once at c278d44 (N=1) and sync after #486 (N=3). check/land were skipped: they stop at structural conflicts before verify.run (#487), and STANDALONE-4683ade.md covers them. ts0 and full Kibana were not re-measured; see STANDALONE-4683ade.md.
+- Historical data vs targeted #487 validation: small (all 24 pairs) and rs0 status/lens_spawn/watch_once are historical release rows from c278d44 (N=5/N=1); rs0 sync is historical from #486 (N=3, release); rust_verify and ts_verify check/land are targeted #487 validation rows (N=1, debug binary with rustc 1.101.0 and tsc 5.9.3) demonstrating exit 0 and verify.run=1 in both check and land. Debug and release timings are not comparable; deterministic counters are unaffected.
+- Partial 400-file external slices (rs0/ts0) after #493 and the #487 ext4 clone_workspace_isolated fix: standalone check and land produce zero structural conflicts, reach verify.run (verify_ops=1), and fail closed with exit 3 (E_VERIFICATION_FAILED) because the partial slices lack external crate/npm dependencies and declare no .env contracts for existing env::var/process.env reads (ket:env-contracts). Correctness gates remain fail-closed; rust_verify and ts_verify cover passing verify.run measurement without weakening gates. status/sync/lens_spawn/watch_once were intentionally not run on rust_verify/ts_verify (targeted validation only; no broad benchmark pass).
 - rs0 sync was re-measured for #486 (N=3, ext4 /var/tmp, load ~4.0-4.7/16) with lens.project and lens.materialize spans: median wall time dropped from 23.5-29.6 s (c278d44) / 4.55-29.18 s (3bb436f before-fix) to 438.7-514.9 ms (Lens Proj 260.1-312.8 ms, Lens Mat 70.3-76.7 ms), and worker peak RSS dropped from ~56.2 MiB to ~14.2 MiB. Non-sync rs0 rows (status, lens_spawn, watch_once) were not re-measured here and show — for Lens Proj / Lens Mat.
 - Full pinned rust-lang/rust (260,548 nodes) not measured: the shared host had under 50 GB free disk (14 GB at one point during this run).
 - Daemon-backed land, sync, lens_spawn and watch_once now open no workspace in the CLI (#400/#449). The dormant states wake the daemon exactly once and reopen the workspace there.

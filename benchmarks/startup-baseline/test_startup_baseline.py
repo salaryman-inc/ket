@@ -1,11 +1,14 @@
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import run as harness  # noqa: E402
 from report import (  # noqa: E402
     COMMANDS,
     MINIMUM_LATENCY_SAMPLES,
@@ -213,6 +216,106 @@ class StartupBaselineTests(unittest.TestCase):
         bundle = json.loads((HERE / "standalone-4683ade.json").read_text())
         validate_bundle(bundle)
         self.assertEqual(render(bundle) + "\n", (HERE / "STANDALONE-4683ade.md").read_text())
+
+    def test_pinned_verify_fixtures_are_deterministic_and_self_consistent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            for name, target_rel in (("rust_verify", "src/target.rs"), ("ts_verify", "src/target.ts")):
+                d1 = tmp_path / f"{name}-1"
+                d2 = tmp_path / f"{name}-2"
+                m1 = harness.prepare_source_tree(name, None, d1)
+                m2 = harness.prepare_source_tree(name, None, d2)
+                self.assertEqual(m1["tree_sha256"], harness.PINNED_VERIFY_FIXTURES[name])
+                self.assertEqual(m1["tree_sha256"], m2["tree_sha256"])
+                self.assertEqual(m1["files"], 32)
+                self.assertEqual(m1["target_rel"], target_rel)
+                self.assertTrue(m1["self_consistent"])
+                self.assertTrue(m1["pinned"])
+                self.assertTrue((d1 / ".env").is_file())
+                self.assertTrue((d1 / target_rel).is_file())
+
+                # Probe edit appends a unique function without destroying the existing target.
+                original = (d1 / target_rel).read_text()
+                harness.apply_small_edit(d1, m1, 0)
+                edited = (d1 / target_rel).read_text()
+                self.assertTrue(edited.startswith(original))
+                self.assertGreater(len(edited), len(original))
+
+    def test_clone_workspace_isolated_cleans_partial_reflink_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            base_ws = tmp_path / "base-ws"
+            (base_ws / "src").mkdir(parents=True)
+            (base_ws / ".ket").mkdir()
+            (base_ws / ".ket-lens").mkdir()
+            (base_ws / "src" / "target.rs").write_text("pub fn v() -> i64 { 1 }\n")
+            (base_ws / "src" / "other.rs").write_text("pub fn o() -> i64 { 2 }\n")
+            (base_ws / ".ket" / "state.json").write_text("{}\n")
+            (base_ws / ".ket-lens" / "manifest.json").write_text("{}\n")
+
+            ws_dir = tmp_path / "ws"
+            real_run = harness.sp.run
+
+            def fake_run(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "--reflink=always" in cmd:
+                    # Simulate GNU cp on ext4 creating destination dir before failing.
+                    Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
+                    return harness.sp.CompletedProcess(cmd, 1, b"", b"Operation not supported")
+                return real_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(harness.platform, "system", return_value="Linux"), mock.patch.object(
+                harness.sp, "run", side_effect=fake_run
+            ):
+                harness.clone_workspace_isolated(base_ws, ws_dir, "src/target.rs")
+
+            self.assertFalse((ws_dir / "base-ws").exists(), "fallback must not nest base-ws inside ws")
+            self.assertTrue((ws_dir / "src" / "target.rs").is_file())
+            self.assertTrue((ws_dir / "src" / "other.rs").is_file())
+            self.assertTrue((ws_dir / ".ket" / "state.json").is_file())
+            self.assertTrue((ws_dir / ".ket-lens" / "manifest.json").is_file())
+            # Target file and .ket/ must not share hardlinks with base_ws.
+            self.assertNotEqual(
+                (base_ws / "src" / "target.rs").stat().st_ino,
+                (ws_dir / "src" / "target.rs").stat().st_ino,
+            )
+            self.assertNotEqual(
+                (base_ws / ".ket" / "state.json").stat().st_ino,
+                (ws_dir / ".ket" / "state.json").stat().st_ino,
+            )
+
+    def test_render_pinned_verify_fixture_header(self):
+        bundle = {
+            "version": 1,
+            "minimum_latency_samples": 100,
+            "reference_latency": False,
+            "environment": {
+                "baseline_kind": "standalone-default",
+                "git_commit": "abc1234",
+                "platform": "Linux",
+                "cpu": "Test",
+                "ram_gib": 64,
+                "compiler": "rustc 1.101.0",
+            },
+            "fixtures": {
+                "rust_verify": {
+                    "metadata": {
+                        "files": 32,
+                        "tree_sha256": harness.PINNED_VERIFY_FIXTURES["rust_verify"],
+                        "pinned": True,
+                    },
+                    "results": {
+                        "check": {"absent": {"trials": [make_trial()]}},
+                    },
+                }
+            },
+            "gaps": [],
+        }
+        validate_bundle(bundle)
+        md = render(bundle)
+        self.assertIn(
+            f"## Fixture: `rust_verify` (pinned `{harness.PINNED_VERIFY_FIXTURES['rust_verify'][:12]}`, 32 files)",
+            md,
+        )
 
     def test_committed_baseline_matches_report(self):
         baseline_json = HERE / "baseline.json"

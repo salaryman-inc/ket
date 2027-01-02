@@ -339,6 +339,9 @@ impl HostedRuntime for LocalWorkspaceRuntime {
         if count_active_upload_leases(&self.store_root, now_unix) > 0 {
             reasons.push("active_upload_leases".to_owned());
         }
+        if ket_workspace::active_dependency_environment_lease_count(&self.store_root, now_unix) > 0 {
+            reasons.push("active_dependency_leases".to_owned());
+        }
         reasons
     }
 

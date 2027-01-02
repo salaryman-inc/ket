@@ -1438,9 +1438,22 @@ impl UserServiceHandler {
                             "Invalid workspace.deps request: {e}"
                         ))
                     })?;
+                let caller_allows_network = match &ctx.verified_caller {
+                    VerifiedCallerAuthority::Human(human) => human.policy.allow_new_network_effect,
+                    VerifiedCallerAuthority::Agent(agent) => {
+                        agent.effective_policy.policy.allow_new_network_effect
+                    }
+                };
+                let service_offline = req.offline || self.background_sync_offline().unwrap_or(false);
                 let deps_snap = leased
                     .runtime()
-                    .with_workspace(KetWorkspaceServer::prepare_dependencies_snapshot)
+                    .with_workspace(|ws| {
+                        ws.prepare_dependencies_snapshot_with_authority(
+                            caller_allows_network,
+                            None,
+                            service_offline,
+                        )
+                    })
                     .map_err(WorkspaceError::from_legacy_message)?;
                 let status = deps_snap
                     .execute(&req.dir, req.sync, req.frontier)

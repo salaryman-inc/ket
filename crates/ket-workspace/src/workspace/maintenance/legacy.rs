@@ -431,6 +431,7 @@ fn copy_dir_excluding_secrets(src: &Path, dst: &Path) -> Result<()> {
                 | "graph"
                 | "search"
                 | "deps"
+                | "deps-runtime"
                 | "deps-state.json"
                 | "witness-index.bin"
         ) || super::portability::is_temp_artifact_name(&lossy)

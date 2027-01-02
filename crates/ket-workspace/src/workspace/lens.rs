@@ -56,6 +56,7 @@ pub use reads::{
     LensReadsLog, LensRecordReadReport, DEFAULT_MAX_LENS_READ_ENTRIES, LENS_READS_SCHEMA_VERSION,
     MAX_PER_FILE_READ_ENTRIES,
 };
+pub(crate) use registry::canonicalize_best_effort;
 pub use registry::{
     load_lens_registry, register_lens, unregister_lens, validate_external_key_path, LensRegistry,
     LensRegistryEntry,

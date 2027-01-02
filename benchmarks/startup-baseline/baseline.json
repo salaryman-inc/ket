@@ -16,7 +16,7 @@
       "ket-lang-svelte": "de105376f9449d249b3edd7647f335829e31d0998e0377820c15fa533988d5c1823f9161303ec75668a8f19e6999ea83fc5fa501a024c0c6b7bfe9b3a71da18e",
       "ket-lang-ts": "c8bbc7cb724f6845a31fba0cfd8dff0012e9ee573d9c1555c1fe02652679af215497cfc0c7b5442183b08cddb6cb4943feb9483a9612953bcbb1bf12a4c8d354"
     },
-    "notes": "Standalone-default baseline on main e7fa4fb plus #397 (c278d44), after #400/#449 single-owner daemon execution, with rs0 sync re-measured for #486 (N=3, pinned release workers on Linux x86_64, ext4 /var/tmp, host load ~4.0-4.7/16; before-fix rs0 sync on 3bb436f was 4.55-29.18 s). Other rows remain from c278d44 (host load ~10/16). All latency rows are observational/insufficient (N < 100 and not on the M4 Max 64 GiB reference hardware)."
+    "notes": "Mixed-vintage standalone-default baseline (do not compare timings across sections): [Historical c278d44, release build, load ~10/16] small (all 24 pairs) and rs0 status/lens_spawn/watch_once (N=1); [Historical #486, release build, ext4 /var/tmp, load ~4.0-4.7/16] rs0 sync (N=3; before-fix rs0 sync on 3bb436f was 4.55-29.18 s); [Targeted #487 validation, debug build on main + #584/#493, rustc 1.101.0, tsc 5.9.3, ext4 /var/tmp] pinned self-consistent rust_verify and ts_verify check/land (N=1 across all 4 service states, exit 0, verify.run=1). All latency rows are observational/insufficient (N < 100 and not on the M4 Max 64 GiB reference hardware)."
   },
   "fixtures": {
     "small": {
@@ -7179,11 +7179,946 @@
           }
         }
       }
+    },
+    "rust_verify": {
+      "metadata": {
+        "files": 32,
+        "tree_sha256": "fb50b4b8e9cb972a8f2e7c43460c4303210097f30ffd22234c38c7cc66823558",
+        "source_bytes": 8846,
+        "target_rel": "src/target.rs",
+        "edit_kind": "rust",
+        "edit_mode": "append_rust",
+        "self_consistent": true,
+        "pinned": true,
+        "init_ms": 324.774
+      },
+      "results": {
+        "check": {
+          "absent": {
+            "trials": [
+              {
+                "wall_ms": 327.881,
+                "returncode": 0,
+                "rss_samples": 10,
+                "memory": {
+                  "total_peak_mib": 177.625,
+                  "cli_peak_mib": 82.52,
+                  "daemon_peak_mib": 0.0,
+                  "workers_peak_mib": 104.262
+                },
+                "phases_ms": {
+                  "startup_ms": 6.24,
+                  "discovery_ms": 0.46,
+                  "daemon_ensure_ms": 0.03,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 3.94,
+                  "cli_workspace_load_ms": 3.94,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.01,
+                  "graph_hydration_ms": 2.15,
+                  "signing_ms": 0,
+                  "verification_ms": 158.57,
+                  "persistence_ms": 0,
+                  "lens_projection_ms": 0,
+                  "lens_materialization_ms": 0,
+                  "workspace_init_ms": 10.64,
+                  "command_work_ms": 308.15
+                },
+                "counters": {
+                  "cli_workspace_loads": 1,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 1,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 2,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 0,
+                  "verify_ops": 1,
+                  "persist_ops": 0,
+                  "lens_project_ops": 0,
+                  "lens_materialize_ops": 0,
+                  "surviving_daemons": 0,
+                  "surviving_workers": 0
+                },
+                "daemon_start_ms": null
+              }
+            ]
+          },
+          "cold": {
+            "trials": [
+              {
+                "wall_ms": 315.807,
+                "returncode": 0,
+                "rss_samples": 9,
+                "memory": {
+                  "total_peak_mib": 255.555,
+                  "cli_peak_mib": 84.68,
+                  "daemon_peak_mib": 63.234,
+                  "workers_peak_mib": 116.664
+                },
+                "phases_ms": {
+                  "startup_ms": 6.29,
+                  "discovery_ms": 1.18,
+                  "daemon_ensure_ms": 0.77,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 3.75,
+                  "cli_workspace_load_ms": 3.75,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.0,
+                  "graph_hydration_ms": 2.11,
+                  "signing_ms": 0,
+                  "verification_ms": 155.9,
+                  "persistence_ms": 0,
+                  "lens_projection_ms": 0,
+                  "lens_materialization_ms": 0,
+                  "workspace_init_ms": 11.22,
+                  "command_work_ms": 295.63
+                },
+                "counters": {
+                  "cli_workspace_loads": 1,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 1,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 2,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 0,
+                  "verify_ops": 1,
+                  "persist_ops": 0,
+                  "lens_project_ops": 0,
+                  "lens_materialize_ops": 0,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 0
+                },
+                "daemon_start_ms": 55.577
+              }
+            ]
+          },
+          "warm": {
+            "trials": [
+              {
+                "wall_ms": 318.428,
+                "returncode": 0,
+                "rss_samples": 10,
+                "memory": {
+                  "total_peak_mib": 275.297,
+                  "cli_peak_mib": 84.172,
+                  "daemon_peak_mib": 67.406,
+                  "workers_peak_mib": 133.02
+                },
+                "phases_ms": {
+                  "startup_ms": 5.89,
+                  "discovery_ms": 1.16,
+                  "daemon_ensure_ms": 0.75,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 3.95,
+                  "cli_workspace_load_ms": 3.95,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.0,
+                  "graph_hydration_ms": 2.31,
+                  "signing_ms": 0,
+                  "verification_ms": 146.54,
+                  "persistence_ms": 0,
+                  "lens_projection_ms": 0,
+                  "lens_materialization_ms": 0,
+                  "workspace_init_ms": 11.0,
+                  "command_work_ms": 299.1
+                },
+                "counters": {
+                  "cli_workspace_loads": 1,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 1,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 2,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 0,
+                  "verify_ops": 1,
+                  "persist_ops": 0,
+                  "lens_project_ops": 0,
+                  "lens_materialize_ops": 0,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 0
+                },
+                "daemon_start_ms": 53.889
+              }
+            ]
+          },
+          "dormant": {
+            "trials": [
+              {
+                "wall_ms": 319.12,
+                "returncode": 0,
+                "rss_samples": 10,
+                "memory": {
+                  "total_peak_mib": 254.195,
+                  "cli_peak_mib": 85.234,
+                  "daemon_peak_mib": 64.598,
+                  "workers_peak_mib": 114.293
+                },
+                "phases_ms": {
+                  "startup_ms": 6.3,
+                  "discovery_ms": 1.19,
+                  "daemon_ensure_ms": 0.78,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 3.82,
+                  "cli_workspace_load_ms": 3.82,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.01,
+                  "graph_hydration_ms": 2.16,
+                  "signing_ms": 0,
+                  "verification_ms": 158.46,
+                  "persistence_ms": 0,
+                  "lens_projection_ms": 0,
+                  "lens_materialization_ms": 0,
+                  "workspace_init_ms": 11.31,
+                  "command_work_ms": 299.55
+                },
+                "counters": {
+                  "cli_workspace_loads": 1,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 1,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 2,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 0,
+                  "verify_ops": 1,
+                  "persist_ops": 0,
+                  "lens_project_ops": 0,
+                  "lens_materialize_ops": 0,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 0
+                },
+                "daemon_start_ms": 54.468
+              }
+            ]
+          }
+        },
+        "land": {
+          "absent": {
+            "trials": [
+              {
+                "wall_ms": 359.482,
+                "returncode": 0,
+                "rss_samples": 11,
+                "memory": {
+                  "total_peak_mib": 206.895,
+                  "cli_peak_mib": 82.941,
+                  "daemon_peak_mib": 0.0,
+                  "workers_peak_mib": 132.523
+                },
+                "phases_ms": {
+                  "startup_ms": 6.73,
+                  "discovery_ms": 0.43,
+                  "daemon_ensure_ms": 0.02,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 4.17,
+                  "cli_workspace_load_ms": 4.17,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.01,
+                  "graph_hydration_ms": 2.5,
+                  "signing_ms": 6.17,
+                  "verification_ms": 156.4,
+                  "persistence_ms": 12.92,
+                  "lens_projection_ms": 7.06,
+                  "lens_materialization_ms": 7.2,
+                  "workspace_init_ms": 11.33,
+                  "command_work_ms": 340.97
+                },
+                "counters": {
+                  "cli_workspace_loads": 1,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 1,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 5,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 1,
+                  "verify_ops": 1,
+                  "persist_ops": 2,
+                  "lens_project_ops": 3,
+                  "lens_materialize_ops": 3,
+                  "surviving_daemons": 0,
+                  "surviving_workers": 0
+                },
+                "daemon_start_ms": null
+              }
+            ]
+          },
+          "cold": {
+            "trials": [
+              {
+                "wall_ms": 345.884,
+                "returncode": 0,
+                "rss_samples": 10,
+                "memory": {
+                  "total_peak_mib": 256.121,
+                  "cli_peak_mib": 56.715,
+                  "daemon_peak_mib": 92.105,
+                  "workers_peak_mib": 116.383
+                },
+                "phases_ms": {
+                  "startup_ms": 5.97,
+                  "discovery_ms": 1.16,
+                  "daemon_ensure_ms": 0.74,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 0,
+                  "cli_workspace_load_ms": 0,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.0,
+                  "graph_hydration_ms": 0,
+                  "signing_ms": 3.26,
+                  "verification_ms": 146.45,
+                  "persistence_ms": 11.52,
+                  "lens_projection_ms": 7.74,
+                  "lens_materialization_ms": 6.69,
+                  "workspace_init_ms": 7.13,
+                  "command_work_ms": 333.19
+                },
+                "counters": {
+                  "cli_workspace_loads": 0,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 0,
+                  "graph_hydrations": 0,
+                  "cli_graph_hydrations": 0,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 8,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 1,
+                  "verify_ops": 1,
+                  "persist_ops": 2,
+                  "lens_project_ops": 3,
+                  "lens_materialize_ops": 3,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 1
+                },
+                "daemon_start_ms": 54.283
+              }
+            ]
+          },
+          "warm": {
+            "trials": [
+              {
+                "wall_ms": 363.58,
+                "returncode": 0,
+                "rss_samples": 11,
+                "memory": {
+                  "total_peak_mib": 285.086,
+                  "cli_peak_mib": 56.312,
+                  "daemon_peak_mib": 94.543,
+                  "workers_peak_mib": 134.23
+                },
+                "phases_ms": {
+                  "startup_ms": 6.18,
+                  "discovery_ms": 1.16,
+                  "daemon_ensure_ms": 0.72,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 0,
+                  "cli_workspace_load_ms": 0,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.02,
+                  "graph_hydration_ms": 0,
+                  "signing_ms": 2.19,
+                  "verification_ms": 159.11,
+                  "persistence_ms": 11.88,
+                  "lens_projection_ms": 6.62,
+                  "lens_materialization_ms": 6.45,
+                  "workspace_init_ms": 7.34,
+                  "command_work_ms": 350.99
+                },
+                "counters": {
+                  "cli_workspace_loads": 0,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 0,
+                  "graph_hydrations": 0,
+                  "cli_graph_hydrations": 0,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 8,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 1,
+                  "verify_ops": 1,
+                  "persist_ops": 2,
+                  "lens_project_ops": 3,
+                  "lens_materialize_ops": 3,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 1
+                },
+                "daemon_start_ms": 54.399
+              }
+            ]
+          },
+          "dormant": {
+            "trials": [
+              {
+                "wall_ms": 324.514,
+                "returncode": 0,
+                "rss_samples": 10,
+                "memory": {
+                  "total_peak_mib": 247.574,
+                  "cli_peak_mib": 56.145,
+                  "daemon_peak_mib": 94.238,
+                  "workers_peak_mib": 106.828
+                },
+                "phases_ms": {
+                  "startup_ms": 5.38,
+                  "discovery_ms": 1.11,
+                  "daemon_ensure_ms": 0.72,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 4.45,
+                  "workspace_load_ms": 3.52,
+                  "cli_workspace_load_ms": 0,
+                  "daemon_workspace_load_ms": 3.52,
+                  "lock_wait_ms": 0.01,
+                  "graph_hydration_ms": 2.24,
+                  "signing_ms": 1.52,
+                  "verification_ms": 133.52,
+                  "persistence_ms": 10.79,
+                  "lens_projection_ms": 6.3,
+                  "lens_materialization_ms": 6.33,
+                  "workspace_init_ms": 10.94,
+                  "command_work_ms": 307.85
+                },
+                "counters": {
+                  "cli_workspace_loads": 0,
+                  "daemon_workspace_loads": 1,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 0,
+                  "daemon_graph_hydrations": 1,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 1,
+                  "lock_acquisitions": 11,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 1,
+                  "verify_ops": 1,
+                  "persist_ops": 2,
+                  "lens_project_ops": 3,
+                  "lens_materialize_ops": 3,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 1
+                },
+                "daemon_start_ms": 54.61
+              }
+            ]
+          }
+        }
+      }
+    },
+    "ts_verify": {
+      "metadata": {
+        "files": 32,
+        "tree_sha256": "5cb9fef61e407c98ea1ec0c5a60074b80ef5ae0ec5cf08cbcd1ff91f0fda1b22",
+        "source_bytes": 8513,
+        "target_rel": "src/target.ts",
+        "edit_kind": "ts",
+        "edit_mode": "append_ts",
+        "self_consistent": true,
+        "pinned": true,
+        "init_ms": 272.185
+      },
+      "results": {
+        "check": {
+          "absent": {
+            "trials": [
+              {
+                "wall_ms": 707.886,
+                "returncode": 0,
+                "rss_samples": 22,
+                "memory": {
+                  "total_peak_mib": 247.082,
+                  "cli_peak_mib": 79.859,
+                  "daemon_peak_mib": 0.0,
+                  "workers_peak_mib": 168.543
+                },
+                "phases_ms": {
+                  "startup_ms": 5.47,
+                  "discovery_ms": 0.43,
+                  "daemon_ensure_ms": 0.03,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 3.84,
+                  "cli_workspace_load_ms": 3.84,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.0,
+                  "graph_hydration_ms": 2.31,
+                  "signing_ms": 0,
+                  "verification_ms": 567.89,
+                  "persistence_ms": 0,
+                  "lens_projection_ms": 0,
+                  "lens_materialization_ms": 0,
+                  "workspace_init_ms": 9.74,
+                  "command_work_ms": 689.33
+                },
+                "counters": {
+                  "cli_workspace_loads": 1,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 1,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 2,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 0,
+                  "verify_ops": 1,
+                  "persist_ops": 0,
+                  "lens_project_ops": 0,
+                  "lens_materialize_ops": 0,
+                  "surviving_daemons": 0,
+                  "surviving_workers": 0
+                },
+                "daemon_start_ms": null
+              }
+            ]
+          },
+          "cold": {
+            "trials": [
+              {
+                "wall_ms": 707.189,
+                "returncode": 0,
+                "rss_samples": 21,
+                "memory": {
+                  "total_peak_mib": 313.996,
+                  "cli_peak_mib": 82.371,
+                  "daemon_peak_mib": 63.879,
+                  "workers_peak_mib": 169.324
+                },
+                "phases_ms": {
+                  "startup_ms": 5.5,
+                  "discovery_ms": 1.18,
+                  "daemon_ensure_ms": 0.79,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 3.69,
+                  "cli_workspace_load_ms": 3.69,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.0,
+                  "graph_hydration_ms": 2.22,
+                  "signing_ms": 0,
+                  "verification_ms": 567.92,
+                  "persistence_ms": 0,
+                  "lens_projection_ms": 0,
+                  "lens_materialization_ms": 0,
+                  "workspace_init_ms": 10.37,
+                  "command_work_ms": 689.12
+                },
+                "counters": {
+                  "cli_workspace_loads": 1,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 1,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 2,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 0,
+                  "verify_ops": 1,
+                  "persist_ops": 0,
+                  "lens_project_ops": 0,
+                  "lens_materialize_ops": 0,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 0
+                },
+                "daemon_start_ms": 54.8
+              }
+            ]
+          },
+          "warm": {
+            "trials": [
+              {
+                "wall_ms": 704.675,
+                "returncode": 0,
+                "rss_samples": 21,
+                "memory": {
+                  "total_peak_mib": 317.551,
+                  "cli_peak_mib": 82.043,
+                  "daemon_peak_mib": 67.148,
+                  "workers_peak_mib": 170.098
+                },
+                "phases_ms": {
+                  "startup_ms": 5.35,
+                  "discovery_ms": 1.11,
+                  "daemon_ensure_ms": 0.72,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 3.9,
+                  "cli_workspace_load_ms": 3.9,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.01,
+                  "graph_hydration_ms": 2.07,
+                  "signing_ms": 0,
+                  "verification_ms": 564.1,
+                  "persistence_ms": 0,
+                  "lens_projection_ms": 0,
+                  "lens_materialization_ms": 0,
+                  "workspace_init_ms": 10.36,
+                  "command_work_ms": 685.47
+                },
+                "counters": {
+                  "cli_workspace_loads": 1,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 1,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 2,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 0,
+                  "verify_ops": 1,
+                  "persist_ops": 0,
+                  "lens_project_ops": 0,
+                  "lens_materialize_ops": 0,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 0
+                },
+                "daemon_start_ms": 52.68
+              }
+            ]
+          },
+          "dormant": {
+            "trials": [
+              {
+                "wall_ms": 724.166,
+                "returncode": 0,
+                "rss_samples": 22,
+                "memory": {
+                  "total_peak_mib": 326.18,
+                  "cli_peak_mib": 82.219,
+                  "daemon_peak_mib": 64.789,
+                  "workers_peak_mib": 180.977
+                },
+                "phases_ms": {
+                  "startup_ms": 5.56,
+                  "discovery_ms": 1.21,
+                  "daemon_ensure_ms": 0.82,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 3.48,
+                  "cli_workspace_load_ms": 3.48,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.0,
+                  "graph_hydration_ms": 1.98,
+                  "signing_ms": 0,
+                  "verification_ms": 582.86,
+                  "persistence_ms": 0,
+                  "lens_projection_ms": 0,
+                  "lens_materialization_ms": 0,
+                  "workspace_init_ms": 10.25,
+                  "command_work_ms": 703.88
+                },
+                "counters": {
+                  "cli_workspace_loads": 1,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 1,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 2,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 0,
+                  "verify_ops": 1,
+                  "persist_ops": 0,
+                  "lens_project_ops": 0,
+                  "lens_materialize_ops": 0,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 0
+                },
+                "daemon_start_ms": 52.712
+              }
+            ]
+          }
+        },
+        "land": {
+          "absent": {
+            "trials": [
+              {
+                "wall_ms": 727.362,
+                "returncode": 0,
+                "rss_samples": 22,
+                "memory": {
+                  "total_peak_mib": 255.23,
+                  "cli_peak_mib": 81.195,
+                  "daemon_peak_mib": 0.0,
+                  "workers_peak_mib": 174.035
+                },
+                "phases_ms": {
+                  "startup_ms": 5.53,
+                  "discovery_ms": 0.43,
+                  "daemon_ensure_ms": 0.02,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 3.89,
+                  "cli_workspace_load_ms": 3.89,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.0,
+                  "graph_hydration_ms": 2.39,
+                  "signing_ms": 1.94,
+                  "verification_ms": 556.17,
+                  "persistence_ms": 10.83,
+                  "lens_projection_ms": 6.18,
+                  "lens_materialization_ms": 5.89,
+                  "workspace_init_ms": 9.85,
+                  "command_work_ms": 709.4
+                },
+                "counters": {
+                  "cli_workspace_loads": 1,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 1,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 5,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 1,
+                  "verify_ops": 1,
+                  "persist_ops": 2,
+                  "lens_project_ops": 3,
+                  "lens_materialize_ops": 3,
+                  "surviving_daemons": 0,
+                  "surviving_workers": 0
+                },
+                "daemon_start_ms": null
+              }
+            ]
+          },
+          "cold": {
+            "trials": [
+              {
+                "wall_ms": 774.256,
+                "returncode": 0,
+                "rss_samples": 23,
+                "memory": {
+                  "total_peak_mib": 314.238,
+                  "cli_peak_mib": 57.074,
+                  "daemon_peak_mib": 93.688,
+                  "workers_peak_mib": 168.652
+                },
+                "phases_ms": {
+                  "startup_ms": 5.5,
+                  "discovery_ms": 1.05,
+                  "daemon_ensure_ms": 0.65,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 0,
+                  "cli_workspace_load_ms": 0,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.0,
+                  "graph_hydration_ms": 0,
+                  "signing_ms": 2.72,
+                  "verification_ms": 590.52,
+                  "persistence_ms": 10.97,
+                  "lens_projection_ms": 7.31,
+                  "lens_materialization_ms": 5.93,
+                  "workspace_init_ms": 6.55,
+                  "command_work_ms": 762.51
+                },
+                "counters": {
+                  "cli_workspace_loads": 0,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 0,
+                  "graph_hydrations": 0,
+                  "cli_graph_hydrations": 0,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 8,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 1,
+                  "verify_ops": 1,
+                  "persist_ops": 2,
+                  "lens_project_ops": 3,
+                  "lens_materialize_ops": 3,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 1
+                },
+                "daemon_start_ms": 53.318
+              }
+            ]
+          },
+          "warm": {
+            "trials": [
+              {
+                "wall_ms": 738.231,
+                "returncode": 0,
+                "rss_samples": 22,
+                "memory": {
+                  "total_peak_mib": 316.844,
+                  "cli_peak_mib": 55.867,
+                  "daemon_peak_mib": 96.672,
+                  "workers_peak_mib": 169.598
+                },
+                "phases_ms": {
+                  "startup_ms": 5.3,
+                  "discovery_ms": 1.02,
+                  "daemon_ensure_ms": 0.63,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 0,
+                  "workspace_load_ms": 0,
+                  "cli_workspace_load_ms": 0,
+                  "daemon_workspace_load_ms": 0,
+                  "lock_wait_ms": 0.0,
+                  "graph_hydration_ms": 0,
+                  "signing_ms": 2.06,
+                  "verification_ms": 558.76,
+                  "persistence_ms": 17.18,
+                  "lens_projection_ms": 6.75,
+                  "lens_materialization_ms": 5.82,
+                  "workspace_init_ms": 6.32,
+                  "command_work_ms": 726.44
+                },
+                "counters": {
+                  "cli_workspace_loads": 0,
+                  "daemon_workspace_loads": 0,
+                  "total_workspace_loads": 0,
+                  "graph_hydrations": 0,
+                  "cli_graph_hydrations": 0,
+                  "daemon_graph_hydrations": 0,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 0,
+                  "lock_acquisitions": 8,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 1,
+                  "verify_ops": 1,
+                  "persist_ops": 2,
+                  "lens_project_ops": 3,
+                  "lens_materialize_ops": 3,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 1
+                },
+                "daemon_start_ms": 53.922
+              }
+            ]
+          },
+          "dormant": {
+            "trials": [
+              {
+                "wall_ms": 788.222,
+                "returncode": 0,
+                "rss_samples": 23,
+                "memory": {
+                  "total_peak_mib": 320.262,
+                  "cli_peak_mib": 56.246,
+                  "daemon_peak_mib": 95.312,
+                  "workers_peak_mib": 173.523
+                },
+                "phases_ms": {
+                  "startup_ms": 5.97,
+                  "discovery_ms": 1.48,
+                  "daemon_ensure_ms": 0.82,
+                  "daemon_spawn_ms": 0,
+                  "daemon_wake_ms": 4.31,
+                  "workspace_load_ms": 3.2,
+                  "cli_workspace_load_ms": 0,
+                  "daemon_workspace_load_ms": 3.2,
+                  "lock_wait_ms": 0.01,
+                  "graph_hydration_ms": 1.76,
+                  "signing_ms": 1.27,
+                  "verification_ms": 598.53,
+                  "persistence_ms": 11.87,
+                  "lens_projection_ms": 6.27,
+                  "lens_materialization_ms": 6.17,
+                  "workspace_init_ms": 11.76,
+                  "command_work_ms": 771.22
+                },
+                "counters": {
+                  "cli_workspace_loads": 0,
+                  "daemon_workspace_loads": 1,
+                  "total_workspace_loads": 1,
+                  "graph_hydrations": 1,
+                  "cli_graph_hydrations": 0,
+                  "daemon_graph_hydrations": 1,
+                  "daemon_discovers": 1,
+                  "daemon_spawns": 0,
+                  "daemon_wakes": 1,
+                  "lock_acquisitions": 11,
+                  "lock_contentions": 0,
+                  "worker_spawns": 1,
+                  "sign_ops": 1,
+                  "verify_ops": 1,
+                  "persist_ops": 2,
+                  "lens_project_ops": 3,
+                  "lens_materialize_ops": 3,
+                  "surviving_daemons": 1,
+                  "surviving_workers": 1
+                },
+                "daemon_start_ms": 52.503
+              }
+            ]
+          }
+        }
+      }
     }
   },
   "gaps": [
     "Timing is not comparable run to run on this shared host (load average ~10/16 during this run). Wall times here are 2-8x higher than in STANDALONE-4683ade.md for several small-fixture pairs (for example land/absent 1385 ms vs 182 ms). That difference cannot be attributed to code without an A/B run on a quiet host. Deterministic counters are unaffected by load.",
-    "rs0 measured status, lens_spawn and watch_once at c278d44 (N=1) and sync after #486 (N=3). check/land were skipped: they stop at structural conflicts before verify.run (#487), and STANDALONE-4683ade.md covers them. ts0 and full Kibana were not re-measured; see STANDALONE-4683ade.md.",
+    "Historical data vs targeted #487 validation: small (all 24 pairs) and rs0 status/lens_spawn/watch_once are historical release rows from c278d44 (N=5/N=1); rs0 sync is historical from #486 (N=3, release); rust_verify and ts_verify check/land are targeted #487 validation rows (N=1, debug binary with rustc 1.101.0 and tsc 5.9.3) demonstrating exit 0 and verify.run=1 in both check and land. Debug and release timings are not comparable; deterministic counters are unaffected.",
+    "Partial 400-file external slices (rs0/ts0) after #493 and the #487 ext4 clone_workspace_isolated fix: standalone check and land produce zero structural conflicts, reach verify.run (verify_ops=1), and fail closed with exit 3 (E_VERIFICATION_FAILED) because the partial slices lack external crate/npm dependencies and declare no .env contracts for existing env::var/process.env reads (ket:env-contracts). Correctness gates remain fail-closed; rust_verify and ts_verify cover passing verify.run measurement without weakening gates. status/sync/lens_spawn/watch_once were intentionally not run on rust_verify/ts_verify (targeted validation only; no broad benchmark pass).",
     "rs0 sync was re-measured for #486 (N=3, ext4 /var/tmp, load ~4.0-4.7/16) with lens.project and lens.materialize spans: median wall time dropped from 23.5-29.6 s (c278d44) / 4.55-29.18 s (3bb436f before-fix) to 438.7-514.9 ms (Lens Proj 260.1-312.8 ms, Lens Mat 70.3-76.7 ms), and worker peak RSS dropped from ~56.2 MiB to ~14.2 MiB. Non-sync rs0 rows (status, lens_spawn, watch_once) were not re-measured here and show \u2014 for Lens Proj / Lens Mat.",
     "Full pinned rust-lang/rust (260,548 nodes) not measured: the shared host had under 50 GB free disk (14 GB at one point during this run).",
     "Daemon-backed land, sync, lens_spawn and watch_once now open no workspace in the CLI (#400/#449). The dormant states wake the daemon exactly once and reopen the workspace there."
