@@ -2067,7 +2067,7 @@ mod tests {
         std::env::set_var("NPM_TOKEN", "npm_ShouldNeverLeakToVersionProbe999");
         std::env::set_var("KET_SIGNING_KEY", "super_secret_signing_key_leak_check");
         write_script(
-            "#!/bin/sh\necho \"cwd=$(pwd)|npm=${NPM_TOKEN:-none}|key=${KET_SIGNING_KEY:-none}|off=${CARGO_NET_OFFLINE:-none}\"\n",
+            "#!/bin/sh\necho \"npm=${NPM_TOKEN:-none}|key=${KET_SIGNING_KEY:-none}|off=${CARGO_NET_OFFLINE:-none}|cwd=$(pwd)\"\n",
         );
         let iso_out = fingerprint::run_bounded_tool_probe(
             &node_path,
@@ -2086,7 +2086,10 @@ mod tests {
             "probe must not execute in ambient project cwd: {iso_out}"
         );
 
-        write_script("#!/bin/sh\nsleep 10\n");
+        let probe_dir = iso_out.split_once("|cwd=").unwrap().1;
+        assert!(!Path::new(probe_dir).exists(), "probe directory left behind");
+
+        write_script("#!/bin/sh\nwhile :; do :; done\n");
         let start = std::time::Instant::now();
         let timed_out = fingerprint::run_bounded_tool_probe(
             &node_path,
@@ -2098,11 +2101,11 @@ mod tests {
         );
         assert_eq!(timed_out, "unavailable");
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            (Duration::from_millis(150)..Duration::from_secs(2)).contains(&start.elapsed()),
             "hanging tool probe must terminate promptly on timeout"
         );
 
-        write_script("#!/bin/sh\nyes 1234567890abcdef | head -c 262144\n");
+        write_script("#!/bin/sh\nprintf %04096d 1\n");
         let big_out = fingerprint::run_bounded_tool_probe(
             &node_path,
             "node",
@@ -2112,7 +2115,7 @@ mod tests {
             4096,
         );
         assert!(big_out.len() <= 128, "probe output must be capped: {}", big_out.len());
-        assert!(!big_out.is_empty());
+        assert_eq!(big_out, "0".repeat(128));
     }
 
     #[cfg(unix)]

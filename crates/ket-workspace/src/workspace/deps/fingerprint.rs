@@ -889,17 +889,15 @@ fn build_tool_probe_cache_key(
     }
 }
 
-fn safe_probe_cwd() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("ket-dep-probe-empty-{}", std::process::id()));
-    if !dir.is_dir() {
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
+fn safe_probe_cwd() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("ket-dep-probe-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    Ok(dir)
+    builder.tempdir()
 }
 
 fn read_bounded_pipe<R: std::io::Read>(reader: R, max_bytes: usize) -> Vec<u8> {
@@ -936,23 +934,23 @@ pub(super) fn run_bounded_tool_probe(
 
     let mut cmd = Command::new(exe_path);
     cmd.arg("--version")
-        .current_dir(&safe_cwd)
+        .current_dir(safe_cwd.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear()
         .env("PATH", &joined_path)
-        .env("HOME", &safe_cwd)
-        .env("TMPDIR", &safe_cwd)
-        .env("TEMP", &safe_cwd)
-        .env("TMP", &safe_cwd)
+        .env("HOME", safe_cwd.path())
+        .env("TMPDIR", safe_cwd.path())
+        .env("TEMP", safe_cwd.path())
+        .env("TMP", safe_cwd.path())
         .env("LANG", "C")
         .env("LC_ALL", "C")
         .env("TERM", "dumb")
         .env("CI", "true")
         .env("NO_UPDATE_NOTIFIER", "1")
         .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
-        .env("CARGO_HOME", &safe_cwd)
+        .env("CARGO_HOME", safe_cwd.path())
         .env("CARGO_NET_OFFLINE", "true")
         .env("NPM_CONFIG_OFFLINE", "true")
         .env("UV_OFFLINE", "1")
