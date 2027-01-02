@@ -3,7 +3,7 @@ use crate::{
     bridge, init_ket_workspace_with_options, open_human_lens, InitKeyMode, KetWorkspaceServer,
     McpProfile,
 };
-use ket_daemon::remote;
+use ket_workspace::remote;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -127,7 +127,7 @@ impl CloneArgs {
         ws.auto_install_plugins = self.auto_install_plugins;
         remote::pull_target(&mut ws, &url, auth.as_ref())?;
         let track = ws.default_landing_track();
-        let graph = ket_daemon::plugins::track_graph(&ws, &track)?;
+        let graph = ket_workspace::plugins::track_graph(&ws, &track)?;
         let mut manifest = open_human_lens(&ws.registry, &graph, root, &ws.repo.frontier_id())?;
         let canonical = parent
             .canonicalize()
@@ -150,6 +150,7 @@ impl CloneArgs {
             }
             return Err(error.to_string());
         }
+        crate::service::notify_clone_if_enabled(&dest)?;
         println!("Cloned {url} into {} ({track})", dest.display());
         Ok(())
     }

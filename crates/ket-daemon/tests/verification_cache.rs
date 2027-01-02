@@ -931,6 +931,7 @@ fn cache_eviction_corruption_deletion_fsck_and_native_sync_isolation() {
         default_ttl_secs: None,
         seeded_ttl_secs: 60,
         enabled: true,
+        ..VerificationCacheConfig::default()
     });
 
     for v in 1..=4 {

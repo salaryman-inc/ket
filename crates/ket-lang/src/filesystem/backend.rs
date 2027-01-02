@@ -4,12 +4,18 @@
 //! and Windows `ReFS` block cloning) against [`CloneBackend`] without changing
 //! the capability probing, containment, or atomic materialization contract.
 
+#[cfg(target_os = "macos")]
+use super::native::ApfsCloneBackend;
+#[cfg(target_os = "linux")]
+use super::native::LinuxFicloneBackend;
+#[cfg(target_os = "windows")]
+use super::native::WindowsRefsCloneBackend;
 use super::types::{classify_io_error, FallbackReason, MaterializationErrorKind, FORCE_COPY_ENV};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Outcome returned when a [`CloneBackend`] successfully stages a native copy-on-write clone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +300,131 @@ impl CloneBackend for CloneBackendChain {
     }
 }
 
+/// Recorded outcome of a single native [`CloneBackend::clone_file`] invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CloneAttemptResult {
+    /// Native copy-on-write clone succeeded without fallback.
+    NativeSucceeded { bytes_cloned: u64 },
+    /// Native backend returned a fallback-eligible unsupported or cross-volume error.
+    FallbackEligible {
+        kind: CloneFailureKind,
+        reason: FallbackReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_os_error: Option<i32>,
+    },
+    /// Native backend returned a non-fallback hard error (permissions, storage, integrity, or I/O).
+    HardFailure {
+        kind: CloneFailureKind,
+        reason: FallbackReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_os_error: Option<i32>,
+    },
+}
+
+/// Audit record capturing a single [`CloneBackend::clone_file`] call made through
+/// [`RecordingCloneBackend`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloneAttemptRecord {
+    pub backend_id: String,
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub result: CloneAttemptResult,
+}
+
+/// Transparent wrapper around any [`CloneBackend`] that records every clone attempt.
+///
+/// Captures each invocation and its exact outcome so integration tests and diagnostics
+/// distinguish verified native copy-on-write runs from fallback copies.
+#[derive(Debug)]
+pub struct RecordingCloneBackend {
+    inner: Arc<dyn CloneBackend>,
+    records: Mutex<Vec<CloneAttemptRecord>>,
+}
+
+impl RecordingCloneBackend {
+    /// Wrap `inner` with invocation recording.
+    pub fn new(inner: Arc<dyn CloneBackend>) -> Self {
+        Self {
+            inner,
+            records: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Return a snapshot of all recorded clone invocations in chronological order.
+    pub fn records(&self) -> Vec<CloneAttemptRecord> {
+        self.records
+            .lock()
+            .map_or_default(|guard| guard.clone())
+    }
+
+    /// Return the number of invocations where the wrapped backend succeeded natively.
+    pub fn native_success_count(&self) -> usize {
+        self.records.lock().map_or(0, |guard| {
+            guard
+                .iter()
+                .filter(|r| matches!(r.result, CloneAttemptResult::NativeSucceeded { .. }))
+                .count()
+        })
+    }
+
+    /// Return the number of invocations that returned a fallback-eligible error.
+    pub fn fallback_eligible_count(&self) -> usize {
+        self.records.lock().map_or(0, |guard| {
+            guard
+                .iter()
+                .filter(|r| matches!(r.result, CloneAttemptResult::FallbackEligible { .. }))
+                .count()
+        })
+    }
+
+    /// Clear all recorded invocations.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.records.lock() {
+            guard.clear();
+        }
+    }
+}
+
+impl CloneBackend for RecordingCloneBackend {
+    fn id(&self) -> &'static str {
+        self.inner.id()
+    }
+
+    fn is_available_on_platform(&self) -> bool {
+        self.inner.is_available_on_platform()
+    }
+
+    fn clone_file(&self, src: &Path, dst: &Path) -> Result<CloneOutcome, CloneFailure> {
+        let outcome = self.inner.clone_file(src, dst);
+        let result = match &outcome {
+            Ok(ok) => CloneAttemptResult::NativeSucceeded {
+                bytes_cloned: ok.bytes_cloned,
+            },
+            Err(err) if err.is_fallback_eligible() => CloneAttemptResult::FallbackEligible {
+                kind: err.kind,
+                reason: err.reason,
+                raw_os_error: err.raw_os_error,
+            },
+            Err(err) => CloneAttemptResult::HardFailure {
+                kind: err.kind,
+                reason: err.reason,
+                raw_os_error: err.raw_os_error,
+            },
+        };
+        if let Ok(mut guard) = self.records.lock() {
+            guard.push(CloneAttemptRecord {
+                backend_id: self.inner.id().to_string(),
+                src: src.to_path_buf(),
+                dst: dst.to_path_buf(),
+                result,
+            });
+        }
+        outcome
+    }
+}
+
 /// Returns `true` if [`FORCE_COPY_ENV`] is enabled in the process environment.
 pub fn force_copy_env_enabled() -> bool {
     std::env::var_os(FORCE_COPY_ENV).is_some_and(|v| {
@@ -302,13 +433,35 @@ pub fn force_copy_env_enabled() -> bool {
     })
 }
 
-/// Return the default platform [`CloneBackend`].
+/// Return the platform's native copy-on-write [`CloneBackend`] without applying
+/// [`FORCE_COPY_ENV`] overrides.
+pub fn native_clone_backend() -> Arc<dyn CloneBackend> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(ApfsCloneBackend)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(LinuxFicloneBackend)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(WindowsRefsCloneBackend)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Arc::new(UnsupportedCloneBackend)
+    }
+}
+
+/// Return the default platform [`CloneBackend`], honoring [`FORCE_COPY_ENV`].
 ///
-/// Issue #353 replaces this placeholder return with native APFS, Linux reflink,
-/// and Windows `ReFS` backends while preserving the exact trait and probing pipeline.
+/// Dispatches to [`ApfsCloneBackend`] on macOS, [`LinuxFicloneBackend`] on Linux,
+/// and [`WindowsRefsCloneBackend`] on Windows. Actual copy-on-write selection still
+/// depends on demonstrated capability on the target `(cache_dir, destination_dir)` pair.
 pub fn default_clone_backend() -> Arc<dyn CloneBackend> {
     if force_copy_env_enabled() {
         return Arc::new(ForcedFallbackCloneBackend);
     }
-    Arc::new(UnsupportedCloneBackend)
+    native_clone_backend()
 }

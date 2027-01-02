@@ -9,8 +9,8 @@ use ket_crypto::{
     canonical_proposal_approval_payload, sign_patch, ActorKeyPair, CapabilityPolicy,
     OrgCapabilityPolicy,
 };
-use ket_daemon::remote::{self, RemoteAuth};
-use ket_daemon::{init_ket_workspace_with_options, InitKeyMode, KetWorkspaceServer, McpProfile};
+use ket_workspace::remote::{self, RemoteAuth};
+use ket_workspace::{init_ket_workspace_with_options, InitKeyMode, KetWorkspaceServer, McpProfile};
 use ket_server::tenant::{
     hosted_workspace_id, ApproveProposalRequest, CreateProposalRequest, TenantCaller,
 };

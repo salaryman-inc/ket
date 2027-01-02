@@ -47,6 +47,10 @@ pub fn deserialize_metadata<'de, D: serde::Deserializer<'de>>(
     d.deserialize_map(MetadataVisitor)
 }
 
+/// Canonical `CausalPatch.metadata` key binding a patch to a client operation ID
+/// for cross-process idempotency and uncertain-submission reconciliation.
+pub const OPERATION_ID_METADATA_KEY: &str = "ket.operationId";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PatchCorrelation {
@@ -64,7 +68,41 @@ pub struct PatchCorrelation {
 
 impl PatchCorrelation {
     pub fn from_args(args: &serde_json::Value) -> Result<Self, String> {
-        Self::deserialize(args).map_err(|e| format!("Invalid patch correlation: {e}"))
+        let mut corr =
+            Self::deserialize(args).map_err(|e| format!("Invalid patch correlation: {e}"))?;
+        if let Some(op_id) = args["operationId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            corr.attach_operation_id(op_id)?;
+        }
+        Ok(corr)
+    }
+
+    pub fn attach_operation_id(&mut self, operation_id: &str) -> Result<(), String> {
+        let trimmed = operation_id.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 200
+            || trimmed.chars().any(char::is_control)
+            || trimmed != operation_id
+        {
+            return Err(
+                "operationId must be 1–200 characters without leading/trailing whitespace or control characters"
+                    .into(),
+            );
+        }
+        if let Some(existing) = self.metadata.get(OPERATION_ID_METADATA_KEY) {
+            if existing != operation_id {
+                return Err(format!(
+                    "Conflicting operationId: metadata has '{existing}', argument has '{operation_id}'"
+                ));
+            }
+            return Ok(());
+        }
+        self.metadata
+            .insert(OPERATION_ID_METADATA_KEY.to_owned(), operation_id.to_owned());
+        validate_metadata(&self.metadata)
     }
 }
 
@@ -788,6 +826,26 @@ pub struct SemanticNodeMeta {
     pub blob_ref: Option<Box<BlobRef>>,
 }
 
+#[inline]
+const fn malloc_chunk_bytes(payload_bytes: usize) -> usize {
+    if payload_bytes == 0 {
+        0
+    } else {
+        let with_header = payload_bytes.saturating_add(8);
+        let min_chunk = if with_header < 24 { 24 } else { with_header };
+        min_chunk.saturating_add(15) & !15
+    }
+}
+
+#[inline]
+fn shared_str_heap_bytes(s: &SharedStr) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    let count = s.strong_count().max(1);
+    malloc_chunk_bytes(16usize.saturating_add(s.len())).div_ceil(count)
+}
+
 impl SemanticNodeMeta {
     /// Extract lightweight metadata from a full [`SemanticNode`].
     pub fn from_node(node: &SemanticNode) -> Self {
@@ -879,125 +937,278 @@ impl SemanticNodeMeta {
         )
     }
 
-    /// Approximate heap byte cost for bounded cache accounting.
+    /// Approximate heap byte cost for bounded cache accounting (includes `Arc` and allocator chunk overhead).
     pub fn approx_heap_bytes(&self) -> usize {
-        let shared_str_cost = |s: &SharedStr| {
-            let count = s.strong_count().max(1);
-            (16 + s.len()).div_ceil(count)
-        };
-        let ext_imports_cost = if self.external_imports.is_empty() {
-            0
-        } else {
+        let mut bytes = malloc_chunk_bytes(std::mem::size_of::<Self>().saturating_add(16))
+            .saturating_add(malloc_chunk_bytes(self.id.capacity()))
+            .saturating_add(shared_str_heap_bytes(&self.module))
+            .saturating_add(malloc_chunk_bytes(self.name.capacity()))
+            .saturating_add(shared_str_heap_bytes(&self.language))
+            .saturating_add(self.file_path.as_ref().map_or(0, shared_str_heap_bytes))
+            .saturating_add(self.directive.as_ref().map_or(0, shared_str_heap_bytes))
+            .saturating_add(malloc_chunk_bytes(self.contract.signature.capacity()));
+
+        if self.previous_names.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.previous_names.capacity() * std::mem::size_of::<String>(),
+            ));
+            for pn in &self.previous_names {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(pn.capacity()));
+            }
+        }
+        if self.contract.behavior_tags.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.contract.behavior_tags.capacity() * std::mem::size_of::<String>(),
+            ));
+            for tag in &self.contract.behavior_tags {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(tag.capacity()));
+            }
+        }
+        if self.contract.signature_spans.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.contract.signature_spans.capacity() * std::mem::size_of::<SymbolSpanRef>(),
+            ));
+            for span in &self.contract.signature_spans {
+                if let SymbolRefTarget::Node { ref node_id } = span.target {
+                    bytes = bytes.saturating_add(shared_str_heap_bytes(node_id));
+                }
+            }
+        }
+        if self.edges.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.edges.capacity() * std::mem::size_of::<Edge>(),
+            ));
+            for edge in &self.edges {
+                bytes = bytes.saturating_add(shared_str_heap_bytes(&edge.to));
+            }
+        }
+        if !self.external_imports.is_empty() {
             let count = self.external_imports.strong_count().max(1);
-            (16 + self.external_imports.len() * 40).div_ceil(count)
-        };
-        160 + self.id.len()
-            + shared_str_cost(&self.module)
-            + self.name.len()
-            + shared_str_cost(&self.language)
-            + self.file_path.as_ref().map_or(0, shared_str_cost)
-            + self.directive.as_ref().map_or(0, shared_str_cost)
-            + self.contract.signature.len()
-            + self.contract.behavior_tags.len() * 24
-            + self.contract.signature_spans.len() * 40
-            + self.edges.len() * 24
-            + ext_imports_cost
-            + self.body_refs.len() * 20
-            + self.previous_names.len() * 24
+            let mut ext_total = malloc_chunk_bytes(
+                16usize.saturating_add(
+                    self.external_imports.len() * std::mem::size_of::<ExternalImport>(),
+                ),
+            );
+            for imp in &self.external_imports {
+                ext_total = ext_total
+                    .saturating_add(shared_str_heap_bytes(&imp.specifier))
+                    .saturating_add(shared_str_heap_bytes(&imp.clause));
+            }
+            bytes = bytes.saturating_add(ext_total.div_ceil(count));
+        }
+        if self.body_refs.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.body_refs.capacity() * std::mem::size_of::<SharedStr>(),
+            ));
+            for r in &self.body_refs {
+                bytes = bytes.saturating_add(shared_str_heap_bytes(r));
+            }
+        }
+        if let Some(ref s) = self.confidentiality_scope {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(s.capacity()));
+        }
+        if let Some(ref s) = self.confidentiality_envelope_sha512 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(s.capacity()));
+        }
+        if self.secret_meta.is_some() {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(std::mem::size_of::<
+                crate::secrets::SecretMetaSummary,
+            >()));
+        }
+        if let Some(ref b) = self.blob_ref {
+            bytes = bytes.saturating_add(
+                malloc_chunk_bytes(std::mem::size_of::<BlobRef>())
+                    .saturating_add(malloc_chunk_bytes(b.sha512.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.media_type.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.tree_root.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.codec_id.capacity()))
+                    .saturating_add(
+                        b.chunk_manifest
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    ),
+            );
+        }
+        bytes
     }
 }
 
 impl SemanticNode {
     /// Approximate heap byte cost of this full [`SemanticNode`] for bounded cache accounting.
     pub fn approx_heap_bytes(&self) -> usize {
-        let mut bytes = std::mem::size_of::<Self>()
-            + self.id.capacity()
-            + self.module.len()
-            + self.name.capacity()
-            + self.language.len()
-            + self.body.capacity()
-            + self.file_path.as_ref().map_or(0, SharedStr::len)
-            + self.directive.as_ref().map_or(0, SharedStr::len)
-            + self.leading_trivia.as_ref().map_or(0, String::capacity)
-            + self.contract.signature.capacity();
-        for pn in &self.previous_names {
-            bytes = bytes.saturating_add(std::mem::size_of::<String>() + pn.capacity());
-        }
-        for tag in &self.contract.behavior_tags {
-            bytes = bytes.saturating_add(std::mem::size_of::<String>() + tag.capacity());
-        }
-        bytes = bytes.saturating_add(
-            self.contract.signature_spans.len() * std::mem::size_of::<SymbolSpanRef>(),
-        );
-        for span in &self.contract.signature_spans {
-            if let SymbolRefTarget::Node { ref node_id } = span.target {
-                bytes = bytes.saturating_add(node_id.len());
+        let mut bytes = malloc_chunk_bytes(std::mem::size_of::<Self>().saturating_add(16))
+            .saturating_add(malloc_chunk_bytes(self.id.capacity()))
+            .saturating_add(shared_str_heap_bytes(&self.module))
+            .saturating_add(malloc_chunk_bytes(self.name.capacity()))
+            .saturating_add(shared_str_heap_bytes(&self.language))
+            .saturating_add(malloc_chunk_bytes(self.body.capacity()))
+            .saturating_add(self.file_path.as_ref().map_or(0, shared_str_heap_bytes))
+            .saturating_add(self.directive.as_ref().map_or(0, shared_str_heap_bytes))
+            .saturating_add(
+                self.leading_trivia
+                    .as_ref()
+                    .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+            )
+            .saturating_add(malloc_chunk_bytes(self.contract.signature.capacity()));
+        if self.previous_names.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.previous_names.capacity() * std::mem::size_of::<String>(),
+            ));
+            for pn in &self.previous_names {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(pn.capacity()));
             }
         }
-        for edge in &self.edges {
-            bytes = bytes.saturating_add(std::mem::size_of::<Edge>() + edge.to.len());
+        if self.contract.behavior_tags.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.contract.behavior_tags.capacity() * std::mem::size_of::<String>(),
+            ));
+            for tag in &self.contract.behavior_tags {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(tag.capacity()));
+            }
         }
-        for imp in &self.external_imports {
-            bytes = bytes.saturating_add(
-                std::mem::size_of::<ExternalImport>()
-                    + imp.specifier.len()
-                    + imp.clause.len(),
+        if self.contract.signature_spans.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.contract.signature_spans.capacity() * std::mem::size_of::<SymbolSpanRef>(),
+            ));
+            for span in &self.contract.signature_spans {
+                if let SymbolRefTarget::Node { ref node_id } = span.target {
+                    bytes = bytes.saturating_add(shared_str_heap_bytes(node_id));
+                }
+            }
+        }
+        if self.edges.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.edges.capacity() * std::mem::size_of::<Edge>(),
+            ));
+            for edge in &self.edges {
+                bytes = bytes.saturating_add(shared_str_heap_bytes(&edge.to));
+            }
+        }
+        if !self.external_imports.is_empty() {
+            let count = self.external_imports.strong_count().max(1);
+            let mut ext_total = malloc_chunk_bytes(
+                16usize.saturating_add(
+                    self.external_imports.len() * std::mem::size_of::<ExternalImport>(),
+                ),
             );
+            for imp in &self.external_imports {
+                ext_total = ext_total
+                    .saturating_add(shared_str_heap_bytes(&imp.specifier))
+                    .saturating_add(shared_str_heap_bytes(&imp.clause));
+            }
+            bytes = bytes.saturating_add(ext_total.div_ceil(count));
         }
-        bytes = bytes.saturating_add(
-            self.symbol_spans.len() * std::mem::size_of::<SymbolSpanRef>(),
-        );
-        for span in &self.symbol_spans {
-            if let SymbolRefTarget::Node { ref node_id } = span.target {
-                bytes = bytes.saturating_add(node_id.len());
+        if self.symbol_spans.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.symbol_spans.capacity() * std::mem::size_of::<SymbolSpanRef>(),
+            ));
+            for span in &self.symbol_spans {
+                if let SymbolRefTarget::Node { ref node_id } = span.target {
+                    bytes = bytes.saturating_add(shared_str_heap_bytes(node_id));
+                }
             }
         }
-        bytes = bytes.saturating_add(
-            self.assumptions.capacity() * (std::mem::size_of::<Assumption>() + 64),
-        );
+        if self.assumptions.capacity() > 0 {
+            bytes = bytes.saturating_add(malloc_chunk_bytes(
+                self.assumptions.capacity() * (std::mem::size_of::<Assumption>() + 64),
+            ));
+        }
         if let Some(ref b) = self.blob_ref {
             bytes = bytes.saturating_add(
-                std::mem::size_of::<BlobRef>()
-                    + b.sha512.capacity()
-                    + b.media_type.capacity()
-                    + b.tree_root.capacity()
-                    + b.codec_id.capacity()
-                    + b.chunk_manifest.as_ref().map_or(0, String::capacity),
+                malloc_chunk_bytes(std::mem::size_of::<BlobRef>())
+                    .saturating_add(malloc_chunk_bytes(b.sha512.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.media_type.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.tree_root.capacity()))
+                    .saturating_add(malloc_chunk_bytes(b.codec_id.capacity()))
+                    .saturating_add(
+                        b.chunk_manifest
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    ),
             );
         }
         if let Some(ref sm) = self.secret_metadata {
             bytes = bytes.saturating_add(
-                std::mem::size_of::<crate::secrets::SecretMetadata>()
-                    + sm.scope_id.capacity()
-                    + sm.key_name.capacity()
-                    + sm.description.as_ref().map_or(0, String::capacity)
-                    + sm.required_envs.len() * 32
-                    + sm.encrypted_values.len() * 256,
+                malloc_chunk_bytes(std::mem::size_of::<crate::secrets::SecretMetadata>())
+                    .saturating_add(malloc_chunk_bytes(sm.scope_id.capacity()))
+                    .saturating_add(malloc_chunk_bytes(sm.key_name.capacity()))
+                    .saturating_add(
+                        sm.description
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    )
+                    .saturating_add(sm.required_envs.len() * 48)
+                    .saturating_add(sm.encrypted_values.len() * 288),
             );
         }
         if let Some(ref conf) = self.confidentiality {
             bytes = bytes.saturating_add(
-                std::mem::size_of::<crate::secrets::ConfidentialityEnvelope>()
-                    + conf.scope_id.capacity()
-                    + conf.envelope.ciphertext_b64.capacity()
-                    + conf.envelope.envelope_sha512.capacity()
-                    + conf.envelope.nonce_b64.capacity()
-                    + conf.envelope.signature.as_ref().map_or(0, String::capacity),
+                malloc_chunk_bytes(std::mem::size_of::<crate::secrets::ConfidentialityEnvelope>())
+                    .saturating_add(malloc_chunk_bytes(conf.scope_id.capacity()))
+                    .saturating_add(malloc_chunk_bytes(conf.envelope.ciphertext_b64.capacity()))
+                    .saturating_add(malloc_chunk_bytes(conf.envelope.envelope_sha512.capacity()))
+                    .saturating_add(malloc_chunk_bytes(conf.envelope.nonce_b64.capacity()))
+                    .saturating_add(
+                        conf.envelope
+                            .signature
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    ),
             );
         }
         if let Some(ref layout) = self.source_layout {
             bytes = bytes.saturating_add(
-                std::mem::size_of::<SourceLayout>()
-                    + layout.prefix.capacity()
-                    + layout.suffix.capacity()
-                    + layout.file_header.as_ref().map_or(0, String::capacity)
-                    + layout.header_sep.as_ref().map_or(0, SharedStr::len)
-                    + layout.file_suffix.as_ref().map_or(0, SharedStr::len)
-                    + layout.module.as_ref().map_or(0, SharedStr::len)
-                    + layout.file_path.as_ref().map_or(0, SharedStr::len),
+                malloc_chunk_bytes(std::mem::size_of::<SourceLayout>())
+                    .saturating_add(malloc_chunk_bytes(layout.prefix.capacity()))
+                    .saturating_add(malloc_chunk_bytes(layout.suffix.capacity()))
+                    .saturating_add(
+                        layout
+                            .file_header
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    )
+                    .saturating_add(layout.header_sep.as_ref().map_or(0, shared_str_heap_bytes))
+                    .saturating_add(layout.file_suffix.as_ref().map_or(0, shared_str_heap_bytes))
+                    .saturating_add(layout.module.as_ref().map_or(0, shared_str_heap_bytes))
+                    .saturating_add(layout.file_path.as_ref().map_or(0, shared_str_heap_bytes))
+                    .saturating_add(
+                        layout
+                            .projection_digest
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    )
+                    .saturating_add(
+                        layout
+                            .node_projection_digest
+                            .as_ref()
+                            .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                    ),
             );
-            for mid in &layout.module_node_ids {
-                bytes = bytes.saturating_add(std::mem::size_of::<SharedStr>() + mid.len());
+            if layout.module_node_ids.capacity() > 0 {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(
+                    layout.module_node_ids.capacity() * std::mem::size_of::<SharedStr>(),
+                ));
+                for mid in &layout.module_node_ids {
+                    bytes = bytes.saturating_add(shared_str_heap_bytes(mid));
+                }
+            }
+            if layout.import_deps.capacity() > 0 {
+                bytes = bytes.saturating_add(malloc_chunk_bytes(
+                    layout.import_deps.capacity() * std::mem::size_of::<SourceImportDep>(),
+                ));
+                for dep in &layout.import_deps {
+                    bytes = bytes
+                        .saturating_add(shared_str_heap_bytes(&dep.node_id))
+                        .saturating_add(shared_str_heap_bytes(&dep.module))
+                        .saturating_add(dep.file_path.as_ref().map_or(0, shared_str_heap_bytes))
+                        .saturating_add(malloc_chunk_bytes(dep.name.capacity()))
+                        .saturating_add(
+                            dep.local_name
+                                .as_ref()
+                                .map_or(0, |s| malloc_chunk_bytes(s.capacity())),
+                        )
+                        .saturating_add(dep.specifier.as_ref().map_or(0, shared_str_heap_bytes));
+                }
             }
         }
         bytes
@@ -1375,6 +1586,157 @@ pub struct WitnessResult {
     pub counterexample: Option<CounterexampleTrace>,
 }
 
+/// Determinism and trust classification for a verification check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckDeterminismClass {
+    /// Pure or closed-input static/semantic check whose outcome depends only on graph inputs.
+    Deterministic,
+    /// Check whose outcome depends on toolchain, OS/arch, native dependencies, generated files,
+    /// sandbox ceilings, or scrubbed environment fingerprints.
+    EnvironmentDependent,
+    /// Check with network/external state, unsandboxed execution, unseeded randomness, or
+    /// background probe semantics; never reused unless an explicit bounded policy permits it.
+    NonDeterministic,
+    /// Check requiring or backed by current trusted external attestation (`RunnerAttested`).
+    ExternallyAttested,
+}
+
+/// Disposition of verification evidence for a single check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceOutcome {
+    /// Valid cached evidence matched all required inputs and skipped re-execution.
+    Reused,
+    /// Actual check executed after a cache miss or invalidation.
+    Recomputed,
+    /// Cache reuse was bypassed by policy, `--fresh`, non-determinism, or uncertain inputs.
+    Bypassed,
+    /// Current trusted external attestation was verified and accepted.
+    ExternalVerified,
+    /// Local cache hit cannot satisfy hosted/external attestation requirements.
+    ExternalRequired,
+}
+
+/// Redacted, machine-readable reason explaining why evidence was reused, recomputed, or bypassed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceReason {
+    CacheHitFull,
+    CacheHitDirtyCone,
+    CacheHitNegative,
+    CacheMiss,
+    FreshBypass,
+    CacheDisabled,
+    TamperedOrCorrupt,
+    ExpiredTtl,
+    PolicyChanged,
+    ToolChanged,
+    EnvironmentChanged,
+    NonDeterministicCheck,
+    PolicyDisallowsNonDeterministicReuse,
+    MutableExternalInput,
+    UnknownInput,
+    GeneratedOrNativeDependencyChanged,
+    ConfidentialOrSecretBypass,
+    LocalCacheNotHostedAttestation,
+    ExternalAttestationValid,
+    ExternalAttestationRevokedOrUntrusted,
+}
+
+/// Bounded per-check decision provenance record exposed for `#428` diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvidenceDecision {
+    pub check_id: String,
+    pub class: CheckDeterminismClass,
+    pub outcome: EvidenceOutcome,
+    pub reason: EvidenceReason,
+    pub actual_executed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Maximum number of per-check [`EvidenceDecision`] entries retained per verification result.
+pub const MAX_EVIDENCE_DECISIONS_PER_RESULT: usize = 256;
+
+/// Redacted summary of verification evidence reuse, recomputation, and invalidation reasons.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationEvidenceSummary {
+    #[serde(default)]
+    pub checks_executed: u32,
+    #[serde(default)]
+    pub checks_reused: u32,
+    #[serde(default)]
+    pub checks_bypassed: u32,
+    #[serde(default)]
+    pub tampered_or_corrupt_rejected: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<EvidenceDecision>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub omitted_decisions: usize,
+}
+
+impl VerificationEvidenceSummary {
+    /// Returns `true` when no evidence counters or decisions have been recorded.
+    pub const fn is_empty(&self) -> bool {
+        self.checks_executed == 0
+            && self.checks_reused == 0
+            && self.checks_bypassed == 0
+            && self.tampered_or_corrupt_rejected == 0
+            && self.decisions.is_empty()
+            && self.omitted_decisions == 0
+    }
+
+    /// Record one classified check decision and update aggregate counters.
+    pub fn record(&mut self, decision: EvidenceDecision) {
+        if decision.actual_executed {
+            self.checks_executed = self.checks_executed.saturating_add(1);
+        }
+        match decision.outcome {
+            EvidenceOutcome::Reused => {
+                self.checks_reused = self.checks_reused.saturating_add(1);
+            }
+            EvidenceOutcome::Bypassed => {
+                self.checks_bypassed = self.checks_bypassed.saturating_add(1);
+            }
+            EvidenceOutcome::Recomputed
+            | EvidenceOutcome::ExternalVerified
+            | EvidenceOutcome::ExternalRequired => {}
+        }
+        if decision.reason == EvidenceReason::TamperedOrCorrupt {
+            self.tampered_or_corrupt_rejected =
+                self.tampered_or_corrupt_rejected.saturating_add(1);
+        }
+        if self.decisions.len() < MAX_EVIDENCE_DECISIONS_PER_RESULT {
+            self.decisions.push(decision);
+        } else {
+            self.omitted_decisions = self.omitted_decisions.saturating_add(1);
+        }
+    }
+
+    /// Merge another summary into `self`, preserving bounded decision list capacity.
+    pub fn merge(&mut self, other: Self) {
+        self.checks_executed = self.checks_executed.saturating_add(other.checks_executed);
+        self.checks_reused = self.checks_reused.saturating_add(other.checks_reused);
+        self.checks_bypassed = self.checks_bypassed.saturating_add(other.checks_bypassed);
+        self.tampered_or_corrupt_rejected = self
+            .tampered_or_corrupt_rejected
+            .saturating_add(other.tampered_or_corrupt_rejected);
+        self.omitted_decisions = self
+            .omitted_decisions
+            .saturating_add(other.omitted_decisions);
+        for d in other.decisions {
+            if self.decisions.len() < MAX_EVIDENCE_DECISIONS_PER_RESULT {
+                self.decisions.push(d);
+            } else {
+                self.omitted_decisions = self.omitted_decisions.saturating_add(1);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerificationTimings {
@@ -1386,6 +1748,8 @@ pub struct VerificationTimings {
     pub cache_hits: u32,
     #[serde(default)]
     pub cache_misses: u32,
+    #[serde(default, skip_serializing_if = "VerificationEvidenceSummary::is_empty")]
+    pub evidence: VerificationEvidenceSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1397,6 +1761,18 @@ pub struct VerificationResult {
     pub timings: VerificationTimings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxTelemetry>,
+}
+
+impl VerificationResult {
+    /// Read the verification evidence reuse/recomputation summary for this result.
+    pub const fn evidence(&self) -> &VerificationEvidenceSummary {
+        &self.timings.evidence
+    }
+
+    /// Mutably access the verification evidence summary for this result.
+    pub const fn evidence_mut(&mut self) -> &mut VerificationEvidenceSummary {
+        &mut self.timings.evidence
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
