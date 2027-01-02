@@ -709,7 +709,7 @@ impl KetWorkspaceServer {
             "secretScope": track.secret_scope,
             "protected": track.protected,
             "redToGreen": self.tests.red_to_green,
-            "runnerCount": self.tests.runners.len(),
+            "runnerCount": self.tests.configured_runner_count(),
             "requiredBehavioralProbes": probes,
             "subsetOfChangeSet": constraints.is_subset_of_change_set,
             "subsetChangeSetIds": constraints.subset_change_set_ids,

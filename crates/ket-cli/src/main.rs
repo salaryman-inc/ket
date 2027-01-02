@@ -3642,6 +3642,7 @@ fn run(cli: Cli, startup_start: std::time::Instant) -> Result<(), String> {
                     d.timings.typecheck_ms = Some(result.timings.typecheck_ms);
                     d.timings.witnesses_ms = Some(result.timings.witnesses_ms);
                     d.timings.verification_total_ms = Some(result.timings.total_ms);
+                    d.timings.runner_breakdown.clone_from(&result.timings.runner_breakdown);
                     d.cache_summary = Some(ket_core::CacheDiagnosticsSummary {
                         hits: result.timings.cache_hits,
                         misses: result.timings.cache_misses,

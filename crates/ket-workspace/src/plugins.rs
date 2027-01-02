@@ -276,6 +276,7 @@ impl Source {
                         | "resource.inspect"
                         | "codec"
                         | "migrate"
+                        | ket_lang::test_runner::TEST_RUNNER_CAPABILITY
                 )
             })
             || (p.capabilities.contains("language") && p.extensions.is_empty())
@@ -859,6 +860,61 @@ fn register_resources(
     Ok(())
 }
 
+fn register_test_runners(
+    registry: &ket_lang::LanguageRegistry,
+    lock: &Lock,
+    offline: bool,
+    contract: Option<&(std::sync::Arc<Contract>, Operation)>,
+) -> Result<()> {
+    use ket_lang::test_runner::{ExternalTestRunnerPlugin, TEST_RUNNER_CAPABILITY};
+    use std::sync::Arc;
+    for (id, req) in &lock.packages {
+        let p = &req.release.package;
+        if !p.capabilities.contains(TEST_RUNNER_CAPABILITY) {
+            continue;
+        }
+        let op = contract.map_or(Operation::Verify, |(_, op)| *op);
+        if matches!(op, Operation::Project | Operation::Decode | Operation::View) {
+            continue;
+        }
+        if let Some((c, _)) = contract {
+            let d = &c.manifest[id];
+            if !d
+                .operations
+                .get(&op)
+                .is_some_and(|caps| caps.contains(TEST_RUNNER_CAPABILITY))
+            {
+                continue;
+            }
+        }
+        if p.protocol != ket_lang::plugin::V2 {
+            return Err(format!("Test runner plugin {id} requires ket.plugin/v2"));
+        }
+        let manager = Manager::open()?;
+        if let Some((c, _)) = contract {
+            c.acquire_id(&p.id, op, offline)?;
+            manager.check_publisher(&req.source, &c.manifest[&p.id].publisher)?;
+        } else {
+            let mut one = Lock::default();
+            one.add(req.clone());
+            manager.resolve(&one, offline)?;
+        }
+        let pin = ExternalLanguagePluginPin {
+            id: p.id.clone(),
+            extensions: p.extensions.clone(),
+            expected_sha512: p.artifact()?.sha512.clone(),
+            entry_path: manager.validate(req)?.display().to_string(),
+        };
+        let adapter = ket_lang::ExternalPluginAdapter::new_resource(
+            pin,
+            ket_lang::SandboxPolicy::default(),
+        )?;
+        let plugin = ExternalTestRunnerPlugin::new(Arc::new(adapter))?;
+        registry.register_test_runner_plugin(Arc::new(plugin));
+    }
+    Ok(())
+}
+
 fn register_packages(
     registry: &mut ket_lang::LanguageRegistry,
     lock: &Lock,
@@ -866,6 +922,7 @@ fn register_packages(
     contract: Option<&(std::sync::Arc<Contract>, Operation)>,
 ) -> Result<()> {
     register_resources(registry, lock, offline, contract)?;
+    register_test_runners(registry, lock, offline, contract)?;
     for (id, req) in &lock.packages {
         let p = &req.release.package;
         if id != &p.id {

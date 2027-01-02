@@ -1053,6 +1053,7 @@ pub fn retire_expired_idle_workers() -> usize {
 /// Retire all currently idle workers across every language session without disturbing busy work.
 pub fn retire_all_idle_workers() -> usize {
     global_pool().retire_all_idle(WorkerRetireReason::Explicit)
+        + crate::test_runner::retire_all_warm_test_workers()
 }
 
 /// Retire up to `count` least-recently-used idle workers under aggregate memory pressure.
@@ -1064,12 +1065,14 @@ pub fn retire_pressure_idle_workers(count: usize) -> usize {
 /// to terminate immediately upon completion rather than returning to the pool.
 pub fn retire_store_workers(store_key: &str) -> usize {
     global_pool().retire_store(store_key)
+        + crate::test_runner::retire_warm_test_workers_for_store(store_key)
 }
 
 /// Immediately retire all idle workers for `(store_key, actor_id)` and mark any active workers
 /// for that actor to terminate on completion (used on revocation or policy downgrade).
 pub fn retire_actor_workers(store_key: &str, actor_id: &str) -> usize {
     global_pool().retire_actor(store_key, actor_id)
+        + crate::test_runner::retire_warm_test_workers_for_actor(store_key, actor_id)
 }
 
 /// Immediately retire all idle workers bound to `trust_boundary_digest` and mark active ones

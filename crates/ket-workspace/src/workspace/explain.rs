@@ -896,6 +896,7 @@ pub(crate) fn build_verbose_diagnostics(
         transport_ms: phase_timings
             .filter(|p| p.transport_us > 0.0)
             .map(|p| p.transport_us / 1000.0),
+        runner_breakdown: verification.and_then(|v| v.timings.runner_breakdown.clone()),
     };
     if let Some(ver) = verification {
         let ev = &ver.timings.evidence;

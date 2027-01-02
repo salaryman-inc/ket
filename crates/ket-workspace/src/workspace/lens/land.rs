@@ -2412,7 +2412,7 @@ pub fn prepare_lens_land(
         &live_frontier,
         reads_log.as_ref(),
         !v2_active
-            && (!server.tests.runners.is_empty()
+            && (server.tests.has_configured_runners()
                 || processed.iter().any(|path| {
                     path.ends_with(".ket-derived") || super::super::deps::ecosystem(path).is_some()
                 })),
@@ -4665,7 +4665,7 @@ fn plan_lens_candidate(
         &server.registry,
         &server.repo.graph,
         &server.repo.frontier_id(),
-        !server.tests.runners.is_empty(),
+        server.tests.has_configured_runners(),
         server.change_set_publication_active(),
         correlation_overrides,
         frontier_graphs,
@@ -4714,6 +4714,12 @@ fn merge_verification_result(acc: &mut VerificationResult, next: VerificationRes
         .cache_misses
         .saturating_add(next.timings.cache_misses);
     acc.timings.evidence.merge(next.timings.evidence);
+    if let Some(rb) = next.timings.runner_breakdown {
+        match acc.timings.runner_breakdown {
+            Some(ref mut existing) => existing.merge(&rb),
+            None => acc.timings.runner_breakdown = Some(rb),
+        }
+    }
     if next.sandbox.is_some() {
         acc.sandbox = next.sandbox;
     }
@@ -7252,7 +7258,7 @@ fn prepare_dry_check_human_lens_locked(
                         workspace_id: server.workspace_id(),
                         patch_counter: server.patch_counter,
                         human_actors: server.human_actors.clone(),
-                        has_test_runners: !server.tests.runners.is_empty(),
+                        has_test_runners: server.tests.has_configured_runners(),
                         v2_active: server.change_set_publication_active(),
                         against_frontier,
                         fresh: options.fresh,

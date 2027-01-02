@@ -1056,6 +1056,23 @@ fn compute_workspace_policy_salt(
             h.update([0u8]);
         }
     }
+    h.update(tests.overlap_policy.tag().as_bytes());
+    h.update([
+        u8::from(tests.batching.unwrap_or(false)),
+        u8::from(tests.batching.is_some()),
+        u8::from(tests.warm_workers.unwrap_or(false)),
+        u8::from(tests.warm_workers.is_some()),
+        u8::from(tests.reuse_cargo_artifacts.unwrap_or(true)),
+        u8::from(tests.reuse_cargo_artifacts.is_some()),
+    ]);
+    if let Ok(raw) = serde_json::to_vec(&tests.runner_plugins) {
+        h.update((raw.len() as u64).to_be_bytes());
+        h.update(&raw);
+    }
+    if let Ok(raw) = serde_json::to_vec(&tests.suite_owners) {
+        h.update((raw.len() as u64).to_be_bytes());
+        h.update(&raw);
+    }
     if let Some(cfg) = deps_config {
         if let Ok(raw) = serde_json::to_vec(cfg) {
             h.update([1u8]);
@@ -1948,7 +1965,7 @@ impl DetachedVerifier {
             witnesses,
             target_track,
             selected_suite_ids: None,
-            run_suites: !self.tests.runners.is_empty(),
+            run_suites: self.tests.has_configured_runners(),
             run_static_witnesses: true,
             tests_only: false,
             custom_verifier_fp: self.custom.is_some().then_some(self.custom_fp.as_str()),
@@ -2606,7 +2623,7 @@ impl Checks<'_> {
             Some(self.cache)
         };
         let run_landing_probes = result.ok && self.tests.has_any_landing_probes(target_track);
-        let run_suites_parallel = run_landing_probes && !self.tests.runners.is_empty();
+        let run_suites_parallel = run_landing_probes && self.tests.has_configured_runners();
         if run_suites_parallel {
             let mut suite_res = VerificationResult {
                 ok: true,
@@ -2674,6 +2691,12 @@ impl Checks<'_> {
                 .cache_misses
                 .saturating_add(suite_res.timings.cache_misses)
                 .saturating_add(probe_res.timings.cache_misses);
+            if let Some(rb) = suite_res.timings.runner_breakdown {
+                match result.timings.runner_breakdown {
+                    Some(ref mut existing) => existing.merge(&rb),
+                    None => result.timings.runner_breakdown = Some(rb),
+                }
+            }
             result.sandbox = ket_lang::aggregate_sandbox_telemetry(&result.witness_results);
         } else {
             if let Err(error) = self.tests.verify_suites_cached_with_sandbox(
@@ -2884,7 +2907,7 @@ impl Checks<'_> {
         if !self.tests.red_to_green {
             return Ok(&repo.graph);
         }
-        let has_suites = !self.tests.runners.is_empty() || self.registry.has_external_plugins();
+        let has_suites = self.tests.has_configured_runners() || self.registry.has_external_plugins();
         let mut base = &repo.graph;
         let mut seen = BTreeSet::new();
         for patch in patches {
@@ -4791,23 +4814,17 @@ impl KetWorkspaceServer {
 
     /// Returns `true` when `.ket/config.json` configures any project test runner or probe.
     pub const fn has_configured_project_runners_or_probes(&self) -> bool {
-        !self.tests.runners.is_empty()
+        self.tests.has_configured_runners()
             || !self.tests.probes.is_empty()
             || !self.tests.behavioral_probes.is_empty()
     }
 
     /// Return the normalized names of all project test runners and probes configured for this
-    /// workspace (`vitest`, `jest`, `pytest`, `cargo`, `probe`, or behavioral probe IDs).
+    /// workspace (`vitest`, `jest`, `pytest`, `cargo`, custom plugin IDs, `probe`, or behavioral probe IDs).
     pub fn configured_project_runner_names(&self) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
-        for runner in self.tests.runners.keys() {
-            let label = match runner {
-                ket_lang::suites::Runner::Vitest => "vitest",
-                ket_lang::suites::Runner::Jest => "jest",
-                ket_lang::suites::Runner::Pytest => "pytest",
-                ket_lang::suites::Runner::Cargo => "cargo",
-            };
-            names.insert(label.to_owned());
+        for name in self.tests.configured_suite_names() {
+            names.insert(name);
         }
         if !self.tests.probes.is_empty() {
             names.insert("probe".to_owned());
@@ -5034,8 +5051,17 @@ impl KetWorkspaceServer {
             }
         };
 
+        let portable_reg = if self.tests.runner_plugins.is_empty() {
+            None
+        } else {
+            crate::plugins::registry_for(&self.repo.graph, crate::plugins::Operation::Verify, &[], false)
+                .ok()
+                .flatten()
+        };
+        let active_reg = portable_reg.as_ref().unwrap_or(&self.registry);
         let selection = match check::select_on_demand_witnesses(
             &self.repo,
+            active_reg,
             &self.tests,
             &opts,
             &scope,
@@ -6503,7 +6529,7 @@ impl KetWorkspaceServer {
             .iter()
             .any(|e| e.starts_with("Verification failed (fail-closed):"));
         let cache = (!policy.bypass_verification_cache).then_some(&self.verification_cache);
-        if result.ok && !self.tests.runners.is_empty() {
+        if result.ok && self.tests.has_configured_runners() {
             if let Err(err) = self.tests.verify_suites_cached_with_sandbox(
                 registry,
                 base_graph,

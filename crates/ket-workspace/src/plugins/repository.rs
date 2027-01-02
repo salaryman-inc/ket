@@ -72,6 +72,12 @@ impl Contract {
                     grants.insert(LAYOUT.into());
                 }
             }
+            if op == Operation::Verify
+                && p.capabilities
+                    .contains(ket_lang::test_runner::TEST_RUNNER_CAPABILITY)
+            {
+                grants.insert(ket_lang::test_runner::TEST_RUNNER_CAPABILITY.into());
+            }
             if op == Operation::Edit && p.capabilities.contains("migrate") {
                 grants.insert("migrate".into());
             }
@@ -292,7 +298,15 @@ impl Contract {
                             && !self.opaque.contains(path)
                             && p.matches(path, n.body.as_bytes())))
             });
-            if matches
+            let is_verify_test_runner = op == Operation::Verify
+                && self.manifest[id]
+                    .operations
+                    .get(&Operation::Verify)
+                    .is_some_and(|caps| {
+                        caps.contains(ket_lang::test_runner::TEST_RUNNER_CAPABILITY)
+                    });
+            if is_verify_test_runner
+                || matches
                 || paths.iter().any(|path| {
                     !self.opaque.contains(path)
                         && !graph

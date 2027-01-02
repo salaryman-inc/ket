@@ -1737,6 +1737,181 @@ impl VerificationEvidenceSummary {
     }
 }
 
+/// Explicit availability status for a test runner timing phase measurement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PhaseMeasurement {
+    /// Phase executed and was measured in milliseconds.
+    Measured {
+        #[serde(rename = "durationMs")]
+        duration_ms: f64,
+    },
+    /// Phase did not apply or could not be measured separately.
+    Unavailable { reason: String },
+}
+
+impl PhaseMeasurement {
+    /// Construct a measured phase duration in milliseconds.
+    pub const fn measured(duration_ms: f64) -> Self {
+        Self::Measured { duration_ms }
+    }
+
+    /// Construct an explicitly unavailable phase measurement with a reason.
+    pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self::Unavailable {
+            reason: reason.into(),
+        }
+    }
+
+    /// Return the measured duration in milliseconds if available.
+    pub const fn duration_ms(&self) -> Option<f64> {
+        match self {
+            Self::Measured { duration_ms } => Some(*duration_ms),
+            Self::Unavailable { .. } => None,
+        }
+    }
+
+    /// Combine two measurements, summing measured durations and preferring measured over unavailable.
+    pub fn accumulate(&mut self, other: &Self) {
+        match (&mut *self, other) {
+            (
+                Self::Measured { duration_ms },
+                Self::Measured {
+                    duration_ms: add_ms,
+                },
+            ) => {
+                *duration_ms += *add_ms;
+            }
+            (Self::Unavailable { .. }, Self::Measured { duration_ms }) => {
+                *self = Self::Measured {
+                    duration_ms: *duration_ms,
+                };
+            }
+            (Self::Measured { .. } | Self::Unavailable { .. }, Self::Unavailable { .. }) => {}
+        }
+    }
+}
+
+/// Per-runner timing breakdown and reuse counters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerRunnerTimingSummary {
+    pub runner_id: String,
+    pub plugin_version: String,
+    pub execution_mode: String,
+    pub selection: PhaseMeasurement,
+    pub runner_startup: PhaseMeasurement,
+    pub discovery: PhaseMeasurement,
+    pub compilation: PhaseMeasurement,
+    pub test_execution: PhaseMeasurement,
+    pub result_processing: PhaseMeasurement,
+    #[serde(default)]
+    pub invocations: u32,
+    #[serde(default)]
+    pub batched_invocations: u32,
+    #[serde(default)]
+    pub worker_spawns: u32,
+    #[serde(default)]
+    pub worker_reuses: u32,
+    #[serde(default)]
+    pub worker_discards: u32,
+    #[serde(default)]
+    pub artifact_builds: u32,
+    #[serde(default)]
+    pub artifact_reuses: u32,
+    #[serde(default)]
+    pub evidence_hits: u32,
+    #[serde(default)]
+    pub evidence_misses: u32,
+    #[serde(default)]
+    pub widened_selections: u32,
+}
+
+/// Separate phase timings and reuse counters for test runner execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunnerTimingBreakdown {
+    pub selection: PhaseMeasurement,
+    pub runner_startup: PhaseMeasurement,
+    pub discovery: PhaseMeasurement,
+    pub compilation: PhaseMeasurement,
+    pub test_execution: PhaseMeasurement,
+    pub result_processing: PhaseMeasurement,
+    #[serde(default)]
+    pub invocations: u32,
+    #[serde(default)]
+    pub batched_invocations: u32,
+    #[serde(default)]
+    pub worker_spawns: u32,
+    #[serde(default)]
+    pub worker_reuses: u32,
+    #[serde(default)]
+    pub worker_discards: u32,
+    #[serde(default)]
+    pub artifact_builds: u32,
+    #[serde(default)]
+    pub artifact_reuses: u32,
+    #[serde(default)]
+    pub evidence_hits: u32,
+    #[serde(default)]
+    pub evidence_misses: u32,
+    #[serde(default)]
+    pub widened_selections: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runners: Vec<PerRunnerTimingSummary>,
+}
+
+impl Default for RunnerTimingBreakdown {
+    fn default() -> Self {
+        Self {
+            selection: PhaseMeasurement::unavailable("not measured"),
+            runner_startup: PhaseMeasurement::unavailable("no runner started"),
+            discovery: PhaseMeasurement::unavailable("not measured"),
+            compilation: PhaseMeasurement::unavailable("no separate compilation phase"),
+            test_execution: PhaseMeasurement::unavailable("no tests executed"),
+            result_processing: PhaseMeasurement::unavailable("no results processed"),
+            invocations: 0,
+            batched_invocations: 0,
+            worker_spawns: 0,
+            worker_reuses: 0,
+            worker_discards: 0,
+            artifact_builds: 0,
+            artifact_reuses: 0,
+            evidence_hits: 0,
+            evidence_misses: 0,
+            widened_selections: 0,
+            runners: Vec::new(),
+        }
+    }
+}
+
+impl RunnerTimingBreakdown {
+    /// Merge another runner timing breakdown into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        self.selection.accumulate(&other.selection);
+        self.runner_startup.accumulate(&other.runner_startup);
+        self.discovery.accumulate(&other.discovery);
+        self.compilation.accumulate(&other.compilation);
+        self.test_execution.accumulate(&other.test_execution);
+        self.result_processing.accumulate(&other.result_processing);
+        self.invocations = self.invocations.saturating_add(other.invocations);
+        self.batched_invocations = self
+            .batched_invocations
+            .saturating_add(other.batched_invocations);
+        self.worker_spawns = self.worker_spawns.saturating_add(other.worker_spawns);
+        self.worker_reuses = self.worker_reuses.saturating_add(other.worker_reuses);
+        self.worker_discards = self.worker_discards.saturating_add(other.worker_discards);
+        self.artifact_builds = self.artifact_builds.saturating_add(other.artifact_builds);
+        self.artifact_reuses = self.artifact_reuses.saturating_add(other.artifact_reuses);
+        self.evidence_hits = self.evidence_hits.saturating_add(other.evidence_hits);
+        self.evidence_misses = self.evidence_misses.saturating_add(other.evidence_misses);
+        self.widened_selections = self
+            .widened_selections
+            .saturating_add(other.widened_selections);
+        self.runners.extend(other.runners.iter().cloned());
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerificationTimings {
@@ -1750,6 +1925,8 @@ pub struct VerificationTimings {
     pub cache_misses: u32,
     #[serde(default, skip_serializing_if = "VerificationEvidenceSummary::is_empty")]
     pub evidence: VerificationEvidenceSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_breakdown: Option<RunnerTimingBreakdown>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

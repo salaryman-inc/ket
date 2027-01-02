@@ -66,6 +66,9 @@ pub struct ExternalPluginCapabilities {
     /// `plugin/parse_emit`, `plugin/parse_finish`) with cross-file resolution.
     #[serde(default)]
     pub bounded_parse: bool,
+    /// Optional test runner plugin capability block (`ket.test-runner/v1`).
+    #[serde(default)]
+    pub test_runner: Option<crate::test_runner::TestRunnerCapabilities>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2187,6 +2190,11 @@ pub fn conformance(entry: &Path, fixture: Option<&Path>) -> Result<(), String> {
         adapter.pin.id.clone_from(&caps.id);
         adapter.pin.extensions.clone_from(&caps.extensions);
         return resource::conformance(adapter, fixture, &reply);
+    }
+    if caps.test_runner.is_some() {
+        adapter.pin.id.clone_from(&caps.id);
+        adapter.pin.extensions.clone_from(&caps.extensions);
+        return crate::test_runner::conformance_external_test_runner(adapter, fixture);
     }
     if !caps.span_indexed || !telemetry.violations.is_empty() {
         return Err("Expected sandboxed span indexing".into());

@@ -136,6 +136,7 @@ mod verification;
 pub mod warm;
 pub mod worker_pool;
 pub mod suites;
+pub mod test_runner;
 
 pub use cache::{
     inspect_cache_dir, prune_cache_dir_to_recent, sandbox_policy_bypass_reason,

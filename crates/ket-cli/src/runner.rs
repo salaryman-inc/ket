@@ -94,7 +94,7 @@ impl Worker {
             &mut r,
         )?;
         let transition = (j.tests.red_to_green
-            && (!j.tests.runners.is_empty() || registry.has_external_plugins()))
+            && (j.tests.has_configured_runners() || registry.has_external_plugins()))
         .then_some(r.ok);
         if r.ok {
             j.tests.verify_integration_probes_cached_with_sandbox(

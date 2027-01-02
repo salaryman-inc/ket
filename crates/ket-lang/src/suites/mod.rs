@@ -18,26 +18,21 @@ pub use reports::{
     SuiteReportError,
 };
 
-use crate::cache::{
-    config_and_asset_digest_checked, hash_suite_spec, sandbox_policy_bypass_reason,
-    subgraph_nondeterminism_reason, suite_subgraph_nodes, verifier_fingerprint_for_suite_checked,
-    CacheLookupResult, CachedVerificationPayload, DeterminismTier, NonDeterminismPolicy,
-    VerificationCache, VerificationCacheKey,
-};
+pub(crate) use cases::{build_evidence_plan, evaluate_suite_reports, EvidencePlan};
+use crate::cache::{NonDeterminismPolicy, VerificationCache};
 use crate::probes::{
     execute_behavioral_probe, execute_behavioral_probe_for_landing, BehavioralProbeConfig,
     ProbeFailure,
 };
+use crate::test_runner::{OverlapPolicy, TestRunnerConfig};
 use crate::{
     aggregate_sandbox_telemetry, asset_bytes, run_sandboxed_witness_with_policy,
     verification::Workspace, LanguageRegistry, SandboxPolicy,
 };
-use cases::{build_evidence_plan, evaluate_suite_reports, EvidencePlan};
 use ket_core::{
-    render_node_body, CheckDeterminismClass, EvidenceDecision, EvidenceOutcome, EvidenceReason,
-    NodeKind, SemanticGraph, VerificationResult, Witness, WitnessResult,
+    render_node_body, EvidenceOutcome, NodeKind, SemanticGraph, VerificationResult, Witness,
+    WitnessResult,
 };
-use reports::{command_with_report_args, parse_runner_report, report_file_name};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -52,10 +47,40 @@ pub enum Runner {
     Cargo,
 }
 
+impl Runner {
+    /// Stable first-party plugin identifier corresponding to this runner variant.
+    pub const fn as_plugin_id(self) -> &'static str {
+        match self {
+            Self::Vitest => "vitest",
+            Self::Jest => "jest",
+            Self::Pytest => "pytest",
+            Self::Cargo => "cargo",
+        }
+    }
+
+    /// Resolve a first-party plugin identifier back into its legacy [`Runner`] variant, if any.
+    pub fn from_plugin_id(id: &str) -> Option<Self> {
+        match id {
+            "vitest" => Some(Self::Vitest),
+            "jest" => Some(Self::Jest),
+            "pytest" => Some(Self::Pytest),
+            "cargo" => Some(Self::Cargo),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct TestPolicy {
     pub runners: BTreeMap<Runner, Vec<String>>,
+    /// Independent versioned test runner plugin configurations (first-party or signed external).
+    #[serde(
+        default,
+        alias = "runner_plugins",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub runner_plugins: BTreeMap<String, TestRunnerConfig>,
     pub red_to_green: bool,
     pub probes: Vec<Vec<String>>,
     #[serde(
@@ -71,6 +96,37 @@ pub struct TestPolicy {
         skip_serializing_if = "NonDeterminismPolicy::is_default"
     )]
     pub non_determinism_policy: NonDeterminismPolicy,
+    /// Optional workspace-level toggle for batching compatible selectors into one invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batching: Option<bool>,
+    /// Optional workspace-level toggle for negotiated persistent warm test workers.
+    #[serde(
+        default,
+        alias = "warm_workers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub warm_workers: Option<bool>,
+    /// Optional workspace-level toggle for Cargo compiled test artifact reuse.
+    #[serde(
+        default,
+        alias = "reuse_cargo_artifacts",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reuse_cargo_artifacts: Option<bool>,
+    /// Policy controlling overlapping discovery across multiple runners (`error` or `run_all`).
+    #[serde(
+        default,
+        alias = "overlap_policy",
+        skip_serializing_if = "OverlapPolicy::is_default"
+    )]
+    pub overlap_policy: OverlapPolicy,
+    /// Optional explicit ownership mapping (`relativeFilePath -> runnerKey`) to disambiguate overlaps.
+    #[serde(
+        default,
+        alias = "suite_owners",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub suite_owners: BTreeMap<String, String>,
 }
 
 impl TestPolicy {
@@ -122,12 +178,29 @@ impl TestPolicy {
         !(any_applicable && self.non_determinism_policy == crate::NonDeterminismPolicy::DisallowAll)
     }
 
+    /// Returns `true` if any legacy or plugin test suite runner is configured.
+    pub const fn has_configured_runners(&self) -> bool {
+        !self.runners.is_empty() || !self.runner_plugins.is_empty()
+    }
+
+    /// Total number of configured test suite runners (legacy plus independent plugin entries).
+    pub const fn configured_runner_count(&self) -> usize {
+        self.runners.len() + self.runner_plugins.len()
+    }
+
     /// Return deterministic names of configured test suite runners.
     pub fn configured_suite_names(&self) -> Vec<String> {
-        self.runners
+        let mut names: Vec<String> = self
+            .runners
             .keys()
             .map(|r| format!("{r:?}").to_ascii_lowercase())
-            .collect()
+            .collect();
+        for key in self.runner_plugins.keys() {
+            if !names.contains(key) {
+                names.push(key.clone());
+            }
+        }
+        names
     }
 
     /// Return deterministic names/IDs of all raw and behavioral probes that execute for `target_track`.
@@ -168,17 +241,29 @@ impl TestPolicy {
     /// Returns `true` if at least one configured runner handles `language` (`"ts"`, `"py"`, `"rs"`).
     pub fn has_runner_for_language(&self, language: &str) -> bool {
         self.runners.keys().any(|r| r.language() == language)
+            || self.runner_plugins.values().any(|cfg| {
+                cfg.languages.is_empty()
+                    || cfg
+                        .languages
+                        .iter()
+                        .any(|lang| lang == "*" || lang == language)
+            })
     }
 
     pub fn require_trust(&self) -> Result<(), String> {
-        if (!self.runners.is_empty()
+        if (self.has_configured_runners()
             || !self.probes.is_empty()
             || !self.behavioral_probes.is_empty())
             && std::env::var_os("KET_TRUST_PROJECT_RUNNERS").as_deref() != Some("1".as_ref())
         {
             return Err("Project runners disabled. Review .ket/config.json and the project before setting KET_TRUST_PROJECT_RUNNERS=1".into());
         }
-        for cmd in self.runners.values().chain(&self.probes) {
+        for cmd in self
+            .runners
+            .values()
+            .chain(self.runner_plugins.values().map(|cfg| &cfg.command))
+            .chain(&self.probes)
+        {
             if cmd.first().is_none_or(String::is_empty) {
                 return Err("Expected non-empty test command argv".into());
             }
@@ -206,7 +291,7 @@ impl TestPolicy {
     }
 }
 
-pub(super) fn python_file(path: &str) -> bool {
+pub(crate) fn python_file(path: &str) -> bool {
     Path::new(path)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
@@ -232,11 +317,10 @@ struct Suite {
     witness: Witness,
     node: String,
     path: String,
-    selector: String,
     language: &'static str,
 }
 
-pub(super) fn relative_file(path: &str, specifier: &str) -> Option<String> {
+pub(crate) fn relative_file(path: &str, specifier: &str) -> Option<String> {
     if !specifier.starts_with('.') {
         return None;
     }
@@ -331,7 +415,7 @@ fn targets_for(
     Ok(targets)
 }
 
-pub(super) fn extract_rust_cases(
+pub(crate) fn extract_rust_cases(
     graph: &SemanticGraph,
     node: &ket_core::SemanticNode,
 ) -> Result<Vec<(String, String)>, String> {
@@ -408,11 +492,10 @@ fn discover(graph: &SemanticGraph) -> Result<Vec<Suite>, String> {
             suites.push(Suite {
                 witness: Witness {
                     id,
-                    description: selector.clone(),
+                    description: selector,
                     code,
                     target_nodes: targets.into_iter().collect(),
                 },
-                selector,
                 node: node.id.clone(),
                 path: path.to_owned(),
                 language,
@@ -486,394 +569,6 @@ impl Runner {
             Self::Cargo => "rs",
         }
     }
-
-    const fn supports_per_case_report(self) -> bool {
-        matches!(self, Self::Vitest | Self::Jest | Self::Pytest)
-    }
-
-    fn run(
-        self,
-        workspace: &Workspace,
-        cmd: &[String],
-        suite: &Suite,
-        policy: &SandboxPolicy,
-    ) -> Result<WitnessResult, String> {
-        let effective_policy = workspace.policy_with_deps(policy);
-        let output = execute(&workspace.root, cmd, Some(&suite.selector), &effective_policy)?;
-        if self == Self::Cargo {
-            let ran = output.stdout.lines().any(|line| {
-                line.starts_with("test ")
-                    && line.contains(&suite.selector)
-                    && (line.ends_with(" ... ok") || line.ends_with(" ... FAILED"))
-            });
-            if !ran {
-                return Err(format!(
-                    "Cargo did not run {}: {}",
-                    suite.selector, output.stderr
-                ));
-            }
-        }
-        if !output.success && output.exit_code != Some(if self == Self::Cargo { 101 } else { 1 }) {
-            return Err(format!(
-                "{self:?}: {} {}",
-                output.status_desc, output.stderr
-            ));
-        }
-        Ok(WitnessResult {
-            witness_id: suite.witness.id.clone(),
-            description: format!("{self:?} {}", suite.selector),
-            passed: output.success,
-            error: (!output.success)
-                .then(|| format!("{}: {}{}", output.status_desc, output.stdout, output.stderr)),
-            sandbox: Some(output.telemetry),
-            counterexample: None,
-        })
-    }
-
-    fn run_with_report(
-        self,
-        workspace: &Workspace,
-        cmd: &[String],
-        suite: &Suite,
-        policy: &SandboxPolicy,
-    ) -> Result<(Result<SuiteReport, SuiteReportError>, ket_core::SandboxTelemetry), String> {
-        let report_dir = tempfile::Builder::new()
-            .prefix(".ket-report-")
-            .tempdir_in(&workspace.root)
-            .map_err(|e| e.to_string())?;
-        let report_path = report_dir.path().join(report_file_name(self));
-        let (program, args) = command_with_report_args(self, cmd, &report_path, &suite.selector)?;
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let effective_policy = workspace.policy_with_deps(policy);
-        let output =
-            run_sandboxed_witness_with_policy(&program, &arg_refs, &workspace.root, &effective_policy)
-                .map_err(|e| format!("Cannot run {program}: {e}"))?;
-        let parsed = parse_runner_report(self, &suite.path, &report_path, &output);
-        Ok((parsed, output.telemetry))
-    }
-}
-
-fn asset_source(graph: &SemanticGraph, node_id: &str) -> Result<Option<String>, String> {
-    let Some(node) = graph.get_node(node_id) else {
-        return Ok(None);
-    };
-    if node.kind != NodeKind::Asset {
-        return Ok(None);
-    }
-    let bytes = asset_bytes(node)?;
-    Ok(String::from_utf8(bytes).ok())
-}
-
-const SUITE_CONFIG_MARKERS: &[&str] = &["package.json", "Cargo.toml", "Cargo.lock", "pyproject.toml"];
-
-#[allow(clippy::too_many_arguments)]
-fn suite_cache_key_if_deterministic(
-    cache: Option<&VerificationCache>,
-    runner: Runner,
-    cmd: &[String],
-    mode: &str,
-    graph: &SemanticGraph,
-    suite: &Suite,
-    code: &str,
-    policy: &SandboxPolicy,
-) -> Result<VerificationCacheKey, (CheckDeterminismClass, EvidenceReason)> {
-    let Some(cache) = cache else {
-        let (class, reason) = sandbox_policy_bypass_reason(policy).unwrap_or((
-            CheckDeterminismClass::EnvironmentDependent,
-            EvidenceReason::CacheDisabled,
-        ));
-        return Err((class, reason));
-    };
-    if let Some((class, reason)) = sandbox_policy_bypass_reason(policy) {
-        cache.record_bypass();
-        return Err((class, reason));
-    }
-    let subgraph = suite_subgraph_nodes(
-        graph,
-        &suite.node,
-        &suite.path,
-        suite.language,
-        code,
-        &suite.witness.target_nodes,
-    );
-    if let Some((class, reason)) = subgraph_nondeterminism_reason(graph, &subgraph) {
-        cache.record_bypass();
-        return Err((class, reason));
-    }
-    let tier = DeterminismTier::DeterministicUnit;
-    let salt = Some(cache.effective_salt_for_policy(policy));
-    let verifier_fingerprint =
-        verifier_fingerprint_for_suite_checked(runner, cmd, graph, tier, salt.as_deref(), policy)
-            .map_err(|reason| {
-                cache.record_bypass();
-                (CheckDeterminismClass::EnvironmentDependent, reason)
-            })?;
-    let config_and_asset_digest =
-        config_and_asset_digest_checked(graph, SUITE_CONFIG_MARKERS, Some(&suite.node)).map_err(
-            |reason| {
-                cache.record_bypass();
-                (CheckDeterminismClass::EnvironmentDependent, reason)
-            },
-        )?;
-    Ok(VerificationCacheKey {
-        verifier_fingerprint,
-        witness_or_suite_hash: hash_suite_spec(
-            runner,
-            cmd,
-            mode,
-            &suite.witness.id,
-            &suite.path,
-            &suite.selector,
-            code,
-        ),
-        transitive_subgraph_digest: graph.subgraph_digest(&subgraph),
-        config_and_asset_digest,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_simple_suite_cached(
-    cache: Option<&VerificationCache>,
-    registry: &LanguageRegistry,
-    runner: Runner,
-    cmd: &[String],
-    graph: &SemanticGraph,
-    suite: &Suite,
-    workspace_slot: &mut Option<Workspace>,
-    policy: &SandboxPolicy,
-    result: &mut VerificationResult,
-) -> Result<WitnessResult, String> {
-    let tier = DeterminismTier::DeterministicUnit;
-    let check_id = suite.witness.id.clone();
-    let key_res = suite_cache_key_if_deterministic(
-        cache,
-        runner,
-        cmd,
-        "simple",
-        graph,
-        suite,
-        &suite.witness.code,
-        policy,
-    );
-    let (key_opt, miss_class, miss_outcome, miss_reason) = match (cache, key_res) {
-        (Some(c), Ok(k)) => match c.get_detailed(&k, tier) {
-            CacheLookupResult::Hit(payload) => {
-                if let CachedVerificationPayload::SuiteWitness { result: cached } = *payload {
-                    result.timings.cache_hits += 1;
-                    result.timings.evidence.record(EvidenceDecision {
-                        check_id,
-                        class: CheckDeterminismClass::EnvironmentDependent,
-                        outcome: EvidenceOutcome::Reused,
-                        reason: if cached.passed {
-                            EvidenceReason::CacheHitFull
-                        } else {
-                            EvidenceReason::CacheHitNegative
-                        },
-                        actual_executed: false,
-                        detail: None,
-                    });
-                    return Ok(cached);
-                }
-                result.timings.cache_misses += 1;
-                (
-                    Some(k),
-                    CheckDeterminismClass::EnvironmentDependent,
-                    EvidenceOutcome::Recomputed,
-                    EvidenceReason::CacheMiss,
-                )
-            }
-            CacheLookupResult::Corrupt => {
-                result.timings.cache_misses += 1;
-                (
-                    Some(k),
-                    CheckDeterminismClass::EnvironmentDependent,
-                    EvidenceOutcome::Recomputed,
-                    EvidenceReason::TamperedOrCorrupt,
-                )
-            }
-            CacheLookupResult::Expired => {
-                result.timings.cache_misses += 1;
-                (
-                    Some(k),
-                    CheckDeterminismClass::EnvironmentDependent,
-                    EvidenceOutcome::Recomputed,
-                    EvidenceReason::ExpiredTtl,
-                )
-            }
-            CacheLookupResult::Bypassed(r) => (
-                None,
-                CheckDeterminismClass::EnvironmentDependent,
-                EvidenceOutcome::Bypassed,
-                r,
-            ),
-            CacheLookupResult::Miss => {
-                result.timings.cache_misses += 1;
-                (
-                    Some(k),
-                    CheckDeterminismClass::EnvironmentDependent,
-                    EvidenceOutcome::Recomputed,
-                    EvidenceReason::CacheMiss,
-                )
-            }
-        },
-        (_, Err((class, reason))) => (None, class, EvidenceOutcome::Bypassed, reason),
-        (None, Ok(_)) => (
-            None,
-            CheckDeterminismClass::EnvironmentDependent,
-            EvidenceOutcome::Bypassed,
-            EvidenceReason::CacheDisabled,
-        ),
-    };
-    if workspace_slot.is_none() {
-        *workspace_slot = Some(projected(registry, graph)?);
-    }
-    let check = runner.run(workspace_slot.as_ref().unwrap(), cmd, suite, policy)?;
-    result.timings.evidence.record(EvidenceDecision {
-        check_id,
-        class: miss_class,
-        outcome: miss_outcome,
-        reason: miss_reason,
-        actual_executed: true,
-        detail: None,
-    });
-    if let (Some(c), Some(k)) = (cache, key_opt.as_ref()) {
-        c.put(
-            k,
-            tier,
-            CachedVerificationPayload::SuiteWitness {
-                result: check.clone(),
-            },
-        );
-    }
-    Ok(check)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_report_suite_cached(
-    cache: Option<&VerificationCache>,
-    registry: &LanguageRegistry,
-    runner: Runner,
-    cmd: &[String],
-    graph: &SemanticGraph,
-    suite: &Suite,
-    code: &str,
-    workspace_slot: &mut Option<Workspace>,
-    policy: &SandboxPolicy,
-    result: &mut VerificationResult,
-) -> Result<(Result<SuiteReport, SuiteReportError>, Option<ket_core::SandboxTelemetry>), String> {
-    let tier = DeterminismTier::DeterministicUnit;
-    let check_id = suite.witness.id.clone();
-    let key_res = suite_cache_key_if_deterministic(
-        cache,
-        runner,
-        cmd,
-        "per_case_report",
-        graph,
-        suite,
-        code,
-        policy,
-    );
-    let (key_opt, miss_class, miss_outcome, miss_reason) = match (cache, key_res) {
-        (Some(c), Ok(k)) => match c.get_detailed(&k, tier) {
-            CacheLookupResult::Hit(payload) => {
-                if let CachedVerificationPayload::SuitePerCaseReport { report, telemetry } =
-                    *payload
-                {
-                    result.timings.cache_hits += 1;
-                    let positive = report.as_ref().is_ok_and(|rep| {
-                        rep.suite_errors.is_empty()
-                            && rep.cases.iter().all(|c| {
-                                matches!(c.outcome, CaseOutcome::Passed | CaseOutcome::Skipped)
-                            })
-                    });
-                    result.timings.evidence.record(EvidenceDecision {
-                        check_id,
-                        class: CheckDeterminismClass::EnvironmentDependent,
-                        outcome: EvidenceOutcome::Reused,
-                        reason: if positive {
-                            EvidenceReason::CacheHitFull
-                        } else {
-                            EvidenceReason::CacheHitNegative
-                        },
-                        actual_executed: false,
-                        detail: None,
-                    });
-                    return Ok((report, telemetry));
-                }
-                result.timings.cache_misses += 1;
-                (
-                    Some(k),
-                    CheckDeterminismClass::EnvironmentDependent,
-                    EvidenceOutcome::Recomputed,
-                    EvidenceReason::CacheMiss,
-                )
-            }
-            CacheLookupResult::Corrupt => {
-                result.timings.cache_misses += 1;
-                (
-                    Some(k),
-                    CheckDeterminismClass::EnvironmentDependent,
-                    EvidenceOutcome::Recomputed,
-                    EvidenceReason::TamperedOrCorrupt,
-                )
-            }
-            CacheLookupResult::Expired => {
-                result.timings.cache_misses += 1;
-                (
-                    Some(k),
-                    CheckDeterminismClass::EnvironmentDependent,
-                    EvidenceOutcome::Recomputed,
-                    EvidenceReason::ExpiredTtl,
-                )
-            }
-            CacheLookupResult::Bypassed(r) => (
-                None,
-                CheckDeterminismClass::EnvironmentDependent,
-                EvidenceOutcome::Bypassed,
-                r,
-            ),
-            CacheLookupResult::Miss => {
-                result.timings.cache_misses += 1;
-                (
-                    Some(k),
-                    CheckDeterminismClass::EnvironmentDependent,
-                    EvidenceOutcome::Recomputed,
-                    EvidenceReason::CacheMiss,
-                )
-            }
-        },
-        (_, Err((class, reason))) => (None, class, EvidenceOutcome::Bypassed, reason),
-        (None, Ok(_)) => (
-            None,
-            CheckDeterminismClass::EnvironmentDependent,
-            EvidenceOutcome::Bypassed,
-            EvidenceReason::CacheDisabled,
-        ),
-    };
-    if workspace_slot.is_none() {
-        *workspace_slot = Some(projected(registry, graph)?);
-    }
-    let (report, telemetry) =
-        runner.run_with_report(workspace_slot.as_ref().unwrap(), cmd, suite, policy)?;
-    result.timings.evidence.record(EvidenceDecision {
-        check_id,
-        class: miss_class,
-        outcome: miss_outcome,
-        reason: miss_reason,
-        actual_executed: true,
-        detail: None,
-    });
-    if let (Some(c), Some(k)) = (cache, key_opt.as_ref()) {
-        c.put(
-            k,
-            tier,
-            CachedVerificationPayload::SuitePerCaseReport {
-                report: report.clone(),
-                telemetry: Some(telemetry.clone()),
-            },
-        );
-    }
-    Ok((report, Some(telemetry)))
 }
 
 impl TestPolicy {
@@ -961,126 +656,36 @@ impl TestPolicy {
         self.require_trust()?;
         let suite_timeout = self.effective_timeout(policy);
         if result.ok {
+            let skip_blood_compat = self
+                .runner_plugins
+                .values()
+                .any(|cfg| cfg.plugin.as_deref() == Some("blood"))
+                || self.runner_plugins.contains_key("blood");
             plugins::verify(
                 registry,
                 candidate,
                 self.red_to_green.then_some(red_base),
                 None,
                 (&self.behavioral_probes, cache),
+                skip_blood_compat,
                 &policy.clone().with_timeout(suite_timeout),
                 result,
             )?;
         }
-        if self.runners.is_empty() || !result.ok {
+        if !self.has_configured_runners() || !result.ok {
             return Ok(());
         }
         let suite_policy = policy.clone().with_timeout(suite_timeout);
-        let start = Instant::now();
-        let diff = crate::semantic_key::semantic_diff_node_ids(registry, base, candidate);
-        let changed = &diff.semantic_changed;
-        let previous = discover_witnesses(base)?;
-        let old_selected = base.select_affected_witnesses(changed, &previous);
-        let suites = discover(candidate)?;
-        let witnesses = suites.iter().map(|s| s.witness.clone()).collect::<Vec<_>>();
-        let mut selected: BTreeSet<String> = candidate
-            .select_affected_witnesses(changed, &witnesses)
-            .into_iter()
-            .chain(old_selected)
-            .map(|w| w.id.clone())
-            .collect();
-        if !diff.cosmetic_only.is_empty() {
-            selected.extend(crate::semantic_key::select_byte_sensitive_suite_ids(
-                base,
-                candidate,
-                &diff.cosmetic_only,
-                suites
-                    .iter()
-                    .map(|s| (s.node.as_str(), s.path.as_str(), &s.witness)),
-            ));
-        }
-        let mut green = None;
-        let mut old_base_workspace = None;
-        for suite in suites
-            .iter()
-            .filter(|s| selected.contains(&s.witness.id) || changed.contains(&s.node))
-        {
-            for (runner, cmd) in self
-                .runners
-                .iter()
-                .filter(|(r, _)| r.language() == suite.language)
-            {
-                if self.red_to_green && runner.supports_per_case_report() {
-                    Self::verify_per_case_suite(
-                        registry,
-                        *runner,
-                        cmd,
-                        suite,
-                        &previous,
-                        red_base,
-                        candidate,
-                        cache,
-                        &suite_policy,
-                        &mut green,
-                        &mut old_base_workspace,
-                        result,
-                    )?;
-                    continue;
-                }
-
-                if self.red_to_green
-                    && !previous
-                        .iter()
-                        .any(|w| w.id == suite.witness.id && w.code == suite.witness.code)
-                {
-                    let mut red = red_base.clone();
-                    red.upsert_node(
-                        candidate
-                            .get_node(&suite.node)
-                            .ok_or("Missing test node")?
-                            .clone(),
-                    );
-                    let mut red_workspace = None;
-                    let mut check = run_simple_suite_cached(
-                        cache,
-                        registry,
-                        *runner,
-                        cmd,
-                        &red,
-                        suite,
-                        &mut red_workspace,
-                        &suite_policy,
-                        result,
-                    )?;
-                    if check.passed {
-                        check.passed = false;
-                        check.error = Some(
-                            "Red-to-green rejected: already passes on the base frontier".into(),
-                        );
-                        result.ok = false;
-                        result.witness_results.push(check);
-                        continue;
-                    }
-                }
-                let check = run_simple_suite_cached(
-                    cache,
-                    registry,
-                    *runner,
-                    cmd,
-                    candidate,
-                    suite,
-                    &mut green,
-                    &suite_policy,
-                    result,
-                )?;
-                result.ok &= check.passed;
-                result.witness_results.push(check);
-            }
-        }
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
-        result.timings.witnesses_ms += ms;
-        result.timings.total_ms += ms;
-        result.sandbox = aggregate_sandbox_telemetry(&result.witness_results);
-        Ok(())
+        crate::test_runner::verify_suites_via_plugins(
+            self,
+            registry,
+            base,
+            red_base,
+            candidate,
+            cache,
+            &suite_policy,
+            result,
+        )
     }
 
     /// Execute on-demand project test suites against `graph` under `policy` with content-addressed
@@ -1103,260 +708,35 @@ impl TestPolicy {
         self.require_trust()?;
         let suite_timeout = self.effective_timeout(policy);
         if result.ok {
+            let skip_blood_compat = self
+                .runner_plugins
+                .values()
+                .any(|cfg| cfg.plugin.as_deref() == Some("blood"))
+                || self.runner_plugins.contains_key("blood");
             plugins::verify(
                 registry,
                 graph,
                 None,
                 suite_ids,
                 (&self.behavioral_probes, cache),
+                skip_blood_compat,
                 &policy.clone().with_timeout(suite_timeout),
                 result,
             )?;
         }
-        if self.runners.is_empty() || !result.ok {
+        if !self.has_configured_runners() || !result.ok {
             return Ok(());
         }
         let suite_policy = policy.clone().with_timeout(suite_timeout);
-        let start = Instant::now();
-        let suites = discover(graph)?;
-        let mut green = None;
-        for suite in suites
-            .iter()
-            .filter(|s| suite_ids.is_none_or(|ids| ids.contains(&s.witness.id)))
-        {
-            for (runner, cmd) in self
-                .runners
-                .iter()
-                .filter(|(r, _)| r.language() == suite.language)
-            {
-                if runner.supports_per_case_report() {
-                    let (parsed, telemetry) = run_report_suite_cached(
-                        cache,
-                        registry,
-                        *runner,
-                        cmd,
-                        graph,
-                        suite,
-                        &suite.witness.code,
-                        &mut green,
-                        &suite_policy,
-                        result,
-                    )?;
-                    match parsed {
-                        Ok(report) => {
-                            let plan = EvidencePlan {
-                                unchanged: true,
-                                ..EvidencePlan::default()
-                            };
-                            let (ok, mut cases) = evaluate_suite_reports(
-                                *runner,
-                                &suite.path,
-                                None,
-                                None,
-                                &report,
-                                &plan,
-                            );
-                            for c in &mut cases {
-                                c.sandbox.clone_from(&telemetry);
-                            }
-                            result.ok &= ok;
-                            result.witness_results.extend(cases);
-                        }
-                        Err(err) => {
-                            result.ok = false;
-                            result.witness_results.push(WitnessResult {
-                                witness_id: suite.witness.id.clone(),
-                                description: format!("{runner:?} {}", suite.selector),
-                                passed: false,
-                                error: Some(format!("{err}")),
-                                sandbox: telemetry,
-                                counterexample: None,
-                            });
-                        }
-                    }
-                    continue;
-                }
-                let check = run_simple_suite_cached(
-                    cache,
-                    registry,
-                    *runner,
-                    cmd,
-                    graph,
-                    suite,
-                    &mut green,
-                    &suite_policy,
-                    result,
-                )?;
-                result.ok &= check.passed;
-                result.witness_results.push(check);
-            }
-        }
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
-        result.timings.witnesses_ms += ms;
-        result.timings.total_ms += ms;
-        result.sandbox = aggregate_sandbox_telemetry(&result.witness_results);
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn verify_per_case_suite(
-        registry: &LanguageRegistry,
-        runner: Runner,
-        cmd: &[String],
-        suite: &Suite,
-        previous: &[Witness],
-        red_base: &SemanticGraph,
-        candidate: &SemanticGraph,
-        cache: Option<&VerificationCache>,
-        policy: &SandboxPolicy,
-        green: &mut Option<Workspace>,
-        old_base_workspace: &mut Option<Workspace>,
-        result: &mut VerificationResult,
-    ) -> Result<(), String> {
-        let (green_parsed, green_telemetry) = run_report_suite_cached(
-            cache,
+        crate::test_runner::verify_selected_suites_via_plugins(
+            self,
             registry,
-            runner,
-            cmd,
-            candidate,
-            suite,
-            &suite.witness.code,
-            green,
-            policy,
-            result,
-        )?;
-        let green_report = match green_parsed {
-            Ok(report) => report,
-            Err(err) => {
-                result.ok = false;
-                result.witness_results.push(WitnessResult {
-                    witness_id: suite.witness.id.clone(),
-                    description: format!("{runner:?} {}", suite.selector),
-                    passed: false,
-                    error: Some(format!("{err}")),
-                    sandbox: green_telemetry,
-                    counterexample: None,
-                });
-                return Ok(());
-            }
-        };
-
-        let old_source = asset_source(red_base, &suite.node)?;
-        let same_as_base = previous
-            .iter()
-            .any(|w| w.id == suite.witness.id && w.code == suite.witness.code);
-        let same_as_red = old_source.as_deref() == Some(suite.witness.code.as_str());
-
-        if same_as_base && same_as_red {
-            let plan = EvidencePlan {
-                unchanged: true,
-                ..EvidencePlan::default()
-            };
-            let (ok, mut cases) =
-                evaluate_suite_reports(runner, &suite.path, None, None, &green_report, &plan);
-            for c in &mut cases {
-                c.sandbox.clone_from(&green_telemetry);
-            }
-            result.ok &= ok;
-            result.witness_results.extend(cases);
-            return Ok(());
-        }
-
-        let old_report = if let Some(ref old_code) = old_source {
-            let (old_parsed, old_telemetry) = run_report_suite_cached(
-                cache,
-                registry,
-                runner,
-                cmd,
-                red_base,
-                suite,
-                old_code,
-                old_base_workspace,
-                policy,
-                result,
-            )?;
-            match old_parsed {
-                Ok(report) => Some(report),
-                Err(SuiteReportError::CollectionFailure(_)) => None,
-                Err(err) => {
-                    result.ok = false;
-                    result.witness_results.push(WitnessResult {
-                        witness_id: suite.witness.id.clone(),
-                        description: format!("{runner:?} {}", suite.selector),
-                        passed: false,
-                        error: Some(format!(
-                            "Red-to-green rejected: baseline suite failed on the base frontier ({err})"
-                        )),
-                        sandbox: old_telemetry,
-                        counterexample: None,
-                    });
-                    return Ok(());
-                }
-            }
-        } else {
-            None
-        };
-
-        let mut red = red_base.clone();
-        red.upsert_node(
-            candidate
-                .get_node(&suite.node)
-                .ok_or("Missing test node")?
-                .clone(),
-        );
-        let mut red_workspace = None;
-        let (red_parsed, red_telemetry) = run_report_suite_cached(
+            graph,
+            suite_ids,
             cache,
-            registry,
-            runner,
-            cmd,
-            &red,
-            suite,
-            &suite.witness.code,
-            &mut red_workspace,
-            policy,
+            &suite_policy,
             result,
-        )?;
-        let red_report = match red_parsed {
-            Ok(report) => report,
-            Err(err) => {
-                result.ok = false;
-                result.witness_results.push(WitnessResult {
-                    witness_id: suite.witness.id.clone(),
-                    description: format!("{runner:?} {}", suite.selector),
-                    passed: false,
-                    error: Some(format!(
-                        "Red-to-green rejected on the base frontier: {err}"
-                    )),
-                    sandbox: red_telemetry,
-                    counterexample: None,
-                });
-                return Ok(());
-            }
-        };
-
-        let plan = build_evidence_plan(
-            suite.language,
-            &suite.path,
-            old_source.as_deref(),
-            &suite.witness.code,
-            old_report.as_ref(),
-            &green_report,
-        );
-        let (ok, mut cases) = evaluate_suite_reports(
-            runner,
-            &suite.path,
-            old_report.as_ref(),
-            Some(&red_report),
-            &green_report,
-            &plan,
-        );
-        for c in &mut cases {
-            c.sandbox.clone_from(&green_telemetry);
-        }
-        result.ok &= ok;
-        result.witness_results.extend(cases);
-        Ok(())
+        )
     }
 
     /// Only a completed process reporting failure is evidence for rollback.
