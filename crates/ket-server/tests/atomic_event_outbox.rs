@@ -854,7 +854,7 @@ fn retention_expiry_and_reset_recover_via_authorized_snapshot_with_consistent_cu
     .unwrap();
     fs::write(
         root.join("secret_core.ts"),
-        "export function secFn(): number { return 9999; }\n",
+        "export function secFn(): number { return 9999 + 314159; }\n",
     )
     .unwrap();
     let (_, _, alice_kp) = init_ket_workspace_in(&root, "alice", Some(&home)).unwrap();
@@ -960,10 +960,13 @@ fn retention_expiry_and_reset_recover_via_authorized_snapshot_with_consistent_cu
         .unwrap();
     let snap_wire = snap_resp.body_mut().read_to_string().unwrap();
     assert!(
-        !snap_wire.contains("secFn") && !snap_wire.contains("9999"),
+        !snap_wire.contains("secFn") && !snap_wire.contains("9999 + 314159"),
         "reset snapshot must be read-filtered for limited-reader"
     );
     let snap: SyncRefsResponse = serde_json::from_str(&snap_wire).unwrap();
+    let visible = snap.filtered_nodes.as_ref().expect("filtered snapshot nodes");
+    assert!(visible.iter().any(|node| node.id == "fn_public_api_pubFn"));
+    assert!(visible.iter().all(|node| node.module.as_str() != "secret_core"));
     assert_eq!(snap.filtered, Some(true));
     assert_eq!(snap.event_seq, Some(header_seq));
     assert_eq!(header_seq, latest_at_reset);
